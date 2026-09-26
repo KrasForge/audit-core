@@ -32,7 +32,8 @@
     {
       "name": "",
       "trustLevel": "",
-      "powers": []
+      "powers": [],
+      "jev": {}
     }
   ],
   "dependencies": [
@@ -50,7 +51,8 @@
       "auditor": "",
       "date": "",
       "url": "",
-      "reportPath": ""
+      "reportPath": "",
+      "jev": {}
     }
   ],
   "knownIssues": [
@@ -60,12 +62,14 @@
       "severity": "",
       "status": "",
       "source": "",
-      "note": ""
+      "note": "",
+      "jev": {}
     }
   ],
   "assumptions": [],
   "diffScope": {},
   "degraded": false,
   "completeness": 1.0,
-  "notes": ""
+  "notes": "",
+  "jev": {}
 }

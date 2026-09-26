@@ -753,6 +753,12 @@ def run_target_profile(
     """
     _log("starting target profile generation")
     profile = TargetProfile()
+    # The typed-model session (#3712): off without TYPESAFE_API_KEY, and every
+    # consumer below runs only through `js.enabled`.
+    from audit_core.phases.p0_scoping import jev_p0
+
+    js = jev_p0.session(output_dir)
+    jev_limits: list[str] = []
 
     # 1. Detect or use provided protocol type
     if protocol_type:
@@ -765,6 +771,12 @@ def run_target_profile(
     else:
         detected = detect_protocol_type(repo, scope)
         profile.protocolType = detected
+        # 0.7: a Choice over the taxonomy, overriding the regex only above
+        # the bench threshold; an override set by the caller is never asked
+        # about, so it is never clobbered. (#3751)
+        if js.enabled:
+            jev_limits.extend(_jev_protocol_type(js, repo, _dict(scope), profile))
+            detected = profile.protocolType
         if detected:
             _log(f"protocol type (detected): {detected}")
         else:
@@ -806,6 +818,12 @@ def run_target_profile(
     profile.selection = detect_selection_criteria(
         repo, scope, fork_delta=fork_delta,
     )
+    # 0.8: one Noul per in-scope contract, aggregated to the flag. (#3756)
+    if js.enabled:
+        jev_limits.extend(_jev_math_heavy(js, repo, _dict(scope), profile.selection))
+    if jev_limits:
+        profile.coverageLimitation = " ".join(
+            filter(None, [profile.coverageLimitation, *jev_limits]))
     _log(
         f"selection: zkOrMathHeavy={profile.selection.zkOrMathHeavy}, "
         f"previousAudits={profile.selection.previousAuditsAvailable}, "
@@ -822,5 +840,131 @@ def run_target_profile(
     # lives on the competition page, scanner alignment is a reviewer call — and
     # inventing either would be a guess, so they stay at 0/"" (#3095).
 
+    js.flush()
     _log("done")
     return profile
+
+
+# ── typed-model (Jev) consumers, rows 0.7 and 0.8 (#3712) ──────────────────
+
+_PROFILE = "p0_scoping/target-profile.json"
+
+
+def _in_scope_rels(repo: Path, scope: dict) -> list[str]:
+    out: list[str] = []
+    for p in _resolve_source_files(repo, scope):
+        if not p.is_file():
+            continue
+        try:
+            out.append(str(p.resolve().relative_to(repo.resolve())))
+        except (ValueError, OSError):
+            continue
+    return sorted(dict.fromkeys(out))
+
+
+def apply_protocol_type_answer(heuristic: str, answer) -> tuple[str, dict, str]:
+    """``(protocolType, jev stamp, limitation)`` from the 0.7 Choice. Pure.
+
+    The regex counted hits per type and broke a tie by list order (#3089),
+    and a basket protocol read as a vault (#3410). The Choice's top label is
+    taken only when its confidence clears ``PROTOCOL_TYPE_CONFIDENCE``;
+    otherwise the regex answer stands and the limitation says so. ``other``
+    (no listed kind fits) is not a label the taxonomy can map, so it too
+    leaves the regex answer in place. The per-label distribution stays on the
+    decision record, where p1 row 1.2 reads it.
+    """
+    from audit_core.phases.p0_scoping import jev_p0
+
+    label = answer.label(jev_p0.PROTOCOL_TYPE_CONFIDENCE)
+    applied = label not in ("unknown", "other")
+    stamp = jev_p0.stamp(answer, heuristic, value=label, applied=applied)
+    if applied:
+        return label, stamp, ""
+    conf = answer.confidence if answer.confidence is not None else answer.probability
+    return heuristic, stamp, (
+        f"The typed protocol-type answer was {label} (confidence "
+        f"{(conf or 0.0):.2f}), so the regex answer "
+        f"{heuristic or 'none'} stands.")
+
+
+def _jev_protocol_type(js, repo: Path, scope: dict, profile: TargetProfile) -> list[str]:
+    """0.7 shell: one Choice for the whole target over its in-scope skeletons."""
+    from audit_core.jev_questions import protocol_type_request
+
+    state, qs = protocol_type_request(repo, _in_scope_rels(repo, scope))
+    if not state.get("files"):
+        return []
+    res = js.ask(state, qs, consumer=f"{_PROFILE}#protocolType")
+    ans = res.get("protocolType")
+    if ans is None:
+        profile.jev["protocolType"] = {"heuristicValue": profile.protocolType,
+                                       "skippedReason": res.skippedReason}
+        return []
+    value, stamp, limit = apply_protocol_type_answer(profile.protocolType, ans)
+    profile.jev["protocolType"] = stamp
+    if value != profile.protocolType:
+        _log(f"protocol type (Jev): {value} (regex: {profile.protocolType or 'none'})")
+    profile.protocolType = value
+    return [limit] if limit else []
+
+
+def apply_math_heavy_answers(heuristic: bool, answers: dict[str, object]
+                             ) -> tuple[bool, dict, str]:
+    """``(zkOrMathHeavy, jev stamp, limitation)`` from the 0.8 Nouls. Pure.
+
+    The flag is "any contract implements non-trivial cryptography or
+    fixed-point math". It is set when any contract clears ``MATH_HEAVY_TAU``
+    and cleared only when every contract is at or below ``MATH_HEAVY_LOW``;
+    anything else leaves the regex value (which doubles the effort estimate,
+    #1749) in place and records the row as a limitation. The per-contract
+    answers are kept, because row 0.9 reads them.
+    """
+    from audit_core.phases.p0_scoping import jev_p0
+
+    contracts: dict[str, dict] = {}
+    verdicts = []
+    for rel in sorted(answers):
+        ans = answers[rel]
+        v = jev_p0.band(ans.probability, jev_p0.MATH_HEAVY_TAU, jev_p0.MATH_HEAVY_LOW)
+        verdicts.append(v)
+        contracts[rel] = jev_p0.stamp(ans, value=v)
+    if "yes" in verdicts:
+        value, limit = True, ""
+    elif verdicts and all(v == "no" for v in verdicts):
+        value, limit = False, ""
+    else:
+        value = heuristic
+        limit = ("The typed math-heavy answer was not confident for every in-scope "
+                 f"contract, so the regex value zkOrMathHeavy={str(heuristic).lower()} "
+                 "stands.")
+    stamp = {"heuristicValue": heuristic, "value": value, "contracts": contracts}
+    return value, stamp, limit
+
+
+def _jev_math_heavy(js, repo: Path, scope: dict, sel: SelectionCriteria) -> list[str]:
+    """0.8 shell: one Noul per in-scope contract, its skeleton + flagged bodies."""
+    from audit_core.phases.p0_scoping import jev_p0
+
+    items, rels = [], []
+    for rel in _in_scope_rels(repo, scope):
+        text = jev_p0.read_text(repo, rel)
+        st = jev_p0.file_skeleton(repo, rel, text)
+        if "skippedReason" in st or text is None:
+            continue
+        st["flaggedFunctions"] = jev_p0.flagged_bodies(text)
+        items.append((st, {"mathHeavy": jev_p0.MATH_HEAVY}))
+        rels.append(rel)
+    if not items:
+        return []
+    results = js.ask_many(items, consumers=[
+        f"{_PROFILE}#selection.zkOrMathHeavy" for _ in rels])
+    answers = {rel: res.get("mathHeavy") for rel, res in zip(rels, results, strict=True)
+               if res.get("mathHeavy") is not None}
+    if not answers:
+        sel.jev["zkOrMathHeavy"] = {"heuristicValue": sel.zkOrMathHeavy,
+                                    "skippedReason": results[0].skippedReason}
+        return []
+    value, stamp, limit = apply_math_heavy_answers(sel.zkOrMathHeavy, answers)
+    sel.jev["zkOrMathHeavy"] = stamp
+    sel.zkOrMathHeavy = value
+    return [limit] if limit else []

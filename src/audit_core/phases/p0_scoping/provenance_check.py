@@ -315,6 +315,93 @@ def check_vendored_deps(
     return deps
 
 
+# ── typed-model (Jev) consumer, row 0.10 (#3712) ────────────────────────────
+
+#: Characters of diff per dependency in the 0.10 state. A larger diff is not
+#: asked about: a truncated diff would get a confident answer about a change
+#: the model never saw.
+_VENDORED_DIFF_CHARS = 40_000
+
+
+def _vendored_diff(repo: Path, dep_path: str) -> tuple[str, str]:
+    """``(diff text, skippedReason)`` for one modified vendored dependency."""
+    child = repo / dep_path
+    if (child / ".git").exists():
+        result = _run(["git", "diff", "--no-color", "-U3"], cwd=child, timeout=15)
+    else:
+        result = _run(["git", "diff", "--no-color", "-U3", "--", dep_path],
+                      cwd=repo, timeout=15)
+    if result.returncode != 0:
+        return "", (f"Jev did not run for {dep_path}. `git diff` exited "
+                    f"{result.returncode}, so there is no diff to read.")
+    text = (result.stdout or "").strip()
+    if not text:
+        return "", (f"Jev did not run for {dep_path}. The modification is untracked "
+                    f"files only, and there is no diff to read.")
+    if len(text) > _VENDORED_DIFF_CHARS:
+        return "", (f"Jev did not run for {dep_path}. The diff is {len(text)} characters "
+                    f"and the cap is {_VENDORED_DIFF_CHARS}. It was not truncated.")
+    return text, ""
+
+
+def _importers_of(repo: Path, scope: dict, dep_path: str) -> list[str]:
+    """In-scope files whose imports name the vendored dependency."""
+    name = Path(dep_path).name.lower()
+    in_scope = scope.get("inScope") if isinstance(scope.get("inScope"), list) else []
+    out = []
+    for rel in in_scope:
+        if not isinstance(rel, str):
+            continue
+        try:
+            text = (repo / rel).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in re.finditer(r"^\s*import\b[^;]*;", text, re.MULTILINE):
+            if name in m.group(0).lower():
+                out.append(rel)
+                break
+    return out
+
+
+def apply_vendored_security_answer(dep: VendoredDep, answer) -> None:
+    """Stamp the advisory 0.10 answer on *dep*. Never touches measured fields.
+
+    ``yes`` at or above ``VENDORED_SECURITY_TAU``, ``no`` at or below
+    ``VENDORED_SECURITY_LOW``, ``unknown`` between. It lands only in
+    ``jev.securityRelevant``: ``locallyModified`` and ``diffSummary`` are the
+    git-status measurement and stay byte-identical with and without the key.
+    """
+    from audit_core.phases.p0_scoping import jev_p0
+
+    verdict = jev_p0.band(answer.probability, jev_p0.VENDORED_SECURITY_TAU,
+                          jev_p0.VENDORED_SECURITY_LOW)
+    dep.jev["securityRelevant"] = jev_p0.stamp(answer, value=verdict, advisory=True)
+
+
+def _jev_vendored_security(js, repo: Path, scope: dict, modified: list[VendoredDep]) -> None:
+    """0.10 shell: one Noul per modified vendored dependency over its diff."""
+    from audit_core.phases.p0_scoping import jev_p0
+
+    items, deps = [], []
+    for dep in modified:
+        diff, skip = _vendored_diff(repo, dep.path)
+        if skip:
+            dep.jev["securityRelevant"] = {"skippedReason": skip, "advisory": True}
+            continue
+        items.append(({"library": dep.path, "diff": diff,
+                       "importedBy": _importers_of(repo, scope, dep.path)},
+                      {"securityRelevant": jev_p0.VENDORED_SECURITY}))
+        deps.append(dep)
+    results = js.ask_many(items, consumers=[
+        f"p0_scoping/provenance.json#vendoredDeps[{d.path}].securityRelevant" for d in deps])
+    for dep, res in zip(deps, results, strict=True):
+        ans = res.get("securityRelevant")
+        if ans is None:
+            dep.jev["securityRelevant"] = {"skippedReason": res.skippedReason, "advisory": True}
+        else:
+            apply_vendored_security_answer(dep, ans)
+
+
 # ── generated files detection ───────────────────────────────────────────────
 
 
@@ -1157,6 +1244,14 @@ def run_provenance_check(
         vendored_failed: list[str] = []
         prov.vendoredDeps = check_vendored_deps(repo, degraded=vendored_failed)
         modified = [v for v in prov.vendoredDeps if v.locallyModified]
+        # 0.10: an ADVISORY typed answer on whether each modified dep's diff
+        # changes a security property. The git-status result above is measured
+        # evidence and is never touched (§2.5). Off without the key. (#3772)
+        from audit_core.phases.p0_scoping import jev_p0
+
+        with jev_p0.session(output_dir) as js:
+            if js.enabled and modified:
+                _jev_vendored_security(js, repo, scope, modified)
         if modified:
             _log(f"WARNING: {len(modified)} vendored dep(s) locally modified")
         elif vendored_failed:

@@ -913,6 +913,105 @@ def probe_onchain(
     return result
 
 
+# ── typed-model (Jev) consumer, row 0.11 (#3712) ────────────────────────────
+
+
+def _deploy_context(repo: Path, inst: ContractInstance) -> dict:
+    """What the deploy artifact says about *inst*: the broadcast tx, if any."""
+    ctx: dict = {"address": inst.address, "chain": inst.chain, "source": inst.source,
+                 "label": inst.label}
+    broadcast = repo / "broadcast"
+    if inst.source == "broadcast" and broadcast.is_dir():
+        for run_json in sorted(broadcast.rglob("run-latest.json")):
+            if "dry-run" in run_json.parts:
+                continue
+            try:
+                data = json.loads(run_json.read_text(errors="replace"))
+            except (json.JSONDecodeError, OSError):
+                continue
+            txs = data.get("transactions") if isinstance(data, dict) else None
+            for tx in txs if isinstance(txs, list) else []:
+                if (isinstance(tx, dict) and isinstance(tx.get("contractAddress"), str)
+                        and tx["contractAddress"].lower() == inst.address):
+                    ctx["deployCall"] = {k: tx.get(k) for k in (
+                        "transactionType", "contractName", "function", "arguments")
+                        if tx.get(k) is not None}
+                    return ctx
+    return ctx
+
+
+def _contract_skeleton(repo: Path, scope: dict, name: str) -> dict:
+    """The skeleton of the in-scope file that declares contract *name*."""
+    from audit_core.phases.p0_scoping import jev_p0
+
+    if not name:
+        return {}
+    decl = re.compile(rf"\b(?:contract|library|interface)\s+{re.escape(name)}\b")
+    for path in _resolve_scope_files(repo, scope):
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            continue
+        if decl.search(text):
+            try:
+                rel = str(path.relative_to(repo))
+            except ValueError:
+                rel = path.name
+            st = jev_p0.file_skeleton(repo, rel, text)
+            return st if "skeleton" in st else {}
+    return {}
+
+
+def apply_address_kinds(instances: list[ContractInstance],
+                        pre: dict[int, tuple[str, dict]]) -> None:
+    """Set the pre-classified kind on each instance still ``unknown``.
+
+    The on-chain probe runs before this and a kind it measured is never
+    replaced; a kind from intake is not ``unknown`` and is never replaced
+    either. The stamp says it is a pre-classification. (#3776)
+    """
+    for inst in instances:
+        hit = pre.get(id(inst))
+        if hit is None:
+            continue
+        kind, stamp = hit
+        if inst.kind == "unknown":
+            inst.kind = kind
+            inst.jev["kind"] = stamp
+        else:
+            inst.jev["kind"] = {**stamp, "applied": False,
+                                "note": "the on-chain probe measured the kind"}
+
+
+def _jev_address_kinds(js, repo: Path, scope: dict, instances: list[ContractInstance]
+                       ) -> dict[int, tuple[str, dict]]:
+    """0.11 shell: one Choice per unknown address. Returns the confident kinds."""
+    from audit_core.phases.p0_scoping import jev_p0
+
+    todo = [inst for inst in instances if inst.kind == "unknown" and inst.address]
+    items = []
+    for inst in todo:
+        ctx = _deploy_context(repo, inst)
+        name = (ctx.get("deployCall") or {}).get("contractName") or inst.label
+        items.append(({"deployment": ctx,
+                       "contract": _contract_skeleton(repo, scope, str(name or ""))},
+                      {"kind": jev_p0.address_kind_question()}))
+    results = js.ask_many(items, consumers=[
+        f"p0_scoping/deployment-set.json#instances[{inst.chain}:{inst.address}].kind"
+        for inst in todo])
+    pre: dict[int, tuple[str, dict]] = {}
+    for inst, res in zip(todo, results, strict=True):
+        ans = res.get("kind")
+        if ans is None:
+            continue
+        label = ans.label(jev_p0.ADDRESS_KIND_CONFIDENCE)
+        if label == "unknown":
+            continue
+        pre[id(inst)] = (label, jev_p0.stamp(ans, "unknown", value=label,
+                                             preClassification=True))
+    return pre
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def _build_chain_rpcs(
@@ -943,14 +1042,29 @@ def _build_chain_rpcs(
     return rpcs
 
 
-def _classification_leads(instances: list[ContractInstance]) -> list[str]:
-    """Offline leads: every unclassified address still needs an RPC lookup."""
-    return [
-        f"{inst.address}"
-        + (f" ({inst.label})" if inst.label else "")
-        + ": classify (proxy/factory/singleton) via RPC"
-        for inst in instances if inst.kind == "unknown"
-    ]
+def _classification_leads(
+    instances: list[ContractInstance],
+    pre: dict[int, tuple[str, dict]] | None = None,
+) -> list[str]:
+    """Offline leads: every unclassified address still needs an RPC lookup.
+
+    An address the 0.11 typed answer pre-classified keeps its lead, reworded
+    to "confirm via RPC": the pre-classification is read from the deploy
+    script, and only the chain can confirm it. (#3776)
+    """
+    pre = pre or {}
+    out = []
+    for inst in instances:
+        if inst.kind != "unknown":
+            continue
+        head = f"{inst.address}" + (f" ({inst.label})" if inst.label else "")
+        hit = pre.get(id(inst))
+        if hit is not None:
+            out.append(f"{head}: pre-classified as {hit[0]} from the deploy "
+                       f"context, confirm via RPC")
+        else:
+            out.append(f"{head}: classify (proxy/factory/singleton) via RPC")
+    return out
 
 
 def run_deployment_set(
@@ -1051,6 +1165,16 @@ def run_deployment_set(
 
     proxy_types, found_factories, static_pairs = _scan_factory_sources(
         repo, scope)
+    # 0.11: an offline pre-classification of each unknown address from its
+    # deploy context. Asked now, applied after the on-chain probe, and only to
+    # an instance the probe left `unknown`: a measured kind always wins (§2.5).
+    # Off without TYPESAFE_API_KEY. (#3776)
+    from audit_core.phases.p0_scoping import jev_p0
+
+    pre: dict[int, tuple[str, dict]] = {}
+    with jev_p0.session(output_dir) as js:
+        if js.enabled:
+            pre = _jev_address_kinds(js, repo, scope, instances)
     # Join each source-detected factory to its deployed instance so it carries a
     # real address — without it every entry had address="" and child enumeration
     # was skipped for all of them. (#2579)
@@ -1111,7 +1235,7 @@ def run_deployment_set(
                       if probe.stats.failed else "cast unavailable")
             notes.append(
                 f"on-chain probe unusable ({detail}), treated as offline")
-            dset.unresolved.extend(_classification_leads(instances))
+            dset.unresolved.extend(_classification_leads(instances, pre))
         # A factory found in source but never joined to a deployed address
         # cannot be enumerated (childCount stays -1) — record the gap instead of
         # leaving an empty child list that reads like "this factory spawned
@@ -1124,7 +1248,8 @@ def run_deployment_set(
     else:
         # Offline: flag every discovered address as needing classification,
         # and record proxy shapes seen in source as review leads.
-        dset.unresolved.extend(_classification_leads(instances))
+        dset.unresolved.extend(_classification_leads(instances, pre))
+    apply_address_kinds(instances, pre)
 
     # Group instances by chain for the output. Resolve each chain's numeric id
     # from the registry so DeploymentChain.chainId is populated (was always 0).

@@ -13,12 +13,15 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from audit_core.models import (
     EngagementSource,
     KnownIssueEntry,
     PreviousAuditEntry,
+    ScopeActor,
     ScopeArtefact,
     ScopeDependency,
     TargetRepo,
@@ -738,11 +741,17 @@ def _hint_in_filename(stem: str, hint: str) -> bool:
         start = idx + 1
 
 
-def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
-    """Scan the repository for previous audit report files."""
-    entries: list[PreviousAuditEntry] = []
-    seen_paths: set[str] = set()
+def previous_audit_candidates(
+    repo: Path, *, widen: bool = False,
+) -> list[tuple[Path, str, bool]]:
+    """``(file, repo-relative path, filename filter accepted it)`` per candidate.
 
+    The filename filter is the heuristic half of 0.3. With *widen* the files
+    it rejects under a generic directory (`security/`, `reports/`) are listed
+    too, flagged ``False``, so a typed answer can admit a report the filename
+    does not name; without it the list is exactly what the filter accepts, in
+    the order it always had. (#3732)
+    """
     # Look in known audit directories. A file under an UNAMBIGUOUS audit
     # directory is accepted on its name alone; under a generic one
     # (`security/`, `reports/`) it must also look like an audit report — without
@@ -750,7 +759,7 @@ def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
     # output (`reports/coverage.html`) were reported as prior audits, with empty
     # auditor/date, straight into the client-facing scope.md. The top-level
     # branch below always applied the filter, so it was clearly intended. (#2702)
-    candidates: list[Path] = []
+    candidates: list[tuple[Path, bool]] = []
     for dirname in _AUDIT_DIR_NAMES:
         strict = dirname in _STRICT_AUDIT_DIRS
         for base in (repo / dirname, repo / "docs" / dirname):
@@ -759,8 +768,9 @@ def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
             for f in base.rglob("*"):
                 if not (f.is_file() and f.suffix.lower() in _AUDIT_EXTENSIONS):
                     continue
-                if strict or _AUDIT_FILE_PATTERNS.search(f.stem):
-                    candidates.append(f)
+                accepted = bool(strict or _AUDIT_FILE_PATTERNS.search(f.stem))
+                if accepted or widen:
+                    candidates.append((f, accepted))
 
     # Also check top-level files matching audit patterns. Guarded like every
     # other detector in this module: `run_scope_recon` used to raise
@@ -770,44 +780,51 @@ def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
         for f in sorted(repo.iterdir()):
             if f.is_file() and f.suffix.lower() in _AUDIT_EXTENSIONS:
                 if _AUDIT_FILE_PATTERNS.search(f.stem):
-                    candidates.append(f)
+                    candidates.append((f, True))
 
-    for f in candidates:
+    out: dict[str, tuple[Path, str, bool]] = {}
+    for f, accepted in candidates:
         try:
             rel = str(f.relative_to(repo))
         except ValueError:
             continue
-        if rel in seen_paths:
-            continue
-        seen_paths.add(rel)
+        prev = out.get(rel)
+        if prev is None:
+            out[rel] = (f, rel, accepted)
+        elif accepted and not prev[2]:
+            out[rel] = (prev[0], rel, True)
+    return list(out.values())
 
-        stem_lower = f.stem.lower().replace(" ", "-")
 
-        # Try to extract auditor from filename
-        auditor = ""
-        for hint, name in _AUDITOR_HINTS.items():
-            if _hint_in_filename(stem_lower, hint):
-                auditor = name
-                break
+def audit_entry_for(f: Path, rel: str) -> PreviousAuditEntry:
+    """The filename-derived entry for one prior-audit report file."""
+    stem_lower = f.stem.lower().replace(" ", "-")
 
-        # Try to extract date from filename
-        date = ""
-        dm = _DATE_IN_FILENAME.search(stem_lower)
-        if dm:
-            if dm.group(1):
-                date = f"{dm.group(1)}-{dm.group(2)}"
-            elif dm.group(3):
-                date = f"{dm.group(4)}-{_MONTHS[dm.group(3).lower()]}"
-            elif dm.group(5):
-                date = dm.group(5)
+    # Try to extract auditor from filename
+    auditor = ""
+    for hint, name in _AUDITOR_HINTS.items():
+        if _hint_in_filename(stem_lower, hint):
+            auditor = name
+            break
 
-        entries.append(PreviousAuditEntry(
-            auditor=auditor,
-            date=date,
-            reportPath=rel,
-        ))
+    # Try to extract date from filename
+    date = ""
+    dm = _DATE_IN_FILENAME.search(stem_lower)
+    if dm:
+        if dm.group(1):
+            date = f"{dm.group(1)}-{dm.group(2)}"
+        elif dm.group(3):
+            date = f"{dm.group(4)}-{_MONTHS[dm.group(3).lower()]}"
+        elif dm.group(5):
+            date = dm.group(5)
 
-    return entries
+    return PreviousAuditEntry(auditor=auditor, date=date, reportPath=rel)
+
+
+def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
+    """Scan the repository for previous audit report files."""
+    return [audit_entry_for(f, rel)
+            for f, rel, _ in previous_audit_candidates(repo)]
 
 
 _KNOWN_ISSUE_FILES = (
@@ -864,6 +881,53 @@ _SECTION_BULLET = re.compile(r"^[ \t]*[-*+][ \t]+(?P<text>\S.*)$", re.MULTILINE)
 _README_NAMES = ("README.md", "readme.md", "Readme.md", "README.MD")
 
 
+#: A bullet shorter than this is a nav item or a bare link, not a declaration.
+#: The length half of the 0.6 heuristic. (#3550, #3745)
+_MIN_DECLARATION_CHARS = 12
+
+
+def known_issue_section_candidates(text: str, source: str) -> list[dict]:
+    """Every bullet under a sponsor-declared section, with the heuristic verdict.
+
+    Each item is ``{"entry", "heading", "sentence", "previous", "next",
+    "heuristic"}``. ``heuristic`` is the heading-plus-length gate
+    :func:`known_issues_from_sections` applies; a typed answer (0.6) reads the
+    same candidates and may overrule it in either direction. Pure. (#3745)
+    """
+    out: list[dict] = []
+    for m in _KNOWN_ISSUE_SECTION.finditer(text or ""):
+        level = len(m.group("hashes"))
+        body = text[m.end():]
+        # Stop at the next heading of the same or higher level.
+        stop = re.search(rf"^#{{1,{level}}}[ \t]", body, re.MULTILINE)
+        if stop:
+            body = body[:stop.start()]
+        label = re.sub(r"[ _-]+", "-", m.group("name").strip().lower())
+        heading = m.group(0).strip()
+        bullets = [b.group("text").strip().rstrip(".")
+                   for b in _SECTION_BULLET.finditer(body)]
+        for i, title in enumerate(bullets, start=1):
+            out.append({
+                "entry": KnownIssueEntry(
+                    id=f"{label}-{i}",
+                    title=title[:300],
+                    # NOT a severity: the sponsor graded nothing. Empty is the
+                    # honest value and `_severity_from_id` would invent one.
+                    severity="",
+                    status="acknowledged",
+                    source=source,
+                ),
+                "heading": heading,
+                "sentence": title[:300],
+                "previous": bullets[i - 2][:300] if i >= 2 else "",
+                "next": bullets[i][:300] if i < len(bullets) else "",
+                # A bare link or a one-word bullet is a nav item, not a
+                # declaration.
+                "heuristic": len(title) >= _MIN_DECLARATION_CHARS,
+            })
+    return out
+
+
 def known_issues_from_sections(text: str, source: str) -> list[KnownIssueEntry]:
     """Sponsor-declared issues under an explicit heading. Pure. (#3550)
 
@@ -877,34 +941,21 @@ def known_issues_from_sections(text: str, source: str) -> list[KnownIssueEntry]:
     none — inventing an `M-01` would give an unseverity-rated prose item the
     shape of a graded finding.
     """
-    out: list[KnownIssueEntry] = []
-    for m in _KNOWN_ISSUE_SECTION.finditer(text or ""):
-        level = len(m.group("hashes"))
-        body = text[m.end():]
-        # Stop at the next heading of the same or higher level.
-        stop = re.search(rf"^#{{1,{level}}}[ \t]", body, re.MULTILINE)
-        if stop:
-            body = body[:stop.start()]
-        label = re.sub(r"[ _-]+", "-", m.group("name").strip().lower())
-        for i, bullet in enumerate(_SECTION_BULLET.finditer(body), start=1):
-            title = bullet.group("text").strip().rstrip(".")
-            # A bare link or a one-word bullet is a nav item, not a declaration.
-            if len(title) < 12:
-                continue
-            out.append(KnownIssueEntry(
-                id=f"{label}-{i}",
-                title=title[:300],
-                # NOT a severity: the sponsor graded nothing. Empty is the
-                # honest value and `_severity_from_id` would invent one.
-                severity="",
-                status="acknowledged",
-                source=source,
-            ))
-    return out
+    return [c["entry"] for c in known_issue_section_candidates(text, source)
+            if c["heuristic"]]
 
 
-def detect_known_issues(repo: Path) -> list[KnownIssueEntry]:
-    """Scan the repository for known-issues / acknowledged-findings files."""
+def detect_known_issues(
+    repo: Path,
+    *,
+    sections: Callable[[str, str], list[KnownIssueEntry]] = known_issues_from_sections,
+) -> list[KnownIssueEntry]:
+    """Scan the repository for known-issues / acknowledged-findings files.
+
+    *sections* reads one document's sponsor-declared sections; the default is
+    the heading-plus-length gate, and a keyed run passes the 0.6 typed reader
+    over the same candidates. (#3745)
+    """
     entries: list[KnownIssueEntry] = []
     seen_ids: set[str] = set()
 
@@ -978,7 +1029,7 @@ def detect_known_issues(repo: Path) -> list[KnownIssueEntry]:
             rel = str(f.relative_to(repo))
         except (OSError, ValueError):
             continue
-        for entry in known_issues_from_sections(text, rel):
+        for entry in sections(text, rel):
             key = f"{rel}#{entry.id}"
             if key not in seen_ids:
                 seen_ids.add(key)
@@ -1038,6 +1089,12 @@ def run_scope_recon(
     _log("starting scope recon")
 
     scope = ScopeArtefact()
+    # The typed-model session (#3712). Off without TYPESAFE_API_KEY, and every
+    # consumer below is reached only through `js.enabled`, so a run without the
+    # key never builds a state and writes what it always wrote.
+    from audit_core.phases.p0_scoping import jev_p0
+
+    js = jev_p0.session(output_dir)
 
     # ── the project root ────────────────────────────────────────────────
     # Resolved once, here, so the framework probe, the config-declared source
@@ -1093,6 +1150,12 @@ def run_scope_recon(
         for note in selection_notes:
             _log(note)
             scope.notes = "; ".join(filter(None, [scope.notes, note]))
+        # 0.2: a per-file typed answer refines the directory-list selection,
+        # which is kept beside it. (#3730)
+        if js.enabled:
+            in_files, excluded = _jev_in_scope(
+                js, repo, scope, in_files, excluded, output_dir)
+            scope.inScope = in_files
     # Record the exclusion decision instead of discarding it: p3
     # `standard_static_analyzers._build_filter_paths` reads `outOfScope` to build
     # slither's `--filter-paths`, so an empty list meant triage reported findings
@@ -1140,6 +1203,10 @@ def run_scope_recon(
 
     # ── upgrade model heuristic ─────────────────────────────────────────
     scope.upgradeModel, scope.upgradeSurface = scan_upgrade_patterns(repo)
+    # 0.1: nine family Nouls per in-scope file; the regex pair is kept beside
+    # them. (#3726)
+    if js.enabled and framework != "soroban":
+        _jev_upgrade_families(js, repo, scope)
     if scope.upgradeModel:
         _log(f"upgrade model: {scope.upgradeModel}")
     else:
@@ -1150,8 +1217,14 @@ def run_scope_recon(
     # ever looked at files already in the repo, so a target that links its
     # prior report -- the common case -- produced `previousAudits: []` and no
     # known-issue screening at all. (#3493)
-    prev_audits = detect_previous_audits(repo)
-    linked = detect_linked_audits(repo)
+    # 0.3 / 0.4: with the key, a typed "is this an audit report?" reads each
+    # document's first page and each link's heading window. (#3732, #3736)
+    if js.enabled:
+        prev_audits = _jev_previous_audits(js, repo, scope)
+        linked = _jev_linked_audits(js, repo, scope)
+    else:
+        prev_audits = detect_previous_audits(repo)
+        linked = detect_linked_audits(repo)
     scope.previousAudits = prev_audits + linked
     if scope.previousAudits:
         _log(
@@ -1160,11 +1233,17 @@ def run_scope_recon(
         )
 
     # ── known issues ────────────────────────────────────────────────────
-    known = detect_known_issues(repo)
+    # 0.6: with the key, one typed answer per bullet under a known-issue
+    # heading replaces the length gate. (#3745)
+    if js.enabled:
+        known = detect_known_issues(repo, sections=_jev_known_issue_reader(js))
+    else:
+        known = detect_known_issues(repo)
     # Retrieval is opt-in and a no-op by default; it returns the reason either
     # way. See `prior_audits`: the URL is read out of the audit target, so
     # following it is an outbound request on attacker-influenceable content.
-    fetched, fetch_limits = fetch_linked_issues(linked)
+    # With the key, the rows' blank severity / status are read too (0.5).
+    fetched, fetch_limits = fetch_linked_issues(linked, js=js)
     scope.knownIssues = known + fetched
     if scope.knownIssues:
         _log(f"known issues: {len(scope.knownIssues)} acknowledged findings "
@@ -1187,6 +1266,10 @@ def run_scope_recon(
     # step (the bounty competition + resolved repo link) would be clobbered.
     _merge_prior_source(scope, output_dir)
 
+    # 0.15: the p1 actor trust answer, when one exists. (#3795)
+    _seed_scope_actor_trust(scope, output_dir)
+
+    js.flush()
     _log("done")
     return scope
 
@@ -1356,20 +1439,7 @@ def scan_upgrade_patterns(repo: Path) -> tuple[str, str]:
     # contracts the hard-coded directory list could not find. Selection already
     # excludes vendored deps and test/mock/script dirs, so a proxy pattern in an
     # out-of-scope file still cannot yield a false upgradeModel. (#2687, #3001)
-    found: set[str] = set()
-    scanned = 0
-    for rel in select_solidity_files(repo)[0]:
-        try:
-            text = (repo / rel).read_text(errors="replace")
-        except OSError:
-            continue
-        scanned += 1
-        for model_name, pat in _UPGRADE_PATTERNS:
-            if pat.search(text):
-                found.add(model_name)
-        if _INITIALIZER_PATTERN.search(text):
-            found.add("InitializerBased")
-
+    found, scanned = _upgrade_hits(repo, select_solidity_files(repo)[0])
     if not scanned:
         return "", UPGRADE_SURFACE_UNKNOWN
     # An initializer alone is not an upgrade model — a one-shot constructor
@@ -1386,6 +1456,603 @@ def scan_upgrade_patterns(repo: Path) -> tuple[str, str]:
     return ", ".join(models), UPGRADE_SURFACE_DETECTED
 
 
+def _upgrade_hits(repo: Path, files: list[str]) -> tuple[set[str], int]:
+    """``(family names matched, files read)`` over *files*: the regex half of 0.1."""
+    found: set[str] = set()
+    scanned = 0
+    for rel in files:
+        try:
+            text = (repo / rel).read_text(errors="replace")
+        except OSError:
+            continue
+        scanned += 1
+        for model_name, pat in _UPGRADE_PATTERNS:
+            if pat.search(text):
+                found.add(model_name)
+        if _INITIALIZER_PATTERN.search(text):
+            found.add("InitializerBased")
+    return found, scanned
+
+
 def _detect_upgrade_model(repo: Path) -> str:
     """The upgrade-model string alone. See :func:`scan_upgrade_patterns`."""
     return scan_upgrade_patterns(repo)[0]
+
+
+# ── typed-model (Jev) consumers of scope.json (#3712) ─────────────────────
+#
+# Each row keeps its heuristic above untouched, so a run without
+# TYPESAFE_API_KEY is the run it always was: every consumer below is reached
+# only through an enabled session, and every value it changes keeps the
+# heuristic beside it in the row's `jev` map. The pure cores (`apply_*`) take
+# the answers as plain inputs; the `_jev_*` shells build states and ask.
+
+_SCOPE = "p0_scoping/scope.json"
+
+
+def _signoff_pins(output_dir: Path | None) -> set[str]:
+    """Files the client and auditor named explicitly in scope-signoff.json.
+
+    Those are the engagement's own in/out-of-scope decisions, and a model
+    answer never moves one. (#3730)
+    """
+    if output_dir is None:
+        return set()
+    try:
+        data = json.loads((output_dir / "scope-signoff.json").read_text(
+            encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    pins = {s for s in data.get("agreedInScope") or [] if isinstance(s, str)}
+    for ack in data.get("outOfScopeAcknowledgements") or []:
+        if isinstance(ack, dict) and isinstance(ack.get("item"), str):
+            pins.add(ack["item"])
+    return {p.strip().lstrip("./") for p in pins if p.strip()}
+
+
+def apply_in_scope_answers(
+    in_files: list[str],
+    excluded: list[str],
+    answers: dict[str, Any],
+    *,
+    pinned: set[str] | None = None,
+    skipped: dict[str, str] | None = None,
+) -> tuple[list[str], list[str], dict, list[str]]:
+    """``(inScope, outOfScope, jev annotation, undecided)`` from 0.2 answers. Pure.
+
+    *answers* maps a candidate file to its ``inScope`` Noul. At or above
+    ``IN_SCOPE_TAU`` the file is in scope, at or below ``IN_SCOPE_LOW`` it is
+    out, and between the two the directory-list bucket stands and the file is
+    listed as undecided: "empty ≠ clean", a file is never silently dropped on a
+    guess. A pinned file keeps its bucket. The directory list used to be the
+    whole answer, and audited source kept under ``test/`` gave an empty scope
+    (#2687, #3498). A model that would empty the scope is not believed: the
+    heuristic selection stands and the annotation says why. (#3730)
+    """
+    from audit_core.phases.p0_scoping import jev_p0
+
+    pinned = pinned or set()
+    heur_in = set(in_files)
+    new_in = set(in_files)
+    files: dict[str, dict] = {}
+    undecided: list[str] = []
+    for rel in sorted(answers):
+        ans = answers[rel]
+        heur = "in" if rel in heur_in else "out"
+        if ans is None:
+            continue
+        verdict = jev_p0.band(ans.probability, jev_p0.IN_SCOPE_TAU, jev_p0.IN_SCOPE_LOW)
+        if rel in pinned:
+            files[rel] = jev_p0.stamp(ans, heur, value=heur, pinned=True)
+            continue
+        if verdict == "unknown":
+            undecided.append(rel)
+            files[rel] = jev_p0.stamp(ans, heur, value="unknown")
+            continue
+        bucket = "in" if verdict == "yes" else "out"
+        files[rel] = jev_p0.stamp(ans, heur, value=bucket)
+        if bucket == "in":
+            new_in.add(rel)
+        else:
+            new_in.discard(rel)
+    for rel, reason in sorted((skipped or {}).items()):
+        files[rel] = {"skippedReason": reason,
+                      "heuristicValue": "in" if rel in heur_in else "out"}
+    ann: dict[str, Any] = {
+        "heuristicValue": {"inScope": sorted(heur_in), "outOfScope": sorted(excluded)},
+        "files": files,
+    }
+    if undecided:
+        ann["undecided"] = undecided
+    if heur_in and not new_in:
+        ann["notApplied"] = ("the typed answers would leave no file in scope, so the "
+                             "directory-list selection stands")
+        return sorted(heur_in), sorted(excluded), ann, undecided
+    out = (set(excluded) | (heur_in - new_in)) - new_in
+    return sorted(new_in), sorted(out), ann, undecided
+
+
+def _convention_dir_sources(repo: Path) -> list[str]:
+    """.sol files under the top-level `test/` / `script/` convention dirs.
+
+    Those names are excluded by convention, not because the code is never
+    audited: a project may keep its audited source there (#3498). The selection
+    records only the directory prefix, so the files are listed here for the
+    0.2 question to see. Foundry's own ``*.t.sol`` / ``*.s.sol`` suffixes are
+    unambiguous and not asked about.
+    """
+    out: list[str] = []
+    for name in sorted(_NON_SOURCE_DIRS - _ALWAYS_NON_SOURCE):
+        base = repo / name
+        if not base.is_dir():
+            continue
+        for sol in sorted(base.rglob("*.sol")):
+            if sol.name.endswith((".t.sol", ".s.sol")):
+                continue
+            rel = str(sol.relative_to(repo))
+            if not _excluded_sol(rel, relaxed=True):
+                out.append(rel)
+    return out
+
+
+def _jev_in_scope(js: Any, repo: Path, scope: ScopeArtefact, in_files: list[str],
+                  excluded: list[str], output_dir: Path | None
+                  ) -> tuple[list[str], list[str]]:
+    """0.2 shell: one ``inScope`` Noul per candidate .sol file. (#3730)"""
+    from audit_core.jev_questions import in_scope_file_request
+
+    candidates = sorted(set(in_files) | {e for e in excluded if e.endswith(".sol")}
+                        | set(_convention_dir_sources(repo)))
+    items, rels, skipped = [], [], {}
+    for rel in candidates:
+        state, qs = in_scope_file_request(repo, rel)
+        if "skippedReason" in state:
+            skipped[rel] = state["skippedReason"]
+            continue
+        items.append((state, qs))
+        rels.append(rel)
+    results = js.ask_many(items, consumers=[f"{_SCOPE}#inScope[{r}]" for r in rels])
+    answers: dict[str, Any] = {}
+    for rel, res in zip(rels, results, strict=True):
+        if res.ok and res.get("inScope") is not None:
+            answers[rel] = res.get("inScope")
+        else:
+            skipped[rel] = res.skippedReason or "Jev returned no answer for this file."
+    new_in, new_out, ann, undecided = apply_in_scope_answers(
+        in_files, excluded, answers, pinned=_signoff_pins(output_dir), skipped=skipped)
+    scope.jev["inScope"] = ann
+    if undecided:
+        note = (f"{len(undecided)} file(s) could not be placed in or out of scope "
+                f"with confidence and stay in their directory-list bucket: "
+                f"{', '.join(undecided[:5])}")
+        scope.notes = "; ".join(filter(None, [scope.notes, note]))
+        _log(note)
+    moved = sorted(set(new_in) ^ set(in_files))
+    if moved:
+        _log(f"Jev moved {len(moved)} file(s) across the scope line: {', '.join(moved[:5])}")
+    return new_in, new_out
+
+
+def apply_upgrade_answers(
+    heuristic: tuple[str, str],
+    initializer: bool,
+    answers: dict[str, dict[str, Any]],
+    scanned: list[str],
+) -> tuple[str, str, dict]:
+    """``(upgradeModel, upgradeSurface, jev annotation)`` from 0.1 answers. Pure.
+
+    *answers* maps each in-scope file to its per-family Nouls. A family's
+    probability is its highest over the files. It counts at or above
+    ``UPGRADE_FAMILY_TAU``, is ruled out at or below ``UPGRADE_FAMILY_LOW``,
+    and in between the regex answer for that family stands, because an
+    uncertain model has not refuted it. The claim keeps its three states:
+    ``detected`` when a family counts, ``none-found`` only when every family
+    was confidently ruled out on every scanned file, and ``unknown`` otherwise,
+    never the more probable option. The families are reported in the fixed
+    order, so the value is a property of the code and not of the walk
+    (#3001), and a clone factory the regex missed is reached from the code
+    (#3412). (#3726)
+    """
+    from audit_core.jev_questions import UPGRADE_FAMILIES
+    from audit_core.phases.p0_scoping import jev_p0
+
+    heur_model, heur_surface = heuristic
+    heur_fams = {m.strip() for m in heur_model.split(",") if m.strip()}
+    order = [m for m, _ in _UPGRADE_PATTERNS if m in UPGRADE_FAMILIES]
+    families: dict[str, dict] = {}
+    chosen: list[str] = []
+    verdicts: list[str] = []
+    for fam in order:
+        best = None
+        for rel in sorted(answers):
+            ans = answers[rel].get(fam)
+            if ans is not None and (best is None or ans.probability > best.probability):
+                best = ans
+        if best is None:
+            verdicts.append("unknown")
+            if fam in heur_fams:
+                chosen.append(fam)
+            continue
+        verdict = jev_p0.band(best.probability, jev_p0.UPGRADE_FAMILY_TAU,
+                              jev_p0.UPGRADE_FAMILY_LOW)
+        verdicts.append(verdict)
+        families[fam] = jev_p0.stamp(best, fam in heur_fams, value=verdict)
+        if verdict == "yes" or (verdict == "unknown" and fam in heur_fams):
+            chosen.append(fam)
+    complete = bool(scanned) and all(rel in answers for rel in scanned)
+    if chosen:
+        model = ", ".join(chosen + (["InitializerBased"] if initializer else []))
+        surface = UPGRADE_SURFACE_DETECTED
+    elif complete and all(v == "no" for v in verdicts):
+        model, surface = "", UPGRADE_SURFACE_NONE_FOUND
+    else:
+        model, surface = "", UPGRADE_SURFACE_UNKNOWN
+    ann = {
+        "upgradeModel": {"heuristicValue": heur_model, "families": families},
+        "upgradeSurface": {"heuristicValue": heur_surface, "value": surface,
+                           "filesAnswered": len(answers), "filesScanned": len(scanned)},
+    }
+    return model, surface, ann
+
+
+def _jev_upgrade_families(js: Any, repo: Path, scope: ScopeArtefact) -> None:
+    """0.1 shell: nine family Nouls per in-scope file, one request each. (#3726)"""
+    from audit_core.jev_questions import upgrade_family_request
+
+    files = [f for f in scope.inScope if f.endswith(".sol")]
+    found, _ = _upgrade_hits(repo, files)
+    items, rels, skipped = [], [], {}
+    for rel in files:
+        state, qs = upgrade_family_request(repo, rel)
+        if "skippedReason" in state:
+            skipped[rel] = state["skippedReason"]
+            continue
+        items.append((state, qs))
+        rels.append(rel)
+    results = js.ask_many(items, consumers=[f"{_SCOPE}#upgradeModel" for _ in rels])
+    answers: dict[str, dict[str, Any]] = {}
+    for rel, res in zip(rels, results, strict=True):
+        if res.ok:
+            answers[rel] = dict(res.answers or {})
+        else:
+            skipped[rel] = res.skippedReason
+    heuristic = (scope.upgradeModel, scope.upgradeSurface)
+    model, surface, ann = apply_upgrade_answers(
+        heuristic, "InitializerBased" in found, answers, files)
+    if skipped:
+        ann["upgradeSurface"]["skipped"] = skipped
+    scope.upgradeModel, scope.upgradeSurface = model, surface
+    scope.jev["upgradeModel"] = ann["upgradeModel"]
+    scope.jev["upgradeSurface"] = ann["upgradeSurface"]
+    if (model, surface) != heuristic:
+        _log(f"upgrade model (Jev): {model or surface} (regex: "
+             f"{heuristic[0] or heuristic[1]})")
+
+
+def _first_page(path: Path, limit: int = 3000) -> str:
+    """The first page of a report, as text: what 0.3 reads instead of a filename."""
+    from audit_core.phases.p0_scoping.prior_audits import extract_report_text
+
+    text = extract_report_text(path)
+    return text.split("\f", 1)[0][:limit]
+
+
+def _firm_labels() -> list[str]:
+    return sorted(set(_AUDITOR_HINTS.values())) + ["other", "unknown"]
+
+
+def firm_question() -> Any:
+    from audit_core.jev import Choice
+
+    return Choice("Which firm or contest platform produced this audit report?",
+                  _firm_labels())
+
+
+def apply_audit_report_answers(
+    candidates: list[tuple[PreviousAuditEntry, bool]],
+    answers: list[tuple[Any, Any] | None],
+) -> tuple[list[PreviousAuditEntry], list[dict]]:
+    """``(entries kept, entries dropped)`` from 0.3 answers. Pure.
+
+    *candidates* pairs each filename-derived entry with whether the filename
+    filter accepted it; *answers* is ``(auditReport Noul, firm Choice)`` per
+    candidate, or ``None``. The Noul keeps a report at or above
+    ``AUDIT_REPORT_TAU``, drops one at or below ``AUDIT_REPORT_LOW``, and lets
+    the filename verdict stand between: a design doc under `security/` was
+    counted as an audit (#2702). The firm is read from the first page only
+    when the document is a report and the Choice clears ``FIRM_CONFIDENCE``;
+    below it the filename's firm stands, and the answer is recorded as
+    ``unknown``, never as the most probable firm. (#3732)
+    """
+    from audit_core.phases.p0_scoping import jev_p0
+
+    kept: list[PreviousAuditEntry] = []
+    dropped: list[dict] = []
+    for (entry, heur), pair in zip(candidates, answers, strict=True):
+        if pair is None:
+            if heur:
+                kept.append(entry)
+            continue
+        rep, firm = pair
+        verdict = jev_p0.band(rep.probability if rep is not None else None,
+                              jev_p0.AUDIT_REPORT_TAU, jev_p0.AUDIT_REPORT_LOW)
+        keep = heur if verdict == "unknown" else verdict == "yes"
+        if not keep:
+            if heur and rep is not None:
+                dropped.append({"reportPath": entry.reportPath, "url": entry.url,
+                                **jev_p0.stamp(rep, True, value=verdict)})
+            continue
+        if rep is not None:
+            entry.jev["report"] = jev_p0.stamp(rep, heur, value=verdict)
+        if firm is not None and verdict == "yes":
+            label = firm.label(jev_p0.FIRM_CONFIDENCE)
+            applied = label not in ("unknown", "other") and label != entry.auditor
+            entry.jev["auditor"] = jev_p0.stamp(firm, entry.auditor, value=label,
+                                                applied=applied)
+            if applied:
+                entry.auditor = label
+        kept.append(entry)
+    return kept, dropped
+
+
+def _jev_previous_audits(js: Any, repo: Path, scope: ScopeArtefact
+                         ) -> list[PreviousAuditEntry]:
+    """0.3 shell: "is this an audit report?" plus the firm, per document."""
+    from audit_core.phases.p0_scoping import jev_p0
+
+    cands = previous_audit_candidates(repo, widen=True)
+    entries = [(audit_entry_for(f, rel), accepted) for f, rel, accepted in cands]
+    items, idx = [], []
+    for i, (f, rel, _) in enumerate(cands):
+        page = _first_page(f)
+        state = {"path": rel.replace("\\", "/"), "filename": f.name, "firstPage": page}
+        items.append((state, {"auditReport": jev_p0.AUDIT_REPORT, "firm": firm_question()}))
+        idx.append(i)
+    results = js.ask_many(items, consumers=[
+        {"auditReport": f"{_SCOPE}#previousAudits[{cands[i][1]}]",
+         "firm": f"{_SCOPE}#previousAudits[{cands[i][1]}].auditor"} for i in idx])
+    answers: list[tuple[Any, Any] | None] = [None] * len(cands)
+    for i, res in zip(idx, results, strict=True):
+        if res.ok:
+            answers[i] = (res.get("auditReport"), res.get("firm"))
+    kept, dropped = apply_audit_report_answers(entries, answers)
+    if dropped:
+        scope.jev.setdefault("previousAudits", {}).setdefault("dropped", []).extend(dropped)
+    return kept
+
+
+def apply_linked_audit_answers(
+    candidates: list[dict], answers: dict[str, Any],
+) -> tuple[list[PreviousAuditEntry], list[dict], list[str]]:
+    """``(entries, dropped, undecided urls)`` from 0.4 answers. Pure.
+
+    One answer per distinct href (the first occurrence the regex accepted,
+    else the first occurrence). At or above ``AUDIT_REPORT_TAU`` the link is a
+    prior report, at or below ``AUDIT_REPORT_LOW`` it is not, and between the
+    two it is left out and listed as undecided, so the scope says it could not
+    tell rather than asserting either way. A link with no answer keeps the
+    regex verdict. (#3736)
+    """
+    from audit_core.phases.p0_scoping import jev_p0
+
+    first: dict[str, dict] = {}
+    for c in candidates:
+        cur = first.get(c["href"])
+        if cur is None or (c["heuristic"] and not cur["heuristic"]):
+            first[c["href"]] = c
+    heur_by = {h: any(c["heuristic"] for c in candidates if c["href"] == h) for h in first}
+    out: list[PreviousAuditEntry] = []
+    dropped: list[dict] = []
+    undecided: list[str] = []
+    for href, c in first.items():
+        ans = answers.get(href)
+        heur = heur_by[href]
+        if ans is None:
+            if heur:
+                out.append(c["entry"])
+            continue
+        verdict = jev_p0.band(ans.probability, jev_p0.AUDIT_REPORT_TAU, jev_p0.AUDIT_REPORT_LOW)
+        if verdict == "yes":
+            c["entry"].jev["report"] = jev_p0.stamp(ans, heur, value=verdict)
+            out.append(c["entry"])
+            continue
+        if verdict == "unknown":
+            undecided.append(href)
+        if heur or verdict == "unknown":
+            dropped.append({"url": href, **jev_p0.stamp(ans, heur, value=verdict)})
+    return out, dropped, undecided
+
+
+def _jev_linked_audits(js: Any, repo: Path, scope: ScopeArtefact
+                       ) -> list[PreviousAuditEntry]:
+    """0.4 shell: the 0.3 question over each link and its heading window."""
+    from audit_core.phases.p0_scoping import jev_p0
+    from audit_core.phases.p0_scoping.prior_audits import linked_audit_candidates
+
+    cands = linked_audit_candidates(repo)
+    first: dict[str, dict] = {}
+    for c in cands:
+        cur = first.get(c["href"])
+        if cur is None or (c["heuristic"] and not cur["heuristic"]):
+            first[c["href"]] = c
+    hrefs = list(first)
+    items = [({"linkText": first[h]["label"], "href": h, "context": first[h]["window"]},
+              {"auditReport": jev_p0.AUDIT_REPORT}) for h in hrefs]
+    results = js.ask_many(items, consumers=[f"{_SCOPE}#previousAudits[{h}]" for h in hrefs])
+    answers = {h: res.get("auditReport") for h, res in zip(hrefs, results, strict=True)
+               if res.ok}
+    out, dropped, undecided = apply_linked_audit_answers(cands, answers)
+    if dropped:
+        scope.jev.setdefault("previousAudits", {}).setdefault("dropped", []).extend(dropped)
+    if undecided:
+        scope.notes = "; ".join(filter(None, [scope.notes, (
+            f"{len(undecided)} linked document(s) could not be classified as prior "
+            f"audit reports with confidence and are left out of previousAudits: "
+            f"{', '.join(undecided[:3])}")]))
+    return out
+
+
+def apply_known_issue_answers(candidates: list[dict], answers: list[Any]
+                              ) -> list[KnownIssueEntry]:
+    """The sponsor-declared entries a 0.6 answer keeps. Pure.
+
+    One Noul per bullet under a known-issue heading. At or above
+    ``KNOWN_ISSUE_TAU`` the bullet is a declaration, at or below
+    ``KNOWN_ISSUE_LOW`` it is not, and between the two the heading-plus-length
+    gate stands. The entry keeps the section-derived id and an empty
+    severity: the sponsor graded nothing, and the model is not asked to invent
+    a grade either (#3008). (#3745)
+    """
+    from audit_core.phases.p0_scoping import jev_p0
+
+    out: list[KnownIssueEntry] = []
+    for c, ans in zip(candidates, answers, strict=True):
+        heur = bool(c["heuristic"])
+        if ans is None:
+            if heur:
+                out.append(c["entry"])
+            continue
+        verdict = jev_p0.band(ans.probability, jev_p0.KNOWN_ISSUE_TAU, jev_p0.KNOWN_ISSUE_LOW)
+        keep = heur if verdict == "unknown" else verdict == "yes"
+        if keep:
+            entry = c["entry"]
+            entry.jev["declared"] = jev_p0.stamp(ans, heur, value=verdict)
+            out.append(entry)
+    return out
+
+
+def _jev_known_issue_reader(js: Any) -> Callable[[str, str], list[KnownIssueEntry]]:
+    """0.6 shell: a ``sections`` reader for :func:`detect_known_issues`."""
+    from audit_core.phases.p0_scoping import jev_p0
+
+    def read(text: str, source: str) -> list[KnownIssueEntry]:
+        cands = known_issue_section_candidates(text, source)
+        items = [({"source": source, "heading": c["heading"], "sentence": c["sentence"],
+                   "previous": c["previous"], "next": c["next"]},
+                  {"declared": jev_p0.KNOWN_ISSUE}) for c in cands]
+        results = js.ask_many(items, consumers=[
+            f"{_SCOPE}#knownIssues[{source}#{c['entry'].id}]" for c in cands])
+        answers = [res.get("declared") if res.ok else None for res in results]
+        return apply_known_issue_answers(cands, answers)
+
+    return read
+
+
+# ── 0.15: the p1 actor trust answer, carried into scope.actors ──────────────
+
+_TRUST_LEVELS = ("trusted", "semi-trusted", "untrusted")
+
+
+def _p1_trust(actor: dict) -> tuple[str, str, dict]:
+    """``(trustLevel, decision id, provenance)`` of one p1 actor, or blanks.
+
+    Only a model-origin level counts: the answer #3835 (row 1.7) stamps with a
+    decision id. The id is read from the actor's ``jev.trustLevel`` map, or
+    from a flat ``trustLevelJevDecisionId`` / ``jevDecisionId``, whichever
+    the p1 producer writes; a level with no id is the agent's or the scope's
+    own and is not the answer this row consumes.
+    """
+    level = actor.get("trustLevel")
+    if not isinstance(level, str) or level.strip().lower() not in _TRUST_LEVELS:
+        return "", "", {}
+    ann = actor.get("jev") if isinstance(actor.get("jev"), dict) else {}
+    tl = ann.get("trustLevel") if isinstance(ann.get("trustLevel"), dict) else {}
+    did = (tl.get("jevDecisionId") or actor.get("trustLevelJevDecisionId")
+           or actor.get("jevDecisionId") or "")
+    from audit_core import jev
+
+    if not jev.is_decision_id(did):
+        return "", "", {}
+    prov = {"jevDecisionId": did}
+    for k in ("jevProbability", "jevConfidence"):
+        v = tl.get(k, actor.get(k))
+        if isinstance(v, (int, float)):
+            prov[k] = v
+    return level.strip().lower(), did, prov
+
+
+def _actor_key(name: object) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name or "").lower())
+
+
+def seed_actor_trust(actors: list[ScopeActor], assumptions: list[str],
+                     p1_actors: list[dict]) -> list[tuple[int, str]]:
+    """Fill blank ``trustLevel`` from the p1 answer and seed assumptions. (#3795)
+
+    Mutates *actors* and *assumptions*; returns ``(actor index, decision id)``
+    per level it filled. A level the auditor set is never touched, and an
+    assumption is appended for a trusted actor only when no existing
+    assumption already names it. Each seeded assumption carries the decision
+    id, so ``validate`` can resolve it. Pure apart from the mutation.
+    """
+    by_name: dict[str, tuple[str, str, dict, list[str]]] = {}
+    for a in p1_actors:
+        if not isinstance(a, dict):
+            continue
+        level, did, prov = _p1_trust(a)
+        if level:
+            powers = [p for p in a.get("powers") or [] if isinstance(p, str)]
+            by_name.setdefault(_actor_key(a.get("name")), (level, did, prov, powers))
+    filled: list[tuple[int, str]] = []
+    for i, actor in enumerate(actors):
+        hit = by_name.get(_actor_key(actor.name))
+        if hit is None or actor.trustLevel:
+            continue
+        level, did, prov, p1_powers = hit
+        actor.trustLevel = level
+        actor.jev["trustLevel"] = {**prov, "heuristicValue": "",
+                                   "source": "p1_fingerprinting/actors.json"}
+        filled.append((i, did))
+        if level != "trusted":
+            continue
+        if any(actor.name and actor.name.lower() in s.lower() for s in assumptions):
+            continue
+        powers = actor.powers or p1_powers
+        what = ", ".join(powers[:4]) if powers else "exercise its role"
+        assumptions.append(f"`{actor.name}` is trusted to {what} ({did})")
+    return filled
+
+
+def _seed_scope_actor_trust(scope: ScopeArtefact, output_dir: Path | None) -> None:
+    """0.15 shell: read p1 actors.json and the prior scope.json's actors.
+
+    Recon rebuilds scope.json, and its only actors are the ones an auditor or
+    intake wrote into the previous one. They are carried forward here only
+    when the p1 answer exists to seed them, so a run with no such answer (every
+    run without the key) writes what it always wrote.
+    """
+    if output_dir is None:
+        return
+    from audit_core.phases.p0_scoping import jev_p0
+
+    try:
+        p1 = json.loads((output_dir.parent / "p1_fingerprinting" / "actors.json").read_text(
+            encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return
+    p1_actors = [a for a in (p1.get("actors") if isinstance(p1, dict) else None) or []
+                 if isinstance(a, dict)]
+    if not any(_p1_trust(a)[0] for a in p1_actors):
+        return
+    if not scope.actors:
+        try:
+            prior = json.loads((output_dir / "scope.json").read_text(
+                encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            prior = {}
+        if isinstance(prior, dict):
+            from audit_core.artifact_io import from_dict
+
+            scope.actors = [from_dict(ScopeActor, a) for a in prior.get("actors") or []
+                            if isinstance(a, dict)]
+            if not scope.assumptions:
+                scope.assumptions = [s for s in prior.get("assumptions") or []
+                                     if isinstance(s, str)]
+    filled = seed_actor_trust(scope.actors, scope.assumptions, p1_actors)
+    root = jev_p0.root_of(output_dir)
+    for i, did in filled:
+        jev_p0.add_consumer(root, did, f"{_SCOPE}#actors[{i}].trustLevel")
+    if filled:
+        _log(f"trust level from the p1 answer for {len(filled)} actor(s)")

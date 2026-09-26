@@ -199,6 +199,31 @@ class _JevArtefact(_Artefact):
 
 # ── Phase 0 — scope.json ───────────────────────────────────────────────────
 
+#: Every Phase-0 row a typed-model (Jev) answer can feed carries a ``jev`` map
+#: (``{<field>: {"jevDecisionId", "jevProbability", "heuristicValue", ...}}``).
+#: A plain ``asdict`` emits every declared field, so an unanswered row would
+#: grow a ``"jev": {}`` it never had, and a run without ``TYPESAFE_API_KEY``
+#: must write exactly the bytes it wrote before the maps existed
+#: (docs/jev-integration.md §2.1). The Phase-0 artefacts serialise through
+#: this instead, which drops every empty ``jev`` map at any depth. (#3712)
+_P0_JEV_KEY = "jev"
+
+
+def _p0_prune_jev(obj: object) -> object:
+    """*obj* with every empty ``jev`` map removed, at any depth. Pure."""
+    if isinstance(obj, dict):
+        return {k: _p0_prune_jev(v) for k, v in obj.items()
+                if not (k == _P0_JEV_KEY and not v)}
+    if isinstance(obj, list):
+        return [_p0_prune_jev(v) for v in obj]
+    return obj
+
+
+def _p0_asdict(obj: object) -> dict:
+    out = _p0_prune_jev(asdict(obj))  # type: ignore[call-overload]
+    assert isinstance(out, dict)
+    return out
+
 
 @dataclass
 class EngagementMeta:
@@ -243,6 +268,11 @@ class ScopeActor:
     name: str = ""
     trustLevel: str = ""
     powers: list[str] = field(default_factory=list)
+    #: Typed-model (Jev) annotations for the fields above, keyed by field: the
+    #: decision id, probability and the heuristic value the answer sat beside.
+    #: Pruned from the serialised artefact while empty, so a run without the
+    #: key writes the bytes it wrote before the field existed. (#3712)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -258,6 +288,11 @@ class PreviousAuditEntry:
     date: str = ""
     url: str = ""
     reportPath: str = ""
+    #: Typed-model (Jev) annotations for the fields above, keyed by field: the
+    #: decision id, probability and the heuristic value the answer sat beside.
+    #: Pruned from the serialised artefact while empty, so a run without the
+    #: key writes the bytes it wrote before the field existed. (#3712)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -268,6 +303,11 @@ class KnownIssueEntry:
     status: str = ""  # acknowledged | fixed | wontfix | mitigated
     source: str = ""  # file path or URL where the issue was documented
     note: str = ""
+    #: Typed-model (Jev) annotations for the fields above, keyed by field: the
+    #: decision id, probability and the heuristic value the answer sat beside.
+    #: Pruned from the serialised artefact while empty, so a run without the
+    #: key writes the bytes it wrote before the field existed. (#3712)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -327,6 +367,14 @@ class ScopeArtefact(_Artefact):
     degraded: bool = False
     completeness: float = 1.0
     notes: str = ""
+    #: Typed-model (Jev) annotations for the fields above, keyed by field: the
+    #: decision id, probability and the heuristic value the answer sat beside.
+    #: Pruned from the serialised artefact while empty, so a run without the
+    #: key writes the bytes it wrote before the field existed. (#3712)
+    jev: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return _p0_asdict(self)
 
 
 # ── Phase 0M — targets.json (multi-target / monorepo engagement) ───────────
@@ -425,6 +473,11 @@ class DependencyScopeReconciliation:
     currentScope: str = ""  # in-scope | out-of-scope | unlisted
     recommendation: str = ""  # include | exclude | review
     reason: str = ""
+    #: Typed-model (Jev) annotations for the fields above, keyed by field: the
+    #: decision id, probability and the heuristic value the answer sat beside.
+    #: Pruned from the serialised artefact while empty, so a run without the
+    #: key writes the bytes it wrote before the field existed. (#3712)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -435,6 +488,9 @@ class ScopeConflicts(_Artefact):
     )
     boundarySuggestions: list[ScopeConflict] = field(default_factory=list)
     notes: str = ""
+
+    def to_dict(self) -> dict:
+        return _p0_asdict(self)
 
 
 # ── Phase 0C — scope-signoff.json (manual) ─────────────────────────────────
@@ -474,6 +530,11 @@ class VendoredDep:
     path: str = ""
     locallyModified: bool = False
     diffSummary: str | None = None
+    #: Typed-model (Jev) annotations for the fields above, keyed by field: the
+    #: decision id, probability and the heuristic value the answer sat beside.
+    #: Pruned from the serialised artefact while empty, so a run without the
+    #: key writes the bytes it wrote before the field existed. (#3712)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -519,6 +580,9 @@ class Provenance(_Artefact):
     completeness: float = 1.0
     notes: str = ""
 
+    def to_dict(self) -> dict:
+        return _p0_asdict(self)
+
 
 # ── Phase 0 — target-profile.json ──────────────────────────────────────────
 
@@ -531,6 +595,11 @@ class SelectionCriteria:
     previousAuditsAvailable: bool = False
     forkedFromKnown: str = ""
     scannerAlignment: str = ""
+    #: Typed-model (Jev) annotations for the fields above, keyed by field: the
+    #: decision id, probability and the heuristic value the answer sat beside.
+    #: Pruned from the serialised artefact while empty, so a run without the
+    #: key writes the bytes it wrote before the field existed. (#3712)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -546,6 +615,14 @@ class TargetProfile(_Artefact):
     #: "unknown", the same way ``Invariants.coverageLimitation`` does. (#3407)
     coverageLimitation: str = ""
     notes: str = ""
+    #: Typed-model (Jev) annotations for the fields above, keyed by field: the
+    #: decision id, probability and the heuristic value the answer sat beside.
+    #: Pruned from the serialised artefact while empty, so a run without the
+    #: key writes the bytes it wrote before the field existed. (#3712)
+    jev: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return _p0_asdict(self)
 
 
 # ── Phase 0.5 — effort-estimate.json ───────────────────────────────────────
@@ -561,6 +638,11 @@ class EffortSegment:
     auditorDays: float = 0.0
     # signals that drove the multiplier (e.g. "inline-assembly", "cross-chain")
     factors: list[str] = field(default_factory=list)
+    #: Typed-model (Jev) annotations for the fields above, keyed by field: the
+    #: decision id, probability and the heuristic value the answer sat beside.
+    #: Pruned from the serialised artefact while empty, so a run without the
+    #: key writes the bytes it wrote before the field existed. (#3712)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -583,6 +665,9 @@ class EffortEstimate(_Artefact):
     levers: list[str] = field(default_factory=list)
     notes: str = ""
 
+    def to_dict(self) -> dict:
+        return _p0_asdict(self)
+
 
 # ── Phase 0.6 — deployment-set.json ────────────────────────────────────────
 
@@ -602,6 +687,11 @@ class ContractInstance:
     # shared state. The cross-instance invariants (#1977) reason over this: a
     # conservation invariant sums an independent-storage field across instances.
     storageIndependent: bool = True
+    #: Typed-model (Jev) annotations for the fields above, keyed by field: the
+    #: decision id, probability and the heuristic value the answer sat beside.
+    #: Pruned from the serialised artefact while empty, so a run without the
+    #: key writes the bytes it wrote before the field existed. (#3712)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -684,6 +774,9 @@ class DeploymentSet(_Artefact):
     # the per-chain instances into one logical multi-instance contract. The
     # cross-chain world model (#1977) reasons over this and the message catalog.
     sameAddressMap: list[SameAddressGroup] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return _p0_asdict(self)
 
 
 # ── Phase 0.7 — sbom.json ──────────────────────────────────────────────────
@@ -827,6 +920,11 @@ class ReadinessItem:
     passed: bool = False
     blocking: bool = False
     detail: str = ""
+    #: Typed-model (Jev) annotations for the fields above, keyed by field: the
+    #: decision id, probability and the heuristic value the answer sat beside.
+    #: Pruned from the serialised artefact while empty, so a run without the
+    #: key writes the bytes it wrote before the field existed. (#3712)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -843,6 +941,9 @@ class Intake(_Artefact):
         default_factory=DocumentationReadiness,
     )
     notes: str = ""
+
+    def to_dict(self) -> dict:
+        return _p0_asdict(self)
 
 
 # ── Phase 0.10 — rule-equivalence.json (backend equivalence harness, #2078) ──
