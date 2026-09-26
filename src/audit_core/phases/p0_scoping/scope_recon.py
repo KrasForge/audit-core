@@ -1201,7 +1201,8 @@ def run_scope_recon(
     # Retrieval is opt-in and a no-op by default; it returns the reason either
     # way. See `prior_audits`: the URL is read out of the audit target, so
     # following it is an outbound request on attacker-influenceable content.
-    fetched, fetch_limits = fetch_linked_issues(linked)
+    # With the key, the rows' blank severity / status are read too (0.5).
+    fetched, fetch_limits = fetch_linked_issues(linked, js=js)
     scope.knownIssues = known + fetched
     if scope.knownIssues:
         _log(f"known issues: {len(scope.knownIssues)} acknowledged findings "

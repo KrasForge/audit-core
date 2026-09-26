@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from audit_core import jev
 from audit_core.jev import StubTransport
 
@@ -283,3 +285,77 @@ def test_linked_audits_typed(tmp_path):
     dropped = {d["url"]: d for d in scope.jev["previousAudits"]["dropped"]}
     assert dropped["https://blog.example.com/audit-process"]["value"] == "unknown"
     _ids_resolve(tmp_path / "out")
+
+
+# ── 0.5: prior-report row severity and status ───────────────────────────────
+
+_TABLE_ID_TITLE_RISK_FIXED = """\
+Id       Title                                   Risk      Fixed
+TEM-1    Reentrancy in withdraw                  High      Fixed
+TEM-2    Missing event                           Low       Acknowledged
+"""
+_TABLE_SEVERITY_FIRST = """\
+Severity   Status   Finding
+TEM-3      Oracle price can be stale             see below
+Status: resolved in PR #12. Severity: Medium.
+"""
+_TABLE_PROSE = """\
+Findings
+TEM-4      Rounding in favour of the user
+The team acknowledged this and will not fix it. We rate it informational.
+"""
+
+
+def _row_answers(name, q, state):
+    fld, rid = name.split(":", 1)
+    return {("severity", "TEM-3"): "medium", ("status", "TEM-3"): "fixed",
+            ("severity", "TEM-4"): "informational", ("status", "TEM-4"): "acknowledged",
+            ("severity", "TEM-1"): "low", ("status", "TEM-1"): "acknowledged",
+            }.get((fld, rid), "unknown")
+
+
+@pytest.mark.parametrize("text,expected", [
+    (_TABLE_ID_TITLE_RISK_FIXED, {"TEM-1": ("high", "fixed"), "TEM-2": ("low", "acknowledged")}),
+    (_TABLE_SEVERITY_FIRST, {"TEM-3": ("medium", "fixed")}),
+    (_TABLE_PROSE, {"TEM-4": ("informational", "acknowledged")}),
+])
+def test_report_rows_three_layouts(text, expected):
+    from audit_core.phases.p0_scoping.prior_audits import (
+        classify_report_rows,
+        parse_report_findings,
+    )
+
+    rows = parse_report_findings(text, "https://r")
+    with jev.override_transport(StubTransport(_row_answers)):
+        classify_report_rows(jev.session(None, phase="p0"), text, rows, "https://r")
+    got = {r.id: (r.severity, r.status) for r in rows}
+    assert got == expected
+    for r in rows:
+        assert "heuristicValue" in r.jev["severity"]
+
+
+def test_report_rows_current_layout_unchanged_and_no_key():
+    from audit_core.phases.p0_scoping.prior_audits import (
+        classify_report_rows,
+        parse_report_findings,
+    )
+
+    rows = parse_report_findings(_TABLE_ID_TITLE_RISK_FIXED, "u")
+    before = [(r.severity, r.status) for r in rows]
+    classify_report_rows(jev.session(None, phase="p0"), _TABLE_ID_TITLE_RISK_FIXED, rows, "u")
+    assert [(r.severity, r.status) for r in rows] == before
+    assert all(not r.jev for r in rows)
+
+
+def test_report_row_low_confidence_fills_nothing():
+    from audit_core.phases.p0_scoping.prior_audits import (
+        classify_report_rows,
+        parse_report_findings,
+    )
+
+    rows = parse_report_findings(_TABLE_PROSE, "u")
+    low = {"type": "choice", "choice": "high", "confidence": 0.3,
+           "probabilities": {"high": 0.3}}
+    with jev.override_transport(StubTransport(lambda n, q, s: low)):
+        classify_report_rows(jev.session(None, phase="p0"), _TABLE_PROSE, rows, "u")
+    assert rows[0].severity == "" and rows[0].jev["severity"]["value"] == "unknown"

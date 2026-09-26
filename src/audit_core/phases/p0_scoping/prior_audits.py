@@ -30,13 +30,17 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from audit_core.models import KnownIssueEntry, PreviousAuditEntry
+
+if TYPE_CHECKING:
+    from audit_core.jev import JevSession
 
 __all__ = [
     "detect_linked_audits", "extract_report_text", "parse_report_findings",
     "fetch_enabled", "fetch_linked_issues", "FETCH_ENV_VAR",
-    "linked_audit_candidates",
+    "classify_report_rows", "linked_audit_candidates",
 ]
 
 #: Opt in to retrieving a linked report. Off by default -- see the module
@@ -300,13 +304,99 @@ def parse_report_findings(text: str, source: str) -> list[KnownIssueEntry]:
     return out
 
 
+# ── 0.5: a typed reading of each row's severity and status ─────────────────
+
+#: Rows per request. One request per report is the design; a report with more
+#: rows than this is split so a single state stays well under the cap.
+_ROWS_PER_REQUEST = 40
+#: A table header names these columns. The nearest one above a row is the
+#: context that says which column is the severity and which the status.
+_TABLE_HEADER = re.compile(
+    r"\b(severity|risk|impact|status|fixed|resolution)\b", re.IGNORECASE)
+
+
+def _row_context(lines: list[str], idx: int) -> str:
+    """The table header above line *idx*, or the two lines before it."""
+    for j in range(idx - 1, max(-1, idx - 40), -1):
+        if _TABLE_HEADER.search(lines[j]) and not re.match(
+                rf"^\s*{_REPORT_FINDING_ID}\b", lines[j]):
+            return lines[j].strip()
+    return " ".join(x.strip() for x in lines[max(0, idx - 2):idx])
+
+
+def report_row_states(text: str, rows: list[KnownIssueEntry], source: str
+                      ) -> list[tuple[dict, list[KnownIssueEntry]]]:
+    """``(state, rows)`` per request: each row's text plus its header. Pure."""
+    lines = (text or "").splitlines()
+    first_line = {}
+    for i, line in enumerate(lines):
+        m = re.match(rf"^\s*({_REPORT_FINDING_ID})\b", line)
+        if m and m.group(1) not in first_line:
+            first_line[m.group(1)] = i
+    out: list[tuple[dict, list[KnownIssueEntry]]] = []
+    for k in range(0, len(rows), _ROWS_PER_REQUEST):
+        chunk = rows[k:k + _ROWS_PER_REQUEST]
+        state_rows = []
+        for e in chunk:
+            i = first_line.get(e.id)
+            row = " ".join(lines[i].split()) if i is not None else e.title
+            ctx = _row_context(lines, i) if i is not None else ""
+            state_rows.append({"id": e.id, "row": row, "context": ctx})
+        out.append(({"report": source, "rows": state_rows}, chunk))
+    return out
+
+
+def classify_report_rows(js: JevSession, text: str, rows: list[KnownIssueEntry],
+                         source: str) -> None:
+    """Fill each row's BLANK severity / status from two typed Choices. (#3739)
+
+    The layout parser assumes an ``Id Title Risk Fixed`` table, so a report
+    laid out any other way yields rows with the id and title but an empty
+    severity and status, and those rows are exactly what p9's incomplete-fix
+    detection keys on (#3493). The Choice fills only a blank: a value the
+    layout parse read off the table is a reading of the document, not a guess,
+    and it stands (the model's answer sits beside it in ``jev``). A
+    low-confidence answer is recorded as ``unknown`` and fills nothing.
+    """
+    from audit_core.phases.p0_scoping import jev_p0
+
+    sev_q = jev_p0.prior_severity_question()
+    sta_q = jev_p0.prior_status_question()
+    for state, chunk in report_row_states(text, rows, source):
+        qs = {}
+        consumers = {}
+        for e in chunk:
+            qs[f"severity:{e.id}"] = sev_q
+            qs[f"status:{e.id}"] = sta_q
+            consumers[f"severity:{e.id}"] = f"p0_scoping/scope.json#knownIssues[{e.id}].severity"
+            consumers[f"status:{e.id}"] = f"p0_scoping/scope.json#knownIssues[{e.id}].status"
+        res = js.ask(state, qs, consumers=consumers)
+        if not res.ok:
+            continue
+        for e in chunk:
+            for fld in ("severity", "status"):
+                ans = res.get(f"{fld}:{e.id}")
+                if ans is None:
+                    continue
+                label = ans.label(jev_p0.PRIOR_ROW_CONFIDENCE)
+                current = getattr(e, fld)
+                applied = not current and label != "unknown"
+                e.jev[fld] = jev_p0.stamp(ans, current, value=label, applied=applied)
+                if applied:
+                    setattr(e, fld, label)
+
+
 def fetch_linked_issues(
     audits: list[PreviousAuditEntry],
     *,
     fetch: bool | None = None,
     timeout: int = 60,
+    js: JevSession | None = None,
 ) -> tuple[list[KnownIssueEntry], list[str]]:
     """``(known issues, limitations)`` from the linked reports. (#3493)
+
+    *js* is the Phase-0 Jev session: when it is enabled, each parsed row's
+    blank severity and status are read by :func:`classify_report_rows` (0.5).
 
     A no-op returning ``([], [reason])`` unless retrieval is enabled -- see the
     module docstring. Every failure records the URL so the operator can fetch
@@ -356,6 +446,8 @@ def fetch_linked_issues(
                     f"(install poppler's pdftotext, or pypdf)")
                 continue
             found = parse_report_findings(text, url)
+            if found and js is not None and js.enabled:
+                classify_report_rows(js, text, found, url)
             if not found:
                 limits.append(
                     f"{url} was retrieved and read, but no findings table was "
