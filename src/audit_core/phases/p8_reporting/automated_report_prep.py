@@ -995,6 +995,7 @@ def run_automated_report_prep(
     # success. (#3451)
     already_deduped = any(
         isinstance(f, dict) and f.get("mergedFrom") for f in findings)
+    mechanism = None
     if already_deduped:
         _log(
             "cross-tier dedup skipped: the input already carries mergedFrom, so "
@@ -1002,7 +1003,15 @@ def run_automated_report_prep(
             "collapse distinct findings"
         )
     else:
-        findings = merge_findings_by_locus(findings)
+        # A same-locus pair with two root causes merges on the typed model's
+        # "same mechanism?" Noul when it answered, not on a 0.4 word overlap;
+        # the locus gate is applied before any question. None without a key.
+        # (#3774)
+        from audit_core.phases.p7_severity_triage.jev_signals import mechanism_judge
+
+        mechanism = mechanism_judge(
+            repo, output_dir, findings, "p8_reporting/report-prep.json#mergeGroups")
+        findings = merge_findings_by_locus(findings, same_mechanism=mechanism)
     merge_groups = [
         MergeGroup(
             survivorId=str(f.get("id") or f.get("findingId") or ""),
@@ -1076,6 +1085,8 @@ def run_automated_report_prep(
         mergeGroups=merge_groups,
         excludedRecords=excluded,
     )
+    if not already_deduped and mechanism is not None:
+        result.jev["mechanismJudgements"] = mechanism.records()
 
     if output_dir:
         save_raw(

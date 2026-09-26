@@ -6501,7 +6501,7 @@ async def prepare_severity_decisions(
         ((scope or {}).get("engagement") or {}).get("platform")
         or (scope or {}).get("platform") or "").strip().lower()
     result = prepare_severity_decision_tasks(
-        sp, sc, triaged_findings=tf or None, platform=platform, output_dir=p7)
+        sp, sc, triaged_findings=tf or None, platform=platform, output_dir=p7, repo=r)
     return await _write_and_return(p7 / "severity-decision-tasks.json", result, ctx)
 
 

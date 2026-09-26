@@ -6658,7 +6658,7 @@ def _cmd_severity_decisions_prepare(args: argparse.Namespace) -> None:
         or scope.get("platform") or "").strip().lower()
     result = prepare_severity_decision_tasks(
         sp or {}, sc or {}, triaged_findings=tf or None, platform=platform,
-        output_dir=p7_dir)
+        output_dir=p7_dir, repo=repo)
     _emit(p7_dir / "severity-decision-tasks.json", result,
           markdown=getattr(args, "markdown", False))
 
