@@ -206,3 +206,148 @@ def test_flash_loan_model_fills_with_heuristic_kept(tmp_path):
     rec = cand.jev["economicsTemplate.flashLoanAvailable"]
     assert rec["heuristicValue"] is True and cand.economicsTemplate.flashLoanAvailable is False
     assert rec["jevDecisionId"] in _decisions(root)
+
+
+# ── 6.5 / 6.6 / 6.7: semi-automated validation ─────────────────────────────
+
+
+def _prep_dict() -> dict:
+    return {"candidates": [
+        {"id": "CAND-001", "title": "The setter lets anyone change the fee",
+         "sourceId": "F-001", "sourcePhase": "4.x",
+         "suggestedClassification": "theft", "privilegeFlag": "untrusted",
+         "economicsTemplate": {"tvlContext": "$1M"}},
+        {"id": "CAND-002", "title": "Owner can sweep the vault balance",
+         "sourceId": "F-002", "sourcePhase": "4.x",
+         "suggestedClassification": "misconfiguration", "privilegeFlag": "trusted"},
+    ]}
+
+
+def _root_with_findings(tmp_path: Path) -> Path:
+    root = tmp_path / "audit-output"
+    (root / "p4_manual_review").mkdir(parents=True)
+    (root / "p4_manual_review" / "findings.json").write_text(json.dumps(FINDINGS))
+    return root
+
+
+def _run_validation(tmp_path: Path):
+    from audit_core.phases.p6_exploit_development.semi_automated_validation import (
+        run_semi_automated_validation,
+    )
+
+    repo = _repo(tmp_path)
+    root = _root_with_findings(tmp_path)
+    res = run_semi_automated_validation(
+        repo, _prep_dict(), {"assumptions": ["admin is trusted"]}, SCOPE,
+        output_dir=root / "p6_exploit_development", skip_tools=True)
+    return res, root
+
+
+def _validation_answer(name, q, state):
+    if name.startswith("q"):
+        return 0.9
+    return {"repeatable": "repeatable-per-block", "exploitLikely": 0.95,
+            "order": 3}.get(name)
+
+
+def test_validation_no_key_is_unchanged(tmp_path):
+    res, root = _run_validation(tmp_path)
+    d = res.to_dict()
+    assert _no_jev_keys(d)
+    for cl in d["redTeamChecklists"]:
+        for check in cl["checks"]:
+            assert set(check) == {"question", "category", "relevant"}
+    assert not (root / jev.DECISIONS_FILE).exists()
+
+
+def test_validation_model_answers_every_check_and_counts_one_signal(tmp_path):
+    base, _ = _run_validation(tmp_path / "a")
+    with jev.override_transport(StubTransport(_validation_answer)):
+        res, root = _run_validation(tmp_path / "b")
+    records = _decisions(root)
+    for cl in res.redTeamChecklists:
+        for check in cl.checks:
+            assert check.answer == "yes" and check.decisionId in records
+            assert check.probability == 0.9
+    # 6.6: repeatable is filled in the screen's own vocabulary, the class and
+    # the label rule's value kept beside it; profitable never moves.
+    for new, old in zip(res.incentiveScreens, base.incentiveScreens):
+        assert new.repeatable == "likely"
+        assert new.jev["repeatable"]["value"] == "repeatable-per-block"
+        assert new.jev["repeatable"]["heuristicValue"] == old.repeatable
+        assert new.profitable == old.profitable
+    # 6.7: one more signal, with its decision id; the count is otherwise the same.
+    for new, old in zip(res.validatedCandidates, base.validatedCandidates):
+        assert new.confidenceSignals == old.confidenceSignals + 1
+        assert new.jev["exploitLikely"]["jevDecisionId"] in records
+        assert new.jev["exploitLikely"]["heuristicValue"] == old.confidenceSignals
+        assert new.jev["order"]["jevDecisionId"] in records
+    assert jev.validation_issues(root) == []
+
+
+def _noul(p: float):
+    stub = StubTransport(lambda n, q, s: p)
+    with jev.override_transport(stub):
+        return jev.session(None).ask("s", {"x": jev.Noul("?")}).get("x")
+
+
+def _choice(label: str, options: list[str], confidence: float = 0.9):
+    raw = {"type": "choice", "choice": label, "confidence": confidence,
+           "probabilities": {label: confidence}}
+    stub = StubTransport(lambda n, q, s: raw)
+    with jev.override_transport(stub):
+        return jev.session(None).ask("s", {"x": jev.Choice("?", options)}).get("x")
+
+
+def test_triage_signal_never_downgrades_and_never_touches_poc_runs():
+    from audit_core.models import (
+        CompilationResult,
+        EconomicsTemplate,
+        IncentiveScreen,
+        PocRun,
+    )
+    from audit_core.phases.p6_exploit_development.semi_automated_validation import (
+        triage_candidates,
+    )
+
+    def cands():
+        return [
+            ExploitCandidate(
+                id="A", suggestedClassification="theft", privilegeFlag="untrusted",
+                pocScaffoldPath="test/A.t.sol",
+                economicsTemplate=EconomicsTemplate(tvlContext="$1M")),
+            ExploitCandidate(id="B", pocScaffoldPath="test/B.t.sol.scaffold"),
+        ]
+
+    comps = [CompilationResult(candidateId="A", compiled=True, status="compiled"),
+             CompilationResult(candidateId="B", status="not-implemented")]
+    incs = [IncentiveScreen(candidateId="A", profitable="likely")]
+    runs = [PocRun(candidateId="A", status="passing"),
+            PocRun(candidateId="B", status="not-implemented")]
+    plain = triage_candidates(cands(), [], comps, incs, runs)
+    # All seven heuristic signals on A: prove-worthy, and a "no" cannot move it.
+    assert plain[0].confidenceSignals == 7 and plain[0].verdict == "prove-worthy"
+    low = triage_candidates(cands(), [], comps, incs, runs,
+                            jev_answers={"A": (_noul(0.0), None), "B": (_noul(0.0), None)})
+    high = triage_candidates(cands(), [], comps, incs, runs,
+                             jev_answers={"A": (_noul(1.0), None), "B": (_noul(1.0), None)})
+    assert [v.verdict for v in low] == [v.verdict for v in plain]
+    assert high[0].verdict == "prove-worthy"
+    assert runs[1].status == "not-implemented" and runs[0].status == "passing"
+    assert low[0].jev["exploitLikely"]["counted"] is False
+
+
+def test_validate_rejects_an_answer_without_a_decision_id(tmp_path):
+    from audit_core.validate import _check_red_team_answers
+
+    p6 = tmp_path / "p6_exploit_development"
+    p6.mkdir()
+    ok = {"redTeamChecklists": [{"candidateId": "C", "checks": [
+        {"question": "q", "category": "c", "relevant": True}]}]}
+    (p6 / "exploit-validation.json").write_text(json.dumps(ok))
+    assert _check_red_team_answers(tmp_path) == []
+    bad = {"redTeamChecklists": [{"candidateId": "C", "checks": [
+        {"question": "q", "category": "c", "relevant": True, "answer": "yes"}]}]}
+    (p6 / "exploit-validation.json").write_text(json.dumps(bad))
+    (issue,) = _check_red_team_answers(tmp_path)
+    assert issue.severity == "error" and "decisionId" in issue.message
