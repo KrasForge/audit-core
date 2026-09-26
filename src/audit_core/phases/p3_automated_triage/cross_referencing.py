@@ -907,6 +907,132 @@ def cross_reference_item(
     return result
 
 
+# ── typed-model (Jev) threat pairing (3.10) and confidence (3.11) ──────────
+#
+# Every text matcher above is a token overlap between the finding's text and a
+# threat-model item, and the module docstring for `_STYLE_GAS_MARKERS` says
+# what that cost: 1823 rows promoted in one pass. With TYPESAFE_API_KEY set,
+# each pairing a matcher proposes is put to the model as "does this finding
+# threaten this item?", over the finding's code. A pairing the model rejects no
+# longer counts toward promotion; `matchesRiskCluster` itself is never written
+# from an answer. Off without a key: every helper returns the heuristic.
+
+#: CrossRefResult attribute → the threat-item kind named in the question.
+_PAIRABLE: dict[str, str] = {
+    "risk_cluster": "risk cluster",
+    "hypothesis_match": "threat hypothesis",
+    "invariant_match": "invariant",
+    "attack_tree_match": "attack-tree leaf",
+    "privilege_matrix_match": "privileged power",
+    "recon_exploit_match": "historical exploit",
+}
+
+
+def ask_jev_threat_pairs(js, repo: Path | None, items: list, xrefs: dict[int, CrossRefResult]
+                         ) -> tuple[dict[int, dict[str, object]], list]:
+    """Ask every proposed (finding, threat item) pair, one request per file.
+
+    Returns ``(pairs, results)`` with ``pairs[id(item)][attr] = JevAnswer``.
+    """
+    from audit_core.phases.p3_automated_triage import jev_triage as jt
+
+    out: dict[int, dict[str, object]] = {}
+    if js is None or not js.enabled:
+        return out, []
+    by_file: dict[str, list] = {}
+    for it in items:
+        xr = xrefs.get(id(it))
+        if xr is not None and any(getattr(xr, a) for a in _PAIRABLE):
+            by_file.setdefault(it.file or "", []).append(it)
+    groups, meta = [], []
+    for file, its in sorted(by_file.items()):
+        its = sorted(its, key=lambda i: (i.line, i.detector))
+        fid = {id(it): f"F{n + 1}" for n, it in enumerate(its)}
+
+        def _build(part: list, _file: str = file, _fid: dict = fid) -> dict:
+            return jt.file_state(repo, _file, [
+                jt.finding_view(repo, {"detector": it.detector, "tool": it.tool,
+                                       "line": it.line, "severity": it.severity,
+                                       "reason": jt.strip_reasoning(it.reason),
+                                       "file": it.file}, _fid[id(it)])
+                for it in part])
+
+        for part in jt.chunk(its, _build):
+            qs: dict = {}
+            for it in part:
+                xr = xrefs[id(it)]
+                for attr, kind in _PAIRABLE.items():
+                    item = getattr(xr, attr)
+                    if item:
+                        qs[f"{fid[id(it)]}.{attr}"] = jt.threat_pair_q(fid[id(it)], kind, str(item)[:300])
+            groups.append((_build(part), qs, f"{jt.P3_DIR}/triage.json#xref[{jt.rel_path(repo, file)}]"))
+            meta.append((part, fid))
+    results = jt.ask_file_groups(js, groups)
+    for res, (part, fid) in zip(results, meta):
+        if not res.ok:
+            continue
+        for it in part:
+            got = {a: ans for a in _PAIRABLE if (ans := res.get(f"{fid[id(it)]}.{a}")) is not None}
+            if got:
+                out[id(it)] = got
+    return out, results
+
+
+def _jev_filtered(xref: CrossRefResult, pairs: dict | None) -> CrossRefResult:
+    """*xref* with every pairing the model rejected removed. Pure. (3.10)"""
+    if not pairs:
+        return xref
+    from audit_core.phases.p3_automated_triage import jev_triage as jt
+
+    out = CrossRefResult()
+    for attr in CrossRefResult.__slots__:
+        setattr(out, attr, getattr(xref, attr))
+    for attr, ans in pairs.items():
+        if not ans.holds(jt.THREAT_PAIR_THRESHOLD):
+            setattr(out, attr, "")
+    return out
+
+
+def _jev_xref(item, xref: CrossRefResult, pairs: dict | None) -> float:
+    """The row's confidence, and its threat signals. (3.10, 3.11)
+
+    Without a model answer this is today's ``max(upstream, xref)`` (#1042).
+    With one, the 3.8 true-positive probability and the strongest accepted
+    3.10 pairing are combined under the provisional bench weights, and the
+    ``max()`` value is kept beside it as ``heuristicValue``.
+    """
+    heuristic = max(item.confidence, xref.confidence_score())
+    tp = getattr(item, "jevProbability", None)
+    if not pairs and tp is None:
+        return heuristic
+    from audit_core.phases.p3_automated_triage import jev_triage as jt
+
+    if pairs:
+        item.jevSignals = {**item.jevSignals, "threat": [
+            jt.prov(ans, kind=_PAIRABLE[a], item=str(getattr(xref, a))[:200])
+            for a, ans in pairs.items()]}
+        item.heuristicValue = {**item.heuristicValue, "threat": {
+            _PAIRABLE[a]: str(getattr(xref, a))[:200] for a in pairs}}
+    best = max((float(ans.probability or 0.0) for ans in (pairs or {}).values()),
+               default=None)
+    if tp is None:
+        conf = best if best is not None else heuristic
+    elif best is None:
+        conf = float(tp)
+    else:
+        conf = jt.XREF_TP_WEIGHT * float(tp) + jt.XREF_PAIR_WEIGHT * best
+    item.heuristicValue = {**item.heuristicValue, "confidence": heuristic}
+    return round(min(max(conf, 0.0), 1.0), 4)
+
+
+def _jev_tp_agrees(item) -> bool:
+    """3.8 agreement: a promotion needs the true-positive probability too."""
+    from audit_core.phases.p3_automated_triage import jev_triage as jt
+
+    tp = getattr(item, "jevProbability", None)
+    return tp is None or float(tp) >= jt.TP_THRESHOLD
+
+
 # ── orchestrator ───────────────────────────────────────────────────────────
 
 def run_cross_referencing(
@@ -993,6 +1119,34 @@ def run_cross_referencing(
         f"{len(existing_dismissed)} dismissed"
     )
 
+    def _xref(it) -> CrossRefResult:
+        return cross_reference_item(
+            it.detector, it.file, it.reason,
+            risk_clusters=risk_clusters,
+            top_risk_contracts=top_risk_contracts,
+            review_queue=review_queue,
+            zero_coverage_files=zero_coverage,
+            custom_rules=rules,
+            hypotheses=hypotheses,
+            invariants=invariants_data,
+            attack_trees=attack_trees,
+            privilege_matrix=privilege_matrix,
+            related_exploits=related_exploits,
+        )
+
+    # ── typed-model threat pairing (Jev 3.10); empty without a key ─────
+    from audit_core import jev
+    from audit_core.phases.p3_automated_triage import jev_triage as jt
+
+    js = jev.session(jt.jev_root(output_dir), phase=jt.PHASE)
+    jpairs: dict[int, dict] = {}
+    jresults: list = []
+    if js.enabled:
+        pairable = [*existing_confirmed, *existing_suspicious]
+        jpairs, jresults = ask_jev_threat_pairs(
+            js, jt.resolve_repo(repo, output_dir), pairable,
+            {id(it): _xref(it) for it in pairable})
+
     # ── re-evaluate confirmed leads (enrich reasons) ────────────────────
     enriched_confirmed: list[ConfirmedLead] = []
     for c in existing_confirmed:
@@ -1040,7 +1194,7 @@ def run_cross_referencing(
             c,
             matchesRiskCluster=cluster,
             reason=reason,
-            confidence=max(c.confidence, xref.confidence_score()),
+            confidence=_jev_xref(c, xref, jpairs.get(id(c))),
         ))
 
     # ── build unguarded-write file set from printers ──────────────────
@@ -1116,7 +1270,14 @@ def run_cross_referencing(
                 "near-zero FP rate in DeFi. Warrants manual review"
             )
 
-        if xref.should_promote or in_unguarded or high_signal_reason:
+        # A pairing the model rejected stops counting; the true-positive
+        # probability must agree with any promotion. Both no-ops without a
+        # key. (Jev 3.10, 3.8)
+        pairs = jpairs.get(id(s))
+        conf = _jev_xref(s, xref, pairs)
+        xref_h, xref = xref, _jev_filtered(xref, pairs)
+        if (xref.should_promote or in_unguarded or high_signal_reason) \
+                and _jev_tp_agrees(s):
             promo_reason = xref.promotion_reason()
             if high_signal_reason:
                 promo_reason = (
@@ -1137,12 +1298,12 @@ def run_cross_referencing(
                 # dropping it here is what left 261 of 261 confirmed leads with
                 # nothing for phase 4 to order on. (#3652)
                 severity=s.severity,
-                matchesRiskCluster=xref.risk_cluster,
+                matchesRiskCluster=xref_h.risk_cluster,  # never from a model answer
                 reason=promo_reason,
                 # Never drop below the upstream confidence — cross-ref evidence
                 # can only raise it. An item with no matching cross-ref must not
                 # have its confidence overwritten to 0.0. (#1042)
-                confidence=max(s.confidence, xref.confidence_score()),
+                confidence=conf,
                 category=s.category,
                 correlationGroup=s.correlationGroup,
                 # Promotion changes the item's *class*, not its provenance: the
@@ -1166,7 +1327,7 @@ def run_cross_referencing(
                 reason=reason,
                 # Preserve the upstream confidence; a suspicious item matching
                 # no cross-ref must not silently drop to 0.0. (#1042)
-                confidence=max(s.confidence, xref.confidence_score()),
+                confidence=conf,
             ))
 
     _log(
@@ -1238,6 +1399,10 @@ def run_cross_referencing(
     if promoted_count:
         addendum = f"Phase 3.2.2 promoted {promoted_count} suspicious to confirmed."
         notes = f"{notes}; {addendum}" if notes else addendum
+    skip = jt.skip_note(jresults, "threat-pairing")
+    if skip:
+        notes = f"{notes}; {skip}" if notes else skip
+    js.flush()
 
     result = Triage(
         confirmedLeads=all_confirmed,
