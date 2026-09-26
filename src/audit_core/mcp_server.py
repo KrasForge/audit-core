@@ -505,6 +505,7 @@ def _finalise_static_analysis(path: Path, data: dict) -> dict:
         return data
     from audit_core.phases.p3_automated_triage._sa_merge import (
         drop_out_of_scope_findings,
+        jev_scope_beside,
         recompute_degraded_tools,
         scope_beside,
     )
@@ -512,9 +513,11 @@ def _finalise_static_analysis(path: Path, data: dict) -> dict:
     # Scope first, then the summary: a tool whose findings were ALL out of scope
     # must not still look like it contributed. (#3478, #3479, #3480)
     # The engagement's scope.json is read beside the artefact so an explicit
-    # `inScope` entry outranks the directory-name guess. (#3514)
+    # `inScope` entry outranks the directory-name guess. (#3514) With a
+    # TYPESAFE_API_KEY the per-file target-code answer decides. (#3748)
     return recompute_degraded_tools(
-        drop_out_of_scope_findings(dict(data), scope_beside(path)))
+        drop_out_of_scope_findings(dict(data), scope_beside(path),
+                                   jev_scope=jev_scope_beside(path, data)))
 
 
 def _csv(value: str | None) -> list[str] | None:
@@ -2826,10 +2829,15 @@ async def standard_static_analyzers(
     # of existence, leaving an artefact that looks like a clean analyzer sweep.
     # `merge_runs` keys by tool, so this producer's own rows still replace their
     # previous versions. (#3313)
-    from audit_core.phases.p3_automated_triage._sa_merge import merge_into
+    from audit_core.phases.p3_automated_triage._sa_merge import (
+        jev_scope_beside,
+        merge_into,
+    )
 
     existing_sa = _upstream(o, "p3_automated_triage", "static-analysis.json")
-    merged = merge_into(existing_sa or None, result.to_dict())
+    incoming = result.to_dict()
+    merged = merge_into(existing_sa or None, incoming, jev_scope=jev_scope_beside(
+        p3 / "static-analysis.json", incoming, r))
     return await _write_and_return(p3 / "static-analysis.json", merged, ctx)
 
 
