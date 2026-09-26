@@ -2035,7 +2035,15 @@ async def mitigation_cutset(
     _, o = _resolve(repo, output_dir)
     p2 = o / "p2_threat_modeling"
     scenarios = _upstream(o, "p2_threat_modeling", "attack-scenarios.json")
-    result = run_mitigation_cutset(scenarios or None)
+    # With no TYPESAFE_API_KEY the finding set is never read. (#3782)
+    result = run_mitigation_cutset(
+        scenarios or None,
+        findings=_upstream(o, "p6_exploit_development", "validated-findings.json") or None,
+        scope=_upstream(o, "p0_scoping", "scope.json"),
+        fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json"),
+        target_profile=_upstream(o, "p0_scoping", "target-profile.json"),
+        audit_root=o,
+    )
     return await _write_and_return(
         p2 / "mitigation-cutset.json",
         _stamped("mitigation_cutset", o, result.to_dict()), ctx)

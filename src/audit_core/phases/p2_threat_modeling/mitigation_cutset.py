@@ -25,6 +25,7 @@ import json
 from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
+from audit_core.jev_questions import guard_closes_finding_request
 from audit_core.logic.mitigation import minimal_cut_set, paths_from_attack_tree
 from audit_core.models import MitigationCutSet, MitigationFix, MitigationPathCoverage
 from audit_core.phases.p0_scoping.scope_recon import (
@@ -260,10 +261,27 @@ def run_mitigation_cutset(
     attack_scenarios: dict | None = None,
     *,
     output_dir: Path | None = None,
+    findings: object = None,
+    scope: dict | None = None,
+    fingerprint: dict | None = None,
+    target_profile: dict | None = None,
+    audit_root: Path | None = None,
 ) -> MitigationCutSet:
-    """Compute the cut set and write ``mitigation-cutset.json``. The shell."""
+    """Compute the cut set and write ``mitigation-cutset.json``. The shell.
+
+    With a finding set and ``TYPESAFE_API_KEY``, every (guard, finding) pair
+    the token join proposes is asked "does fixing this guard close this
+    finding?" once, here, and recorded as ``guardJoins`` for p9 to read.
+    (#3782)
+    """
     _log("computing the minimal mitigation cut-set over the enumerated attack paths")
     result = build_cut_set(attack_scenarios)
+    if result.status == "run" and _finding_rows(findings):
+        result.guardJoins = ask_guard_joins(
+            audit_root if audit_root is not None else
+            (output_dir.parent if output_dir is not None else None),
+            result.to_dict(), findings, scope=scope, fingerprint=fingerprint,
+            target_profile=target_profile)
     if result.status == "skipped":
         _log(f"skipped: {result.skippedReason}")
     else:
@@ -465,6 +483,103 @@ def _common_tokens(rows: list[dict]) -> frozenset[str]:
     return frozenset(tok for tok, n in counts.items() if n > limit)
 
 
+# ── 2.12 / 9.14: does fixing guard G close finding F? (#3782) ───────────────
+
+#: P(closes) a join must clear to be kept. Provisional default until measured
+#: on bugbench (docs/jev-integration.md §2.7).
+GUARD_CLOSES_THRESHOLD = 0.5
+
+
+def candidate_joins(
+    cut_set: dict | None,
+    findings: object,
+    *,
+    scope: dict | None = None,
+    fingerprint: dict | None = None,
+    target_profile: dict | None = None,
+) -> list[tuple[dict, dict]]:
+    """``(fix, finding)`` pairs the token join proposes, gated fixes excluded. Pure.
+
+    The token join stays the candidate generator; only the model decides which
+    of its candidates is a real closure.
+    """
+    rows = _finding_rows(findings)
+    if not isinstance(cut_set, dict) or not rows:
+        return []
+    absent = absent_capabilities(scope, fingerprint, target_profile)
+    common = _common_tokens(rows)
+    out: list[tuple[dict, dict]] = []
+    for fix in cut_set.get("fixes") or []:
+        if not isinstance(fix, dict):
+            continue
+        leaf = str(fix.get("leaf") or "")
+        precondition = _guard_precondition(leaf)
+        if precondition and precondition in absent:
+            continue
+        guard_tokens = _tokens(leaf)
+        for row in rows:
+            if _finding_id(row) and _joins(guard_tokens, _tokens(_finding_text(row)), common):
+                out.append((fix, row))
+    return out
+
+
+def _guard_record(fix: dict) -> dict:
+    return {"id": str(fix.get("id") or ""), "guard": str(fix.get("leaf") or "")}
+
+
+def ask_guard_joins(
+    audit_root: Path | None,
+    cut_set: dict | None,
+    findings: object,
+    *,
+    scope: dict | None = None,
+    fingerprint: dict | None = None,
+    target_profile: dict | None = None,
+) -> list[dict]:
+    """Ask the shared 2.12 / 9.14 question over every candidate pair. The shell.
+
+    The request comes from ``jev_questions.guard_closes_finding_request``, so
+    p9 asking the same pair reads this decision from the cache. Returns
+    ``[]`` with no key.
+    """
+    from audit_core import jev
+
+    pairs = candidate_joins(cut_set, findings, scope=scope, fingerprint=fingerprint,
+                            target_profile=target_profile)
+    if not pairs:
+        return []
+    with jev.session(audit_root, phase="p2") as js:
+        if not js.enabled:
+            return []
+        results = js.ask_many(
+            [guard_closes_finding_request(_guard_record(fix), row) for fix, row in pairs],
+            consumers=[f"p2_threat_modeling/mitigation-cutset.json#guardJoins"
+                       f"[{fix.get('id')}:{_finding_id(row)}]" for fix, row in pairs],
+        )
+    out: list[dict] = []
+    for (fix, row), res in zip(pairs, results):
+        ans = res.get("closes")
+        if ans is None:
+            continue
+        out.append({
+            "fixId": str(fix.get("id") or ""),
+            "guard": str(fix.get("leaf") or ""),
+            "findingId": _finding_id(row),
+            "closes": ans.holds(GUARD_CLOSES_THRESHOLD),
+            "heuristicValue": True,
+            **ans.provenance(),
+        })
+    return out
+
+
+def _model_joins(cut_set: dict, fix: dict) -> list[dict] | None:
+    """This fix's recorded model joins, or ``None`` when it has none."""
+    fid = str(fix.get("id") or "")
+    rows = [j for j in cut_set.get("guardJoins") or []
+            if isinstance(j, dict) and str(j.get("fixId") or "") == fid]
+    return rows or None
+
+
 def _joins(
     guard_tokens: set[str], finding_tokens: set[str], common: frozenset[str]
 ) -> bool:
@@ -615,6 +730,20 @@ def remediation_priority(
             if _joins(guard_tokens, _tokens(_finding_text(row)), common)
             and _finding_id(row)
         ]
+        # 2.12 / 9.14: when p2 recorded the model's answer for this guard's
+        # candidate pairs, the answer decides which joins are closures and the
+        # token join is kept as heuristicValue. (#3782)
+        model = _model_joins(cut_set, fix)
+        jev_stamp: dict = {}
+        if model is not None:
+            heuristic = joined
+            closes = {str(j.get("findingId")): j for j in model if j.get("closes")}
+            joined = [fid for fid in heuristic if fid in closes]
+            jev_stamp = {"findingIds": {
+                "heuristicValue": heuristic,
+                "joins": [{k: closes[fid][k] for k in ("findingId", "jevDecisionId",
+                                                      "jevProbability") if k in closes[fid]}
+                          for fid in joined]}}
         if not joined:
             unjoined.append(str(fix.get("id") or leaf))
             continue
@@ -629,11 +758,13 @@ def remediation_priority(
             # The join is a keyword heuristic, not a verified closure, and
             # `findingsClosed` is a number the reader is invited to trust.
             # Saying so in the row is cheaper than being right. (#3685)
-            "joinConfidence": "keyword",
+            "joinConfidence": "model" if jev_stamp else "keyword",
             "pathsSevered": int(fix.get("pathsSevered") or 0),
             "topPlausibility": str(fix.get("topPlausibility") or ""),
             "soleGuardFor": list(fix.get("soleGuardFor") or []),
         })
+        if jev_stamp:
+            kept[-1]["jev"] = jev_stamp
 
     dropped_note = ""
     if gated:
