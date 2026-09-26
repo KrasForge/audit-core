@@ -6618,6 +6618,8 @@ def _cmd_untested_invariant_expressions_prepare(args: argparse.Namespace) -> Non
     result = prepare_untested_invariant_expression_tasks(
         untested or {}, public_members=list(public_members(repo, target)),
         output_dir=p4_dir,
+        # the shared 2.30 encodability triage, off without the key (#3919)
+        repo=repo,
     )
     _emit(p4_dir / TASKS_FILE, result,
           markdown=getattr(args, "markdown", False))
