@@ -142,7 +142,7 @@ def build_threat_context(threat_model: dict | None) -> ThreatContext:
         return ctx
 
     for a in threat_model.get("environmentAssumptions") or []:
-        if not isinstance(a, dict) or a.get("enforcedInCode"):
+        if not isinstance(a, dict) or a.get("enforcedInCode") is True:
             continue
         keywords = _distinctive_tokens(
             a.get("assumption", ""), a.get("breakageConsequence", ""),

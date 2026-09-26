@@ -2320,7 +2320,10 @@ class TrustBoundary:
 @dataclass
 class EnvironmentAssumption:
     assumption: str = ""
-    enforcedInCode: bool = False
+    #: ``True`` / ``False``, or ``"unknown"`` when a Jev answer was asked and
+    #: could not settle it (2.4). ``"unknown"`` is truthy: read it with
+    #: ``is True``. (#3744)
+    enforcedInCode: bool | str = False
     enforcementLocation: str = ""
     breakageConsequence: str = ""
     #: Typed-model provenance per field a model answer fed:
@@ -2853,7 +2856,7 @@ class ThreatModel(_Artefact):
     substance: dict = field(default_factory=dict)
     notes: str = ""
     #: What a typed-model answer kept OUT of this threat model, by kind
-    #: (``filteredDependencies``, ``suppressedAssumptions``, ``strideCells``,
+    #: (``filteredDependencies``, ``riskClusters``, ``suppressedAssumptions``, ``strideCells``,
     #: ``attackTrees``), each row with the heuristic value it overrode and the
     #: decision id. A probability below the bench threshold is a ranking
     #: signal, not a proof of absence, so nothing it removes is dropped

@@ -12,10 +12,36 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from audit_core.jev import Choice, JevAnswer, Noul, Question, Score
+from audit_core.jev_state import function_state
 from audit_core.models import EnvironmentAssumption, ExternalStateDependency, ThreatModel
+from audit_core.phases.p2_threat_modeling.jev_support import (
+    P2_CHOICE_THRESHOLD,
+    P2_NOUL_THRESHOLD,
+    bodies,
+    merge_suppressed,
+    session,
+    stamp,
+)
 from audit_core.runner import log, save_raw, which
 
 PHASE = "2.1.3"
+
+#: The ``enforcedInCode`` value for an assumption the model was asked about
+#: and could not settle. "empty is not clean" (docs/jev-integration.md §2.4):
+#: an unmeasured enforcement is not an unenforced one, and not an enforced one
+#: either. Consumers must test ``enforcedInCode is True``. (#3744)
+ENFORCEMENT_UNKNOWN = "unknown"
+
+#: Below this best-candidate P(enforces), the model is confident nothing
+#: enforces the assumption and ``enforcedInCode`` is ``False``; between it and
+#: ``P2_NOUL_THRESHOLD`` the answer is ``unknown``. Provisional default until
+#: measured on bugbench (§2.7).
+ENFORCEMENT_NEGATIVE = 0.2
+
+#: Candidate enforcement sites per assumption. The list is deterministic; the
+#: model only judges the candidates it is shown.
+MAX_ENFORCEMENT_CANDIDATES = 6
 
 
 def _log(msg: str) -> None:
@@ -103,8 +129,17 @@ _WEIRD_ERC20_BEHAVIOURS: list[tuple[str, str, str]] = [
 ]
 
 
-def _assumptions_from_weird_erc20(fingerprint: dict) -> list[EnvironmentAssumption]:
-    """Generate assumptions from weird-erc20 checklist when tokens are detected."""
+def _assumptions_from_weird_erc20(
+    fingerprint: dict,
+    answers: dict[str, JevAnswer] | None = None,
+    suppressed: list[dict] | None = None,
+) -> list[EnvironmentAssumption]:
+    """Generate assumptions from weird-erc20 checklist when tokens are detected.
+
+    With *answers* (2.6, behaviour to "does this token code depend on it?")
+    only the behaviours the model holds are emitted; the rest go to
+    *suppressed* with their probability, so none is silently lost. (#3749)
+    """
     results: list[EnvironmentAssumption] = []
 
     ercs = fingerprint.get("ercsDetected", [])
@@ -114,14 +149,48 @@ def _assumptions_from_weird_erc20(fingerprint: dict) -> list[EnvironmentAssumpti
     if not has_erc20:
         return results
 
-    for _behaviour, assumption, consequence in _WEIRD_ERC20_BEHAVIOURS:
+    for behaviour, assumption, consequence in _WEIRD_ERC20_BEHAVIOURS:
+        ans = (answers or {}).get(behaviour)
+        jev_stamp: dict = {}
+        if ans is not None:
+            if not ans.holds(P2_NOUL_THRESHOLD):
+                if suppressed is not None:
+                    suppressed.append({"behaviour": behaviour, "assumption": assumption,
+                                       **stamp(ans, True)})
+                continue
+            jev_stamp = {"applies": stamp(ans, True)}
         results.append(EnvironmentAssumption(
             assumption=assumption,
             enforcedInCode=False,
             breakageConsequence=consequence,
+            jev=jev_stamp,
         ))
 
     return results
+
+
+# ── 2.6: which weird-ERC20 behaviours the token code depends on (#3749) ─────
+
+
+def weird_erc20_questions() -> dict[str, Question]:
+    """Twelve Nouls, one request: is the code exposed to each behaviour?"""
+    return {
+        behaviour: Noul(
+            f"Does this protocol's token-handling code depend on the assumption "
+            f"'{assumption}', so that a {behaviour} token would break it "
+            f"({consequence})? Answer no when the code already handles the "
+            f"behaviour or only ever handles tokens that cannot have it.")
+        for behaviour, assumption, consequence in _WEIRD_ERC20_BEHAVIOURS
+    }
+
+
+def weird_erc20_state(repo: Path, value_flow: dict | None) -> dict:
+    """The value-moving function bodies and p1's token-compatibility rows."""
+    rows = [r for r in (value_flow or {}).get("tokenCompatibilityMatrix") or []
+            if isinstance(r, dict)]
+    pairs = [(str(r.get("file") or ""), str(r.get("function") or "")) for r in rows
+             if r.get("file") and r.get("function")]
+    return {"valueMovingFunctions": bodies(repo, pairs), "tokenCompatibility": rows}
 
 
 def _run_erc20_verifier(
@@ -1142,6 +1211,62 @@ def _scan_external_state_dependencies(
     return results
 
 
+# ── 2.5: classify each external read from the function body (#3746) ───────
+
+READ_TYPES: tuple[str, ...] = tuple(dict.fromkeys(_DEPENDENCY_METHODS.values()))
+TEMPORAL_WINDOWS: dict[str, str] = {
+    "in-tx": "manipulable inside one transaction (spot price, flash loan, donation)",
+    "cross-block": "needs manipulation held across blocks (TWAP-like, but unguarded)",
+    "validated": "a staleness / time-weight / deviation guard bounds it before use",
+}
+READ_RISK_LEVELS: tuple[str, ...] = ("low", "medium", "high", "critical")
+
+
+def external_read_questions() -> dict[str, Question]:
+    """Four questions per read site, one request."""
+    return {
+        "readType": Choice("What kind of external state does this call read?",
+                           {t: _RISK_NOTES.get(t) for t in READ_TYPES}),
+        "temporalWindow": Choice(
+            "Over what time window can an attacker manipulate the value this call "
+            "returns, given what the function does with it?", TEMPORAL_WINDOWS),
+        "validated": Noul(
+            "Is the value this call returns validated before it is used (staleness, "
+            "round completeness, deviation bound, time weighting)? A block.number or "
+            "block.timestamp read that does not bound this value is not validation.",
+            true="The returned value is checked before it affects state.",
+            false="The value is used as returned.",
+        ),
+        "risk": Score("How dangerous is this external read to the protocol?",
+                      READ_RISK_LEVELS),
+    }
+
+
+def apply_external_read_answers(
+    dep: ExternalStateDependency, answers: dict[str, JevAnswer],
+) -> None:
+    """Fold one read site's answers into its record, heuristics kept. Pure.
+
+    A Choice replaces the regex label only above ``P2_CHOICE_THRESHOLD``.
+    """
+    rt = answers.get("readType")
+    if rt is not None and rt.label(P2_CHOICE_THRESHOLD) in READ_TYPES:
+        dep.jev["dependencyType"] = stamp(rt, dep.dependencyType)
+        dep.dependencyType = rt.label(P2_CHOICE_THRESHOLD)
+    tw = answers.get("temporalWindow")
+    if tw is not None and tw.label(P2_CHOICE_THRESHOLD) in TEMPORAL_WINDOWS:
+        dep.jev["temporalWindow"] = stamp(tw, dep.temporalWindow)
+        dep.temporalWindow = tw.label(P2_CHOICE_THRESHOLD)
+    val = answers.get("validated")
+    if val is not None:
+        dep.jev["validationFound"] = stamp(val, dep.validationFound)
+        dep.validationFound = val.holds(P2_NOUL_THRESHOLD)
+    risk = answers.get("risk")
+    if risk is not None:
+        dep.jev["risk"] = stamp(risk, dep.risk)
+        dep.risk = READ_RISK_LEVELS[min(risk.level(), len(READ_RISK_LEVELS) - 1)]
+
+
 def _dedup_assumptions(
     assumptions: list[EnvironmentAssumption],
 ) -> list[EnvironmentAssumption]:
@@ -1311,6 +1436,165 @@ def _detect_enforcement(
                 break
 
 
+# ── 2.4: does a candidate body enforce the assumption? (#3744) ──────────────
+
+_ASSUMPTION_STOPWORDS = frozenset({
+    "that", "this", "with", "from", "have", "does", "each", "into", "their",
+    "token", "tokens", "cannot", "after", "before", "within", "between", "every",
+})
+
+
+def _assumption_tokens(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z][a-z0-9_]{3,}", text.lower())} - _ASSUMPTION_STOPWORDS
+
+
+def enforcement_candidates(
+    assumption: str, sources: list[tuple[str, list[str]]],
+) -> list[dict]:
+    """The functions an assumption plausibly concerns, deterministically. Pure.
+
+    A function is a candidate when a probe for this assumption anchors inside
+    it (the operation the assumption is about), or when its name contains a
+    significant word of the assumption. The model judges only these.
+    """
+    from audit_core.jev_state import functions
+
+    subject = assumption.lower()
+    anchors = [a for t, a, _g in _ENFORCEMENT_PROBES if any(x in subject for x in t)]
+    words = _assumption_tokens(assumption)
+    out: list[dict] = []
+    for rel, lines in sources:
+        text = "\n".join(lines)
+        for fn in functions(text):
+            if fn["kind"] != "function":
+                continue
+            src = "\n".join(lines[fn["line"] - 1:fn["endLine"]])
+            name = fn["name"].lower()
+            if any(a.search(src) for a in anchors) or any(w in name for w in words):
+                out.append({"site": f"{rel}:{fn['line']}", "file": rel, "name": fn["name"],
+                            "function": src})
+            if len(out) >= MAX_ENFORCEMENT_CANDIDATES:
+                return out
+    return out
+
+
+def enforcement_questions(assumption: str, candidates: list[dict]) -> dict[str, Question]:
+    qs: dict[str, Question] = {
+        f"c{i}": Noul(
+            f"Does candidate {i} ({c['site']}) enforce the assumption "
+            f"'{assumption}' in its body, so that a violation reverts or is handled? "
+            f"A declared variable that is never checked or updated does not enforce it.")
+        for i, c in enumerate(candidates)
+    }
+    qs["site"] = Choice(
+        f"Which candidate is the place that enforces '{assumption}'?",
+        [c["site"] for c in candidates] + ["none"])
+    return qs
+
+
+def apply_enforcement_answers(
+    a: EnvironmentAssumption, candidates: list[dict], answers: dict[str, JevAnswer],
+) -> None:
+    """Three-state enforcement from the candidate Nouls. Pure.
+
+    Enforced when the best candidate clears ``P2_NOUL_THRESHOLD``; ``False``
+    only when every candidate is confidently below ``ENFORCEMENT_NEGATIVE``;
+    anything between is ``unknown``, never ``False``. The regex result is kept
+    as ``heuristicValue``.
+    """
+    scored = [(float(ans.value), i, ans) for i in range(len(candidates))
+              if (ans := answers.get(f"c{i}")) is not None]
+    if not scored:
+        return
+    best_p, best_i, best = max(scored, key=lambda t: (t[0], -t[1]))
+    heuristic, heuristic_loc = a.enforcedInCode, a.enforcementLocation
+    if best_p >= P2_NOUL_THRESHOLD:
+        a.enforcedInCode = True
+        site = answers.get("site")
+        label = site.label(P2_CHOICE_THRESHOLD) if site is not None else "unknown"
+        sites = [c["site"] for c in candidates]
+        a.enforcementLocation = label if label in sites else sites[best_i]
+    elif best_p < ENFORCEMENT_NEGATIVE:
+        a.enforcedInCode = False
+        a.enforcementLocation = ""
+    else:
+        a.enforcedInCode = ENFORCEMENT_UNKNOWN
+        a.enforcementLocation = ""
+    a.jev["enforcedInCode"] = stamp(best, heuristic, heuristicLocation=heuristic_loc)
+
+
+def is_enforced(value: object) -> bool:
+    """``enforcedInCode`` read safely: ``"unknown"`` is not enforced."""
+    return value is True
+
+
+# ── the Jev shell (2.4, 2.5, 2.6) ───────────────────────────────────────────
+
+
+def _ask_jev(
+    repo: Path,
+    scope: dict,
+    value_flow: dict | None,
+    fingerprint: dict,
+    ext_deps: list[ExternalStateDependency],
+    *,
+    output_dir: Path | None,
+    is_soroban: bool,
+) -> tuple[dict[str, JevAnswer] | None, list[dict[str, JevAnswer] | None], object]:
+    """Ask 2.6 and 2.5 now; hand back a 2.4 asker for after dedup. The shell.
+
+    With no key nothing is read and nothing is asked.
+    """
+    with session(output_dir) as js:
+        if not js.enabled:
+            return None, [None] * len(ext_deps), None
+        erc20 = None
+        if not is_soroban and _mentions_erc20(
+                [str(e).lower() for e in fingerprint.get("ercsDetected", []) or []]):
+            res = js.ask(weird_erc20_state(repo, value_flow), weird_erc20_questions(),
+                         consumer="p2_threat_modeling/threat-model.json#environmentAssumptions"
+                                  "[weird-erc20]")
+            erc20 = res.answers
+        qs = external_read_questions()
+        work = []
+        for i, d in enumerate(ext_deps):
+            st = function_state(repo, d.file, d.function, context={"externalCall": d.externalCall})
+            if not st.get("skippedReason"):
+                work.append((i, st))
+        results = js.ask_many(
+            [(st, qs) for _, st in work],
+            consumers=[f"p2_threat_modeling/threat-model.json#externalStateDependencies"
+                       f"[{ext_deps[i].file}:{ext_deps[i].function}:"
+                       f"{ext_deps[i].externalCall}]" for i, _ in work])
+        read_answers: list[dict[str, JevAnswer] | None] = [None] * len(ext_deps)
+        for (i, _), res in zip(work, results):
+            read_answers[i] = res.answers
+    return erc20, read_answers, True
+
+
+def _ask_enforcement(
+    assumptions: list[EnvironmentAssumption],
+    sources: list[tuple[str, list[str]]],
+    output_dir: Path | None,
+) -> None:
+    """Ask 2.4 per assumption with candidates, and fold the answers in."""
+    with session(output_dir) as js:
+        if not js.enabled:
+            return
+        work = [(a, enforcement_candidates(a.assumption, sources)) for a in assumptions]
+        work = [(a, c) for a, c in work if c]
+        results = js.ask_many(
+            [({"assumption": a.assumption, "breakageConsequence": a.breakageConsequence,
+               "candidates": [{k: c[k] for k in ("site", "name", "function")} for c in cands]},
+              enforcement_questions(a.assumption, cands)) for a, cands in work],
+            consumers=[f"p2_threat_modeling/threat-model.json#environmentAssumptions"
+                       f"[{a.assumption}].enforcedInCode" for a, _ in work],
+        )
+        for (a, cands), res in zip(work, results):
+            if res.answers:
+                apply_enforcement_answers(a, cands, res.answers)
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_environment_audit(
@@ -1355,6 +1639,20 @@ def run_environment_audit(
     ).lower()
     is_soroban = "soroban" in framework
 
+    # External state dependency scan. Run before the assumptions now, because
+    # the Jev pass asks about both in one session. (#3746)
+    if is_soroban:
+        ext_deps = _scan_soroban_external_state_dependencies(repo, scope)
+    else:
+        ext_deps = _scan_external_state_dependencies(repo, scope)
+    jev_erc20, read_answers, jev_ran = _ask_jev(
+        repo, scope, value_flow, fingerprint, ext_deps,
+        output_dir=output_dir, is_soroban=is_soroban)
+    for dep, answers in zip(ext_deps, read_answers):
+        if answers:
+            apply_external_read_answers(dep, answers)
+    suppressed: list[dict] = []
+
     if is_soroban:
         _log("Soroban target detected: using Soroban assumption heuristics")
         assumptions.extend(_assumptions_from_soroban_fingerprint(fingerprint))
@@ -1362,7 +1660,8 @@ def run_environment_audit(
     else:
         assumptions.extend(_assumptions_from_chain_checks(fingerprint, environment))
         # Weird-ERC20 checklist
-        assumptions.extend(_assumptions_from_weird_erc20(fingerprint))
+        assumptions.extend(_assumptions_from_weird_erc20(
+            fingerprint, jev_erc20, suppressed))
         # ERC-20 verifier tool
         if not skip_tools:
             tool_dir = output_dir / "env-tools" if output_dir else repo / "env-tools"
@@ -1373,18 +1672,18 @@ def run_environment_audit(
 
     # Resolve each assumption to enforced/unenforced with a location (2.1.3).
     _detect_enforcement(assumptions, repo, scope, is_soroban=is_soroban)
-    enforced_count = sum(1 for a in assumptions if a.enforcedInCode)
+    if jev_ran:
+        _ask_enforcement(
+            assumptions,
+            _collect_enforcement_sources(repo, scope, is_soroban=is_soroban),
+            output_dir)
+    enforced_count = sum(1 for a in assumptions if is_enforced(a.enforcedInCode))
 
     _log(
         f"identified {len(assumptions)} environment assumptions "
         f"({enforced_count} enforced in code)"
     )
 
-    # External state dependency scan
-    if is_soroban:
-        ext_deps = _scan_soroban_external_state_dependencies(repo, scope)
-    else:
-        ext_deps = _scan_external_state_dependencies(repo, scope)
     _log(f"identified {len(ext_deps)} external state dependencies")
 
     result = ThreatModel(
@@ -1400,6 +1699,7 @@ def run_environment_audit(
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)
+    result.jevSuppressed = merge_suppressed(existing_tm, "suppressedAssumptions", suppressed)
 
     lines = [
         "=== Phase 2.1.3: Environment and Assumption Audit ===",
@@ -1409,9 +1709,10 @@ def run_environment_audit(
         "",
     ]
     for i, a in enumerate(assumptions, 1):
-        enforced = "YES" if a.enforcedInCode else "NO"
+        enforced = ("YES" if is_enforced(a.enforcedInCode)
+                    else "UNKNOWN" if a.enforcedInCode == ENFORCEMENT_UNKNOWN else "NO")
         lines.append(f"  {i}. [{enforced}] {a.assumption}")
-        if a.enforcedInCode and a.enforcementLocation:
+        if is_enforced(a.enforcedInCode) and a.enforcementLocation:
             lines.append(f"     Enforced at: {a.enforcementLocation}")
         lines.append(f"     Breakage: {a.breakageConsequence}")
     if ext_deps:
