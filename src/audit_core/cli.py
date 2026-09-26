@@ -3175,6 +3175,8 @@ def _cmd_threat_tooling(args: argparse.Namespace) -> None:
         output_dir=tm_dir,
         skip_tools=args.skip_tools,
         fingerprint=fingerprint,
+        actors=_load_json(None, fp_dir / "actors.json", None, "actors.json"),
+        value_flow=_load_json(None, fp_dir / "value-flow.json", None, "value-flow.json"),
     )
 
     tm_path = tm_dir / "threat-model.json"

@@ -2128,7 +2128,11 @@ async def threat_tooling(
     scope = _upstream(o, "p0_scoping", "scope.json")
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
-    result = run_threat_tooling(r, scope, tm, output_dir=p2, skip_tools=skip_tools, fingerprint=fp)
+    result = run_threat_tooling(
+        r, scope, tm, output_dir=p2, skip_tools=skip_tools, fingerprint=fp,
+        actors=_upstream(o, "p1_fingerprinting", "actors.json"),
+        value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json"),
+    )
     out = tm.copy()
     out.update(result.to_dict())
     return await _write_and_return(p2 / "threat-model.json", out, ctx)
