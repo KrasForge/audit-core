@@ -494,7 +494,7 @@ The fold target for every static analyzer and `*_scan` detector run.
 | `degraded` | `bool` | Some analyzer absent |
 
 ### `correlation.json`: `Correlation`
-Declarative triage promotion (#1987/#2018): static-analysis findings correlated against the threat model by the `correlation` ruleset into promote / needs-review / blocked, each decision carrying the ground facts that drove it (why-provenance).
+Declarative triage promotion (#1987/#2018): static-analysis findings correlated against the threat model by the `correlation` ruleset into promote / needs-review / blocked, each decision carrying the ground facts that drove it (why-provenance). Each `CorrelationEntry` carries `id`, `decision`, `detector`, `file`, `line` and `why`; `(detector, file, line)` is the key `triage-output` joins a verdict to its triage row on (#3900).
 
 | Field | Type | Notes |
 |---|---|---|

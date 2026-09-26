@@ -3387,6 +3387,10 @@ class CorrelationEntry:
     # Why-provenance: the leaf facts (e.g. ``always_promote_detector("...")``,
     # ``threat_review_lane("Vault.sol")``) the correlation rules fired on.
     why: list[str] = field(default_factory=list)
+    # The finding's line. `triage_output` joins a verdict to its triage row on
+    # (detector, file, line); this field used to be missing, so every verdict
+    # keyed at line 0 and never reached the row it was computed for. (#3900)
+    line: int = 0
 
 
 @dataclass
