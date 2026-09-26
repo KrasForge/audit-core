@@ -3882,6 +3882,13 @@ class KnownExploitMatch:
     confidence: str = ""  # high | medium | low
     reference: str = ""
     notes: str = ""
+    #: Jev 3.18: P(the target exhibits this exploit's precondition), its
+    #: decision id, the match-strength Score, and the hit-count confidence it
+    #: replaced as ``heuristicValue``. Pruned while unset. (#3843)
+    jevProbability: float | None = None
+    jevDecisionId: str = ""
+    jevSignals: dict = field(default_factory=dict)
+    heuristicValue: str = ""
 
 
 @dataclass
@@ -3890,6 +3897,9 @@ class KnownExploitReport(_Artefact):
     patternsChecked: int = 0
     highConfidenceCount: int = 0
     notes: str = ""
+
+    def to_dict(self) -> dict:
+        return _prune_unset(asdict(self))  # type: ignore[return-value]
 
 
 # ── Phase 4.8 — Async-Composition Review Lane ────────────────────────────
