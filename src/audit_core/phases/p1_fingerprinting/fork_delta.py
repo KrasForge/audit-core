@@ -1118,6 +1118,7 @@ def gather_provenance_docs(repo: Path) -> list[tuple[str, str]]:
 def run_fork_delta(
     sources: list[tuple[str, str]], boost_files: frozenset[str] = frozenset(),
     *, engagement_date: str = "", docs: list[tuple[str, str]] | None = None,
+    output_dir: Path | None = None,
 ) -> dict:
     """Assemble the ``fork-delta.json`` artefact for a set of source files.
 
@@ -1134,8 +1135,14 @@ def run_fork_delta(
     engagement is visible rather than assumed: diffing a September-2021 contest
     against OpenZeppelin 4.9 attributes two years of unrelated upstream
     evolution to the fork author. (#3503)
+
+    *output_dir* (the p1 directory) is where a typed-model answer is recorded;
+    with it and ``TYPESAFE_API_KEY`` set, each hunk's class and risk are asked
+    (row 1.13, #3867). Without either, nothing about the artefact changes.
     """
     forks: list[dict] = []
+    #: (path, fork text, scored hunks, their artefact dicts), for row 1.13.
+    diffed: list[tuple[str, str, list[ScoredHunk], list[dict]]] = []
     scored_all: list[ScoredHunk] = []
     #: Files that got as far as being compared against the registry. A file with
     #: no selectors or no implementation never reaches the matcher, so counting
@@ -1182,10 +1189,35 @@ def run_fork_delta(
             undiffed.append(path)
         else:
             entry["changedHunks"] = [s.to_dict() for s in scored]
+            diffed.append((path, text, scored, entry["changedHunks"]))
         entry.update(_version_caveat(match, engagement_date))
         forks.append(entry)
 
-    scored_all.sort(key=lambda s: (s.noise, -s.score, s.hunk.file, s.hunk.start_line))
+    jev_rank: dict[int, tuple[int, str]] = {}
+    if output_dir is not None and diffed:
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        js = jev_p1.session(output_dir)
+        if js.enabled:
+            from audit_core.phases.p1_fingerprinting.fork_delta_jev import apply_jev
+
+            jev_rank = apply_jev(js, diffed)
+            js.flush()
+    if jev_rank:
+        # Row 1.13: the Score orders the queue where present, a scored hunk
+        # ahead of an unscored one within the same noise class, and the weight
+        # arithmetic breaks ties and orders the rest. The noise class follows
+        # the answered hunk class. (#3867)
+        from audit_core.phases.p1_fingerprinting.fork_delta_jev import NOISE
+
+        def _key(s: ScoredHunk) -> tuple:
+            level, kind = jev_rank.get(id(s), (-1, s.hunk.kind))
+            return (kind in NOISE, id(s) not in jev_rank, -level, -s.score,
+                    s.hunk.file, s.hunk.start_line)
+
+        scored_all.sort(key=_key)
+    else:
+        scored_all.sort(key=lambda s: (s.noise, -s.score, s.hunk.file, s.hunk.start_line))
     # "0 forks" is two different statements and the artefact used to make only
     # one of them. Matching is against a CURATED registry, so a codebase forked
     # from something not in it — or written from scratch — both come back empty,

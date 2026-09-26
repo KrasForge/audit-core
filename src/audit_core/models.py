@@ -4,25 +4,47 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 
-#: Typed-model (Jev) provenance fields that are written only when the model
-#: actually answered. A dataclass default is always serialised, so a new
-#: ``jev: {}`` on a Phase-2 record would have changed every artifact of a run
-#: with no ``TYPESAFE_API_KEY``, and the rule is that such a run is
-#: byte-identical to one before the model existed (docs/jev-integration.md §2).
-#: Dropping these keys while empty keeps that rule without a per-class
-#: ``to_dict``; a record the model did answer still carries them. (#3714)
-JEV_OMIT_WHEN_EMPTY: frozenset[str] = frozenset({"jev", "jevSuppressed", "guardJoins"})
+#: Typed-model (Jev) provenance fields written only when the model actually
+#: answered. A dataclass default is always serialised, so a new ``jev: {}`` on a
+#: record would have changed every artifact of a run with no
+#: ``TYPESAFE_API_KEY``, and the rule is that such a run is byte-identical to
+#: one before the model existed (docs/jev-integration.md §2.1). Dropping these
+#: keys while empty keeps that rule without a per-class ``to_dict``; a record
+#: the model did answer still carries them. (#3713, #3714)
+JEV_ANNOTATION_KEY = "jev"
+JEV_OMIT_WHEN_EMPTY: frozenset[str] = frozenset({JEV_ANNOTATION_KEY, "jevSuppressed", "guardJoins"})
 
 
 def _artefact_dict(pairs: list[tuple[str, object]]) -> dict:
     return {k: v for k, v in pairs if not (k in JEV_OMIT_WHEN_EMPTY and not v)}
 
 
+def prune_empty_jev(obj: object) -> object:
+    """*obj* with every empty Jev annotation key removed, at any depth. Pure.
+
+    ``dict_factory`` only sees dataclass fields; this also reaches plain dicts
+    nested inside them (a row already converted to a dict by a producer).
+    """
+    if isinstance(obj, dict):
+        return {k: prune_empty_jev(v) for k, v in obj.items()
+                if not (k in JEV_OMIT_WHEN_EMPTY and not v)}
+    if isinstance(obj, list):
+        return [prune_empty_jev(v) for v in obj]
+    return obj
+
+
+def jev_asdict(obj: object) -> dict:
+    """``dataclasses.asdict`` for an artefact row, minus empty Jev annotation keys."""
+    out = prune_empty_jev(asdict(obj, dict_factory=_artefact_dict))  # type: ignore[call-overload]
+    assert isinstance(out, dict)
+    return out
+
+
 class _Artefact:
     """Mixin: dataclasses inherit a standard asdict-based to_dict()."""
 
     def to_dict(self) -> dict:
-        return asdict(self, dict_factory=_artefact_dict)  # type: ignore[call-overload]
+        return jev_asdict(self)
 
 # ── Degradation provenance (cross-phase) ───────────────────────────────────
 # "empty ≠ clean" made a first-class guarantee (#1290). Distinct from the
@@ -1092,6 +1114,10 @@ class Dependency:
     #: math all come from. `_read_lib_package` already read this; it went to a
     #: raw text file instead of the artefact. (#3564)
     resolved: str = ""
+    #: Typed-model (Jev) annotations for the fields above, keyed by field:
+    #: the decision id, probability and the heuristic value the answer sat
+    #: beside. Absent from the serialised artefact when no model ran. (#3713)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1126,6 +1152,10 @@ class SuiteScan:
     #: "no tests exist" and "tests exist and cannot run" are different findings
     #: with different remediation, and this used to be a log line. (#3563)
     coverageLimitation: str = ""
+    #: Typed-model (Jev) annotations for the fields above, keyed by field:
+    #: the decision id, probability and the heuristic value the answer sat
+    #: beside. Absent from the serialised artefact when no model ran. (#3713)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1152,6 +1182,10 @@ class IntegrationHazard:
     guardFound: bool = False
     risk: str = ""  # critical | high | medium | low
     note: str = ""
+    #: Typed-model (Jev) annotations for the fields above, keyed by field:
+    #: the decision id, probability and the heuristic value the answer sat
+    #: beside. Absent from the serialised artefact when no model ran. (#3713)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1169,6 +1203,12 @@ class Fingerprint(_Artefact):
     scope: Scope = field(default_factory=Scope)
     compiler: Compiler = field(default_factory=Compiler)
     upgradeModel: str = ""
+    #: The same three-state claim as ``scope.upgradeSurface``: ``detected``,
+    #: ``none-found`` or ``unknown``. An empty p1 ``upgradeModel`` used to be the
+    #: only answer, and a consumer read it as "not upgradeable", the one claim a
+    #: pattern scan cannot make; p0 grew the claim in #3412 and p1 never did, so
+    #: the two phases could not even be compared. (#3823)
+    upgradeSurface: str = ""
     #: The largest in-scope contract — the one a harness, a spec scaffold or a
     #: member lookup binds to by default. FIVE readers (`prepare_invariant_
     #: expressions`, `design_model_check`, `two_instance_harness`,
@@ -1240,6 +1280,10 @@ class Fingerprint(_Artefact):
     storagePatterns: dict = field(default_factory=dict)
     panicCount: int = 0
     unwrapCount: int = 0
+    #: Typed-model (Jev) annotations for the fields above, keyed by field:
+    #: the decision id, probability and the heuristic value the answer sat
+    #: beside. Absent from the serialised artefact when no model ran. (#3713)
+    jev: dict = field(default_factory=dict)
 
 
 # ── actors.json ─────────────────────────────────────────────────────────────
@@ -1260,6 +1304,10 @@ class Actor:
     timelocked: bool = False
     timelockDelay: str = ""
     type: str = ""
+    #: Typed-model (Jev) annotations for the ``trustLevel`` and each power:
+    #: the decision id, probability and the heuristic value the answer sat
+    #: beside. Absent from the serialised artefact when no model ran. (#3713)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1279,6 +1327,10 @@ class Actors(_Artefact):
     #: Why `missingAuthFunctions` is not a measurement, when it is not. Empty on
     #: a run where the pass genuinely executed. (#3561)
     coverageLimitation: str = ""
+    #: Typed-model (Jev) annotations for the fields above, keyed by field:
+    #: the decision id, probability and the heuristic value the answer sat
+    #: beside. Absent from the serialised artefact when no model ran. (#3713)
+    jev: dict = field(default_factory=dict)
 
 
 # ── value-flow.json ─────────────────────────────────────────────────────────
@@ -1409,6 +1461,10 @@ class TokenCompatibilityCheck:
     safe: bool = False
     pattern: str = ""
     status: str = "unknown"
+    #: Typed-model (Jev) annotations for the fields above, keyed by field:
+    #: the decision id, probability and the heuristic value the answer sat
+    #: beside. Absent from the serialised artefact when no model ran. (#3713)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1509,6 +1565,10 @@ class ValueFlow(_Artefact):
     approvalExposure: list[ApprovalExposureEntry] = field(default_factory=list)
     permit2Usage: list[Permit2Entry] = field(default_factory=list)
     signatureSemantics: SignatureSemantics = field(default_factory=SignatureSemantics)
+    #: Typed-model (Jev) annotations for the fields above, keyed by field:
+    #: the decision id, probability and the heuristic value the answer sat
+    #: beside. Absent from the serialised artefact when no model ran. (#3713)
+    jev: dict = field(default_factory=dict)
 
 
 # ── value-flow-completeness.json ────────────────────────────────────────────
@@ -1538,6 +1598,10 @@ class NegativeSpaceFinding:
     confidence: str = "low"
     intentSuppressed: bool = False   # a policy marks this an intentional sink
     rationale: str = ""
+    #: Typed-model (Jev) annotations for the fields above, keyed by field:
+    #: the decision id, probability and the heuristic value the answer sat
+    #: beside. Absent from the serialised artefact when no model ran. (#3713)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1632,6 +1696,10 @@ class AttackSurfaceEntry:
     #: only a path the Phase-2 flow-spec matcher had nothing to bind to and
     #: produced empty call chains. Function names, never paths (#1766). (#3311)
     entryFunctions: list[str] = field(default_factory=list)
+    #: Typed-model (Jev) annotations for the fields above, keyed by field:
+    #: the decision id, probability and the heuristic value the answer sat
+    #: beside. Absent from the serialised artefact when no model ran. (#3713)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3772,6 +3840,10 @@ class SpecDriftItem:
     actual: str = ""
     severity: str = ""
     location: str = ""
+    #: Typed-model (Jev) annotations for the fields above, keyed by field:
+    #: the decision id, probability and the heuristic value the answer sat
+    #: beside. Absent from the serialised artefact when no model ran. (#3713)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

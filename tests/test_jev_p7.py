@@ -101,16 +101,19 @@ def test_7a_one_request_per_finding_with_body(repo, out):
     with jev.override_transport(stub):
         _prep(repo, out)
     assert len(stub.calls) == 2
-    st = stub.calls[0]["state"]
-    assert "x = a" in st["code"]["function"] and st["finding"]["id"] == "F-1"
-    qs = stub.calls[0]["questions"]
+    # `ask_many` sends from a thread pool, so the calls arrive in any order.
+    by_id = {c["state"]["finding"]["id"]: c for c in stub.calls}
+    st = by_id["F-1"]["state"]
+    assert "x = a" in st["code"]["function"]
+    qs = by_id["F-1"]["questions"]
     for name in ("accessLevel", "scope", "permanent", "directTheft", "protocolWide",
                  "violatesAssumptions", "impactQuantified", "rootCauseNamesPath",
                  "cantinaImpact", "cantinaLikelihood", "fundLoss", "realBug",
                  "impactCategory", "threat.assumption:0", "threatFloor.assumption:0"):
         assert name in qs, name
     # 7.1: a mapped classification never consults the Choice (#3724)
-    assert "impactCategory" not in stub.calls[1]["questions"]
+    (other,) = [c for fid, c in by_id.items() if fid != "F-1"]
+    assert "impactCategory" not in other["questions"]
 
 
 def test_7_1_fills_unmapped_category_keeps_heuristic(repo, out):

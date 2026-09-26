@@ -1214,6 +1214,7 @@ async def fork_delta(
         gather_sources(r), boost_files_from_artefacts(o),
         engagement_date=_engagement_date(scope),
         docs=gather_provenance_docs(r),
+        output_dir=p1,
     )
     return await _write_and_return(p1 / "fork-delta.json", artefact, ctx)
 
@@ -1285,7 +1286,9 @@ async def dependency_scan(
         r, scope, fp, prov, output_dir=p1, skip_tools=skip_tools,
     )
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    existing_fp["dependencies"] = [asdict(d) for d in result]
+    from audit_core.models import jev_asdict
+
+    existing_fp["dependencies"] = [jev_asdict(d) for d in result]
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
@@ -1306,7 +1309,9 @@ async def test_scan(
     env = _upstream(o, "p1_fingerprinting", "environment.json")
     result = run_test_scan(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    existing_fp["testScan"] = asdict(result)
+    from audit_core.models import jev_asdict
+
+    existing_fp["testScan"] = jev_asdict(result)
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 

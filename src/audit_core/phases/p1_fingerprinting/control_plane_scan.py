@@ -1629,13 +1629,24 @@ def run_control_plane_scan(
     )
     _log(f"missing-auth functions: {len(missing_auth)}")
 
-    return Actors(
+    result = Actors(
         actors=actors,
         trustBoundaries=trust_boundaries,
         authModel=auth_model,
         missingAuthFunctions=missing_auth,
         coverageLimitation=limitation,
     )
+    # Typed-model answers (rows 1.6 to 1.8) over the finished keyword result.
+    # Off without TYPESAFE_API_KEY, so a keyless actors.json is unchanged. (#3713)
+    from audit_core.phases.p1_fingerprinting import jev_p1
+
+    js = jev_p1.session(output_dir)
+    if js.enabled and source_files:
+        from audit_core.phases.p1_fingerprinting.control_plane_jev import apply_jev
+
+        result = apply_jev(js, repo, source_files, scan_results, result)
+        js.flush()
+    return result
 
 
 def _run_soroban_control_plane_scan(

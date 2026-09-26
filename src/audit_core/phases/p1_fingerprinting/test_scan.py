@@ -954,6 +954,19 @@ def run_test_scan(
         ),
     )
 
+    # Row 1.16: categories and untested paths from the test BODIES. Off without
+    # TYPESAFE_API_KEY, so a keyless testScan is unchanged. (#3878)
+    from audit_core.phases.p1_fingerprinting import jev_p1
+
+    js = jev_p1.session(output_dir)
+    if js.enabled and sol_scans:
+        from audit_core.phases.p1_fingerprinting.test_scan_jev import apply_jev
+
+        ts = apply_jev(
+            js, repo, [s.path for s in sol_scans if (repo / s.path).is_file()],
+            list(_CATEGORY_PATTERNS), scope_contracts, zero_cov, ts)
+        js.flush()
+
     _log(
         f"done: {total_tests} tests, {total_reverts} revert, "
         f"{total_invariants} invariant, adversarial={adversarial}"

@@ -3263,7 +3263,7 @@ def run_value_flow_scan(
 
     _reconcile_deadline_claims(mev_exposure, sig_semantics)
 
-    return ValueFlow(
+    result = ValueFlow(
         valueCustody=value_custody,
         feeExtractionPoints=fee_extraction,
         accountingModel=accounting_model,
@@ -3278,6 +3278,18 @@ def run_value_flow_scan(
         permit2Usage=permit2_usage,
         signatureSemantics=sig_semantics,
     )
+    # Typed-model answers (rows 1.9 and 1.10) over the finished heuristic
+    # result. Off without TYPESAFE_API_KEY, so a keyless value-flow.json is
+    # unchanged. (#3713)
+    from audit_core.phases.p1_fingerprinting import jev_p1
+
+    js = jev_p1.session(output_dir)
+    if js.enabled and sources:
+        from audit_core.phases.p1_fingerprinting.value_flow_jev import apply_jev
+
+        result = apply_jev(js, repo, sources, fingerprint or {}, result)
+        js.flush()
+    return result
 
 
 #: The permit note that asserts a NEGATIVE about deadline enforcement. Kept as a

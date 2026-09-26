@@ -1039,6 +1039,27 @@ def run_dependency_scan(
     scope_deps = scope.get("dependencies") or []
     deps = _build_dependencies(scan_results, scope_deps, _resolved_versions(repo))
 
+    # Row 1.11: per call site, is this really the integration, and is each
+    # hazard's guard present? Off without TYPESAFE_API_KEY, so a keyless
+    # dependency list is unchanged. (#3857)
+    from audit_core.phases.p1_fingerprinting import jev_p1
+
+    js = jev_p1.session(output_dir)
+    if js.enabled and scan_results:
+        from audit_core.phases.p1_fingerprinting.dependency_jev import apply_dependencies
+
+        texts: dict[str, str] = {}
+        for f in source_files:
+            try:
+                texts[str(f.relative_to(repo))] = _blank_comments(
+                    f.read_text(errors="replace"))
+            except OSError:
+                continue
+        deps = apply_dependencies(
+            js, repo, texts, deps,
+            {str(sd.get("name")) for sd in scope_deps if isinstance(sd, dict)})
+        js.flush()
+
     # Collect OZ imports for raw output
     oz_imports = _collect_oz_imports(scan_results)
 

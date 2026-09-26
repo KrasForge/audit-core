@@ -524,6 +524,23 @@ def run_value_flow_completeness(
     known_nodes = {n.lower() for _, _, names in candidates for n in names}
 
     suppress = _intentional_sink_nodes(expected_policies, known_nodes)
+    # Row 1.15: a keyword-marked sink stays suppressed only when the typed model
+    # is sure it is meant to be non-recoverable. Off without TYPESAFE_API_KEY,
+    # so a keyless run suppresses exactly as before. (#3875)
+    sink_jev: dict[str, dict] = {}
+    if suppress:
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        js = jev_p1.session(output_dir)
+        if js.enabled:
+            from audit_core.phases.p1_fingerprinting import value_flow_completeness_jev as vj
+
+            suppress, sink_jev = vj.review_suppression(
+                js, candidates, suppress,
+                vj.sink_statements(expected_policies, _CLAUSE_SPLIT_RE,
+                                   _INTENTIONAL_SINK_WORDS, known_nodes),
+                _contract_at)
+            js.flush()
 
     findings: list[NegativeSpaceFinding] = []
     suppressed: list[NegativeSpaceFinding] = []
@@ -696,6 +713,8 @@ def run_value_flow_completeness(
             suppressed.append(nsf)
         else:
             findings.append(nsf)
+        if name.lower() in sink_jev:
+            nsf.jev["intentSuppressed"] = sink_jev[name.lower()]
 
     # ── template 2 emission ──
     for name, contract, path, line in lock_records:
