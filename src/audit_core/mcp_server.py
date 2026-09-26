@@ -5070,6 +5070,7 @@ async def derive_invariants(
         writes_by_function=writes,
         sample_provenance=supply.to_dict(),
         changed_surface=changed,
+        output_dir=p5,
     )
     return await _write_and_return(
         p5 / "invariant-derivation.json",
@@ -5675,6 +5676,7 @@ async def invariant_kill_rate(
             o, "p5_dynamic_analysis", "invariant-discharge.json") or None,
         max_mutants=max_mutants,
         skip_tools=skip_tools,
+        output_dir=p5,
     )
     return await _write_and_return(
         p5 / "invariant-kill-rate.json",

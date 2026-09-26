@@ -668,7 +668,7 @@ def harness_violations(
         counterexample = str(v.get("counterexample") or "")
         if any(m in counterexample.lower() for m in _UNWIRED_MARKERS):
             continue
-        out.append({
+        row: dict[str, object] = {
             "property": prop,
             "invariantIds": asserted,
             "counterexample": counterexample,
@@ -678,7 +678,14 @@ def harness_violations(
                 str(m) for m in ((manifest or {}).get("relayerAdversary") or [])
                 if isinstance(m, str)
             ],
-        })
+        }
+        # The break was fuzzed by the invariant campaign, which already asked
+        # the 5.6 question about it; carry that answer rather than asking the
+        # same thing twice. Absent when the model did not run. (#3750)
+        if v.get("triageClass"):
+            row["triageClass"] = str(v["triageClass"])
+            row["jev"] = dict(v.get("jev") or {})
+        out.append(row)
     return out
 
 

@@ -701,6 +701,47 @@ def _run_foundry_campaign(
     return verdicts, note, baseline_tests
 
 
+def jev_equivalent_mutants(
+    survivors: list[MutationSurvivor], mutants: list[Mutant], *,
+    repo: Path, output_dir: Path | None,
+) -> None:
+    """5.14: "is this surviving mutant semantically equivalent?" Shell. (#3794)
+
+    A survivor is reported as a test-adequacy gap whether or not the mutation
+    changes observable behaviour, and an equivalent mutant is a gap no test can
+    close. One Noul per survivor, with the diff (operator, original, mutated)
+    and the enclosing function in state, lands as ``equivalentMutant`` (the
+    probability) with its decision id. The survivor stays listed, and the kill
+    counts and score are what the campaign measured; without the key nothing is
+    added.
+    """
+    from audit_core.phases.p5_dynamic_analysis import jev_dynamic as jd
+
+    if not survivors:
+        return
+    by_id = {m.id: m for m in mutants}
+    with jd.session(output_dir) as js:
+        if not js.enabled:
+            runner.log(PHASE, f"survivors carry no equivalence reading: {js.skippedReason}")
+            return
+        items = []
+        for s in survivors:
+            m = by_id.get(s.id)
+            items.append((jd.code_state(repo, s.file, s.line, {"mutant": {
+                "operator": s.operator, "line": s.line, "snippet": s.snippet,
+                "original": m.original if m else "", "mutated": m.mutated if m else "",
+            }}), {"equivalent": jd.EQUIVALENT_MUTANT}))
+        results = js.ask_many(items, consumers=[
+            f"p5_dynamic_analysis/mutation-results.json#survivors[{s.id}].equivalentMutant"
+            for s in survivors])
+    for s, res in zip(survivors, results, strict=True):
+        ans = res.get("equivalent")
+        if ans is not None:
+            s.equivalentMutant = round(float(ans.value), 4)
+            s.jev = {**s.jev, "equivalentMutant": jd.stamp(
+                ans, answer=ans.holds(jd.EQUIVALENT_MUTANT_TAU))}
+
+
 def run_mutation_testing(
     repo: Path,
     *,
@@ -792,6 +833,8 @@ def run_mutation_testing(
         )
         for m in mutants if m.status == "survived"
     ]
+    # Advisory: a likely-equivalent survivor stays a survivor. (#3794)
+    jev_equivalent_mutants(survivors, mutants, repo=repo, output_dir=output_dir)
 
     # The score used to divide by the *verdicted* mutants only, so a partial or
     # crashed engine run (one verdict against a 40-mutant plan) reported perfect

@@ -1288,7 +1288,7 @@ def run_smtchecker(
                 timeout=timeout,
             )
             if grouped is not None:
-                return grouped
+                return _jev_triage(grouped, repo, output_dir)
         # Every reason `select_solc` returns is about the TOOLCHAIN this host
         # has — no solc on PATH, none the pragmas allow, none built with a model
         # checker — so it is an absence, not a failed decision.
@@ -1375,6 +1375,34 @@ def run_smtchecker(
                 "clean result. Enable modelChecker.showProvedSafe and confirm the "
                 "compiler ships an SMT solver"
             )
+    return _jev_triage(result, repo, output_dir)
+
+
+def _jev_triage(result: dict, repo: Path, output_dir: Path | None) -> dict:
+    """5.6 + 5.8: class each violation and ask whether its counterexample is real.
+
+    One request per diagnostic carries both questions: the shared 5.6
+    counterexample class, and (for a row with a concrete counterexample) the
+    advisory 5.8 "reachable rather than spurious?" Noul, since SMTChecker
+    over-approximates and a counterexample string is a may, not a must. The
+    answers land under ``jev`` on the violation row and on its finding (which
+    :func:`fold_into_static_analysis` carries onto the p3 row); the rows, their
+    number and their severity are unchanged, and without the key nothing is
+    added. (#3750, #3759)
+    """
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        triage_violations,
+    )
+    from audit_core.phases.p5_dynamic_analysis.jev_dynamic import SMT_REACHABLE
+
+    violations = result.get("violations") or []
+    triage_violations(
+        violations, repo=repo, output_dir=output_dir, tool="smtchecker",
+        extra_questions=lambda row: (
+            {"reachable": SMT_REACHABLE} if row.get("counterexample") else {}))
+    for finding, row in zip(result.get("findings") or [], violations, strict=False):
+        if isinstance(finding, dict) and isinstance(row, dict) and row.get("jev"):
+            finding["jev"] = dict(row["jev"])
     return result
 
 
@@ -1487,7 +1515,32 @@ def fold_into_static_analysis(existing: dict | None, result: dict) -> dict:
     from audit_core.phases.p3_automated_triage._sa_merge import merge_into
 
     incoming = StaticAnalysis(runs=[build_run(result)]).to_dict()
+    _carry_jev(incoming, result)
     return merge_into(existing, incoming)
+
+
+def _carry_jev(incoming: dict, result: dict) -> None:
+    """Copy a finding's model answers onto its p3 row, in place. (#3759)
+
+    :func:`build_run` keeps the located findings in order and drops the rest,
+    so the kept findings pair with the p3 rows by position. The answers are
+    advisory: the row, its severity and the run's size are unchanged, and a
+    run without the model has no ``jev`` to carry.
+    """
+    kept = []
+    for entry in result.get("findings") or []:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            line = int(entry.get("line") or 0)
+        except (TypeError, ValueError):
+            line = 0
+        if str(entry.get("file") or "").strip() and line >= 1:
+            kept.append(entry)
+    rows = (incoming.get("runs") or [{}])[0].get("findings") or []
+    for row, entry in zip(rows, kept, strict=False):
+        if entry.get("jev"):
+            row["jev"] = dict(entry["jev"])
 
 
 def fold_into_test_results(existing: dict | None, result: dict) -> dict:

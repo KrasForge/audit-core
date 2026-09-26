@@ -612,6 +612,155 @@ def consolidate(candidates: list[Candidate]) -> list[ConsolidatedInvariant]:
     return entries
 
 
+# ── typed-model ordering and merge proposals (#3731) ────────────────────────
+#
+# The tier stays deterministic: it is how the property is KNOWN, and a model
+# has no business promoting a source-derived guess over a proven-violable one.
+# Inside a tier the order used to be the description's first 80 characters,
+# which ranks by the alphabet. A per-entry Score replaces that key, for order
+# only. And the same property arriving from p2 and p4 in different words was
+# never merged (cross-source overlap measured zero at Jaccard 0.5), so a "same
+# property?" Noul over each cross-source pair inside a contract records a merge
+# PROPOSAL on both rows. Nothing is merged silently: over-merging two different
+# properties would stop one of them being asserted at all.
+
+#: Cross-source pairs asked about in one request per contract. Provisional:
+#: a contract with more candidates than this sends its first pairs only.
+MAX_SAME_PROPERTY_PAIRS = 60
+
+
+def reorder_within_tiers(
+    entries: list[ConsolidatedInvariant], scores: Mapping[str, tuple[float, dict]],
+) -> list[ConsolidatedInvariant]:
+    """*entries* re-ranked inside each evidence tier by *scores*. Pure.
+
+    *scores* maps an entry's heuristic id to ``(normalized score, provenance)``.
+    The tier is the first key and is never touched; an entry the model did not
+    score keeps its heuristic place after the scored ones of its tier. Ids are
+    re-issued in the new order, and each scored entry records the id it had
+    under the heuristic order as ``heuristicValue``.
+    """
+    if not scores:
+        return entries
+
+    def key(e: ConsolidatedInvariant) -> tuple:
+        hit = scores.get(e.id)
+        return (
+            -EVIDENCE_RANK.get(e.evidence, 0),
+            0 if hit else 1,
+            -(hit[0] if hit else 0.0),
+            e.category, e.description[:80],
+        )
+
+    ranked = sorted(entries, key=key)
+    for i, entry in enumerate(ranked, start=1):
+        hit = scores.get(entry.id)
+        if hit:
+            entry.jev = {**entry.jev,
+                         "order": {**hit[1], "heuristicValue": entry.id}}
+        entry.id = f"INV-{i:03d}"
+    return ranked
+
+
+def _entry_record(entry: ConsolidatedInvariant) -> dict:
+    return {"locus": entry.locus, "related": list(entry.related)}
+
+
+def _source_artifacts(entry: ConsolidatedInvariant) -> frozenset[str]:
+    return frozenset(
+        str(s.get("artifact") or "") for s in entry.sources if isinstance(s, Mapping))
+
+
+def same_property_pairs(
+    entries: list[ConsolidatedInvariant],
+) -> dict[str, list[tuple[int, int]]]:
+    """Cross-source candidate pairs, grouped by the contract file. Pure.
+
+    Only a pair whose entries came from different artefacts is a candidate:
+    two statements from one artefact were already deduped against each other
+    by that artefact's own producer.
+    """
+    from audit_core.phases.p5_dynamic_analysis.jev_dynamic import group_key
+
+    groups: dict[str, list[int]] = {}
+    for i, e in enumerate(entries):
+        groups.setdefault(group_key(_entry_record(e)), []).append(i)
+    out: dict[str, list[tuple[int, int]]] = {}
+    for group, idx in groups.items():
+        pairs = [
+            (a, b) for n, a in enumerate(idx) for b in idx[n + 1:]
+            if _source_artifacts(entries[a]) != _source_artifacts(entries[b])
+        ][:MAX_SAME_PROPERTY_PAIRS]
+        if pairs:
+            out[group] = pairs
+    return out
+
+
+def jev_rank_and_pair(
+    result: ConsolidatedInvariants, *, repo: Path | None, output_dir: Path | None,
+) -> str:
+    """Ask the 5.3 Score and "same property?" Nouls; fold them in. Shell.
+
+    Returns the skip reason when the model did not run, in which case the
+    artefact is left exactly as :func:`build` produced it.
+    """
+    from audit_core.phases.p5_dynamic_analysis import jev_dynamic as jd
+
+    entries = list(result.invariants)
+    if not entries:
+        return ""
+    base = "p5_dynamic_analysis/invariants-consolidated.json"
+    proposals: list[dict] = []
+    with jd.session(output_dir) as js:
+        if not js.enabled:
+            return js.skippedReason
+        items = [
+            (jd.record_state(repo, _entry_record(e), {
+                "property": e.description, "category": e.category,
+                "evidence": e.evidence, "expression": e.expression,
+                "sources": [s.get("artifact") for s in e.sources if isinstance(s, Mapping)],
+            }), {"priority": jd.FUZZ_PRIORITY})
+            for e in entries
+        ]
+        results = js.ask_many(items, consumers=[
+            f"{base}#invariants[{e.id}].order" for e in entries])
+        scores = {}
+        for e, res in zip(entries, results, strict=True):
+            ans = res.get("priority")
+            if ans is not None:
+                scores[e.id] = (ans.normalized(), jd.stamp(
+                    ans, answer=jd.FUZZ_PRIORITY.levels[ans.level()]))
+        entries = reorder_within_tiers(entries, scores)
+        for group, pairs in same_property_pairs(entries).items():
+            involved = sorted({i for pair in pairs for i in pair})
+            state = {"contract": group, "invariants": [
+                {"id": entries[i].id, "description": entries[i].description,
+                 "category": entries[i].category,
+                 "sources": sorted(_source_artifacts(entries[i]))}
+                for i in involved]}
+            names = {f"{entries[a].id}~{entries[b].id}": (a, b) for a, b in pairs}
+            res = js.ask(state, {
+                name: jd.same_property_question(entries[a].id, entries[b].id)
+                for name, (a, b) in names.items()},
+                consumer=f"{base}#mergeProposals")
+            for name, (a, b) in names.items():
+                ans = res.get(name)
+                if ans is None or not ans.holds(jd.SAME_PROPERTY_TAU):
+                    continue
+                prov = jd.stamp(ans)
+                proposals.append({
+                    "ids": [entries[a].id, entries[b].id],
+                    "sources": [*entries[a].sources, *entries[b].sources],
+                    **prov,
+                })
+                for i in (a, b):
+                    entries[i].jev = {**entries[i].jev, "mergeProposals": [
+                        *entries[i].jev.get("mergeProposals", []), prov["jevDecisionId"]]}
+    result.invariants = entries
+    result.mergeProposals = proposals
+    return next((r.skippedReason for r in results if not r.answers), "")
+
+
 def build(sources: Mapping[str, object]) -> ConsolidatedInvariants:
     """The pure core: upstream artefact dicts in, one consolidated artefact out."""
     candidates: list[Candidate] = []
@@ -716,12 +865,17 @@ def run_consolidate_invariants(
 ) -> ConsolidatedInvariants:
     """Shell: build the artefact from already-loaded upstream dicts.
 
-    *repo* is accepted for signature parity with the other p5 orchestrators; the
-    consolidation is a pure function of the upstream artefacts.
+    The consolidation is a pure function of the upstream artefacts; *repo* is
+    read only to give the typed model an entry's code, when the key is set.
     """
     from audit_core.runner import log
 
     result = build(sources)
+    # Tier membership stays deterministic; only the order inside a tier and a
+    # merge proposal come from the model, and only when it ran. (#3731)
+    skipped = jev_rank_and_pair(result, repo=repo, output_dir=output_dir)
+    if skipped:
+        log(PHASE, f"consolidated order kept its heuristic sort: {skipped}")
     log(PHASE, (
         f"consolidated {result.coverage['total']} invariant(s) from "
         f"{result.totalCandidates} candidate(s) across {len(result.bySource)} "

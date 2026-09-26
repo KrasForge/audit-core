@@ -151,8 +151,17 @@ def _forge_duration_ms(duration: object) -> str:
     return ""
 
 
-def parse_forge_test_results(raw: str) -> list[SuiteRun]:
-    """Parse ``forge test --json`` output into *SuiteRun* entries."""
+def parse_forge_test_results(
+    raw: str, *, failed_items: list[tuple[SuiteRun, dict]] | None = None,
+) -> list[SuiteRun]:
+    """Parse ``forge test --json`` output into *SuiteRun* entries.
+
+    *failed_items*, when given, receives ``(run, details)`` for every run
+    parsed as ``fail``: the suite id and forge's revert reason, which the run
+    row does not keep. The typed model's triage (:func:`triage_forge_failures`)
+    needs them to tell a ``setUp`` revert from a broken property; the parse
+    itself, and every ``result`` it returns, are unchanged. (#3754)
+    """
     if not raw or not raw.strip():
         return []
     try:
@@ -204,7 +213,7 @@ def parse_forge_test_results(raw: str) -> list[SuiteRun]:
                     f"{t.get('reason') or ''} {counterexample}"):
                 result_str = _UNIMPLEMENTED
 
-            runs.append(SuiteRun(
+            run = SuiteRun(
                 method=method,
                 tool="forge",
                 target=suite_id,
@@ -217,8 +226,57 @@ def parse_forge_test_results(raw: str) -> list[SuiteRun]:
                 # Preserve a finding id if a finding-targeted harness tagged the
                 # test, so a failing run's violation joins back by id (#1270).
                 findingId=str(t.get("findingId") or ""),
-                ))
+                )
+            runs.append(run)
+            if failed_items is not None and result_str == "fail":
+                failed_items.append((run, {
+                    "suite": str(suite_id), "reason": str(t.get("reason") or ""),
+                }))
     return runs
+
+
+def _forge_failure_state(repo: Path, run: SuiteRun, details: dict) -> dict:
+    """The failing test's and its suite's ``setUp`` source, when they resolve."""
+    from audit_core.jev_state import function_body
+
+    out = {"suite": details.get("suite", ""), "reason": details.get("reason", "")}
+    rel = str(details.get("suite") or "").split(":", 1)[0]
+    if not rel:
+        return out
+    try:
+        text = (Path(repo) / rel).read_text(errors="replace")
+    except OSError:
+        return out
+    for key, name in (("testSource", run.property), ("setUpSource", "setUp")):
+        fn = function_body(text, name)
+        if fn is not None:
+            out[key] = fn["source"]
+    return out
+
+
+def triage_forge_failures(
+    failed: list[tuple[SuiteRun, dict]], *, repo: Path | None,
+    output_dir: Path | None,
+) -> None:
+    """5.7: class each failed forge run with the shared 5.6 Choice. Shell.
+
+    forge's ``Failure`` maps to ``fail`` whether a property broke or the
+    suite's ``setUp`` reverted, so the violation join could not tell them
+    apart. ``result`` stays ``fail`` because that is what forge measured; the
+    class (``harness-setup`` for a setUp revert) and its decision id are added
+    beside it. Without the key nothing is added. (#3754)
+    """
+    from audit_core.phases.p5_dynamic_analysis.jev_dynamic import triage_counterexamples
+
+    if not failed or repo is None:
+        return
+    details = {id(run): d for run, d in failed}
+    skipped = triage_counterexamples(
+        [run for run, _ in failed], repo=repo, output_dir=output_dir,
+        consumer="p5_dynamic_analysis/test-results.json#testRuns",
+        extra_state=lambda run: _forge_failure_state(repo, run, details[id(run)]))
+    if skipped:
+        _log(f"forge failures were not triaged: {skipped}")
 
 
 def _infer_method_from_name(name: str) -> str:
@@ -641,8 +699,16 @@ def scan_result_files(directory: Path) -> list[tuple[Path, str]]:
 def collect_results_from_file(
     path: Path,
     fmt: str,
+    *,
+    repo: Path | None = None,
+    output_dir: Path | None = None,
 ) -> tuple[list[SuiteRun], list[Violation], list[ProvenProperty]]:
-    """Parse a single result file into model entries."""
+    """Parse a single result file into model entries.
+
+    With *repo* given, each failed forge run is classed by the typed model
+    when the key is set (:func:`triage_forge_failures`), and its violation
+    carries the same class. (#3754)
+    """
     try:
         raw = path.read_text(errors="replace")
     except OSError:
@@ -653,7 +719,9 @@ def collect_results_from_file(
     proven: list[ProvenProperty] = []
 
     if fmt == "forge":
-        runs = parse_forge_test_results(raw)
+        failed: list[tuple[SuiteRun, dict]] = []
+        runs = parse_forge_test_results(raw, failed_items=failed)
+        triage_forge_failures(failed, repo=repo, output_dir=output_dir)
         # Extract violations from failed runs, carrying any finding id the run
         # preserved so the violation can join back to its finding by id (#1270).
         for r in runs:
@@ -665,6 +733,8 @@ def collect_results_from_file(
                     counterexample=r.counterexample,
                     severity="",
                     findingId=r.findingId,
+                    triageClass=r.triageClass,
+                    jev=dict(r.jev),
                 ))
     elif fmt == "echidna":
         runs, viols = parse_echidna_results(raw)
@@ -711,9 +781,90 @@ def _mark_dynamically_confirmed(finding: dict, v: Violation) -> None:
         finding["severity"] = v.severity
 
 
+def _finding_items(findings: object) -> list[dict]:
+    """The finding rows of a findings.json payload, in any sanctioned shape."""
+    if isinstance(findings, list):
+        items = findings
+    elif isinstance(findings, dict) and isinstance(findings.get("findings"), list):
+        items = findings["findings"]
+    else:
+        items = []
+    return [it for it in items if isinstance(it, dict)]
+
+
+def _joins_existing(v: Violation, by_id: dict, by_title: dict) -> bool:
+    fid = (v.findingId or "").strip()
+    return bool((fid and fid in by_id) or by_title.get(v.property.strip().lower()))
+
+
+def propose_finding_joins(
+    findings: object, violations: list[Violation], *, output_dir: Path | None,
+) -> dict[int, dict]:
+    """5.10: which existing finding an unmatched violation demonstrates. Shell.
+
+    A violation joins a finding by id, else by exact title; a reworded title
+    misses and becomes a fresh ``DYN-NNN`` duplicate instead of confirming the
+    finding it reproduced. One Choice per violation that matches nothing, over
+    the existing finding ids plus ``none``, with the violation (property,
+    counterexample, its 5.6 ``triageClass``) and each finding's title, root
+    cause and locus in state. Returns ``{violation index: proposal}`` for the
+    confident answers only. A proposal never writes ``dynamicallyConfirmed``
+    and never suppresses the ``DYN-NNN`` entry; the agent or auditor applies
+    it. ``{}`` when the model did not run. (#3773)
+    """
+    from audit_core.phases.p5_dynamic_analysis import jev_dynamic as jd
+
+    items = _finding_items(findings)
+    by_id = {str(it.get("id") or "").strip(): it for it in items
+             if str(it.get("id") or "").strip()}
+    by_title = {
+        key: it for it in items
+        if (key := (it.get("property", "") or it.get("title", "")).strip().lower())
+    }
+    orphans = [i for i, v in enumerate(violations) if not _joins_existing(v, by_id, by_title)]
+    if not orphans or not by_id:
+        return {}
+    options = jd.capped({
+        fid: str(it.get("title") or it.get("property") or "") for fid, it in by_id.items()})
+    candidates = [
+        {"id": fid, "title": str(it.get("title") or it.get("property") or ""),
+         "rootCause": str(it.get("rootCause") or ""),
+         "locus": str(it.get("location") or it.get("locus") or it.get("file") or "")}
+        for fid, it in by_id.items() if fid in options
+    ]
+    question = jd.finding_join_question(options)
+    with jd.session(output_dir) as js:
+        if not js.enabled:
+            _log(f"violations carry no finding-join proposal: {js.skippedReason}")
+            return {}
+        items_q = [
+            ({"violation": {
+                "property": violations[i].property, "tool": violations[i].tool,
+                "method": violations[i].method,
+                "counterexample": violations[i].counterexample,
+                "triageClass": violations[i].triageClass},
+              "findings": candidates}, {"finding": question})
+            for i in orphans
+        ]
+        results = js.ask_many(items_q, consumers=[
+            f"p5_dynamic_analysis/test-results.json#violations[{i}].proposedFindingId"
+            for i in orphans])
+    out: dict[int, dict] = {}
+    for i, res in zip(orphans, results, strict=True):
+        ans = res.get("finding")
+        if ans is None:
+            continue
+        label = ans.label(jd.FINDING_JOIN_TAU)
+        if label in options:
+            out[i] = {"proposedFindingId": label, **jd.stamp(ans)}
+    return out
+
+
 def update_findings_with_violations(
     findings: dict,
     violations: list[Violation],
+    *,
+    proposals: dict[int, dict] | None = None,
 ) -> dict:
     """Fold dynamic-analysis violations back into findings.json.
 
@@ -729,6 +880,12 @@ def update_findings_with_violations(
 
     ``findings["findings"]`` is the real top-level list key (``ManualFindings``
     has no ``items``).
+
+    *proposals* (from :func:`propose_finding_joins`) maps a violation index to
+    the finding the typed model thinks it demonstrates. It is applied to an
+    orphan only, and only as ``proposedFindingId`` on the violation and on its
+    ``DYN-NNN`` entry: the entry is still created, and ``dynamicallyConfirmed``
+    is set by the id / title join alone. (#3773)
     """
     # `mcp_server._load_findings` documents and supports a **bare list**
     # findings.json, so that shape is sanctioned inside this codebase — but both
@@ -779,7 +936,7 @@ def update_findings_with_violations(
         if m:
             dyn_max = max(dyn_max, int(m.group(1)))
 
-    for v in violations:
+    for vi, v in enumerate(violations):
         fid = (v.findingId or "").strip()
         title_key = v.property.strip().lower()
 
@@ -808,6 +965,13 @@ def update_findings_with_violations(
             "counterexample": v.counterexample,
             "dynamicallyConfirmed": True,
         }
+        proposal = (proposals or {}).get(vi)
+        if proposal:
+            prov = {k: val for k, val in proposal.items() if k != "proposedFindingId"}
+            v.proposedFindingId = proposal["proposedFindingId"]
+            v.jev = {**v.jev, "proposedFindingId": prov}
+            entry["proposedFindingId"] = proposal["proposedFindingId"]
+            entry["jev"] = {"proposedFindingId": prov}
         items.append(entry)
         by_id[new_id] = entry
         if title_key:
@@ -1043,6 +1207,10 @@ def _campaign_to_models(camp: dict) -> tuple[list[SuiteRun], list[Violation]]:
             counterexample=v.get("counterexample", ""),
             severity=v.get("severity", ""),
             findingId=v.get("findingId", ""),
+            # The 5.6 class rides along when the model classed the break; it
+            # is absent (and stays absent) otherwise. (#3750)
+            triageClass=v.get("triageClass", ""),
+            jev=dict(v.get("jev") or {}),
         )
         for v in camp.get("violations") or []
     ]
@@ -1133,6 +1301,26 @@ def preserve_sibling_summaries(existing: dict | None, result: dict) -> dict:
         merged["degraded"] = True
     return merged
 
+def annotate_result_merge_hints(
+    result: DynamicAnalysisResults, *, output_dir: Path | None,
+) -> None:
+    """:func:`~audit_core.dyn_dedupe.annotate_merge_hints` on the model rows. Shell."""
+    from audit_core.dyn_dedupe import annotate_merge_hints, merge_hint_pairs
+
+    data = result.to_dict()
+    if not merge_hint_pairs(data):
+        return
+    skipped = annotate_merge_hints(data, output_dir=output_dir)
+    if skipped:
+        _log(f"result rows carry no same-observation hints: {skipped}")
+        return
+    rows: list[Violation | SuiteRun] = [*result.violations, *result.testRuns]
+    hinted_rows = [*(data.get("violations") or []), *(data.get("testRuns") or [])]
+    for row, hinted in zip(rows, hinted_rows, strict=True):
+        if hinted.get("mergeHint"):
+            row.mergeHint = list(hinted["mergeHint"])
+
+
 def run_manual_dynamic_analysis(
     repo: Path,
     test_workspace: dict,
@@ -1214,7 +1402,8 @@ def run_manual_dynamic_analysis(
             if path in seen_paths:
                 continue
             seen_paths.add(path)
-            runs, viols, proven = collect_results_from_file(path, fmt)
+            runs, viols, proven = collect_results_from_file(
+                path, fmt, repo=repo, output_dir=output_dir)
             all_runs.extend(runs)
             all_violations.extend(viols)
             all_proven.extend(proven)
@@ -1230,7 +1419,7 @@ def run_manual_dynamic_analysis(
     # forge) keeps a non-Foundry target degrading cleanly; ``run_invariants``
     # reports a build/setup failure as not-run (never a fabricated violation).
     if should_autorun_campaign(repo, skip_tools):
-        camp = run_invariants(repo, skip_tools=skip_tools)
+        camp = run_invariants(repo, skip_tools=skip_tools, output_dir=output_dir)
         if camp.get("ran"):
             camp_runs, camp_viols = _campaign_to_models(camp)
             all_runs.extend(camp_runs)
@@ -1287,7 +1476,9 @@ def run_manual_dynamic_analysis(
     # ── Feedback: update findings.json ──────────────────────────────
     if findings is not None and all_violations:
         _log(f"updating findings with {len(all_violations)} violations")
-        updated = update_findings_with_violations(findings, all_violations)
+        proposals = propose_finding_joins(findings, all_violations, output_dir=output_dir)
+        updated = update_findings_with_violations(
+            findings, all_violations, proposals=proposals)
         if output_dir:
             findings_path = (
                 phase_output_dir(output_dir, "p4_manual_review")
@@ -1343,6 +1534,10 @@ def run_manual_dynamic_analysis(
         result.testRuns.extend(extra_runs)
         result.notes += ws_note
         _log(f"carried forward {len(extra_runs)} entries from 5B test-workspace")
+
+    # "Same observation?" hints on rows the exact-key dedupe keeps apart. A
+    # hint, never a merge: the row set is the one collected above. (#3767)
+    annotate_result_merge_hints(result, output_dir=output_dir)
 
     # Save result
     if output_dir:

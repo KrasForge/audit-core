@@ -65,6 +65,7 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     _blank_sol,
     _contract_body,
     gate_on_discharge,
+    score_contingent_pool,
 )
 from audit_core.phases.p5_dynamic_analysis.invariant_library import (
     _strip_comments,
@@ -1797,6 +1798,7 @@ def infer_target_from_members(repo: Path, props: Sequence[Property]) -> str:
 
 def gate_entries(
     entries: Sequence[Mapping], discharge: Mapping | None,
+    *, contingent_priority: Mapping[str, tuple[float, dict]] | None = None,
 ) -> tuple[list[Mapping], DischargeGate]:
     """Consolidated entries with the discharge-degenerate ones removed. (#3369)
 
@@ -1807,7 +1809,7 @@ def gate_entries(
     """
     gate = gate_on_discharge(
         [(str(e.get("id") or ""), str(e.get("expression") or "")) for e in entries],
-        discharge,
+        discharge, contingent_priority=contingent_priority,
     )
     return [entries[i] for i in gate.order()], gate
 
@@ -1828,6 +1830,7 @@ def build(
     declared_types: frozenset[str] | None = None,
     instance_map: Mapping[str, str] | None = None,
     emit_binding: bool = True,
+    contingent_priority: Mapping[str, tuple[float, dict]] | None = None,
 ) -> tuple[InvariantSuite, dict[str, str]]:
     """Pure core: consolidated invariants in, artefact + ``{filename: source}`` out.
 
@@ -1839,7 +1842,9 @@ def build(
 
     *discharge* is an ``invariant-discharge.json`` payload. A property it
     classified degenerate is never encoded, and a contingent one is encoded
-    first; without it the pool is unchanged. (#3369)
+    first; without it the pool is unchanged. (#3369) *contingent_priority* is
+    the typed model's order for the contingent pool (see
+    :func:`~invariant_harness.score_contingent_pool`). (#3737)
     """
     # A caller-supplied `target_type` reached the emitter as a Solidity type
     # name with NO validation that it names a declared contract, so
@@ -1858,7 +1863,8 @@ def build(
 
     raw = consolidated.get("invariants") if isinstance(consolidated, Mapping) else None
     entries = [e for e in raw if isinstance(e, Mapping)] if isinstance(raw, list) else []
-    gated, gate = gate_entries(entries, discharge)
+    gated, gate = gate_entries(
+        entries, discharge, contingent_priority=contingent_priority)
     props, skipped = encodable(
         gated, members, type_hints, ghost_hints, declared_types, instance_map)
     # A dropped property is REPORTED, not deleted: `skipped` is what tells a
@@ -2352,7 +2358,13 @@ def run_invariant_suite(
     # encoded, so inferring them from a pool that still holds the dropped
     # candidates would type the fixture against a property the suite never emits.
     # (#3369)
-    entries, _gate = gate_entries(entries, discharge)
+    # The contingent pool's order is the one judgement here the typed model
+    # makes; the drop set stays the z3 verdict's. (#3737)
+    priority = score_contingent_pool(
+        [(str(e.get("id") or ""), str(e.get("expression") or "")) for e in entries],
+        discharge, repo=repo, output_dir=output_dir,
+        consumer="p5_dynamic_analysis/invariant-suite.json#dischargeGate.decisions")
+    entries, _gate = gate_entries(entries, discharge, contingent_priority=priority)
     # Every type the target itself declares, so a fixture binding can never
     # shadow one and a caller-supplied `target_type` can be validated against
     # them (#3592), plus the contract-typed state variables a multi-contract
@@ -2444,7 +2456,7 @@ def run_invariant_suite(
             exclude_ids=exclude | frozenset(cross_pragma),
             type_hints=type_hints, ghost_hints=ghost_hints, discharge=discharge,
             declared_types=declared, instance_map=instances,
-            emit_binding=emit_binding,
+            emit_binding=emit_binding, contingent_priority=priority,
         )
         suite.skipped = list(suite.skipped) + [
             {"id": pid, "reason": f"dropped: {why}", "evidence": ""}

@@ -42,7 +42,7 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     p4_verdicts,
     select_target_contract,
 )
-from audit_core.runner import PROVER_ENV, run, save_raw
+from audit_core.runner import PROVER_ENV, log, run, save_raw
 
 _SPEC_REL_DIR = "certora/specs"
 _CONF_REL_DIR = "certora"
@@ -640,6 +640,58 @@ def vacuous_rule_names(spec_path: Path) -> set[str]:
         if asserts and all(_VACUOUS_BODY.search(a) for a in asserts):
             names.add(m.group(1))
     return names
+
+
+def rule_texts(spec_path: Path) -> dict[str, str]:
+    """``{rule name: rule text}`` for every rule in *spec_path*. Pure read."""
+    try:
+        text = spec_path.read_text(errors="replace")
+    except OSError:
+        return {}
+    heads = list(_RULE_HEAD.finditer(text))
+    return {
+        m.group(1): text[m.start():heads[i + 1].start() if i + 1 < len(heads) else len(text)]
+        for i, m in enumerate(heads)
+    }
+
+
+def advise_vacuity(
+    rules: list[str], spec_path: Path, *, contract: str, source_text: str,
+    output_dir: Path | None,
+) -> list[dict]:
+    """5.8: "vacuous for a non-obvious reason?" per discharged rule. Shell.
+
+    :func:`vacuous_rule_names` sees an ``assert true``; it cannot see a rule
+    whose ``require`` set is unsatisfiable, which the prover discharges just as
+    happily. One advisory Noul per rule the prover reported as proven, with the
+    rule text and the contract's context in state. The answer lands as a
+    probability and decision id in ``vacuityAdvice`` and changes nothing else:
+    the proven set and the vacuous set are the prover's and the regex's.
+    Returns ``[]`` when the model did not run. (#3759)
+    """
+    from audit_core.jev_state import contract_context
+    from audit_core.phases.p5_dynamic_analysis import jev_dynamic as jd
+
+    texts = rule_texts(spec_path)
+    asked = [r for r in rules if r in texts]
+    if not asked:
+        return []
+    m = re.search(rf"\bcontract\s+{re.escape(contract)}\b", source_text or "")
+    ctx = contract_context(source_text, source_text.find("{", m.end()) + 1) if m else {}
+    with jd.session(output_dir) as js:
+        if not js.enabled:
+            log("5", f"certora rules were not checked for hidden vacuity: {js.skippedReason}")
+            return []
+        results = js.ask_many(
+            [({"rule": texts[r], "contract_context": ctx}, {"vacuous": jd.CERTORA_VACUOUS})
+             for r in asked],
+            consumers=[f"p5_dynamic_analysis/test-results.json#vacuityAdvice[{r}]"
+                       for r in asked])
+    return [
+        {"rule": r, **jd.stamp(ans)}
+        for r, res in zip(asked, results, strict=True)
+        if (ans := res.get("vacuous")) is not None
+    ]
 
 
 def count_encoded_invariants(invariants: list[Invariant]) -> int:
@@ -1457,6 +1509,13 @@ def run_certora(
             f"discharged without deciding anything, so they are NOT counted as "
             f"proven: {', '.join(dropped[:8])}"
         )
+    # Advisory only: a rule the regex cannot see is vacuous keeps its proven
+    # verdict; the model's probability sits beside the run. (#3759)
+    advice = advise_vacuity(
+        list(parsed["proven"]), Path(manifest["specPath"]), contract=contract,
+        source_text=text, output_dir=output_dir)
+    if advice:
+        result["vacuityAdvice"] = advice
     result["violations"] = _to_violations(parsed["violations"])
     result["provenProperties"] = _to_proven(parsed["proven"])
     result["inconclusiveProperties"] = [
