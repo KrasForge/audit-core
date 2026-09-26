@@ -735,3 +735,58 @@ def test_reworded_violation_is_proposed_not_confirmed(tmp_path):
     assert viols[0].jev["proposedFindingId"]["jevDecisionId"] in _ids(tmp_path)
     f1 = next(f for f in keyed["findings"] if f["id"] == "F-001")
     assert "dynamicallyConfirmed" not in f1
+
+
+# ── 5.12: rounding beneficiary from the body ─────────────────────────────────
+
+from audit_core.models import ReferenceDifferential  # noqa: E402
+from audit_core.phases.p5_dynamic_analysis import reference_differential as rd  # noqa: E402
+
+_SETTLE_SRC = (
+    "pragma solidity ^0.8.0;\ncontract Pool {\n"
+    "  function _settle(uint256 debt, uint256 rate) public pure returns (uint256) {\n"
+    "    return debt.mulDivUp(rate, 1e18); // owed to the protocol\n  }\n"
+    "  function previewRedeem(uint256 s) public pure returns (uint256) { return s; }\n}\n")
+_ONCHAIN = [rd.Observation("_settle", (10, 3), 4), rd.Observation("previewRedeem", (7,), 6)]
+_REFERENCE = [rd.Observation("_settle", (10, 3), 3), rd.Observation("previewRedeem", (7,), 7)]
+
+
+def _measured(divs) -> list[tuple]:
+    return [(d.function, d.args, d.onchain, d.reference, d.delta, d.direction) for d in divs]
+
+
+def test_rounding_without_key_is_byte_identical(tmp_path):
+    (tmp_path / "Pool.sol").write_text(_SETTLE_SRC)
+    plain = rd.diff_vectors(_ONCHAIN, _REFERENCE)
+    credits = rd.jev_rounding_credits(_ONCHAIN, _REFERENCE, repo=tmp_path,
+                                      path="Pool.sol", output_dir=tmp_path)
+    assert credits == {}
+    keyed = rd.diff_vectors(_ONCHAIN, _REFERENCE, credits=credits)
+    doc = lambda ds: json.dumps(ReferenceDifferential(divergences=ds).to_dict())  # noqa: E731
+    assert doc(keyed) == doc(plain)
+
+
+def test_a_nameless_settle_rounding_up_what_is_owed_is_the_protocols(tmp_path):
+    (tmp_path / "Pool.sol").write_text(_SETTLE_SRC)
+
+    def answer(name, q, state):
+        if "mulDivUp" in state.get("function", ""):
+            assert state["measuredDirections"] == ["ceil"]
+            return "protocol"
+        return _choice("caller", 0.4)       # below the threshold: the name stands
+
+    with jev.override_transport(StubTransport(answer)):
+        credits = rd.jev_rounding_credits(_ONCHAIN, _REFERENCE, repo=tmp_path,
+                                          path="Pool.sol", output_dir=tmp_path)
+    plain = rd.diff_vectors(_ONCHAIN, _REFERENCE)
+    keyed = rd.diff_vectors(_ONCHAIN, _REFERENCE, credits=credits)
+    assert sorted(_measured(keyed)) == sorted(_measured(plain))   # measuredDeltas untouched
+    by = {d.function: d for d in keyed}
+    settle = by["_settle"]
+    assert settle.credits == "protocol"
+    assert settle.jev["credits"]["heuristicValue"] == "unknown"
+    assert settle.jev["credits"]["jevDecisionId"] in _ids(tmp_path)
+    assert settle.favoursCaller is False
+    redeem = by["previewRedeem"]
+    assert redeem.jev["credits"]["answer"] == "unknown"
+    assert redeem.credits == {d.function: d for d in plain}["previewRedeem"].credits

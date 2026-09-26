@@ -58,6 +58,7 @@ from audit_core.models import (
     ReferenceDivergence,
 )
 from audit_core.phases.p3_automated_triage.rounding_scan import (
+    Credits,
     Direction,
     caller_favourable,
     classify_function,
@@ -443,8 +444,16 @@ def parse_reference(data: Mapping | None) -> list[Observation]:
     return out
 
 
+#: The typed model's labels, as ``rounding_scan``'s own classes.
+_MODEL_CREDITS = {
+    "caller": Credits.CALLER, "protocol": Credits.PROTOCOL,
+    "undetermined": Credits.UNKNOWN,
+}
+
+
 def diff_vectors(
     onchain: Sequence[Observation], reference: Sequence[Observation],
+    *, credits: Mapping[str, tuple[str, dict]] | None = None,
 ) -> list[ReferenceDivergence]:
     """Every input where the two implementations disagree. Pure.
 
@@ -453,6 +462,13 @@ def diff_vectors(
     rule, applied to the function's name. An equal pair is not reported: this
     lane reports divergence, and "they agreed on 4096 inputs" is the campaign
     summary, not a finding.
+
+    *credits* maps a function to the typed model's ``(label, provenance)``
+    from its body and the measured direction (:func:`jev_rounding_credits`). A
+    confident label replaces the name-based class, which is kept as
+    ``heuristicValue``; ``unknown`` (below the bench threshold) leaves it. The
+    measured values — ``onchain``, ``reference``, ``delta``, ``direction`` —
+    are computed here and nothing a model says touches them. (#3784)
     """
     by_key = {obs.key: obs for obs in reference}
     out: list[ReferenceDivergence] = []
@@ -461,8 +477,17 @@ def diff_vectors(
         if exact is None or exact.value == obs.value:
             continue
         direction = Direction.CEIL if obs.value > exact.value else Direction.FLOOR
-        credits = classify_function(obs.function)
-        favours = caller_favourable(credits, direction)
+        heuristic = classify_function(obs.function)
+        credited = heuristic
+        jev_rec: dict = {}
+        answered = (credits or {}).get(obs.function)
+        if answered is not None:
+            label, prov = answered
+            if label in _MODEL_CREDITS:
+                credited = _MODEL_CREDITS[label]
+            jev_rec = {"credits": {**prov, "answer": label,
+                                   "heuristicValue": str(heuristic)}}
+        favours = caller_favourable(credited, direction)
         out.append(ReferenceDivergence(
             function=obs.function,
             args=list(obs.args),
@@ -470,7 +495,7 @@ def diff_vectors(
             reference=exact.value,
             delta=obs.value - exact.value,
             direction=str(direction),
-            credits=str(credits),
+            credits=str(credited),
             favoursCaller=bool(favours),
             note=favours or (
                 f"the on-chain result is {'above' if obs.value > exact.value else 'below'} "
@@ -480,12 +505,56 @@ def diff_vectors(
             pocSeed=(
                 f"{obs.function}({', '.join(str(a) for a in obs.args)}) returns "
                 f"{obs.value}; the exact value is {exact.value}"),
+            jev=jev_rec,
         ))
     out.sort(key=lambda d: (not d.favoursCaller, d.function, d.args))
     return out
 
 
 # ── shell ───────────────────────────────────────────────────────────────────
+
+
+def jev_rounding_credits(
+    onchain: Sequence[Observation], reference: Sequence[Observation], *,
+    repo: Path, path: str, output_dir: Path | None,
+) -> dict[str, tuple[str, dict]]:
+    """5.12: who each diverging function's value credits, from its body. Shell.
+
+    ``classify_function`` decides from the NAME, and says so in every note it
+    cannot settle: a ``previewRedeem`` rounding for the caller reads the same as
+    one rounding for the protocol, and a ``_settle`` says nothing at all. One
+    Choice per diverging function over {caller, protocol, undetermined}, with
+    its body, the directions the differential MEASURED and the contract
+    context in state. Returns ``{function: (label, provenance)}``, the label
+    read at :data:`~jev_dynamic.ROUNDING_TAU` (``unknown`` below it); ``{}``
+    when the model did not run. (#3784)
+    """
+    from audit_core.phases.p5_dynamic_analysis import jev_dynamic as jd
+
+    measured: dict[str, set[str]] = {}
+    for d in diff_vectors(onchain, reference):
+        measured.setdefault(d.function, set()).add(d.direction)
+    if not measured:
+        return {}
+    names = sorted(measured)
+    with jd.session(output_dir) as js:
+        if not js.enabled:
+            log(PHASE, f"rounding beneficiary kept its name-based class: {js.skippedReason}")
+            return {}
+        results = js.ask_many(
+            [(jd.code_state(repo, path, fn, {
+                "measuredDirections": sorted(measured[fn]),
+                "directionMeaning": "ceil: the on-chain result is above the exact "
+                                    "value; floor: below it",
+            }), {"credits": jd.ROUNDING_CREDITS}) for fn in names],
+            consumers=[f"p5_dynamic_analysis/reference-differential.json"
+                       f"#divergences[{fn}].credits" for fn in names])
+    out: dict[str, tuple[str, dict]] = {}
+    for fn, res in zip(names, results, strict=True):
+        ans = res.get("credits")
+        if ans is not None:
+            out[fn] = (ans.label(jd.ROUNDING_TAU), jd.stamp(ans))
+    return out
 
 
 def _pragma_for(source_text: str) -> str:
@@ -729,7 +798,10 @@ def run_reference_differential(
                 f"compared NOTHING, which is not the same as finding no "
                 f"divergence"))
 
-    divergences = diff_vectors(onchain, reference)
+    divergences = diff_vectors(
+        onchain, reference,
+        credits=jev_rounding_credits(
+            onchain, reference, repo=repo, path=path, output_dir=output_dir))
     return ReferenceDifferential(
         status="run",
         requestedTarget=target_name,
