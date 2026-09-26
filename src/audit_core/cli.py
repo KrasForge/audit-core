@@ -6278,6 +6278,7 @@ def _cmd_profitability_ledger(args: argparse.Namespace) -> None:
         rpc=args.rpc,
         skip_tools=args.skip_tools,
         validated_findings=validated or None,
+        audit_root=output_dir,
     )
 
     out_path = p6_dir / "profitability-ledger.json"
@@ -6485,7 +6486,7 @@ def _cmd_author_fields_prepare(args: argparse.Namespace) -> None:
         None, "test-results.json",
     )
     result = prepare_author_field_tasks(
-        validated or {}, test_results or None, output_dir=p6_dir,
+        validated or {}, test_results or None, output_dir=p6_dir, repo=repo,
     )
     _emit(p6_dir / "author-field-tasks.json", result,
           markdown=getattr(args, "markdown", False))
@@ -6749,7 +6750,8 @@ def _cmd_refutations_prepare(args: argparse.Namespace) -> None:
                     p4_dir / "lane-convergence.json", None,
                     "lane-convergence.json")
     result = prepare_refutation_tasks(vf or {}, tf or {}, tr or {},
-                                      lane_convergence=lc, output_dir=p6_dir)
+                                      lane_convergence=lc, output_dir=p6_dir,
+                                      repo=repo)
     _emit(p6_dir / "refutation-tasks.json", result,
           markdown=getattr(args, "markdown", False))
 

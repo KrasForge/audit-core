@@ -1039,6 +1039,43 @@ def _check_proven_without_poc(output_dir: Path) -> list[ValidationIssue]:
     return issues
 
 
+def _check_red_team_answers(output_dir: Path) -> list[ValidationIssue]:
+    """A red-team check that carries an answer must carry its decision id.
+
+    ``RedTeamCheck.answer`` has one producer, the typed model, and the answer
+    is only worth reading beside the decision that produced it. A checklist
+    with no answers is the normal case (no key, or a run from before the
+    field existed) and is accepted. An answer with no ``decisionId`` cannot
+    be traced to any model output, so it reads as a measurement nobody made.
+    An error. (#3824)
+    """
+    rel = "p6_exploit_development/exploit-validation.json"
+    ev, err = _load_json(output_dir / rel)
+    if err or not isinstance(ev, dict):
+        return []
+    issues: list[ValidationIssue] = []
+    for ci, cl in enumerate(ev.get("redTeamChecklists") or []):
+        if not isinstance(cl, dict):
+            continue
+        for qi, check in enumerate(cl.get("checks") or []):
+            if not isinstance(check, dict) or not check.get("answer"):
+                continue
+            if str(check.get("decisionId") or "").strip():
+                continue
+            issues.append(ValidationIssue(
+                severity="error",
+                artefact=rel,
+                path=f"redTeamChecklists[{ci}].checks[{qi}].answer",
+                message=(
+                    f"the red-team check for {cl.get('candidateId') or '(unnamed)'} "
+                    f"has the answer '{check.get('answer')}' but no decisionId. "
+                    f"Only the typed model writes this field. Remove the answer, "
+                    f"or re-run exploit_validation so it carries its decision"
+                ),
+            ))
+    return issues
+
+
 def _check_claim_contradictions(output_dir: Path) -> list[ValidationIssue]:
     """A safety claim and a passing PoC at the same locus cannot both stand.
 
@@ -1175,6 +1212,7 @@ def validate_audit_output(output_dir: Path) -> dict:
         + _check_jev_decisions(output_dir)
         + _check_claim_contradictions(output_dir)
         + _check_proven_without_poc(output_dir)
+        + _check_red_team_answers(output_dir)
     )
     for pack_check in (
         _check_solana, _check_move, _check_cairo, _check_ink, _check_cosmwasm,

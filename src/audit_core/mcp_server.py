@@ -6039,7 +6039,7 @@ async def profitability_ledger(
     result = run_profitability_ledger(
         vf or None, fp or None, config or None,
         repo=r, safety_factor=safety_factor, rpc=rpc, skip_tools=skip_tools,
-        validated_findings=validated or None,
+        validated_findings=validated or None, audit_root=o,
     )
     return await _write_and_return(p6 / "profitability-ledger.json", result, ctx)
 
@@ -6227,7 +6227,7 @@ async def prepare_author_fields(
     p6 = o / "p6_exploit_development"
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
     test_results = _upstream(o, "p5_dynamic_analysis", "test-results.json")
-    result = prepare_author_field_tasks(validated, test_results, output_dir=p6)
+    result = prepare_author_field_tasks(validated, test_results, output_dir=p6, repo=r)
     return await _write_and_return(p6 / "author-field-tasks.json", result, ctx)
 
 
@@ -6733,7 +6733,7 @@ async def prepare_refutations(
     tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     lc = _upstream(o, "p4_manual_review", "lane-convergence.json")
     result = prepare_refutation_tasks(
-        vf, tf, tr, lane_convergence=lc, output_dir=p6)
+        vf, tf, tr, lane_convergence=lc, output_dir=p6, repo=r)
     return await _write_and_return(p6 / "refutation-tasks.json", result, ctx)
 
 
