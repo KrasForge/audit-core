@@ -3217,6 +3217,10 @@ class ExpectedPolicy:
     #: `review_allocation.policy_targets` could never route one to the
     #: spec-conformance lane. Empty when nothing matched. (#3911)
     candidates: list[str] = field(default_factory=list)
+    #: Typed-model provenance per field it fed (``isPolicy``, ``category``,
+    #: ``valueAffecting``, ``function``), each with its decision id and the
+    #: heuristic answer as ``heuristicValue``. Absent without Jev. (#3832)
+    jev: dict | None = jev_field()
 
 
 @dataclass

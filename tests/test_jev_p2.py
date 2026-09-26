@@ -202,3 +202,100 @@ def test_lane_request_shares_one_decision_with_p4(vault_repo, tmp_path):
             res = js.ask(state, qs, consumer="p4_manual_review/x.json#routes")
     assert len(stub.calls) == n  # served from the p2 cache
     assert res.cached
+
+
+# ── 2.21: doc policies ──────────────────────────────────────────────────────
+
+STAKING = """pragma solidity ^0.8.0;
+contract Staking {
+    mapping(address => uint256) public staked;
+    function stake(uint256 a) external { staked[msg.sender] += a; }
+    function harvest() external {}
+    function pause() external {}
+}
+"""
+
+# The regex gate rejects the first sentence (no modal, no stem it knows); the
+# identifier-overlap pass cannot link the second to `harvest`.
+README = ("# Staking\n\n"
+          "Stakers receive emissions in proportion to their stake at the snapshot.\n\n"
+          "Rewards are distributed pro rata to staked balance.\n\n"
+          "This repository uses Foundry for its tests and deploy scripts.\n")
+
+
+def _staking_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    _write(repo, "src/Staking.sol", STAKING)
+    _write(repo, "README.md", README)
+    return repo
+
+
+def _policy_answers(name, q, state):
+    sent = state.get("sentence", "")
+    policy = "Foundry" not in sent
+    if name == "isPolicy":
+        return 0.95 if policy else 0.05
+    if name == "valueAffecting":
+        return 0.9 if policy else 0.1
+    if name == "category":
+        return "reward-basis"
+    if name == "function":
+        return "Staking.harvest" if policy else "none"
+    return None
+
+
+def test_expected_policies_no_key_is_byte_identical(tmp_path):
+    from audit_core.phases.p2_threat_modeling import expected_policies as ep
+
+    repo = _staking_repo(tmp_path)
+    a = ep.run_expected_policies(repo, output_dir=tmp_path / "out" / "p2_threat_modeling")
+    assert all("jev" not in p for p in a["policies"])
+    assert not (tmp_path / "out" / jev.DECISIONS_FILE).exists()
+    b = ep.run_expected_policies(repo)
+    assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def test_expected_policies_model_gates_and_links(tmp_path):
+    from audit_core.phases.p2_threat_modeling import expected_policies as ep
+    from audit_core.phases.p2_threat_modeling.review_allocation import policy_targets
+
+    repo = _staking_repo(tmp_path)
+    root = tmp_path / "out"
+    heuristic = ep.run_expected_policies(repo)
+    assert not any("proportion" in p["statement"] for p in heuristic["policies"])
+    with jev.override_transport(StubTransport(_policy_answers)):
+        art = ep.run_expected_policies(repo, output_dir=root / "p2_threat_modeling")
+    docs = {p["statement"]: p for p in art["policies"] if p["source"] == "doc"}
+    gated = next(p for s, p in docs.items() if "proportion" in s)
+    assert gated["jev"]["isPolicy"]["heuristicValue"] is False
+    assert gated["function"] == "harvest"
+    assert gated["locus"] == "src/Staking.sol:5"
+    assert gated["category"] == "reward-basis"
+    pro_rata = next(p for s, p in docs.items() if "pro rata" in s)
+    assert pro_rata["function"] == "harvest"
+    assert "function" in pro_rata["jev"]
+    assert not any("Foundry" in s for s in docs)  # a rejected sentence is not added
+    ids = _decision_ids(root)
+    for p in docs.values():
+        for prov in p["jev"].values():
+            assert prov["jevDecisionId"] in ids
+    assert "harvest" in policy_targets(art)
+
+
+def test_function_choice_never_touches_a_natspec_policy():
+    from audit_core.models import ExpectedPolicy
+    from audit_core.phases.p2_threat_modeling.expected_policies import (
+        apply_doc_policy_answers,
+        doc_policy_questions,
+    )
+
+    natspec = ExpectedPolicy(source="natspec", locus="src/A.sol:9", function="f",
+                             statement="Fees must go to the treasury always.")
+    stub = StubTransport(lambda n, q, s: {"isPolicy": 0.9, "category": "fee-routing",
+                                          "valueAffecting": 0.9, "function": "A.g"}[n])
+    with jev.override_transport(stub):
+        res = jev.session(None).ask({"sentence": natspec.statement},
+                                    doc_policy_questions(["A.g"]))
+    out = apply_doc_policy_answers([natspec], [(natspec.statement, "")],
+                                   [res.answers], {"A.g": "src/A.sol:3"})
+    assert out[0].function == "f" and out[0].locus == "src/A.sol:9"
