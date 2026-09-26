@@ -42,6 +42,8 @@ from audit_core.phases.p6_exploit_development.chain_substrate import (
     pool_exclusion,
     requires_broken_coverage,
     scorecard,
+    slither_write_summary,
+    target_vocabulary,
 )
 from audit_core.phases.p6_exploit_development.chained_exploit import (
     BASIS_CLUSTERING,
@@ -132,6 +134,35 @@ def test_a_finding_with_no_poc_and_no_precondition_is_held_out_of_the_pool():
     assert not pool_exclusion({"id": "X", "poc": {"verified": True}})
     assert not pool_exclusion({"id": "X", "preconditions": ["a funded vault"]})
     assert not pool_exclusion({"id": "X", REQUIRES_BROKEN: ["solvency"]})
+
+
+def test_a_self_contained_marker_alone_does_not_admit_an_unverified_finding():
+    """"none (self-contained)" is a decision that the finding needs NOTHING,
+    which is the opposite of a precondition. Admitting it put an unverified,
+    precondition-less finding in the pool, where requiring nothing it could
+    only ever be step 1. (#3692)"""
+    assert pool_exclusion(
+        {"id": "X", "poc": {"verified": False}, REQUIRES_BROKEN: [SELF_CONTAINED]})
+    # A verified finding that is self-contained is still in: the PoC admits it.
+    assert not pool_exclusion(
+        {"id": "X", "poc": {"verified": True}, REQUIRES_BROKEN: [SELF_CONTAINED]})
+
+
+def test_no_enabler_slot_holds_a_finding_with_no_precondition_and_no_poc(tmp_path):
+    """STAGE 0 MECHANICAL ACCEPTANCE, over both lanes' output rather than the
+    pool predicate alone. (#3692)"""
+    bare = {"id": "F-9", "title": "unlock rounding", "classification": "access-control",
+            "severity": "high", "callSequence": ["unlock(1)"],
+            "poc": {"verified": False}, REQUIRES_BROKEN: [SELF_CONTAINED],
+            "impact": "ratio collapses"}
+    res = run_chained_exploit(
+        {"findings": [bare, _ENABLER, _EXTRACTOR]},
+        repo=_target(tmp_path), output_dir=tmp_path)
+    for chain in res["chains"]:
+        for step in chain["steps"]:
+            if step["role"] == "enabler":
+                assert step["findingId"] != "F-9"
+    assert "F-9" in {e["id"] for e in res["excludedNodes"]}
 
 
 def test_the_excluded_finding_is_recorded_with_its_reason(tmp_path):
@@ -255,6 +286,68 @@ def test_read_and_write_sets_come_out_of_the_target_source(tmp_path):
     m_reads, m_writes = vocab.effects("mintToAddress")
     assert "globallockedamount" in m_reads
     assert "globallockedamount" not in m_writes
+
+
+def _vars_and_auth(root: Path, tables: dict[str, list[list[str]]]) -> None:
+    """Write a p3 ``slither --print vars-and-auth`` raw file, as save_raw does."""
+    import json as _json
+
+    elements = [
+        {"name": {"name": contract, "content": {
+            "fields_names": ["Function", "State variables written",
+                             "Conditions on msg.sender"],
+            "rows": rows}}}
+        for contract, rows in tables.items()
+    ]
+    raw = root / "p3_automated_triage" / "raw"
+    raw.mkdir(parents=True, exist_ok=True)
+    (raw / "slither-vars-and-auth.txt").write_text(
+        "stdout\n--- stderr ---\n\n--- json ---\n"
+        + _json.dumps({"results": {"printers": [{"elements": elements}]}}))
+
+
+def test_slither_writes_through_internal_calls_refine_the_source_parse(tmp_path):
+    """Stage 2 names slither's printers as the read/write source. The source
+    parse credits a write made through an internal helper to the helper, never
+    to the function a `callSequence` names; p3 already ran `vars-and-auth`,
+    and nothing read it for chaining. (#3694)"""
+    repo = _target(tmp_path)
+    out = tmp_path / "out"
+    _vars_and_auth(out, {"Vault": [
+        ["setPaused(bool)", "['paused', 'globalBurnedAmount']", "[]"],
+        ["slitherConstructorVariables()", "['x']", "[]"],
+    ]})
+    base = parse_target_vocabulary(repo)
+    assert "globalburnedamount" not in base.effects("setPaused")[1]
+    refined = target_vocabulary(repo, None, out)
+    assert "globalburnedamount" in refined.effects("setPaused")[1]
+    assert refined.source == "source-parse+slither"
+    # A parsed effect is never deleted by the refinement.
+    assert base.effects("unlock")[1] <= refined.effects("unlock")[1]
+    assert "slitherconstructorvariables" not in refined.functions
+
+
+def test_slither_writes_of_a_shared_name_are_intersected_across_contracts(tmp_path):
+    """The same conservative collapse the source parse uses: a write one
+    sibling contract performs is not credited to another. (#3694)"""
+    _vars_and_auth(tmp_path, {
+        "A": [["sync()", "['reserve', 'price']", "[]"]],
+        "B": [["sync()", "['reserve']", "[]"]],
+    })
+    summary = slither_write_summary(tmp_path)
+    assert summary == {"functions": [
+        {"name": "sync", "state_variables_written": ["reserve"]}]}
+
+
+def test_no_recorded_slither_run_leaves_the_vocabulary_exactly_as_parsed(tmp_path):
+    """Graceful degradation: absent printer output changes nothing, and a
+    printer file never grounds a run whose target was not read. (#3694)"""
+    repo = _target(tmp_path)
+    assert slither_write_summary(tmp_path / "nothing-here") is None
+    assert target_vocabulary(repo, None, tmp_path / "nothing-here") is \
+        parse_target_vocabulary(repo)
+    _vars_and_auth(tmp_path, {"Vault": [["f()", "['x']", "[]"]]})
+    assert not target_vocabulary(None, None, tmp_path).grounded
 
 
 def test_a_local_variable_is_never_reported_as_a_state_write(tmp_path):
@@ -515,6 +608,35 @@ def test_requires_broken_coverage_measures_the_ninety_percent_criterion():
     assert cov["coverage"] < 0.9
 
 
+def test_the_coverage_floor_gates_publication():
+    """Coverage computed and never read is not an acceptance criterion. Under
+    the 90% floor the chain set is not publishable, and the reason names the
+    gap; at or above it the floor is silent. (#3695)"""
+    low = [{"id": f"V{i}", "poc": {"verified": True}} for i in range(3)]
+    card = scorecard([], low, TargetVocabulary(functions=frozenset({"f"})),
+                     transitions=1, executed=1)
+    assert card["publishable"] is False
+    assert "never decided requiresBroken" in card["notPublishableBecause"]
+    decided = [dict(n, **{REQUIRES_BROKEN: [SELF_CONTAINED]}) for n in low]
+    card = scorecard([], decided, TargetVocabulary(functions=frozenset({"f"})),
+                     transitions=1, executed=1)
+    assert "requiresBroken" not in card["notPublishableBecause"]
+    assert card["requiresBrokenCoverage"]["coverage"] == 1.0
+
+
+def test_a_required_invariant_nobody_provides_is_reported_as_out_of_vocabulary():
+    """The vocabulary is closed: `requiresBroken` must name ids the pool's own
+    `invariantViolated` uses. One nobody provides can never satisfy a hop and
+    is usually a paraphrase of one that is. (#3695)"""
+    nodes = [
+        {"id": "A", "invariantViolated": "p5 noDoubleMintInOneBlock VIOLATED"},
+        {"id": "B", REQUIRES_BROKEN: ["noDoubleMintInOneBlock"]},
+        {"id": "C", REQUIRES_BROKEN: ["noDoubleMintPerBlock"]},
+    ]
+    cov = requires_broken_coverage(nodes)
+    assert cov["outOfVocabulary"] == ["nodoublemintperblock"]
+
+
 # ── Stage 4 (#3696): execution as ground truth ───────────────────────────────
 
 
@@ -572,6 +694,20 @@ def test_consecutive_pairs_are_the_hops_of_a_chain():
 
 
 # ── Stage 5 (#3697): the ASP lane on typed atoms ─────────────────────────────
+
+
+def test_the_census_records_the_prose_to_code_atom_reduction(tmp_path):
+    """Stage 1's acceptance is a ratio (>10x fewer atoms on a normal
+    identifier surface), so the census carries both ends of it on every
+    grounded run instead of leaving it to a one-off measurement. An ungrounded
+    run IS the prose encoding and carries no ratio. (#3693)"""
+    findings = {"findings": [_ENABLER, _EXTRACTOR]}
+    grounded = run_optimal_exploit_chains(findings, repo=_target(tmp_path))
+    cm = grounded.capabilityModel
+    assert cm["proseAtoms"] > cm["capabilityAtoms"]
+    assert cm["atomReduction"] == round(cm["proseAtoms"] / cm["capabilityAtoms"], 2)
+    prose = run_optimal_exploit_chains(findings)
+    assert "atomReduction" not in prose.capabilityModel
 
 
 def test_the_asp_lane_gets_typed_atoms_when_the_target_is_read(tmp_path):
