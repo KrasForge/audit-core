@@ -20,8 +20,8 @@ from audit_core import severity_rubrics
 from audit_core.confidence import compute_confidence
 from audit_core.dedup import locus_fingerprint
 from audit_core.exploit_chaining import rich_tokens
-from audit_core.known_issues import build_known_issue_store
 from audit_core.jev import JevAnswer
+from audit_core.known_issues import build_known_issue_store
 from audit_core.models import (
     ConfidenceScore,
     DuplicateLikelihood,

@@ -659,7 +659,7 @@ def triaged_request(repo: Path | str | None, record: Mapping[str, Any], *,
         qs["duplicateOf"] = Choice(
             "Which record in duplicateCandidates is this record a duplicate of? "
             "Answer none when it is a different bug.",
-            {**{i: None for i in dict.fromkeys(ids)}, DUPLICATE_NONE: "a different bug"})
+            {**dict.fromkeys(dict.fromkeys(ids)), DUPLICATE_NONE: "a different bug"})
     for i in range(len(assumptions)):
         for j in range(len(tm_assumptions)):
             qs[f"contradicts.{i}.{j}"] = Noul(
@@ -739,7 +739,7 @@ def mechanism_judge(repo: Path | str | None, output_dir: Path | None,
                     f"mechanism (one bug written up twice), rather than two bugs at "
                     f"one place?")
                 for j in js_}
-            reqs.append((str(i), state, qs, {n: consumer for n in qs}))
+            reqs.append((str(i), state, qs, dict.fromkeys(qs, consumer)))
         return reqs
 
     asked = ask_requests(output_dir, builder=build)
