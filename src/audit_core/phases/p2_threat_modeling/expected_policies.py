@@ -595,7 +595,7 @@ def ask_doc_policies(
     output_dir: Path | None,
 ) -> list[ExpectedPolicy]:
     """Ask the 2.21 questions per candidate sentence. The shell. (#3832)"""
-    from audit_core.phases.p2_threat_modeling.jev_support import output_root
+    from audit_core.phases.p2_threat_modeling.jev_index import output_root
 
     candidates = _doc_candidates(doc_text)
     if len(candidates) > MAX_DOC_SENTENCES:

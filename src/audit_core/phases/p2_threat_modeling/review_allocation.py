@@ -826,7 +826,7 @@ def ask_model(
     risk-cluster name) is left to the heuristics. (#3802, #3810)
     """
     from audit_core.jev_questions import review_lane_request
-    from audit_core.phases.p2_threat_modeling.jev_support import (
+    from audit_core.phases.p2_threat_modeling.jev_index import (
         SourceIndex,
         askable,
         output_root,

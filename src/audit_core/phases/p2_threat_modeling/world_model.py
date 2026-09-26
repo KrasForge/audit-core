@@ -141,7 +141,7 @@ def apply_edge_answers(edge: MessageEdge, answers: dict | None) -> None:
     """Land one edge's answers on it. Pure (mutates the edge). (#3858)"""
     if not answers:
         return
-    from audit_core.phases.p2_threat_modeling.jev_support import tri_state
+    from audit_core.phases.p2_threat_modeling.jev_index import tri_state
 
     prov: dict[str, Any] = {}
     for prop in DELIVERY_PROPERTIES:
@@ -162,7 +162,7 @@ def apply_edge_answers(edge: MessageEdge, answers: dict | None) -> None:
 def ask_edge_semantics(repo: Path, edges: list[MessageEdge], patterns: list,
                        receives: list[dict], output_dir: Path | None) -> None:
     """One request per edge; answers land on the edges. The shell. (#3858)"""
-    from audit_core.phases.p2_threat_modeling.jev_support import output_root
+    from audit_core.phases.p2_threat_modeling.jev_index import output_root
 
     handlers = list(dict.fromkeys(_qual(r) for r in receives))
     items, targets = [], []
@@ -630,7 +630,7 @@ def ask_ledger_binding(repo: Path, ledgers: list[str], output_dir: Path | None
                        ) -> tuple[str, str, dict | None]:
     """Two Choices over the target's value-holding state. The shell. (#3862)"""
     from audit_core.jev import Choice
-    from audit_core.phases.p2_threat_modeling.jev_support import output_root
+    from audit_core.phases.p2_threat_modeling.jev_index import output_root
 
     options = ledgers[:254]
     state = {"candidates": _declaration_sites(repo, options)}

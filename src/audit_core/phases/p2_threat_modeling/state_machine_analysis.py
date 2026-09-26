@@ -1137,7 +1137,7 @@ def apply_machine_answers(sm: StateMachine, risks: list[StateMachineRisk],
     """Land one machine's answers as ``modelSignal`` / ``terminalSignals``. Pure."""
     if not answers:
         return
-    from audit_core.phases.p2_threat_modeling.jev_support import tri_state
+    from audit_core.phases.p2_threat_modeling.jev_index import tri_state
 
     def signal(name: str, kind: str) -> dict:
         a = answers[name]
@@ -1169,7 +1169,7 @@ def ask_machine_signals(machines: list[StateMachine], risks: list[StateMachineRi
                         repo: Path, output_dir: Path | None) -> list[StateMachineRisk]:
     """One request per machine; risks re-ordered, never removed. The shell. (#3868)"""
     from audit_core import jev
-    from audit_core.phases.p2_threat_modeling.jev_support import output_root
+    from audit_core.phases.p2_threat_modeling.jev_index import output_root
 
     reqs = [machine_request(sm, repo) for sm in machines]
     pending = [(sm, r) for sm, r in zip(machines, reqs, strict=True) if r[1]]

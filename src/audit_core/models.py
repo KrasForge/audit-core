@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from typing import Any
 
 #: Field metadata marking a field that is written only when a typed-model
@@ -32,6 +32,8 @@ def _asdict_omitting(obj: Any) -> Any:
             value = getattr(obj, f.name)
             if value is None and f.metadata.get("omitWhenUnset"):
                 continue
+            if f.name in JEV_OMIT_WHEN_EMPTY and not value:
+                continue
             out[f.name] = _asdict_omitting(value)
         return out
     if isinstance(obj, tuple) and hasattr(obj, "_fields"):
@@ -41,6 +43,16 @@ def _asdict_omitting(obj: Any) -> Any:
     if isinstance(obj, dict):
         return type(obj)((_asdict_omitting(k), _asdict_omitting(v)) for k, v in obj.items())
     return copy.deepcopy(obj)
+
+
+#: Typed-model (Jev) provenance fields that are written only when the model
+#: actually answered. A dataclass default is always serialised, so a new
+#: ``jev: {}`` on a Phase-2 record would have changed every artifact of a run
+#: with no ``TYPESAFE_API_KEY``, and the rule is that such a run is
+#: byte-identical to one before the model existed (docs/jev-integration.md §2).
+#: Dropping these keys while empty keeps that rule without a per-class
+#: ``to_dict``; a record the model did answer still carries them. (#3714)
+JEV_OMIT_WHEN_EMPTY: frozenset[str] = frozenset({"jev", "jevSuppressed", "guardJoins"})
 
 
 class _Artefact:
@@ -124,6 +136,37 @@ class JevDecisions(_Artefact):
     """`jev-decisions.json`: every typed-model answer this run used."""
 
     decisions: list[JevDecision] = field(default_factory=list)
+
+
+#: Fields a record carries only when the typed-decision model ran for it. They
+#: are dropped from the serialised form while unset, because a run without
+#: ``TYPESAFE_API_KEY`` must write an artefact byte-identical to one written
+#: before the model existed: an always-present ``"jev": {}`` would change every
+#: record of every run to say nothing. (#3710 §2, #3719)
+JEV_ONLY_FIELDS: frozenset[str] = frozenset({
+    "jev", "proposedSeverity", "tierProbabilities", "proposedDuplicateOf",
+})
+
+
+def drop_unset_jev_fields(obj: object) -> object:
+    """*obj* with every unset :data:`JEV_ONLY_FIELDS` key removed, recursively."""
+    if isinstance(obj, dict):
+        return {
+            k: drop_unset_jev_fields(v) for k, v in obj.items()
+            if not (k in JEV_ONLY_FIELDS and v in (None, "", {}, []))
+        }
+    if isinstance(obj, list):
+        return [drop_unset_jev_fields(v) for v in obj]
+    return obj
+
+
+class _JevArtefact(_Artefact):
+    """An artefact whose records may carry Jev-only fields (see above)."""
+
+    def to_dict(self) -> dict:
+        out = drop_unset_jev_fields(asdict(self))  # type: ignore[call-overload]
+        assert isinstance(out, dict)
+        return out
 
 
 # ── Phase 0 — scope.json ───────────────────────────────────────────────────
@@ -2335,14 +2378,25 @@ class TrustBoundary:
     validation: str = ""
     assumptions: list[str] = field(default_factory=list)
     riskLevel: str = ""
+    #: Typed-model provenance per field a model answer fed:
+    #: ``{field: {"heuristicValue": ..., "jevDecisionId": ..., ...}}``. Empty,
+    #: and then not serialised, unless the model ran. (#3714)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
 class EnvironmentAssumption:
     assumption: str = ""
-    enforcedInCode: bool = False
+    #: ``True`` / ``False``, or ``"unknown"`` when a Jev answer was asked and
+    #: could not settle it (2.4). ``"unknown"`` is truthy: read it with
+    #: ``is True``. (#3744)
+    enforcedInCode: bool | str = False
     enforcementLocation: str = ""
     breakageConsequence: str = ""
+    #: Typed-model provenance per field a model answer fed:
+    #: ``{field: {"heuristicValue": ..., "jevDecisionId": ..., ...}}``. Empty,
+    #: and then not serialised, unless the model ran. (#3714)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2351,6 +2405,10 @@ class RiskCluster:
     description: str = ""
     risks: list[str] = field(default_factory=list)
     relatedBoundaries: list[str] = field(default_factory=list)
+    #: Typed-model provenance per field a model answer fed:
+    #: ``{field: {"heuristicValue": ..., "jevDecisionId": ..., ...}}``. Empty,
+    #: and then not serialised, unless the model ran. (#3714)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2368,6 +2426,10 @@ class ReviewQueueEntry:
     externalCalls: list[str] = field(default_factory=list)
     accessControl: str = ""
     crossFunctionDeps: list[str] = field(default_factory=list)
+    #: Typed-model provenance for ``priority`` (2.14/2.15): the Score level,
+    #: the keyword-tier-plus-boosts value as ``heuristicValue`` and the
+    #: decision id. Empty, and then not serialised, unless the model ran. (#3792)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2431,13 +2493,15 @@ class Hypothesis:
     weakestActor: str = ""
     profitability: str = ""
     feasibility: str = ""
+    #: Typed-model provenance per field a model answer fed:
+    #: ``{field: {"heuristicValue": ..., "jevDecisionId": ..., ...}}``. Empty,
+    #: and then not serialised, unless the model ran. (#3714)
+    jev: dict = field(default_factory=dict)
     #: P(this hypothesis applies to this target), from the typed model. Orders
     #: the list so the agent opens the applicable ones first; no hypothesis is
-    #: removed for a low value. Absent (not zero) without Jev. (#3848)
+    #: removed for a low value. Absent (not zero) without Jev; its provenance
+    #: is ``jev["applicability"]``. (#3848)
     applicability: float | None = jev_field()
-    #: Provenance for ``applicability`` and a model-chosen ``testStrategy``
-    #: (the template value kept as ``heuristicValue``). (#3848)
-    jev: dict | None = jev_field()
 
 
 @dataclass
@@ -2450,6 +2514,10 @@ class AttackTreeNode:
     mitigated: bool = False
     mitigatedBy: str = ""  # name of the trust-boundary defense that mitigates this leaf
     children: list[AttackTreeNode] = field(default_factory=list)
+    #: Typed-model provenance per field a model answer fed:
+    #: ``{field: {"heuristicValue": ..., "jevDecisionId": ..., ...}}``. Empty,
+    #: and then not serialised, unless the model ran. (#3714)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2583,6 +2651,12 @@ class MitigationCutSet(_Artefact):
     fixes: list[MitigationFix] = field(default_factory=list)
     pathCoverage: list[MitigationPathCoverage] = field(default_factory=list)
     notes: str = ""
+    #: Typed-model answers to "does fixing guard G close finding F?" for every
+    #: (guard, finding) pair the token join proposed: ``{"fixId", "guard",
+    #: "findingId", "closes", "heuristicValue", "jevDecisionId", ...}``. p9's
+    #: ``remediation_priority`` (9.14) reads these instead of asking again.
+    #: Empty, and then not serialised, unless the model ran. (#3782)
+    guardJoins: list[dict] = field(default_factory=list)
 
 
 # ── privilege-minimization.json (least privilege over the role model, #3377) ─
@@ -2788,6 +2862,10 @@ class ExternalStateDependency:
     multiBlockProtected: bool = False
     risk: str = ""
     note: str = ""
+    #: Typed-model provenance per field a model answer fed:
+    #: ``{field: {"heuristicValue": ..., "jevDecisionId": ..., ...}}``. Empty,
+    #: and then not serialised, unless the model ran. (#3714)
+    jev: dict = field(default_factory=dict)
 
 
 # ── adversary-hypotheses.json (Phase 2.1.7) ─────────────────────────────────
@@ -2819,6 +2897,10 @@ class AdversaryHypothesis:
     rationale: str = ""
     confidence: str = "candidate"
     source: str = ""                     # "" deterministic | "llm"
+    #: Typed-model provenance per field a model answer fed:
+    #: ``{field: {"heuristicValue": ..., "jevDecisionId": ..., ...}}``. Empty,
+    #: and then not serialised, unless the model ran. (#3714)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2856,6 +2938,14 @@ class ThreatModel(_Artefact):
     #: (#3313)
     substance: dict = field(default_factory=dict)
     notes: str = ""
+    #: What a typed-model answer kept OUT of this threat model, by kind
+    #: (``filteredDependencies``, ``riskClusters``, ``suppressedAssumptions``, ``strideCells``,
+    #: ``attackTrees``), each row with the heuristic value it overrode and the
+    #: decision id. A probability below the bench threshold is a ranking
+    #: signal, not a proof of absence, so nothing it removes is dropped
+    #: silently: the agent can restore any row. Empty, and then not serialised,
+    #: unless the model ran. (#3742, #3749, #3755, #3762)
+    jevSuppressed: dict = field(default_factory=dict)
 
 
 # ── invariants.json ────────────────────────────────────────────────────────
@@ -6091,10 +6181,23 @@ class SeverityDecisionTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: The typed-model pre-score: the most probable tier ("unknown" below the
+    #: confidence threshold) and the per-tier distribution. It orders the task
+    #: list; `apply_severity_decisions` never writes `finalSeverity` from it.
+    #: (#3800)
+    proposedSeverity: str = ""
+    tierProbabilities: dict = field(default_factory=dict)
+    #: Carried from the 7C record's own proposal (#3791), for the agent to confirm.
+    proposedDuplicateOf: str = ""
+    #: Typed-model answers that fed this record, per field: the model's
+    #: reading, the heuristic value it sat beside (`heuristicValue`), whether it
+    #: was applied, and the `jevDecisionId` in `jev-decisions.json`. Absent
+    #: unless the model ran. (#3800)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class SeverityDecisionTasks(_Artefact):
+class SeverityDecisionTasks(_JevArtefact):
     tasks: list[SeverityDecisionTask] = field(default_factory=list)
     taskCount: int = 0
     schemaHint: dict = field(default_factory=dict)
@@ -6351,10 +6454,15 @@ class SeverityPrepFinding:
     # (#1301). Trailing-optional; attached by 7A.3 once the phase signals are
     # available, and ranked / review-flagged by the report.
     confidence: CalibratedConfidence = field(default_factory=CalibratedConfidence)
+    #: Typed-model answers that fed this record, per field: the model's
+    #: reading, the heuristic value it sat beside (`heuristicValue`), whether it
+    #: was applied, and the `jevDecisionId` in `jev-decisions.json`. Absent
+    #: unless the model ran. (#3724-#3808)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class SeverityPrep(_Artefact):
+class SeverityPrep(_JevArtefact):
     findings: list[SeverityPrepFinding] = field(default_factory=list)
     #: Records `is_gradeable` refused, complete and machine-readable. The
     #: refusal used to exist only as English inside `coverageLimitations`, with
@@ -6444,10 +6552,15 @@ class SeverityCalibrationFinding:
     # Immunefi TVL→payout band (doc 7.3.1), populated only for immunefi scopes
     # when a funds-at-risk magnitude is known; empty otherwise. (#1189)
     immunefiPayout: ImmunefiPayoutBand = field(default_factory=ImmunefiPayoutBand)
+    #: Typed-model answers that fed this record, per field: the model's
+    #: reading, the heuristic value it sat beside (`heuristicValue`), whether it
+    #: was applied, and the `jevDecisionId` in `jev-decisions.json`. Absent
+    #: unless the model ran. (#3747, #3780, #3785)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class SeverityCalibration(_Artefact):
+class SeverityCalibration(_JevArtefact):
     findings: list[SeverityCalibrationFinding] = field(default_factory=list)
 
 
@@ -6544,10 +6657,19 @@ class TriagedFinding:
     # finding | property-violation | property-held | scaffold-artifact | duplicate
     #: The record this one duplicates, when ``recordKind == "duplicate"``. (#3534)
     duplicateOf: str = ""
+    #: A typed-model PROPOSAL that this record duplicates another in-scope
+    #: record, for the 7C agent to confirm. Never written into `duplicateOf` or
+    #: `recordKind`: `mark_duplicates` keeps those on the locus rule. (#3791)
+    proposedDuplicateOf: str = ""
+    #: Typed-model answers that fed this record, per field: the model's
+    #: reading, the heuristic value it sat beside (`heuristicValue`), whether it
+    #: was applied, and the `jevDecisionId` in `jev-decisions.json`. Absent
+    #: unless the model ran. (#3791, #3796)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class TriagedFindings(_Artefact):
+class TriagedFindings(_JevArtefact):
     findings: list[TriagedFinding] = field(default_factory=list)
     #: Merge-time warnings on the artefact itself: orphan records that appear in
     #: no 7A/7B artefact, and the duplicate clusters that were collapsed. The
@@ -6717,7 +6839,7 @@ class ExcludedRecord:
 
 
 @dataclass
-class ReportPrep(_Artefact):
+class ReportPrep(_JevArtefact):
     meta: ReportMeta = field(default_factory=ReportMeta)
     findingIds: list[FindingIdMapping] = field(default_factory=list)
     preFilled: list[PreFilledFinding] = field(default_factory=list)
@@ -6747,6 +6869,11 @@ class ReportPrep(_Artefact):
     #: numbered informationals. They are excluded, and the exclusion is recorded
     #: here rather than being a silent drop. (#3613, and #2198 for the p6 half)
     excludedRecords: list[ExcludedRecord] = field(default_factory=list)
+    #: The typed model's "same mechanism?" answers for the cross-tier merge,
+    #: one per judged same-locus pair, each beside the root-cause overlap
+    #: verdict it replaced (`heuristicValue`). Absent unless the model ran.
+    #: (#3774)
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 8B — Semi-Automated Report Validation ─────────────────────────

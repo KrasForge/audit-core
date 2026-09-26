@@ -205,7 +205,7 @@ def ask_power_flags(repo: Path, actors: dict, value_flow: dict | None,
                     output_dir: Path | None) -> dict[tuple[str, str], dict]:
     """One request per power with the three danger Nouls. The shell. (#3844)"""
     from audit_core.jev import Noul
-    from audit_core.phases.p2_threat_modeling.jev_support import (
+    from audit_core.phases.p2_threat_modeling.jev_index import (
         SourceIndex,
         askable,
         function_state,
@@ -581,7 +581,7 @@ def apply_hypothesis_answers(hypotheses: list, answers: list[dict | None]) -> li
 
 def score_hypotheses(hypotheses: list, repo: Path, output_dir: Path | None) -> list:
     """Ask the 2.24 applicability questions over the final list. The shell."""
-    from audit_core.phases.p2_threat_modeling.jev_support import SourceIndex, output_root
+    from audit_core.phases.p2_threat_modeling.jev_index import SourceIndex, output_root
 
     contracts = {c: i["functions"] for c, i in SourceIndex(repo).contracts().items()}
     chunks = [hypotheses[i:i + _HYPOTHESES_PER_REQUEST]
@@ -951,7 +951,7 @@ def find_violated_environment_assumptions(
 
     results: list[dict] = []
     for a_idx, assumption in enumerate(env_assumptions):
-        if assumption.get("enforcedInCode", True):
+        if assumption.get("enforcedInCode", True) is True:
             continue  # has code enforcement — skip
 
         strong, weak = _assumption_match_tokens(assumption)
@@ -1026,11 +1026,11 @@ def ask_violation_answers(threat_model: dict, triage: dict, repo: Path | None,
     """
     from audit_core.jev import Noul
     from audit_core.jev_state import function_state
-    from audit_core.phases.p2_threat_modeling.jev_support import output_root
+    from audit_core.phases.p2_threat_modeling.jev_index import output_root
 
     envs = threat_model.get("environmentAssumptions") or []
     open_idx = [i for i, a in enumerate(envs)
-                if isinstance(a, dict) and not a.get("enforcedInCode", True)]
+                if isinstance(a, dict) and a.get("enforcedInCode", True) is not True]
     leads = triage.get("confirmedLeads") or []
     if not open_idx or not leads:
         return {}

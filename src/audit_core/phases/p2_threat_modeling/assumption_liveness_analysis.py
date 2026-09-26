@@ -257,7 +257,7 @@ def ask_ledger_answers(statements: list[str], source_of: dict[str, str],
                        output_dir: Path | None) -> dict[str, dict]:
     """One request per assumption carrying every column Choice. The shell."""
     from audit_core import jev
-    from audit_core.phases.p2_threat_modeling.jev_support import (
+    from audit_core.phases.p2_threat_modeling.jev_index import (
         SourceIndex,
         function_state,
         output_root,

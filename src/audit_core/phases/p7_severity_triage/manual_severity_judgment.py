@@ -15,17 +15,21 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 
 from audit_core.exploit_chaining import canonical_severity, severity_rank
+from audit_core.jev import JevAnswer
 from audit_core.models import (
     TriagedEconomics,
     TriagedFinding,
     TriagedFindings,
     TriagedPoCInfo,
 )
+from audit_core.phases.p7_severity_triage import jev_signals as js7
 from audit_core.phases.p7_severity_triage.automated_severity_prep import (
     _CLASSIFICATION_TO_IMPACT,
+    JevByFinding,
     resolve_confidence,
 )
 from audit_core.runner import log, save_raw
@@ -726,12 +730,178 @@ def orphan_warnings(
     ]
 
 
+# ── 7C.1b  Typed-model duration, record kind, proposed duplicate ─────────
+
+
+def apply_record_answers(triaged: list[TriagedFinding], jev: JevByFinding = None) -> None:
+    """Apply the 7.12 answers after :func:`assign_severity`. Mutates in-place.
+
+    * ``duration`` follows a Choice {permanent, temporary, none} at the
+      threshold; it used to be ``permanent`` whenever the class said so.
+    * The record-kind Choice is ADVISORY: it is stamped beside
+      ``_record_kind``'s answer and never sets ``recordKind``, because the
+      partition by ``recordKind`` is what the report counts (§2.3).
+    * The duplicate Choice becomes ``proposedDuplicateOf`` for the agent to
+      confirm. ``mark_duplicates`` still writes ``duplicateOf`` only from the
+      locus fingerprint (#1305, #3451), so a reworded duplicate is proposed,
+      never collapsed (#3534).
+
+    A no-op without answers. (#3791)
+    """
+    if not jev:
+        return
+    ids = {tf.id for tf in triaged}
+    for tf in triaged:
+        answers = jev.get(tf.id) or {}
+        if not answers:
+            continue
+        ans = answers.get("duration")
+        if ans is not None:
+            picked = js7.confident_label(ans, js7.DURATION_TAU)
+            js7.stamp(tf.jev, "duration", ans, heuristic=tf.duration,
+                      applied=picked is not None, answer=picked or "unknown")
+            if picked is not None:
+                tf.duration = picked
+        ans = answers.get("recordKind")
+        if ans is not None:
+            picked = js7.confident_label(ans, js7.RECORD_KIND_TAU)
+            js7.stamp(tf.jev, "recordKind", ans, heuristic=tf.recordKind,
+                      applied=False, answer=picked or "unknown")
+        ans = answers.get("duplicateOf")
+        if ans is not None:
+            picked = js7.confident_label(ans, js7.DUPLICATE_TAU)
+            applied = bool(picked) and picked in ids and picked != tf.id
+            js7.stamp(tf.jev, "proposedDuplicateOf", ans, heuristic=tf.duplicateOf,
+                      applied=applied, answer=picked or "unknown")
+            if applied:
+                tf.proposedDuplicateOf = str(picked)
+
+
+def duplicate_candidates(tf: TriagedFinding, triaged: list[TriagedFinding],
+                         raw: Mapping[str, dict]) -> list[dict]:
+    """In-scope records a 7.12 duplicate Choice is asked over. Pure. (#3791)
+
+    Other findings with the same impact category or in the same file: the
+    records that could share a mechanism, which is what #3534's reworded
+    duplicates did while their locus strings differed.
+    """
+    def _file(t: TriagedFinding) -> str:
+        loc = js7.finding_locus(raw.get(t.id) or {})
+        return loc[0].rsplit("/", 1)[-1].lower() if loc else ""
+
+    mine = _file(tf)
+    out = []
+    for other in triaged:
+        if other.id == tf.id or other.recordKind not in ("finding", "duplicate"):
+            continue
+        if ((tf.impactCategory and other.impactCategory == tf.impactCategory)
+                or (mine and _file(other) == mine)):
+            out.append({**(raw.get(other.id) or {}), "id": other.id, "title": other.title,
+                        "rootCause": other.rootCause, "impact": other.impact})
+    return out[:js7.DUPLICATE_OF_CANDIDATES_MAX]
+
+
+def ask_triaged_questions(repo: Path | None, output_dir: Path | None,
+                          triaged: list[TriagedFinding], raw: Mapping[str, dict],
+                          threat_model: dict) -> js7.Asked:
+    """Shell: one Jev request per graded record (7.12, 7.13). (#3791, #3796)"""
+    def build() -> list[js7.Request]:
+        tm_list = threat_model_assumptions(threat_model)
+        reqs: list[js7.Request] = []
+        for i, tf in enumerate(triaged):
+            if tf.recordKind != "finding" or not tf.id:
+                continue
+            record = {**(raw.get(tf.id) or {}), "id": tf.id, "title": tf.title,
+                      "rootCause": tf.rootCause, "impact": tf.impact}
+            state, qs = js7.triaged_request(
+                repo, record,
+                duplicate_candidates=duplicate_candidates(tf, triaged, raw),
+                assumptions=tf.assumptions, tm_assumptions=tm_list)
+            base = f"{js7.TRIAGED_ARTIFACT}#findings[{i}]"
+            reqs.append((tf.id, state, qs, js7.consumers_for(base, qs, js7.TRIAGED_FIELDS)))
+        return reqs
+
+    return js7.ask_requests(output_dir, builder=build)
+
+
+def _raw_records(validated_findings: dict, manual_findings: dict | None) -> dict[str, dict]:
+    """Every upstream record by id, for the locus a typed question reads."""
+    out: dict[str, dict] = {}
+    for src in ((validated_findings or {}).get("findings") or [],
+                (validated_findings or {}).get("candidates") or [],
+                (manual_findings or {}).get("findings") or []):
+        for r in src:
+            if isinstance(r, dict):
+                rid = str(r.get("id") or r.get("candidateId") or r.get("findingId") or "")
+                if rid and rid not in out:
+                    out[rid] = r
+    return out
+
+
 # ── 7C.2  Assumption Validation ──────────────────────────────────────────
+
+
+def threat_model_assumptions(threat_model: dict) -> list[str]:
+    """The unenforced threat-model assumptions, lowercased, in a stable order.
+
+    Sorted, because :func:`validate_assumptions` iterates a set, and a typed
+    question must name each assumption by a stable index. (#3796)
+    """
+    out: set[str] = set()
+    raw = (
+        threat_model.get("environmentAssumptions")
+        or threat_model.get("assumptions")
+        or []
+    ) if isinstance(threat_model, dict) else []
+    if isinstance(raw, list):
+        for a in raw:
+            if isinstance(a, str):
+                if a:
+                    out.add(a.lower())
+            elif isinstance(a, dict):
+                if a.get("enforcedInCode"):
+                    continue
+                text = a.get("assumption", "") or a.get("description", "") or a.get("text", "")
+                if text:
+                    out.add(text.lower())
+    return sorted(out)
+
+
+def _word_contradiction(a: str, b: str) -> bool:
+    """The trusted / untrusted word test, one pair."""
+    a_t, a_u = bool(_TRUSTED_RE.search(a)), bool(_UNTRUSTED_RE.search(a))
+    b_t, b_u = bool(_TRUSTED_RE.search(b)), bool(_UNTRUSTED_RE.search(b))
+    return (b_t and a_u) or (b_u and a_t)
+
+
+def _judged_contradictions(tf: TriagedFinding, tm_list: list[str],
+                           answers: Mapping[str, JevAnswer]) -> int:
+    """7.13: contradictions from the typed Nouls, one per finding assumption. (#3796)"""
+    found = 0
+    for i, assumption in enumerate(tf.assumptions):
+        pairs = [(j, answers.get(f"contradicts.{i}.{j}")) for j in range(len(tm_list))]
+        if any(a is None for _j, a in pairs):
+            continue
+        used = [a for _j, a in pairs if a is not None]
+        hit = next((j for j, a in pairs
+                    if a is not None and float(a.value) >= js7.CONTRADICTION_TAU), None)
+        word = next((j for j in range(len(tm_list))
+                     if _word_contradiction(assumption.lower(), tm_list[j])), None)
+        js7.stamp(tf.jev, f"assumptionContradiction.{i}", used,
+                  answer=tm_list[hit] if hit is not None else "",
+                  heuristic=tm_list[word] if word is not None else "", applied=True)
+        if hit is not None:
+            tf.conditions = (
+                tf.conditions + "; " if tf.conditions else ""
+            ) + f"contradicts assumption: {tm_list[hit]}"
+            found += 1
+    return found
 
 
 def validate_assumptions(
     triaged: list[TriagedFinding],
     threat_model: dict,
+    jev: JevByFinding = None,
 ) -> None:
     """Check finding assumptions against threat model. Mutates in-place.
 
@@ -744,6 +914,14 @@ def validate_assumptions(
     be silently violated, so they are skipped — mirroring the #1273 join in
     ``threat_context.build_threat_context``. Before #1752 this read the wrong keys
     (``assumptions``/``description``) and no-oped against a real threat-model.json.
+
+    *jev* replaces the trusted / untrusted word test with a "do these two
+    statements contradict each other?" Noul per (finding assumption,
+    threat-model assumption) pair, so a contradiction the two words cannot
+    express (a finding that assumes a manipulable oracle the threat model
+    records as validated) is visible. It stays a warning in ``conditions``:
+    never a severity or a status. The word verdict is kept as
+    ``heuristicValue``. (#3796)
     """
     # Gather documented assumptions from threat model. Prefer the canonical
     # ``environmentAssumptions``; fall back to the legacy ``assumptions`` list.
@@ -760,7 +938,7 @@ def validate_assumptions(
                     tm_assumptions.add(a.lower())
             elif isinstance(a, dict):
                 # An assumption enforced in code cannot be silently violated.
-                if a.get("enforcedInCode"):
+                if a.get("enforcedInCode") is True:
                     continue
                 text = (
                     a.get("assumption", "")
@@ -771,7 +949,12 @@ def validate_assumptions(
                     tm_assumptions.add(text.lower())
 
     invalidated = 0
+    tm_list = threat_model_assumptions(threat_model) if jev else []
     for tf in triaged:
+        answers = (jev or {}).get(tf.id) or {}
+        if tm_list and tf.assumptions and any(n.startswith("contradicts.") for n in answers):
+            invalidated += _judged_contradictions(tf, tm_list, answers)
+            continue
         for assumption in tf.assumptions:
             alower = assumption.lower()
             # A genuine contradiction: one side asserts a trusted actor and the
@@ -1316,9 +1499,17 @@ def run_manual_severity_judgment(
         _log("no findings to triage")
         return TriagedFindings()
 
+    # The typed-model answers for 7.12 / 7.13, one request per graded record.
+    # Nothing is asked without a key, and every step below then runs exactly
+    # as it did. (#3791, #3796)
+    jev = ask_triaged_questions(
+        repo, output_dir, triaged, _raw_records(validated_findings, manual_findings),
+        threat_model).answers or None
+    apply_record_answers(triaged, jev)
+
     # 7C.2
     _log("── 7C.2 Assumption Validation ──")
-    validate_assumptions(triaged, threat_model)
+    validate_assumptions(triaged, threat_model, jev)
 
     # 7C.3
     _log("── 7C.3 Chain Severity Assignment ──")

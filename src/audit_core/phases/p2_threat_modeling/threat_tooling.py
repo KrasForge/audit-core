@@ -27,6 +27,8 @@ import sys
 from pathlib import Path
 from typing import cast
 
+from audit_core.jev import Choice, JevAnswer, Noul, Question, Score
+from audit_core.jev_questions import protocol_category_request, protocol_type_request
 from audit_core.models import (
     AttackTree,
     AttackTreeNode,
@@ -34,6 +36,17 @@ from audit_core.models import (
     Hypothesis,
     RiskCluster,
     ThreatModel,
+)
+from audit_core.phases.p2_threat_modeling.jev_support import (
+    P2_CHOICE_THRESHOLD,
+    P2_NOUL_THRESHOLD,
+    bodies,
+    boundary_pairs,
+    boundary_record,
+    merge_suppressed,
+    session,
+    source_files,
+    stamp,
 )
 from audit_core.runner import log, run, save_raw, which
 from audit_core.untrusted import untrusted_build_gate
@@ -620,8 +633,26 @@ def _boundary_stride_text(boundary: dict | str) -> str:
     return " ".join(parts).lower()
 
 
+def stride_questions() -> dict[str, Question]:
+    """Six Nouls per boundary, one request. (#3755)
+
+    The keyword test fires tampering on "state", "value", "data" or "token",
+    which is nearly every boundary, so the matrix said almost nothing per
+    target. The question is asked over the functions that cross the boundary.
+    """
+    return {
+        label: Noul(
+            f"Is this trust boundary exposed to {label.replace('-', ' ')}: {framing}? "
+            f"Judge from the functions that cross it; a read-only view function "
+            f"cannot be tampered through.")
+        for label, _cat, _bug, framing, _kw in _STRIDE_MATRIX
+    }
+
+
 def run_stride_matrix(
     trust_boundaries: list[dict],
+    answers: dict[int, dict[str, JevAnswer]] | None = None,
+    suppressed: list[dict] | None = None,
 ) -> tuple[list[RiskCluster], list[BugClass]]:
     """Deterministic STRIDE-per-boundary enumeration (doc 2.1.5).
 
@@ -633,27 +664,44 @@ def run_stride_matrix(
     :class:`BugClass` for ``topBugClasses[]``.
 
     Returns ``(clusters, top_bug_classes)``.
+
+    *answers* (2.7) maps a boundary's index to its six STRIDE Nouls: a cell
+    then fires iff the model holds it, the keyword boolean is kept as
+    ``heuristicValue``, and a keyword cell the model rejects is appended to
+    *suppressed*. ``None`` is the keyword matrix exactly. (#3755)
     """
     clusters: list[RiskCluster] = []
     # bug class → (element label, set of boundary names it fired on).  A class
     # counts once per boundary even if several of its keywords hit.
     bug_class_hits: dict[str, tuple[str, set[str]]] = {}
 
-    for boundary in trust_boundaries:
+    for b_idx, boundary in enumerate(trust_boundaries):
         b_name = (
             boundary.get("name", "") if isinstance(boundary, dict) else str(boundary)
         )
         text = _boundary_stride_text(boundary)
         if not text.strip():
             continue
+        cell_answers = (answers or {}).get(b_idx) or {}
         for label, category, bug_class, framing, keywords in _STRIDE_MATRIX:
-            if not any(kw in text for kw in keywords):
+            heuristic = any(kw in text for kw in keywords)
+            ans = cell_answers.get(label)
+            jev_stamp: dict = {}
+            if ans is not None:
+                if not ans.holds(P2_NOUL_THRESHOLD):
+                    if heuristic and suppressed is not None:
+                        suppressed.append({"boundary": b_name, "element": label,
+                                           **stamp(ans, True)})
+                    continue
+                jev_stamp = {"stride": stamp(ans, heuristic)}
+            elif not heuristic:
                 continue  # empty cell — a defensible N/A for this boundary
             clusters.append(RiskCluster(
                 name=f"{b_name}: {label}",
                 description=f"{framing} [{category}]",
                 risks=[category],
                 relatedBoundaries=[b_name],
+                jev=jev_stamp,
             ))
             bug_class_hits.setdefault(bug_class, (label, set()))[1].add(b_name)
 
@@ -1327,6 +1375,63 @@ def _detect_protocol_types(
     return sorted(types)
 
 
+# ── 2.8: the shared protocol-type answer selects the template trees (#3762) ──
+
+#: Template protocol type → the shared 0.7 protocol-type labels and 1.2
+#: category buckets that are evidence for it. ``upgradeable`` and the Soroban
+#: types stay with the deterministic upgrade-model / framework reading: they
+#: rest on a measured fact, not a judgement about what the protocol is.
+_TEMPLATE_EVIDENCE: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "vault": (frozenset({"vault", "yield-aggregator", "asset-management",
+                         "yield-tokenization"}), frozenset({"vault-erc4626"})),
+    "bridge": (frozenset({"bridge"}), frozenset({"bridge-messaging"})),
+    "lending": (frozenset({"lending"}), frozenset({"lending-cdp"})),
+    "dex": (frozenset({"amm", "orderbook-dex", "aggregator-router"}), frozenset({"amm-dex"})),
+    "governance": (frozenset({"governance"}), frozenset({"governance-timelock"})),
+    "zk": (frozenset({"zk"}), frozenset()),
+}
+
+
+def apply_protocol_type_answers(
+    heuristic: list[str],
+    answers: dict[str, JevAnswer],
+    suppressed: list[dict] | None = None,
+) -> tuple[list[str], dict[str, dict]]:
+    """Re-select the model-governed template types from the shared answers. Pure.
+
+    A type is selected when the 0.7 protocol-type Choice gives one of its
+    labels a probability at or above ``P2_NOUL_THRESHOLD``, or a 1.2 category
+    Noul for one of its buckets holds. The keyword selection stays as
+    ``heuristicValue``; a keyword type the answers do not support goes to
+    *suppressed* with the id of the answer that decided it. Returns
+    ``(types, stamps by type)``.
+    """
+    ptype = answers.get("protocolType")
+    types = set(heuristic)
+    stamps: dict[str, dict] = {}
+    for tmpl, (labels, buckets) in _TEMPLATE_EVIDENCE.items():
+        evidence: list[tuple[float, JevAnswer]] = []
+        if ptype is not None:
+            p = max((ptype.probabilities.get(lb, 0.0) for lb in labels), default=0.0)
+            evidence.append((p, ptype))
+        for b in buckets:
+            if (ans := answers.get(b)) is not None:
+                evidence.append((float(ans.value), ans))
+        if not evidence:
+            continue
+        best_p, best = max(evidence, key=lambda e: e[0])
+        was = tmpl in heuristic
+        if best_p >= P2_NOUL_THRESHOLD:
+            types.add(tmpl)
+            stamps[tmpl] = stamp(best, was, evidenceProbability=round(best_p, 4))
+        elif was:
+            types.discard(tmpl)
+            if suppressed is not None:
+                suppressed.append({"protocolType": tmpl,
+                                   **stamp(best, True, evidenceProbability=round(best_p, 4))})
+    return sorted(types), stamps
+
+
 # A boundary's validation only counts as a defense when it reads as an actual
 # check/control, not a bare description of what crosses the boundary.
 _DEFENSE_INDICATORS = (
@@ -1410,12 +1515,24 @@ def _build_boundary_tree(trust_boundaries: list[dict]) -> AttackTree | None:
 def build_attack_trees(
     fingerprint: dict,
     existing_tm: dict,
+    *,
+    type_answers: dict[str, JevAnswer] | None = None,
+    suppressed: list[dict] | None = None,
 ) -> list[AttackTree]:
-    """Build protocol-type-aware attack trees from fingerprint and threat model."""
+    """Build protocol-type-aware attack trees from fingerprint and threat model.
+
+    *type_answers* are the shared 0.7 / 1.2 answers (2.8). With them the
+    model-governed template types are re-selected and each selected tree's
+    root records the decision that selected it. (#3762)
+    """
     trust_boundaries = existing_tm.get("trustBoundaries", [])
     risk_clusters = existing_tm.get("riskClusters", [])
 
     proto_types = _detect_protocol_types(fingerprint, trust_boundaries, risk_clusters)
+    type_stamps: dict[str, dict] = {}
+    if type_answers:
+        proto_types, type_stamps = apply_protocol_type_answers(
+            proto_types, type_answers, suppressed)
     _log(f"detected protocol types for attack trees: {proto_types or ['(none)']}")
 
     trees: list[AttackTree] = []
@@ -1425,6 +1542,8 @@ def build_attack_trees(
             # Deep-copy the template via dataclass reconstruction
             import copy
             root = copy.deepcopy(template_root)
+            if proto_type in type_stamps:
+                root.jev["protocolType"] = type_stamps[proto_type]
             _annotate_defenses(root, trust_boundaries, risk_clusters)
             trees.append(AttackTree(
                 id=tree_id,
@@ -1439,6 +1558,133 @@ def build_attack_trees(
 
     _log(f"built {len(trees)} attack trees")
     return trees
+
+
+# ── 2.9 / 2.10 / 2.11: one request per attack-tree leaf (#3770, #3775, #3778) ─
+
+LEAF_TEST_STRATEGIES: dict[str, str] = {
+    "invariant-test": "a stateful invariant over supply, solvency or accounting",
+    "symbolic": "symbolic / formal checking of a circuit or constraint",
+    "fuzz": "fuzzing inputs and orderings (rounding, price, reentrancy)",
+    "manual-review": "reading the authorization, upgrade or configuration path",
+}
+LEAF_PROFITABILITY: dict[str, str] = {
+    "profitable": "extracts value at about fee or gas cost",
+    "capital-gated": "extracts value only with capital a flash loan cannot supply",
+    "griefing": "moves no value to the attacker",
+    "unknown": "no clear value or griefing signal",
+}
+ADVERSARY_CLASSES: tuple[str, ...] = (
+    "anonymous-eoa", "mev-searcher", "malicious-lp", "malicious-dependency",
+    "governance-proposer", "colluding-sequencer/validator", "privileged-insider",
+)
+_NONE = "none"
+
+
+def leaf_questions(boundary_names: list[str], actor_names: list[str]) -> dict[str, Question]:
+    """Every question about one leaf, in one request."""
+    qs: dict[str, Question] = {
+        "feasibility": Score(
+            "How feasible is this attack step against THIS code, given the functions "
+            "shown? A guard that closes it makes it low.", _FEASIBILITY_ORDER),
+        "mitigated": Noul(
+            "Does the code shown already mitigate this attack step? A boundary that "
+            "only describes a guard does not mitigate it; the guard must be in the code.",
+            true="A guard in the code closes this step.",
+            false="Nothing in the code closes this step.",
+        ),
+        "testStrategy": Choice("How should Phase 5 test this attack step?",
+                               LEAF_TEST_STRATEGIES),
+        "weakestActor": Choice(
+            "Which is the weakest actor that can carry out this step?",
+            list(ADVERSARY_CLASSES) + [f"actor:{n}" for n in actor_names
+                                       if f"actor:{n}" not in ADVERSARY_CLASSES]),
+        "profitability": Choice("Is this step profitable for a rational attacker?",
+                                LEAF_PROFITABILITY),
+        "flashLoanable": Noul(
+            "Can this attack step be executed within one transaction using "
+            "flash-loaned capital, with no need to hold capital across blocks?"),
+    }
+    if boundary_names:
+        qs["mitigatedBy"] = Choice("Which trust boundary's code mitigates this step?",
+                                   list(dict.fromkeys(boundary_names)) + [_NONE])
+    return qs
+
+
+def _leaf_pairs(leaf: AttackTreeNode, boundaries: list[dict], actors: dict | None
+                ) -> list[tuple[str, str]]:
+    """The function bodies relevant to a leaf: its own boundary's, or all."""
+    prefix = "exploit boundary: "
+    goal = leaf.goal.lower()
+    own = [b for b in boundaries if goal == prefix + str(b.get("name", "")).lower()]
+    pairs: list[tuple[str, str]] = []
+    for b in own or boundaries:
+        pairs.extend(boundary_pairs(b, actors))
+    return pairs
+
+
+def leaf_state(repo: Path | None, tree: AttackTree, leaf: AttackTreeNode,
+               boundaries: list[dict], actors: dict | None, facts: dict) -> dict:
+    actor_rows = [{k: a.get(k) for k in ("name", "trustLevel", "powers") if a.get(k)}
+                  for a in (actors or {}).get("actors") or [] if isinstance(a, dict)]
+    return {
+        "leaf": leaf.goal,
+        "tree": {"id": tree.id, "protocolType": tree.protocolType},
+        "boundaries": [boundary_record(b) for b in boundaries],
+        "actors": actor_rows,
+        "facts": facts,
+        "functions": bodies(repo, _leaf_pairs(leaf, boundaries, actors)),
+    }
+
+
+def apply_leaf_answers(leaf: AttackTreeNode, answers: dict[str, JevAnswer]) -> None:
+    """Fold 2.9 (feasibility) and 2.10 (mitigated, mitigatedBy) into a leaf. Pure.
+
+    The template prior and the word-overlap annotation are kept as
+    ``heuristicValue``. A leaf is marked mitigated, and so dropped from the
+    enumeration and the hypotheses, only above ``P2_NOUL_THRESHOLD``.
+    """
+    feas = answers.get("feasibility")
+    if feas is not None:
+        leaf.jev["feasibility"] = stamp(feas, leaf.feasibility)
+        leaf.feasibility = _FEASIBILITY_ORDER[min(feas.level(), len(_FEASIBILITY_ORDER) - 1)]
+    mit = answers.get("mitigated")
+    if mit is not None:
+        heuristic, heuristic_by = leaf.mitigated, leaf.mitigatedBy
+        leaf.mitigated = mit.holds(P2_NOUL_THRESHOLD)
+        leaf.jev["mitigated"] = stamp(mit, heuristic, heuristicMitigatedBy=heuristic_by)
+        by = answers.get("mitigatedBy")
+        label = by.label(P2_CHOICE_THRESHOLD) if by is not None else "unknown"
+        if not leaf.mitigated:
+            leaf.mitigatedBy = ""
+        elif by is not None and label not in ("unknown", _NONE):
+            leaf.mitigatedBy = label
+            leaf.jev["mitigatedBy"] = stamp(by, heuristic_by)
+        else:
+            leaf.mitigatedBy = heuristic_by
+
+
+def _ask_leaves(
+    js: object,
+    repo: Path | None,
+    trees: list[AttackTree],
+    boundaries: list[dict],
+    actors: dict | None,
+    facts: dict,
+) -> dict[int, dict[str, JevAnswer]]:
+    """One request per distinct (tree, leaf); answers keyed by ``id(leaf)``."""
+    names = [str(b.get("name", "")) for b in boundaries if b.get("name")]
+    actor_names = [str(a.get("name", "")) for a in (actors or {}).get("actors") or []
+                   if isinstance(a, dict) and a.get("name")]
+    qs = leaf_questions(names, actor_names)
+    work: list[tuple[AttackTree, AttackTreeNode]] = [
+        (t, leaf) for t in trees for leaf in _iter_leaves(t.root)]
+    results = js.ask_many(  # type: ignore[attr-defined]
+        [(leaf_state(repo, t, leaf, boundaries, actors, facts), qs) for t, leaf in work],
+        consumers=[f"p2_threat_modeling/threat-model.json#attackTrees[{t.id}]"
+                   f".leaf[{leaf.goal}]" for t, leaf in work],
+    )
+    return {id(leaf): res.answers for (_t, leaf), res in zip(work, results, strict=True) if res.answers}
 
 
 # ── leaf → hypothesis / shared-defense → invariant derivation ────────────────
@@ -1608,7 +1854,9 @@ def _leaf_profitability(
     return "unknown"
 
 
-def _tag_leaf_hypothesis(leaf: AttackTreeNode) -> tuple[str, str, str]:
+def _tag_leaf_hypothesis(
+    leaf: AttackTreeNode, answers: dict[str, JevAnswer] | None = None,
+) -> tuple[str, str, str]:
     """Tag a leaf with (weakestActor, profitability, feasibility).
 
     Feasibility starts from the leaf's authored/rolled-up score and is re-scored
@@ -1619,6 +1867,11 @@ def _tag_leaf_hypothesis(leaf: AttackTreeNode) -> tuple[str, str, str]:
     goal_low = leaf.goal.lower()
     capital_barrier = any(k in goal_low for k in _CAPITAL_BARRIER_KEYWORDS)
     flash_loanable = capital_barrier and _capital_is_flash_loanable(goal_low)
+    flash = (answers or {}).get("flashLoanable")
+    if flash is not None:
+        # The model decides flash-loanability from the code, not the keyword
+        # ladder that #999 was patched into with "twap". (#3778)
+        flash_loanable = flash.holds(P2_NOUL_THRESHOLD)
 
     feasibility = leaf.feasibility
     if flash_loanable and feasibility in _FEASIBILITY_RANK and feasibility != "high":
@@ -1644,7 +1897,32 @@ def _iter_leaves(node: AttackTreeNode):
         yield from _iter_leaves(child)
 
 
-def derive_threat_hypotheses(trees: list[AttackTree]) -> list[Hypothesis]:
+def _apply_hypothesis_answers(h: Hypothesis, leaf: AttackTreeNode,
+                              answers: dict[str, JevAnswer]) -> None:
+    """Fold 2.11 into a leaf hypothesis, the keyword ladders kept. Pure."""
+    goal_low = leaf.goal.lower()
+    flash = answers.get("flashLoanable")
+    if flash is not None:
+        capital = any(k in goal_low for k in _CAPITAL_BARRIER_KEYWORDS)
+        h.jev["flashLoanable"] = stamp(
+            flash, capital and _capital_is_flash_loanable(goal_low))
+        h.jev["feasibility"] = stamp(flash, _tag_leaf_hypothesis(leaf)[2])
+    for field_name, options in (("testStrategy", LEAF_TEST_STRATEGIES),
+                                ("profitability", LEAF_PROFITABILITY)):
+        ans = answers.get(field_name)
+        if ans is not None and ans.label(P2_CHOICE_THRESHOLD) in options:
+            h.jev[field_name] = stamp(ans, getattr(h, field_name))
+            setattr(h, field_name, ans.label(P2_CHOICE_THRESHOLD))
+    actor = answers.get("weakestActor")
+    if actor is not None and actor.label(P2_CHOICE_THRESHOLD) != "unknown":
+        h.jev["weakestActor"] = stamp(actor, h.weakestActor)
+        h.weakestActor = actor.label(P2_CHOICE_THRESHOLD)
+
+
+def derive_threat_hypotheses(
+    trees: list[AttackTree],
+    leaf_answers: dict[int, dict[str, JevAnswer]] | None = None,
+) -> list[Hypothesis]:
     """Turn attack-tree structure into Phase-5-ready hypotheses.
 
     Implements the derivation documented in *2.1.6 attack-tree construction*:
@@ -1674,15 +1952,19 @@ def derive_threat_hypotheses(trees: list[AttackTree]) -> list[Hypothesis]:
             if key in seen:
                 continue
             seen.add(key)
-            weakest_actor, profitability, feasibility = _tag_leaf_hypothesis(leaf)
-            hypotheses.append(Hypothesis(
+            answers = (leaf_answers or {}).get(id(leaf))
+            weakest_actor, profitability, feasibility = _tag_leaf_hypothesis(leaf, answers)
+            h = Hypothesis(
                 hypothesis=leaf.goal,
                 riskCluster=cluster,
                 testStrategy=_leaf_test_strategy(leaf.goal),
                 weakestActor=weakest_actor,
                 profitability=profitability,
                 feasibility=feasibility,
-            ))
+            )
+            if answers:
+                _apply_hypothesis_answers(h, leaf, answers)
+            hypotheses.append(h)
 
     # Shared defense → invariant. Sorted for determinism. Dedup goals *before*
     # the >= 2 threshold so a single unique path mitigated twice (e.g. the same
@@ -1708,6 +1990,57 @@ def derive_threat_hypotheses(trees: list[AttackTree]) -> list[Hypothesis]:
     return hypotheses
 
 
+# ── the Jev shell (2.7 to 2.11) ─────────────────────────────────────────────
+
+
+def _ask_stride(js: object, repo: Path | None, boundaries: list, actors: dict | None
+                ) -> dict[int, dict[str, JevAnswer]]:
+    """Six STRIDE Nouls per boundary, one request each."""
+    items = [(i, b) for i, b in enumerate(boundaries) if isinstance(b, dict)]
+    qs = stride_questions()
+    results = js.ask_many(  # type: ignore[attr-defined]
+        [({"boundary": boundary_record(b),
+           "crossingFunctions": bodies(repo, boundary_pairs(b, actors))}, qs)
+         for _, b in items],
+        consumers=[f"p2_threat_modeling/threat-model.json#riskClusters"
+                   f"[stride:{b.get('name', '')}]" for _, b in items],
+    )
+    return {i: res.answers for (i, _), res in zip(items, results, strict=True) if res.answers}
+
+
+def _in_scope_files(repo: Path | None, scope: dict | None) -> list[str]:
+    files = source_files(repo)
+    ins = [s.lower() for s in (scope or {}).get("inScope") or [] if isinstance(s, str) and s]
+    outs = [s.lower() for s in (scope or {}).get("outOfScope") or [] if isinstance(s, str) and s]
+    return [f for f in files
+            if (not ins or any(s in f.lower() for s in ins))
+            and not any(s in f.lower() for s in outs)]
+
+
+def _ask_protocol_types(js: object, repo: Path | None, scope: dict | None
+                        ) -> dict[str, JevAnswer] | None:
+    """Read the shared 0.7 and 1.2 answers by asking the identical requests.
+
+    Built with ``jev_questions``' own request builders over the in-scope
+    files, so when p0 / p1 asked over the same file list this is a cache hit
+    on their decision and not a second, possibly disagreeing, one. (#3762)
+    """
+    files = _in_scope_files(repo, scope)
+    if not files:
+        return None
+    out: dict[str, JevAnswer] = {}
+    for build, consumer in (
+        (protocol_type_request, "p2_threat_modeling/threat-model.json#attackTrees.protocolType"),
+        (protocol_category_request, "p2_threat_modeling/threat-model.json#attackTrees.category"),
+    ):
+        state, qs = build(repo, files)
+        if not state.get("files"):
+            continue
+        res = js.ask(state, qs, consumer=consumer)  # type: ignore[attr-defined]
+        out.update(res.answers or {})
+    return out or None
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_threat_tooling(
@@ -1718,6 +2051,8 @@ def run_threat_tooling(
     output_dir: Path | None = None,
     skip_tools: bool = False,
     fingerprint: dict | None = None,
+    actors: dict | None = None,
+    value_flow: dict | None = None,
 ) -> ThreatModel:
     """Phase 2.1.4 — threat modeling tooling.
 
@@ -1777,23 +2112,27 @@ def run_threat_tooling(
     stride_boundaries = existing_tm.get("trustBoundaries", []) if isinstance(existing_tm, dict) else []
     if not isinstance(stride_boundaries, list):
         stride_boundaries = []
-    stride_matrix_clusters, stride_top_bug_classes = run_stride_matrix(stride_boundaries)
+    js = session(output_dir)
+    jev_on = js.enabled
+    stride_answers = _ask_stride(js, repo, stride_boundaries, actors) if jev_on else None
+    stride_suppressed: list[dict] = []
+    stride_matrix_clusters, stride_top_bug_classes = run_stride_matrix(
+        stride_boundaries, stride_answers, stride_suppressed)
     new_clusters.extend(stride_matrix_clusters)
+
+    def _cluster_row(c: RiskCluster) -> dict:
+        row: dict = {"name": c.name, "description": c.description,
+               "risks": c.risks, "relatedBoundaries": c.relatedBoundaries}
+        if c.jev:
+            row["jev"] = c.jev
+        return row
 
     # Merge clusters into existing
     existing_clusters = existing_tm.get("riskClusters", [])
     if isinstance(existing_clusters, list):
-        merged_clusters = existing_clusters + [
-            {"name": c.name, "description": c.description,
-             "risks": c.risks, "relatedBoundaries": c.relatedBoundaries}
-            for c in new_clusters
-        ]
+        merged_clusters = existing_clusters + [_cluster_row(c) for c in new_clusters]
     else:
-        merged_clusters = [
-            {"name": c.name, "description": c.description,
-             "risks": c.risks, "relatedBoundaries": c.relatedBoundaries}
-            for c in new_clusters
-        ]
+        merged_clusters = [_cluster_row(c) for c in new_clusters]
 
     result = ThreatModel(riskClusters=merged_clusters)
 
@@ -1836,14 +2175,33 @@ def run_threat_tooling(
         result.topBugClasses = merged_bcs
 
     # Attack trees — build from fingerprint + accumulated threat model
-    attack_trees = build_attack_trees(fp, result.to_dict())
+    tree_suppressed: list[dict] = []
+    type_answers = _ask_protocol_types(js, repo, scope) if jev_on else None
+    attack_trees = build_attack_trees(fp, result.to_dict(), type_answers=type_answers,
+                                      suppressed=tree_suppressed)
+    leaf_answers: dict[int, dict[str, JevAnswer]] = {}
+    if jev_on and attack_trees:
+        boundaries: list[dict] = [b for b in cast(list, result.trustBoundaries or []) if isinstance(b, dict)]
+        facts = {"ercsDetected": fp.get("ercsDetected") or [],
+                 "valueCustody": (value_flow or {}).get("valueCustody") or {}}
+        leaf_answers = _ask_leaves(js, repo, attack_trees, boundaries, actors, facts)
+        for tree in attack_trees:
+            for leaf in _iter_leaves(tree.root):
+                if id(leaf) in leaf_answers:
+                    apply_leaf_answers(leaf, leaf_answers[id(leaf)])
+            # The rollup stays deterministic over the scored leaves. (#3770)
+            _rollup_feasibility(tree.root)
+    js.flush()
     if attack_trees:
         result.attackTrees = attack_trees
+    suppressed_tm = {"jevSuppressed": merge_suppressed(
+        existing_tm, "strideCells", stride_suppressed)}
+    result.jevSuppressed = merge_suppressed(suppressed_tm, "attackTrees", tree_suppressed)
 
     # Derive Phase-5 hypotheses from tree structure (unmitigated leaves) and
     # promote shared defenses to invariants — deterministic, no LLM required.
     derived_count = 0
-    derived_hypotheses = derive_threat_hypotheses(attack_trees)
+    derived_hypotheses = derive_threat_hypotheses(attack_trees, leaf_answers)
     if derived_hypotheses:
         existing_h = result.hypotheses if isinstance(result.hypotheses, list) else []
         seen_texts = {_hypothesis_text(h) for h in existing_h}

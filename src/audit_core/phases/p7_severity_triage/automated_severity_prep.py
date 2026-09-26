@@ -13,13 +13,14 @@ Runs four unattended modules:
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from audit_core import severity_rubrics
 from audit_core.confidence import compute_confidence
 from audit_core.dedup import locus_fingerprint
 from audit_core.exploit_chaining import rich_tokens
+from audit_core.jev import JevAnswer
 from audit_core.known_issues import build_known_issue_store
 from audit_core.models import (
     ConfidenceScore,
@@ -28,13 +29,21 @@ from audit_core.models import (
     SeverityPrep,
     SeverityPrepFinding,
 )
+from audit_core.phases.p7_severity_triage import jev_signals as js7
 from audit_core.phases.p7_severity_triage.threat_context import (
     _SEV_RANK,
+    ThreatContext,
+    ThreatSignals,
     build_threat_context,
     finding_threat_signals,
     max_severity,
 )
 from audit_core.runner import log, save_raw
+
+#: Typed-model answers per finding id, as the shell hands them to the pure
+#: steps below. ``None`` (the default, and the no-key path) means "no model":
+#: every step then computes exactly what it computed before. (#3719)
+JevByFinding = Mapping[str, Mapping[str, JevAnswer]] | None
 
 PHASE = "7A"
 
@@ -202,6 +211,35 @@ def _infer_scope(classification: str, finding: dict) -> str:
     return "multi-user"
 
 
+def _answers(jev: JevByFinding, fid: str) -> Mapping[str, JevAnswer]:
+    return (jev or {}).get(fid) or {}
+
+
+def threat_signals_for(finding: dict, ctx: ThreatContext,
+                       answers: Mapping[str, JevAnswer]) -> ThreatSignals:
+    """The threat join for *finding*: the model's per-item Nouls when every item
+    was answered, the token join otherwise. (#3738)"""
+    judged = js7.threat_judgements(answers, ctx.items()) if answers else None
+    return finding_threat_signals(finding, ctx, judged, join_threshold=js7.THREAT_JOIN_TAU)
+
+
+def _stamp_threat(spf: SeverityPrepFinding, finding: dict, ctx: ThreatContext,
+                  answers: Mapping[str, JevAnswer]) -> None:
+    """Put the threat join's model answers and token verdict on the record."""
+    used = js7.threat_answers(answers)
+    if not used or js7.threat_judgements(answers, ctx.items()) is None:
+        return
+    judged = threat_signals_for(finding, ctx, answers)
+    token = finding_threat_signals(finding, ctx)
+    js7.stamp(spf.jev, "threatSignals", used, answer=judged.reasons,
+              heuristic=token.reasons, applied=True,
+              violatesAssumption=judged.violates_assumption,
+              crossesBoundary=judged.crosses_boundary,
+              matchesBugClass=judged.matches_bug_class,
+              impactFloor=judged.impact_floor,
+              heuristicImpactFloor=token.impact_floor)
+
+
 def _title_case_severity(sev: str) -> str:
     """Normalise a severity label to the Title case 7A uses ("high" → "High")."""
     return (sev or "").strip().capitalize()
@@ -257,6 +295,7 @@ def categorise_impact(
     threat_model: dict | None = None,
     limitations: list[str] | None = None,
     not_graded: list[dict] | None = None,
+    jev: JevByFinding = None,
 ) -> list[SeverityPrepFinding]:
     """7A.1 — Map each finding's classification to impact category + typical severity.
 
@@ -266,6 +305,12 @@ def categorise_impact(
     to the floor — impact is calibrated from the value/actor the finding puts at
     risk, not anchored to whether a PoC was authored. Absent a threat model the
     floor is empty and behaviour is unchanged. (#1964, #1273)
+
+    *jev* (typed-model answers per finding id) fills a blank or unmapped
+    impact category (7.1, #3724), overrides the keyword access level (7.2,
+    #3727) and the substring scope (7.3, #3729) when each clears its
+    threshold, and replaces the token threat join (7.5, #3738). The value it
+    replaced stays beside it in ``jev`` as ``heuristicValue``.
     """
     results: list[SeverityPrepFinding] = []
     threat_ctx = build_threat_context(threat_model)
@@ -293,6 +338,9 @@ def categorise_impact(
             continue
         classification = (finding.get("classification") or
                           finding.get("suggestedClassification") or "").lower().strip()
+        fid = finding.get("id") or finding.get("candidateId") or ""
+        answers = _answers(jev, fid)
+        stamps: dict = {}
 
         impact_cat, typical_sev = _CLASSIFICATION_TO_IMPACT.get(
             classification, ("", ""),
@@ -302,6 +350,20 @@ def categorise_impact(
         # blank typicalSeverity becomes a Medium by default in 7B. (#3442)
         if classification and classification not in _CLASSIFICATION_TO_IMPACT:
             unmapped.add(classification)
+
+        # 7.1: the lookup missed, so the category is a Choice over the same 13
+        # classifications, read through the same table. A finding the lookup
+        # maps never consults it; below the threshold the field stays blank,
+        # never the most probable label. (#3724)
+        if classification not in _CLASSIFICATION_TO_IMPACT and "impactCategory" in answers:
+            ans = answers["impactCategory"]
+            picked = js7.confident_label(ans, js7.IMPACT_CATEGORY_TAU)
+            applied = picked in _CLASSIFICATION_TO_IMPACT
+            js7.stamp(stamps, "impactCategory", ans, heuristic=impact_cat,
+                      applied=applied, answer=picked or "unknown")
+            if applied:
+                classification = str(picked)
+                impact_cat, typical_sev = _CLASSIFICATION_TO_IMPACT[classification]
 
         # The severity the finding ARRIVED with is the most considered signal
         # available at this point, and 7A never read it: it re-derived severity
@@ -318,6 +380,17 @@ def categorise_impact(
             typical_sev = upstream
 
         access_level = _infer_access_level(finding)
+        # 7.2: who can reach the bug, judged from the body and its guards. It
+        # overrides the keyword guess only at the threshold; below it the
+        # answer is recorded as `unknown` and the keyword value stands, so a
+        # low-confidence `permissionless` never reaches a cap. (#3727)
+        if "accessLevel" in answers:
+            ans = answers["accessLevel"]
+            picked = js7.confident_label(ans, js7.ACCESS_LEVEL_TAU)
+            js7.stamp(stamps, "accessLevel", ans, heuristic=access_level,
+                      applied=picked is not None, answer=picked or "unknown")
+            if picked is not None:
+                access_level = picked
 
         # Privileged theft is lower severity
         if classification == "theft" and access_level == "privileged":
@@ -325,10 +398,18 @@ def categorise_impact(
             typical_sev = "Medium"
 
         scope = _infer_scope(classification, finding)
+        # 7.3, in the same request as 7.2 so the body is sent once. (#3729)
+        if "scope" in answers:
+            ans = answers["scope"]
+            picked = js7.confident_label(ans, js7.SCOPE_TAU)
+            js7.stamp(stamps, "scope", ans, heuristic=scope,
+                      applied=picked is not None, answer=picked or "unknown")
+            if picked is not None:
+                scope = picked
 
         # Impact floor from the threat model — raise the typical severity to what
         # the finding can cost, never lower it. (#1964)
-        floor = finding_threat_signals(finding, threat_ctx).impact_floor
+        floor = threat_signals_for(finding, threat_ctx, answers).impact_floor
         if floor:
             typical_sev = _title_case_severity(
                 max_severity(typical_sev or "", floor)
@@ -343,7 +424,9 @@ def categorise_impact(
             impactFloor=_title_case_severity(floor) if floor else "",
             accessLevel=access_level,
             scope=scope,
+            jev=stamps,
         )
+        _stamp_threat(spf, finding, threat_ctx, answers)
         results.append(spf)
 
     if leads:
@@ -400,6 +483,7 @@ def prefill_triage(
     findings: list[dict],
     test_results: dict | None = None,
     threat_model: dict | None = None,
+    jev: JevByFinding = None,
 ) -> None:
     """7A.2 — Pre-populate triage question answers from finding metadata.
 
@@ -414,6 +498,13 @@ def prefill_triage(
     answers the "violates protocol assumptions?" triage question yes even when its
     classification is not ``trust-violation``. Degrades to the classification-only
     answer when the threat model is empty/absent.
+
+    *jev* answers ``permanent``, ``directTheft``, ``protocolWide`` and
+    ``violatesAssumptions`` with one Noul each over the finding text: a
+    finding used to be permanent because its classification string was in a
+    list. Each follows its Noul only at the threshold, either way, with the
+    set-membership value kept as ``heuristicValue``. ``realistic`` is objective
+    evidence and is never asked. (#3733)
     """
     # Build lookup for original finding data
     finding_map: dict[str, dict] = {}
@@ -460,12 +551,25 @@ def prefill_triage(
         # Violates assumptions — a trust-violation classification, OR the threat
         # model says this finding crosses a high-risk trust boundary / violates an
         # unenforced environment assumption the protocol relies on. (#1273)
-        threat_sig = finding_threat_signals(orig, threat_ctx)
+        answers = _answers(jev, spf.findingId)
+        threat_sig = threat_signals_for(orig, threat_ctx, answers)
         spf.triagePreFill.violatesAssumptions = (
             classification in _TRUST_VIOLATION_CLASSIFICATIONS
             or threat_sig.violates_assumption
             or threat_sig.crosses_boundary
         )
+
+        # 7.4: the four text judgements. (#3733)
+        for name in js7.TRIAGE_NOULS:
+            ans = answers.get(name)
+            if ans is None:
+                continue
+            heuristic = getattr(spf.triagePreFill, name)
+            verdict = js7.noul_verdict(ans, js7.TRIAGE_NOUL_TAU)
+            js7.stamp(spf.jev, f"triagePreFill.{name}", ans, heuristic=heuristic,
+                      applied=verdict is not None)
+            if verdict is not None:
+                setattr(spf.triagePreFill, name, verdict)
 
         # Chainable — set additively by _detect_chainable below. Deliberately
         # NOT reset here: the dataclass default is already False, and a prior
@@ -476,16 +580,52 @@ def prefill_triage(
     # Chainable detection: look for related findings (shared root function/
     # contract). Additive — only ever *sets* True, so it composes with the
     # economic-path corroboration rather than overwriting it.
-    _detect_chainable(prep_findings, findings)
+    _detect_chainable(prep_findings, findings, jev)
 
     _log(f"pre-filled triage for {len(prep_findings)} findings")
+
+
+def chain_candidates(findings: list[dict], fid: str,
+                     limit: int = js7.CHAIN_CANDIDATES_MAX) -> list[dict]:
+    """The other findings a chain Noul is asked about for *fid*. Pure. (#3747)
+
+    The ones the token test would link (a shared code reference), then the
+    ones in the same file, capped. Asking every pair of a large audit would
+    send the whole finding set with every finding; these are the pairs a
+    reviewer would look at.
+    """
+    by_id = {str(f.get("id") or f.get("candidateId") or ""): f for f in findings}
+    me = by_id.get(fid)
+    if me is None:
+        return []
+    mine = rich_tokens(me)
+    my_file = (dup_locus(me).split("::")[0] or str(me.get("file") or "")).lower()
+    linked, same_file = [], []
+    for oid, other in by_id.items():
+        if not oid or oid == fid:
+            continue
+        if mine & rich_tokens(other):
+            linked.append(other)
+        elif my_file and (dup_locus(other).split("::")[0]
+                          or str(other.get("file") or "")).lower() == my_file:
+            same_file.append(other)
+    return (linked + same_file)[:limit]
 
 
 def _detect_chainable(
     prep_findings: list[SeverityPrepFinding],
     findings: list[dict],
+    jev: JevByFinding = None,
 ) -> None:
-    """Detect potentially chainable findings by shared code references."""
+    """Detect potentially chainable findings by shared code references.
+
+    With *jev*, a pair links when the model says exploiting one finding gives
+    an attacker a capability the other needs (either direction, at the
+    threshold) instead of when their narratives share a token, which linked
+    co-located findings that merely shared a noun (#3666). The token verdict
+    is kept per pair as ``heuristicValue``. Still additive: it only ever sets
+    ``chainable``, never clears the economic-path corroboration. (#3747)
+    """
     # Extract affected code / function references per finding
     code_refs: dict[str, set[str]] = {}
     for f in findings:
@@ -496,8 +636,31 @@ def _detect_chainable(
         # title / callSequence / …) — the same substrate 7B and 6.7 chain on. (#1181)
         code_refs[fid] = rich_tokens(f)
 
+    # The model's edges, when it answered for this finding: P(A enables B) from
+    # A's request and P(B enables A) from B's. (#3747)
+    probs = {fid: js7.chain_probabilities(_answers(jev, fid)) for fid in code_refs}
+    for spf in prep_findings:
+        mine = probs.get(spf.findingId) or {}
+        if not mine:
+            continue
+        edges, token_edges, used = [], [], []
+        for oid, ans in sorted(mine.items()):
+            back = (probs.get(oid) or {}).get(spf.findingId)
+            p = max(float(ans.value), float(back.value) if back else 0.0)
+            used.extend([ans] + ([back] if back else []))
+            if p >= js7.CHAIN_EDGE_TAU:
+                edges.append(oid)
+            if code_refs.get(spf.findingId, set()) & code_refs.get(oid, set()):
+                token_edges.append(oid)
+        js7.stamp(spf.jev, "triagePreFill.chainable", used, answer=edges,
+                  heuristic=token_edges, applied=True)
+        if edges:
+            spf.triagePreFill.chainable = True
+
     # For each finding, check if any other finding shares code references
     for spf in prep_findings:
+        if probs.get(spf.findingId):
+            continue  # the model decided this one's pairs (#3747)
         my_refs = code_refs.get(spf.findingId, set())
         if not my_refs:
             continue
@@ -594,6 +757,7 @@ def score_confidence(
     findings: list[dict],
     test_results: dict | None = None,
     threat_model: dict | None = None,
+    jev: JevByFinding = None,
 ) -> None:
     """7A.3 — Score finding confidence based on evidence signals.
 
@@ -609,6 +773,13 @@ def score_confidence(
     carries one extra confidence signal, so threat context can lift an otherwise
     under-scored finding a band. Degrades unchanged when the threat model is
     empty/absent.
+
+    *jev* replaces the two coarse signals with Nouls when each clears its
+    threshold: ``bool(rootCause)`` counted a one-word root cause, and the
+    numeric regex counted any digit (#1190). They grade the write-up's
+    specificity, and the weights and bands are unchanged (7.7, #3752). The
+    "is this a real bug?" Noul is one more observed phase in
+    :func:`compute_confidence` (7.15, #3808).
     """
     finding_map: dict[str, dict] = {}
     for f in findings:
@@ -640,10 +811,26 @@ def score_confidence(
         impact_text = orig.get("impact") or ""
         impact_quantified = bool(_NUMERIC_PATTERN.search(impact_text))
 
+        answers = _answers(jev, spf.findingId)
+        for name, heuristic in (("rootCauseNamesPath", root_cause_verified),
+                                ("impactQuantified", impact_quantified)):
+            ans = answers.get(name)
+            if ans is None:
+                continue
+            verdict = js7.noul_verdict(ans, js7.CONFIDENCE_NOUL_TAU)
+            js7.stamp(spf.jev, f"confidenceScore.{name}", ans, heuristic=heuristic,
+                      applied=verdict is not None)
+            if verdict is None:
+                continue
+            if name == "rootCauseNamesPath":
+                root_cause_verified = verdict
+            else:
+                impact_quantified = verdict
+
         signals = sum([has_poc, root_cause_verified, impact_quantified])
         # A threat-model-anticipated finding is objectively corroborated: count it
         # as one more evidence signal (can only raise confidence, never lower it).
-        if finding_threat_signals(orig, threat_ctx).informed:
+        if threat_signals_for(orig, threat_ctx, answers).informed:
             signals += 1
 
         if signals >= 3:
@@ -666,11 +853,18 @@ def score_confidence(
         # outranks a lone detector hit, and one p5 ran against but could not
         # reproduce is demoted. Degrades to available signals when a phase is
         # absent; an auditor override (on the finding) wins.
+        real_bug = answers.get("realBug")
         spf.confidence = compute_confidence(
             orig,
             reproduced=spf.findingId in reproduced_ids,
             p5_ran=p5_ran,
+            jev_p=float(real_bug.value) if real_bug is not None else None,
         )
+        if real_bug is not None:
+            from audit_core.confidence import JEV_WEIGHT
+
+            js7.stamp(spf.jev, "confidence.jev", real_bug, heuristic=None,
+                      applied=JEV_WEIGHT > 0, weight=JEV_WEIGHT)
 
     _log(f"scored confidence for {len(prep_findings)} findings")
 
@@ -831,7 +1025,13 @@ def _cantina_impact_axis(ctx: dict) -> str:
     Medium → Medium, sub-Medium → Low. A single-user (bounded) scope is
     "constrained/partial value loss", which demotes an otherwise-High impact to
     the Medium band.
+
+    A typed-model axis (``ctx["impactAxis"]``, set only when its Score cleared
+    the threshold) is the input instead; the grid that reads it is unchanged.
+    (#3758)
     """
+    if ctx.get("impactAxis") in _AXIS_LEVELS:
+        return str(ctx["impactAxis"])
     sev = (ctx.get("severity") or "").strip().lower()
     if sev in ("critical", "high"):
         impact = "high"
@@ -851,7 +1051,11 @@ def _cantina_likelihood_axis(ctx: dict) -> str:
     gated on a specific state/condition is Medium; a cheap, unprivileged path in
     normal operation is High. Low auto-confidence in the exploit path demotes an
     otherwise-High likelihood to Medium.
+
+    ``ctx["likelihoodAxis"]`` is the typed-model input, as for impact. (#3758)
     """
+    if ctx.get("likelihoodAxis") in _AXIS_LEVELS:
+        return str(ctx["likelihoodAxis"])
     access = ctx.get("accessLevel") or ""
     if access == "privileged":
         return "low"
@@ -964,6 +1168,7 @@ def apply_platform_rubric(
     impact_category: str,
     platform: str,
     impact_floor: str = "",
+    signals: Mapping[str, object] | None = None,
 ) -> tuple[str, list[str]]:
     """Run the data-driven rubric engine.
 
@@ -971,11 +1176,16 @@ def apply_platform_rubric(
     ``impact_floor`` (from the threat model) suppresses the PoC/confidence caps
     that would otherwise under-rate a value-at-risk finding for lack of a PoC.
     Returns ``(adjusted_severity, applied_rules)``.
+
+    *signals* are typed-model inputs that replace a substring-derived one:
+    ``hasFundLoss``, ``impactAxis``, ``likelihoodAxis``. The rules that read
+    them are unchanged. (#3758)
     """
     ctx = _rubric_context(
         typical_sev, access_level, scope, confidence, has_poc, impact_category,
         impact_floor,
     )
+    ctx.update(signals or {})
     rule_fn = PLATFORM_RULES.get(platform)
     # Cantina grades purely through its Likelihood × Impact grid (7.3.4). The
     # generic caps are a Code4rena-style tier collapse that would double-count
@@ -1048,12 +1258,48 @@ def resolve_confidence(prep_finding) -> str:
     return band or coarse
 
 
+def _rubric_signals(spf: SeverityPrepFinding, confidence: str,
+                    answers: Mapping[str, JevAnswer]) -> dict:
+    """The 7.8 answers that clear their thresholds, stamped on *spf*. (#3758)"""
+    out: dict = {}
+    if not answers:
+        return out
+    ctx = _rubric_context(spf.typicalSeverity, spf.accessLevel, spf.scope, confidence,
+                          spf.confidenceScore.hasPoc, spf.impactCategory, spf.impactFloor)
+    for name, key, heuristic in (
+        ("cantinaImpact", "impactAxis", _cantina_impact_axis(ctx)),
+        ("cantinaLikelihood", "likelihoodAxis", _cantina_likelihood_axis(ctx)),
+    ):
+        ans = answers.get(name)
+        if ans is None:
+            continue
+        level = js7.score_label(ans, js7.CANTINA_AXIS_LEVELS, js7.CANTINA_AXIS_TAU)
+        js7.stamp(spf.jev, f"platformRubric.{key}", ans, heuristic=heuristic,
+                  applied=level is not None, answer=level or "unknown")
+        if level is not None:
+            out[key] = level
+    ans = answers.get("fundLoss")
+    if ans is not None:
+        verdict = js7.noul_verdict(ans, js7.FUND_LOSS_TAU)
+        js7.stamp(spf.jev, "platformRubric.hasFundLoss", ans,
+                  heuristic=ctx["hasFundLoss"], applied=verdict is not None)
+        if verdict is not None:
+            out["hasFundLoss"] = verdict
+    return out
+
+
 def lookup_platform_rubric(
     prep_findings: list[SeverityPrepFinding],
     scope: dict,
     limitations: list[str] | None = None,
+    jev: JevByFinding = None,
 ) -> None:
-    """7A.4 — Look up platform severity definitions and map findings."""
+    """7A.4 — Look up platform severity definitions and map findings.
+
+    *jev* feeds the two Cantina axes (Scores) and ``hasFundLoss`` (a Noul)
+    when each clears its threshold; the label substrings they replace are kept
+    as ``heuristicValue``. The rubric matrices stay deterministic. (#3758)
+    """
     # Platform lives on EngagementMeta (scope["engagement"]["platform"]);
     # the top-level read is a defensive fallback only.
     platform_raw = (
@@ -1084,10 +1330,12 @@ def lookup_platform_rubric(
         # 7A.3 runs before 7A.4, so the calibrated band is available here. (#2214)
         confidence = resolve_confidence(spf)
         has_poc = spf.confidenceScore.hasPoc
+        signals = _rubric_signals(spf, confidence, _answers(jev, spf.findingId))
         suggested, applied = apply_platform_rubric(
             spf.typicalSeverity, spf.accessLevel, spf.scope,
             confidence, has_poc, spf.impactCategory, platform,
             impact_floor=spf.impactFloor,
+            signals=signals or None,
         )
         notes = "; ".join(applied) if applied else base_note
 
@@ -1250,6 +1498,60 @@ def _finding_dup_signals(finding: dict) -> tuple[str, set[str]]:
     return cls, _dup_tokens(_dup_text(finding))
 
 
+def duplicate_candidates(orig: dict, fid: str, title: str, findings: list[dict],
+                         corpus: list[dict]) -> list[dict]:
+    """Every scored duplicate candidate for one finding, best first. Pure. (#3774)
+
+    ``{"key", "score", "title", "source", "record"}``. The order is the scan
+    order 7A.5 always used (corpus, then in-scope) sorted stably by score, so
+    the first entry is exactly the match the strict ``>`` scan picked. A
+    zero-score entry is no candidate.
+    """
+    my_cls, my_tokens = _finding_dup_signals(orig or {"title": title})
+    my_locus = dup_locus(orig) if orig else ""
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    def _key(source: str, ident: str) -> str:
+        key, n = f"{source}:{ident}", 2
+        while key in seen:
+            key, n = f"{source}:{ident}#{n}", n + 1
+        seen.add(key)
+        return key
+
+    for entry in corpus:
+        if not isinstance(entry, dict):
+            continue
+        e_cls, e_tokens = _finding_dup_signals(entry)
+        score = _dup_similarity(my_cls, my_tokens, e_cls, e_tokens, my_locus, dup_locus(entry))
+        if score > 0:
+            name = entry.get("title") or entry.get("id") or ""
+            out.append({"key": _key("corpus", str(entry.get("id") or name)), "score": score,
+                        "title": name, "source": "findings-corpus", "record": entry})
+    for other in findings:
+        oid = other.get("id") or other.get("candidateId") or ""
+        if oid == fid:
+            continue
+        o_cls, o_tokens = _finding_dup_signals(other)
+        score = _dup_similarity(my_cls, my_tokens, o_cls, o_tokens, my_locus, dup_locus(other))
+        if score > 0:
+            out.append({"key": _key("finding", str(oid or other.get("title") or "")),
+                        "score": score, "title": other.get("title") or oid,
+                        "source": "in-scope-finding", "record": other})
+    out.sort(key=lambda c: -c["score"])
+    return out
+
+
+def _dup_band(score: float) -> str:
+    if score >= 0.6:
+        return "high"
+    if score >= 0.35:
+        return "medium"
+    if score >= 0.15:
+        return "low"
+    return "none"
+
+
 def score_duplicate_likelihood(
     prep_findings: list[SeverityPrepFinding],
     findings: list[dict],
@@ -1257,6 +1559,7 @@ def score_duplicate_likelihood(
     prior_findings: list[dict] | None = None,
     *,
     engagement: str = "",
+    jev: JevByFinding = None,
 ) -> None:
     """7A.5 — Score each finding's likelihood of being a known duplicate.
 
@@ -1266,6 +1569,13 @@ def score_duplicate_likelihood(
     match sets the band; a known corpus pattern or a prior-engagement recurrence
     additionally annotates ``knownPattern`` / ``priorEngagementRef`` /
     ``suggestedRemediation``. Mutates in-place.
+
+    *jev* keeps the token scorers as candidate generators and lets the model
+    pick: a Choice over the top candidates plus ``none`` sets the match and
+    its score (P of the pick; 1 - P(none) for ``none``), and a Noul confirms a
+    known-issue match, which is dropped below the threshold. The Jaccard score
+    and match stay beside them as ``heuristicValue``. They never set
+    ``duplicateOf`` or ``recordKind``. (#3774)
     """
     corpus = corpus or []
     finding_map: dict[str, dict] = {}
@@ -1287,44 +1597,13 @@ def score_duplicate_likelihood(
         orig = finding_map.get(spf.findingId, {})
         # The primary and both comparison sides share one extractor (#1756) so a
         # rich primary is never scored against a title-only sparse comparison
-        # side (the residual #1181 asymmetry). Fall back to the prep title when
-        # the original finding is missing.
-        my_cls, my_tokens = _finding_dup_signals(orig or {"title": spf.title})
-        # The locus is the primary signal (#3536). It was recorded all along and
-        # never used, so scoring ran on title text alone.
-        my_locus = dup_locus(orig) if orig else ""
-
-        best_score = 0.0
-        best_match = ""
-        best_source = ""
-
-        # (a) historical findings corpus — same rich extractor as the primary /
-        # in-scope side so the Jaccard is symmetric (#1756).
-        for entry in corpus:
-            if not isinstance(entry, dict):
-                continue
-            e_cls, e_tokens = _finding_dup_signals(entry)
-            score = _dup_similarity(
-                my_cls, my_tokens, e_cls, e_tokens,
-                my_locus, dup_locus(entry))
-            if score > best_score:
-                best_score = score
-                best_match = entry.get("title") or entry.get("id") or ""
-                best_source = "findings-corpus"
-
-        # (b) other in-scope findings
-        for other in findings:
-            oid = other.get("id") or other.get("candidateId") or ""
-            if oid == spf.findingId:
-                continue
-            o_cls, o_tokens = _finding_dup_signals(other)
-            score = _dup_similarity(
-                my_cls, my_tokens, o_cls, o_tokens,
-                my_locus, dup_locus(other))
-            if score > best_score:
-                best_score = score
-                best_match = other.get("title") or oid
-                best_source = "in-scope-finding"
+        # side (the residual #1181 asymmetry), and the locus is the primary
+        # signal (#3536). (a) the historical corpus, then (b) the other
+        # in-scope findings, strongest first.
+        candidates = duplicate_candidates(orig, spf.findingId, spf.title, findings, corpus)
+        best_score = candidates[0]["score"] if candidates else 0.0
+        best_match = candidates[0]["title"] if candidates else ""
+        best_source = candidates[0]["source"] if candidates else ""
 
         # (c) cross-engagement known-issue store — annotate the pattern / prior
         # engagement and seed remediation; promote a prior-engagement recurrence
@@ -1334,6 +1613,17 @@ def score_duplicate_likelihood(
         remediation = ""
         match_dict = dict(orig) if orig else {"title": spf.title}
         match = store.match(match_dict)
+        answers = _answers(jev, spf.findingId)
+        known = answers.get("knownIssue")
+        if match is not None and known is not None:
+            # 7.9: a known-issue match is kept only when the model confirms it
+            # is the same bug, not merely the same class. (#3774)
+            keep = float(known.value) >= js7.KNOWN_ISSUE_TAU
+            js7.stamp(spf.jev, "duplicateLikelihood.knownIssue", known,
+                      heuristic=round(match.score, 3), applied=True, answer=keep,
+                      match=match.closestMatch)
+            if not keep:
+                match = None
         if match is not None:
             known_pattern = match.knownPattern
             prior_ref = match.priorEngagementRef
@@ -1346,14 +1636,25 @@ def score_duplicate_likelihood(
                 best_match = match.closestMatch
                 best_source = match.matchSource
 
-        if best_score >= 0.6:
-            band = "high"
-        elif best_score >= 0.35:
-            band = "medium"
-        elif best_score >= 0.15:
-            band = "low"
-        else:
-            band = "none"
+        picked_ans = answers.get("duplicateOf")
+        picked = js7.confident_label(picked_ans, js7.DUPLICATE_TAU)
+        by_key = {c["key"]: c for c in candidates[:js7.DUPLICATE_TOP_K]}
+        if picked_ans is not None:
+            applied = picked == js7.DUPLICATE_NONE or picked in by_key
+            js7.stamp(spf.jev, "duplicateLikelihood", picked_ans,
+                      heuristic={"score": round(best_score, 3), "closestMatch": best_match},
+                      applied=applied, answer=picked or "unknown")
+            if picked == js7.DUPLICATE_NONE:
+                none_p = picked_ans.probabilities.get(js7.DUPLICATE_NONE,
+                                                      picked_ans.probability or 1.0)
+                best_score = max(0.0, 1.0 - float(none_p))
+                best_match = best_source = ""
+            elif picked in by_key:
+                best_score = float(picked_ans.probability or 0.0)
+                best_match = by_key[picked]["title"]
+                best_source = by_key[picked]["source"]
+
+        band = _dup_band(best_score)
 
         # Below the floor, report the SCORE but not the match. A named
         # `closestMatch` is an invitation to merge, and a wrong one at a
@@ -1383,6 +1684,51 @@ def score_duplicate_likelihood(
 
 
 # ── Orchestrator ─────────────────────────────────────────────────────────
+
+
+def ask_prep_questions(
+    repo: Path | None,
+    output_dir: Path | None,
+    findings: list[dict],
+    threat_model: dict | None,
+    corpus: list[dict],
+    prior_findings: list[dict] | None,
+    engagement: str,
+) -> js7.Asked:
+    """Shell: one Jev request per gradeable finding, every 7A question in it.
+
+    Builds nothing and reads no source without a key. (#3719)
+    """
+    def build() -> list[js7.Request]:
+        items = build_threat_context(threat_model).items()
+        store = build_known_issue_store(corpus=corpus, prior_findings=prior_findings,
+                                        engagement=engagement)
+        reqs: list[js7.Request] = []
+        gradeable = [f for f in findings if is_gradeable(f)]
+        for i, f in enumerate(gradeable):
+            fid = f.get("id") or f.get("candidateId") or ""
+            if not fid:
+                continue
+            cls = (f.get("classification") or f.get("suggestedClassification") or "").lower().strip()
+            match = store.match(dict(f))
+            state, qs = js7.prep_request(
+                repo, f,
+                ask_impact=cls not in _CLASSIFICATION_TO_IMPACT,
+                threat_items=items,
+                related=chain_candidates(findings, fid),
+                duplicate_candidates=duplicate_candidates(
+                    f, fid, f.get("title") or "", findings, corpus)[:js7.DUPLICATE_TOP_K],
+                known_issue=({"title": match.closestMatch, "source": match.matchSource,
+                              "pattern": match.knownPattern,
+                              "remediation": match.suggestedRemediation}
+                             if match is not None else None),
+            )
+            base = f"{js7.PREP_ARTIFACT}#findings[{i}]"
+            reqs.append((fid, state, qs, js7.consumers_for(base, qs, js7.PREP_FIELDS)))
+        return reqs
+
+    return js7.ask_requests(output_dir, builder=build)
+
 
 
 def run_automated_severity_prep(
@@ -1459,8 +1805,18 @@ def run_automated_severity_prep(
     # anchored to PoC presence. (#1964/#1273)
     limitations: list[str] = []
     not_graded: list[dict] = []
+
+    # Every 7A question the typed model answers, asked once per finding before
+    # the pure steps run, which then take the answers as plain inputs. Without
+    # TYPESAFE_API_KEY nothing is asked and `jev` is None. (#3719)
+    asked = ask_prep_questions(
+        repo, output_dir, findings, threat_model, corpus, prior_findings, engagement)
+    jev = asked.answers or None
+    if note := asked.limitation("7A typed-model signals"):
+        limitations.append(note)
+
     prep_findings = categorise_impact(
-        findings, threat_model, limitations, not_graded)
+        findings, threat_model, limitations, not_graded, jev=jev)
 
     # 7A.1b — corroborate `chainable` against Phase-6.8 economic attack paths:
     # a finding a profitable path rests on is chain-corroborated. (#1176)
@@ -1471,23 +1827,24 @@ def run_automated_severity_prep(
     # `violatesAssumptions` against the p2 threat model (trust boundaries /
     # environment assumptions).
     _log("── 7A.2 Triage Pre-Fill ──")
-    prefill_triage(prep_findings, findings, test_results, threat_model)
+    prefill_triage(prep_findings, findings, test_results, threat_model, jev=jev)
 
     # 7A.3 — corroborate `hasPoc` against p5 reproductions (test-results.json);
     # confidence against the p2 threat model (anticipated boundary/assumption/bug
     # class).
     _log("── 7A.3 Confidence Auto-Score ──")
-    score_confidence(prep_findings, findings, test_results, threat_model)
+    score_confidence(prep_findings, findings, test_results, threat_model, jev=jev)
 
     # 7A.5
     _log("── 7A.5 Duplicate-Likelihood Scoring ──")
     score_duplicate_likelihood(
         prep_findings, findings, corpus, prior_findings, engagement=engagement,
+        jev=jev,
     )
 
     # 7A.4
     _log("── 7A.4 Platform Rubric Lookup ──")
-    lookup_platform_rubric(prep_findings, scope, limitations)
+    lookup_platform_rubric(prep_findings, scope, limitations, jev=jev)
 
     result = SeverityPrep(
         findings=prep_findings, coverageLimitations=limitations,

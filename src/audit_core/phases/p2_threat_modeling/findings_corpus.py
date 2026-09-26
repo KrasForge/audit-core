@@ -341,7 +341,7 @@ def ask_site_answers(repo: Path, fingerprint: dict, matches: list[CorpusMatch],
     """One request per site carrying every pattern localised to it. The shell."""
     from audit_core import jev
     from audit_core.jev_state import function_state
-    from audit_core.phases.p2_threat_modeling.jev_support import askable, output_root
+    from audit_core.phases.p2_threat_modeling.jev_index import askable, output_root
 
     by_site: dict[tuple[str, int], list[CorpusPattern]] = {}
     for m in matches:

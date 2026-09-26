@@ -161,7 +161,7 @@ def test_power_cap_records_cut_powers_with_score():
 
 def test_expression_validator_flags_an_inverted_relation():
     from audit_core.models import InvariantEntry
-    from audit_core.phases.p2_threat_modeling.jev_support import expression_match_request
+    from audit_core.phases.p2_threat_modeling.jev_index import expression_match_request
     from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
         apply_expression_validation,
     )

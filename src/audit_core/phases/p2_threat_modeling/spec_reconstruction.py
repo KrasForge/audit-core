@@ -624,7 +624,7 @@ def _detect_soroban_spec_drift(
     # Unenforced assumptions
     env_assumptions = threat_model.get("environmentAssumptions", [])
     for ea in (env_assumptions if isinstance(env_assumptions, list) else []):
-        if isinstance(ea, dict) and not ea.get("enforcedInCode"):
+        if isinstance(ea, dict) and ea.get("enforcedInCode") is not True:
             findings.append(SpecDriftFinding(
                 layer="assumption vs code",
                 expected=ea.get("assumption", ""),
@@ -839,7 +839,7 @@ def _detect_spec_drift(
     # Test coverage gaps for high-risk areas
     env_assumptions = threat_model.get("environmentAssumptions", [])
     for ea in env_assumptions:
-        if isinstance(ea, dict) and not ea.get("enforcedInCode"):
+        if isinstance(ea, dict) and ea.get("enforcedInCode") is not True:
             findings.append(SpecDriftFinding(
                 layer="assumption vs code",
                 expected=ea.get("assumption", ""),
@@ -1239,7 +1239,7 @@ def _power_override(ans: Any, heuristic: bool) -> tuple[bool, dict | None]:
     """A corroboration / member Noul read three-state; ``unknown`` keeps the regex."""
     if ans is None:
         return heuristic, None
-    from audit_core.phases.p2_threat_modeling.jev_support import tri_state
+    from audit_core.phases.p2_threat_modeling.jev_index import tri_state
 
     verdict = tri_state(ans, ACTOR_THRESHOLD)
     prov = {**ans.provenance(), "heuristicValue": heuristic}
@@ -1799,7 +1799,7 @@ def ask_invariant_model(
     answers go to :func:`_extract_invariants` as plain inputs. (#3815, #3821)
     """
     from audit_core.jev_state import function_body
-    from audit_core.phases.p2_threat_modeling.jev_support import (
+    from audit_core.phases.p2_threat_modeling.jev_index import (
         SourceIndex,
         output_root,
     )
@@ -1851,7 +1851,7 @@ def validate_invariant_expressions(
     expression: the token-overlap check in :func:`_finalise_invariants` stays
     the only thing that does. Mutates. (#3828)
     """
-    from audit_core.phases.p2_threat_modeling.jev_support import (
+    from audit_core.phases.p2_threat_modeling.jev_index import (
         SourceIndex,
         expression_match_request,
         output_root,

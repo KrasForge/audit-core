@@ -1652,7 +1652,10 @@ def _render_threat_model(d: dict) -> str:
         parts.append(_table(
             ["Assumption", "Enforced?", "Location", "Breakage Consequence"],
             [[ea.get("assumption", ""),
-              "Yes" if ea.get("enforcedInCode") else "No",
+              # "unknown" (a Jev answer that could not settle it) is
+              # truthy, and is not enforced. (#3744)
+              ("Yes" if ea.get("enforcedInCode") is True
+               else "Unknown" if ea.get("enforcedInCode") == "unknown" else "No"),
               _code(ea.get("enforcementLocation", "")),
               ea.get("breakageConsequence", "")] for ea in env_assumptions],
         ))

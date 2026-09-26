@@ -47,6 +47,15 @@ from audit_core.models import CalibratedConfidence
 DETECTION_WEIGHT = 0.40
 VALIDATION_WEIGHT = 0.40
 ECONOMIC_WEIGHT = 0.20
+#: Weight of the typed-model "is this a real, exploitable bug?" Noul (Jev,
+#: #3808). PROVISIONAL: it ships at 0 until the Tier 1 bugbench run (3.8, 7.2,
+#: 7.1, 7.10, 7.14) measures it, because the band this moves drives the
+#: low-confidence cap, the C4/CodeHawks QA demotion, the Sherlock invalid
+#: verdict and the Cantina likelihood axis on every platform. While it is 0 the
+#: term is treated as unobserved: it enters neither the mean nor the
+#: strong-phase count, exactly like a phase that did not run. Set it from the
+#: measurement, not by hand (docs/jev-integration.md §2.7).
+JEV_WEIGHT = 0.0
 
 # A phase counts as an *independent strong corroboration* at/above this score.
 STRONG_THRESHOLD = 0.70
@@ -294,6 +303,7 @@ def compute_confidence(
     reproduced: bool = False,
     p5_ran: bool = False,
     override: float | str | None = None,
+    jev_p: float | None = None,
 ) -> CalibratedConfidence:
     """Calibrated confidence for one finding, compounding across phases.
 
@@ -307,6 +317,14 @@ def compute_confidence(
 
     Degrades gracefully: a missing phase is dropped from the mean, never
     scored as zero, so the model uses whatever evidence is available.
+
+    ``jev_p`` — P(real, exploitable bug) from the typed model, over the finding
+    text and its function body. It is one more observed phase, weighted
+    :data:`JEV_WEIGHT`, and it joins the strong-phase count like the others.
+    Absent (no key, no answer) it is dropped exactly as an unrun phase is, so
+    the value and the rationale are what they were without it. The question
+    must not restate detection (which detector fired, how many), or the term
+    double-counts the detection phase. (#3808)
     """
     detection = _detection_score(finding)
     validation, val_obs = _validation_score(
@@ -320,6 +338,9 @@ def compute_confidence(
         parts.append((validation, VALIDATION_WEIGHT))
     if econ_obs:
         parts.append((economic, ECONOMIC_WEIGHT))
+    jev_obs = jev_p is not None and JEV_WEIGHT > 0
+    if jev_obs:
+        parts.append((max(0.0, min(1.0, float(jev_p))), JEV_WEIGHT))  # type: ignore[arg-type]
 
     total_w = sum(w for _, w in parts)
     log_sum = sum(w * math.log(max(s, 1e-6)) for s, w in parts)
@@ -342,6 +363,14 @@ def compute_confidence(
         rationale.append(f"economic={economic:.2f}")
     else:
         rationale.append("economic=unobserved (no p6 economics)")
+    # Named only when the model answered, so a run without it keeps the
+    # rationale it had. (#3808)
+    if jev_obs:
+        rationale.append(f"jev={float(jev_p):.2f}")  # type: ignore[arg-type]
+    elif jev_p is not None:
+        rationale.append(
+            f"jev=unobserved (answered {float(jev_p):.2f}, but JEV_WEIGHT is 0 "
+            f"until bugbench measures it)")
     if bonus:
         rationale.append(f"+{bonus:.2f} corroboration ({strong} strong phases)")
 

@@ -329,7 +329,7 @@ def triage_tasks(tasks: list[InvariantExpressionTask], rows: list[dict],
     re-ordered single-contract predicates first; none is removed. (#3876)
     """
     from audit_core.jev_questions import invariant_encodability_request
-    from audit_core.phases.p2_threat_modeling.jev_support import SourceIndex, output_root
+    from audit_core.phases.p2_threat_modeling.jev_index import SourceIndex, output_root
 
     contracts = SourceIndex(repo).contracts()
     by_id = {str(r.get("id") or ""): r for r in rows}
@@ -660,7 +660,7 @@ def validate_applied(applied: list[dict], by_id: dict[str, dict], props: dict[st
     The same shared request ``spec_reconstruction`` asks, over the applied
     (description, expression) pairs in one request. (#3828)
     """
-    from audit_core.phases.p2_threat_modeling.jev_support import (
+    from audit_core.phases.p2_threat_modeling.jev_index import (
         SourceIndex,
         expression_match_request,
         output_root,
