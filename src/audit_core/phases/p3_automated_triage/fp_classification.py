@@ -646,6 +646,174 @@ def is_test_file(file_path: str) -> bool:
     return any(seg in file_path for seg in _TEST_PATH_SEGMENTS)
 
 
+# ── typed-model (Jev) context and flow-spec judgements ─────────────────────
+#
+# The context rules read keyword presence in the finding's reason text: an
+# access finding was "guarded" when the text named an actor and a modifier, a
+# reentrancy finding "covered" when it said "transient". Neither read the code,
+# and `reentrancyLockScope` — which says where a lock actually applies — had no
+# reader at all. With TYPESAFE_API_KEY set these ask the function body instead
+# (3.12), and the flow-spec token overlap that dismissed a real overflow (#1850)
+# is checked against the statement it matched (3.13). Off without a key.
+
+#: The Noul for a reentrancy finding, over the body and the lock scope rows.
+REENTRANCY_LOCK_COVERED = (
+    "Is the external call this finding reports covered by a reentrancy lock "
+    "(a nonReentrant-style modifier, a transient-storage lock, or a global lock) "
+    "that applies to THIS function, as the reentrancyLockScope rows describe? "
+    "A lock declared in another contract, or on other functions, does not count."
+)
+
+
+def _flow_statement(detector: str, reason: str, trace_specs: list[dict],
+                    flow_specs: list[dict]) -> str:
+    """The spec statement ``classify_flow_spec_fp`` would dismiss by, or ``""``."""
+    if classify_flow_spec_fp(detector, "", reason, trace_specs, flow_specs) is None:
+        return ""
+    combined = f"{detector} {reason}".lower()
+    for ts in trace_specs:
+        for raw in [*(ts.get("externalCalls") or []), *(ts.get("risks") or [])]:
+            if raw and str(raw).lower() in combined:
+                return str(raw)
+    for fs in flow_specs:
+        for st in [*(fs.get("edgeCases") or []), *(fs.get("preconditions") or [])]:
+            toks = [t for t in str(st).lower().split() if len(t) > 4]
+            if st and sum(1 for t in toks if t in combined) >= _FLOW_SPEC_MIN_OVERLAP:
+                return str(st)
+    return ""
+
+
+def _benign_vetoed(item) -> bool:
+    """True when 3.2.1's "known benign?" answer said this row is NOT benign, so
+    the test-path and static-rule dismissals must not re-dismiss it here. (3.6)"""
+    b = (getattr(item, "jevSignals", None) or {}).get("benign") or {}
+    p = b.get("jevProbability")
+    from audit_core.phases.p3_automated_triage import jev_triage as jt
+
+    return isinstance(p, (int, float)) and p < jt.BENIGN_THRESHOLD
+
+
+def ask_jev_fp(
+    js, repo: Path | None, items: list, trace_specs: list[dict],
+    flow_specs: list[dict], lock_scope: dict | None,
+) -> tuple[dict[int, tuple], dict[int, tuple], list]:
+    """Ask the 3.12 context and 3.13 flow-spec questions. The imperative shell.
+
+    Returns ``(context, flow, results)``: ``context`` maps ``id(item)`` to
+    ``(kind, answer, P(false positive))``, ``flow`` maps it to ``(statement,
+    answer)``. Empty when the model is off.
+    """
+    from audit_core.jev import Noul
+    from audit_core.jev_questions import access_request
+    from audit_core.jev_state import function_state
+    from audit_core.phases.p3_automated_triage import jev_triage as jt
+
+    ctx: dict[int, tuple] = {}
+    flow: dict[int, tuple] = {}
+    if js is None or not js.enabled:
+        return ctx, flow, []
+    reqs: list[tuple] = []
+    meta: list[tuple] = []
+    for idx, it in enumerate(items):
+        det = str(it.detector or "").lower()
+        view = {"detector": it.detector, "file": it.file, "line": it.line,
+                "reason": jt.strip_reasoning(_match_text(it)),
+                "snippet": jt.snippet(repo, it.file, it.line)}
+        cons = f"{jt.P3_DIR}/triage.json#fp[{it.file}:{it.line}:{it.detector}]"
+        if _is_access_control_detector(det) and it.file and it.line:
+            # Shares 1.8 / 4.2: the identical request p1 and p4 ask. (#3713)
+            state, qs = access_request(repo, it.file, int(it.line))
+            if not state.get("skippedReason"):
+                reqs.append((state, {"unprivilegedReach": qs["unprivilegedReach"]}, cons))
+                meta.append(("access", idx))
+        elif "reentran" in det and it.file and it.line:
+            state = function_state(repo, it.file, int(it.line), context={
+                "finding": view, "reentrancyLockScope": lock_scope or {}})
+            if not state.get("skippedReason"):
+                reqs.append((state, {"lockCovers": Noul(REENTRANCY_LOCK_COVERED)}, cons))
+                meta.append(("reentrancy", idx))
+        stmt = _flow_statement(it.detector, jt.strip_reasoning(_match_text(it)),
+                               trace_specs, flow_specs)
+        if stmt:
+            reqs.append(({"finding": view, "specStatement": stmt}, {
+                "accepted": Noul(
+                    "Is the behaviour this finding reports explicitly accepted by "
+                    "this spec statement, so the finding describes documented, "
+                    "intended behaviour rather than a bug?")}, cons))
+            meta.append(("flow:" + stmt, idx))
+    results = jt.ask_file_groups(js, reqs)
+    for res, (kind, idx) in zip(results, meta):
+        if not res.ok:
+            continue
+        it = items[idx]
+        if kind == "access":
+            a = res.get("unprivilegedReach")
+            if a is not None:
+                ctx[id(it)] = ("access", a, 1.0 - float(a.probability or 0.0))
+        elif kind == "reentrancy":
+            a = res.get("lockCovers")
+            if a is not None:
+                ctx[id(it)] = ("reentrancy", a, float(a.probability or 0.0))
+        else:
+            a = res.get("accepted")
+            if a is not None:
+                flow[id(it)] = (kind[len("flow:"):], a)
+    return ctx, flow, results
+
+
+def _jev_context_verdict(item, heuristic: str | None, ctx: dict) -> str | None:
+    """3.12: the context-FP reason with a model answer, else *heuristic*.
+
+    Records the answer and the keyword verdict on the item either way."""
+    got = ctx.get(id(item))
+    if got is None:
+        return heuristic
+    from audit_core.phases.p3_automated_triage import jev_triage as jt
+
+    kind, ans, p_fp = got
+    item.jevSignals = {**item.jevSignals, "contextFp": jt.prov(
+        ans, kind=kind, falsePositiveProbability=round(p_fp, 4))}
+    item.heuristicValue = {**item.heuristicValue, "contextFp": heuristic or ""}
+    if p_fp < jt.CONTEXT_FP_THRESHOLD:
+        return None
+    if heuristic:
+        return heuristic
+    what = ("guarded against unprivileged callers" if kind == "access"
+            else "covered by the reentrancy lock in reentrancyLockScope")
+    return (f"Jev judged this {kind} finding {what} "
+            f"(p={p_fp:.2f}, {ans.decisionId})")
+
+
+def _jev_flow_verdict(item, heuristic: str | None, flow: dict) -> str | None:
+    """3.13: the flow-spec dismissal stands only when the model agrees."""
+    got = flow.get(id(item))
+    if got is None:
+        return heuristic
+    from audit_core.phases.p3_automated_triage import jev_triage as jt
+
+    stmt, ans = got
+    item.jevSignals = {**item.jevSignals, "flowSpec": jt.prov(ans, statement=stmt[:200])}
+    item.heuristicValue = {**item.heuristicValue, "flowSpec": heuristic or ""}
+    return heuristic if ans.holds(jt.FLOW_SPEC_THRESHOLD) else None
+
+
+def _dismissed_from(item, reason: str) -> DismissedItem:
+    """A DismissedItem that keeps the row's provenance. (#2755, #3850)"""
+    from audit_core.phases.p3_automated_triage.jev_triage import jev_row_fields
+
+    return DismissedItem(
+        detector=item.detector, file=item.file, line=item.line,
+        dismissalReason=reason, **jev_row_fields(item),
+        **({"llmReasoning": item.llmReasoning} if jev_row_fields(item) else {}),
+    )
+
+
+def _read_lock_scope(output_dir: Path | None) -> dict:
+    sa = _read_sibling(output_dir, "p3_automated_triage", "static-analysis.json")
+    scope = (sa or {}).get("reentrancyLockScope") if isinstance(sa, dict) else None
+    return scope if isinstance(scope, dict) else {}
+
+
 # ── orchestrator ───────────────────────────────────────────────────────────
 
 def _match_text(item) -> str:
@@ -660,10 +828,17 @@ def _match_text(item) -> str:
     upstream (it never reaches ``SuspiciousItem``); the complete fix is to
     propagate it there — see SHARED-EDITS. (#1850)
     """
+    reasoning = getattr(item, "llmReasoning", "") or ""
+    if "jev JEV-" in reasoning:
+        # The model's provenance line is not description text: its tokens
+        # ("model", "jev-latest") must not feed a keyword rule. (#3850)
+        from audit_core.phases.p3_automated_triage.jev_triage import strip_reasoning
+
+        reasoning = strip_reasoning(reasoning)
     parts = (
         getattr(item, "reason", "") or "",
         getattr(item, "category", "") or "",
-        getattr(item, "llmReasoning", "") or "",
+        reasoning,
     )
     return " ".join(p for p in parts if p)
 
@@ -702,6 +877,7 @@ def run_fp_classification(
     environment: dict | None = None,
     scope: dict | None = None,
     output_dir: Path | None = None,
+    repo: Path | None = None,
 ) -> Triage:
     """Phase 3.2.3 — false positive classification.
 
@@ -767,18 +943,26 @@ def run_fp_classification(
 
     _log(f"input: {len(confirmed_in)} confirmed, {len(suspicious_in)} suspicious, {len(dismissed_in)} dismissed")
 
+    # ── typed-model answers (Jev 3.12 / 3.13); empty without a key ─────
+    from audit_core import jev
+    from audit_core.phases.p3_automated_triage import jev_triage as jt
+
+    js = jev.session(jt.jev_root(output_dir), phase=jt.PHASE)
+    jctx, jflow, jresults = ask_jev_fp(
+        js, jt.resolve_repo(repo, output_dir), [*suspicious_in, *confirmed_in],
+        trace_specs, flow_specs, _read_lock_scope(output_dir) if js.enabled else None,
+    )
+
     # ── classify suspicious items ───────────────────────────────────────
     remaining_suspicious: list[SuspiciousItem] = []
     new_dismissed: list[DismissedItem] = []
     dismissed_count = 0
 
     for s in suspicious_in:
-        # 1. Test file check
-        if is_test_file(s.file):
-            new_dismissed.append(DismissedItem(
-                detector=s.detector, file=s.file, line=s.line,
-                dismissalReason="Finding in test/mock file",
-            ))
+        # 1. Test file check — unless 3.2.1's model answer already judged this
+        # row not benign: re-dismissing it here by path is the #3514 case.
+        if is_test_file(s.file) and not _benign_vetoed(s):
+            new_dismissed.append(_dismissed_from(s, "Finding in test/mock file"))
             dismissed_count += 1
             continue
 
@@ -795,33 +979,25 @@ def run_fp_classification(
             is_soroban=context.get("is_soroban", False),
             allow_blanket_rules=_severity_band(s) != "highmed",
         )
-        if fp_reason:
-            new_dismissed.append(DismissedItem(
-                detector=s.detector, file=s.file, line=s.line,
-                dismissalReason=fp_reason,
-            ))
+        if fp_reason and not _benign_vetoed(s):
+            new_dismissed.append(_dismissed_from(s, fp_reason))
             dismissed_count += 1
             continue
 
         # 3. Context-aware FP rules
-        ctx_reason = classify_context_fp(s.detector, s.file, s_text, context)
+        ctx_reason = _jev_context_verdict(
+            s, classify_context_fp(s.detector, s.file, s_text, context), jctx)
         if ctx_reason:
-            new_dismissed.append(DismissedItem(
-                detector=s.detector, file=s.file, line=s.line,
-                dismissalReason=ctx_reason,
-            ))
+            new_dismissed.append(_dismissed_from(s, ctx_reason))
             dismissed_count += 1
             continue
 
         # 4. Trace/flow spec FP rules
-        flow_reason = classify_flow_spec_fp(
+        flow_reason = _jev_flow_verdict(s, classify_flow_spec_fp(
             s.detector, s.file, s_text, trace_specs, flow_specs,
-        )
+        ), jflow)
         if flow_reason:
-            new_dismissed.append(DismissedItem(
-                detector=s.detector, file=s.file, line=s.line,
-                dismissalReason=flow_reason,
-            ))
+            new_dismissed.append(_dismissed_from(s, flow_reason))
             dismissed_count += 1
             continue
 
@@ -832,20 +1008,27 @@ def run_fp_classification(
     demoted_count = 0
 
     for c in confirmed_in:
-        ctx_reason = classify_context_fp(c.detector, c.file, _match_text(c), context)
+        heur_reason = classify_context_fp(c.detector, c.file, _match_text(c), context)
+        # A model answer can withhold this demotion; it never makes one on its
+        # own, because a confirmed lead is the one bucket a model answer never
+        # moves a row out of. (3.12)
+        ctx_reason = _jev_context_verdict(c, heur_reason, jctx) if heur_reason else heur_reason
+        if heur_reason is None and id(c) in jctx:
+            _jev_context_verdict(c, None, jctx)  # record the answer, change nothing
         if ctx_reason:
             # Only demote if the sole reason was something that's now a FP
             # If it has a risk cluster match, keep it confirmed
             if c.matchesRiskCluster:
                 remaining_confirmed.append(c)
             else:
-                new_dismissed.append(DismissedItem(
-                    detector=c.detector, file=c.file, line=c.line,
-                    dismissalReason=ctx_reason,
-                ))
+                new_dismissed.append(_dismissed_from(c, ctx_reason))
                 demoted_count += 1
         else:
             remaining_confirmed.append(c)
+    note = jt.skip_note(jresults, "false-positive")
+    if note:
+        notes_in = f"{notes_in}; {note}" if notes_in else note
+    js.flush()
 
     _log(
         f"dismissed {dismissed_count} suspicious, "

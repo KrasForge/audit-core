@@ -340,7 +340,45 @@ def build_review_queue_additions(triage: Triage) -> list[dict]:
             })
             seen.add(key)
 
-    return additions
+    return _jev_score_additions(triage, additions)
+
+
+#: Rungs of the per-file review-queue Score (3.15): priority 1 is the most
+#: urgent, as in the binary 1 / 2 it replaces.
+REVIEW_PRIORITY_LEVELS = 5
+
+
+def _jev_score_additions(triage: Triage, additions: list[dict]) -> list[dict]:
+    """Re-grade each added file from its leads' true-positive probabilities.
+
+    The binary priority sorted a file with one weak lead beside a file with
+    ten strong ones. When the 3.8 probabilities exist, each file's priority is
+    a Score over the chance that at least one of its confirmed or suspicious
+    leads is real (noisy-or), on ``REVIEW_PRIORITY_LEVELS`` rungs, and the
+    additions are ordered by it. It asks the model nothing new: it consumes
+    3.8's answers, whose ids it lists. Without them the list is unchanged.
+    (Jev 3.15, #3826)
+    """
+    per_file: dict[str, list] = {}
+    for row in (*triage.confirmedLeads, *triage.suspicious):
+        if row.file and row.jevProbability is not None:
+            per_file.setdefault(row.file, []).append(row)
+    if not per_file:
+        return additions
+    for entry in additions:
+        file = str(entry.get("entryPoint", "")).split(":", 1)[0]
+        rows = per_file.get(file)
+        if not rows:
+            continue
+        miss = 1.0
+        for r in rows:
+            miss *= 1.0 - min(max(float(r.jevProbability), 0.0), 1.0)
+        agg = 1.0 - miss
+        entry["heuristicValue"] = entry["priority"]
+        entry["priority"] = 1 + round((1.0 - agg) * (REVIEW_PRIORITY_LEVELS - 1))
+        entry["jevProbability"] = round(agg, 4)
+        entry["jevDecisionIds"] = sorted({r.jevDecisionId for r in rows if r.jevDecisionId})
+    return sorted(additions, key=lambda e: e["priority"])
 
 
 # ── orchestrator ───────────────────────────────────────────────────────────
@@ -547,6 +585,19 @@ def run_phase3_synthesis(
     review_priority_queue = synthesize_review_priority_queue(
         threat_model, triage, coverage_analysis, known_exploits,
     )
+    # Jev 3.16: model pairings and a queue Score beside the token tests and
+    # the boost stack. Returns the inputs unchanged without a key. (#3834)
+    from audit_core import jev
+    from audit_core.phases.p3_automated_triage import jev_triage as jt
+    from audit_core.phases.p3_automated_triage.cross_referencing import jev_synthesis
+
+    js = jev.session(jt.jev_root(output_dir), phase=jt.PHASE)
+    if js.enabled:
+        threatened_invariants, attack_tree_coverage, review_priority_queue, _ = jev_synthesis(
+            js, jt.resolve_repo(None, output_dir), triage, threat_model, invariants,
+            threatened_invariants, attack_tree_coverage, review_priority_queue,
+        )
+        js.flush()
     unvalidated_hypotheses = find_unvalidated_hypotheses(threat_model, triage)
     spec_drift_correlations = correlate_spec_drift_with_triage(threat_model, triage)
     audit_synopsis = build_audit_synopsis(

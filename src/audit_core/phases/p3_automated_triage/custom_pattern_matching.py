@@ -448,16 +448,94 @@ def _collect_tokens(
     return tokens
 
 
+def _bucket_tokens(buckets: list[str]) -> set[str]:
+    """A bucket name and its ``-`` atoms, as ``_collect_tokens`` splits them."""
+    out: set[str] = set()
+    for b in buckets:
+        out.add(b.lower())
+        out.update(part for part in b.lower().split("-") if part)
+    return out
+
+
+def jev_rule_category_decision(
+    repo: Path | None, fingerprint: dict, attack_surface: dict, threat_model: dict,
+    heuristic: list[dict], output_dir: Path | None,
+) -> dict | None:
+    """Ask the shared 1.2 protocol-category request and re-select. The shell.
+
+    ``None`` without TYPESAFE_API_KEY. Otherwise ``{"selected", "heuristicValue",
+    "buckets", "_activated"}``: the model-routed categories, the token
+    intersection's, each bucket's answer, and the activation rows to run.
+    The state is the in-scope skeletons, built by
+    ``jev_questions.protocol_category_request`` exactly as p1 builds it, so the
+    p1 answer is reused from the cache. (#3740)
+    """
+    from audit_core import jev
+
+    if not jev.enabled() or repo is None:
+        return None
+    from audit_core.jev_questions import protocol_category_request
+    from audit_core.phases.p3_automated_triage import jev_triage as jt
+    from audit_core.sol_scope import select_sol_sources
+
+    scope = {}
+    root = jt.jev_root(output_dir)
+    if root is not None:
+        try:
+            scope = json.loads((root / "p0_scoping" / "scope.json").read_text()) or {}
+        except (OSError, ValueError):
+            scope = {}
+    files = select_sol_sources(Path(repo), scope if isinstance(scope, dict) else {}).files
+    if not files:
+        return None
+    state, qs = protocol_category_request(repo, files)
+    with jev.session(root, phase=jt.PHASE) as js:
+        res = js.ask(state, qs,
+                     consumer=f"{jt.P3_DIR}/static-analysis.json#ruleCategoryDecision")
+    if not res.ok:
+        return None
+    probs = {b: float(a.probability or 0.0) for b, a in (res.answers or {}).items()}
+    activated = select_rule_categories(fingerprint, attack_surface, threat_model,
+                                       bucket_probs=probs)
+    return {
+        "selected": [a["category"] for a in activated],
+        "heuristicValue": [a["category"] for a in heuristic],
+        "buckets": {b: {"jevDecisionId": a.decisionId,
+                        "jevProbability": round(float(a.probability or 0.0), 4)}
+                    for b, a in sorted((res.answers or {}).items())},
+        "_activated": activated,
+    }
+
+
 def select_rule_categories(
     fingerprint: dict,
     attack_surface: dict,
     threat_model: dict,
+    *,
+    bucket_probs: dict[str, float] | None = None,
 ) -> list[dict]:
     """Determine which custom rule categories to activate.
 
     Returns a list of ``{"category": str, "reason": str}`` dicts.
+
+    *bucket_probs* is the p1 protocol-category multi-Noul (Jev 1.2, read here
+    as 3.2): bucket → P(this protocol is that bucket). When given, the
+    category tokens come from the buckets at or above the bench threshold
+    instead of from ``fingerprint.category``, whose keyword resolution read a
+    Cosmos bridge as governance from its comments (#3311). Every other token
+    source is unchanged. (#3740)
     """
-    tokens = _collect_tokens(fingerprint, attack_surface, threat_model)
+    if bucket_probs:
+        from audit_core.phases.p3_automated_triage.jev_triage import (
+            CATEGORY_BUCKET_THRESHOLD,
+        )
+
+        tokens = _collect_tokens({**fingerprint, "category": ""}, attack_surface,
+                                 threat_model)
+        tokens |= _bucket_tokens(
+            [b for b, p in bucket_probs.items() if p >= CATEGORY_BUCKET_THRESHOLD])
+    else:
+        tokens = _collect_tokens(fingerprint, attack_surface, threat_model)
     activated: list[dict] = []
 
     for category, triggers in sorted(CATEGORY_TRIGGERS.items()):
@@ -762,6 +840,13 @@ def run_custom_pattern_matching(
 
     # ── select categories ───────────────────────────────────────────────
     activated = select_rule_categories(fingerprint, attack_surface, threat_model)
+    # Jev 3.2 (shares 1.2): with a key, the per-bucket protocol-category Nouls
+    # route the rule categories; the token intersection is kept beside them.
+    # None without a key. (#3740)
+    category_decision = jev_rule_category_decision(
+        repo, fingerprint, attack_surface, threat_model, activated, output_dir)
+    if category_decision:
+        activated = category_decision.pop("_activated")
     _log(f"activated categories: {len(activated)}")
 
     runs: list[StaticAnalysisRun] = []
@@ -779,6 +864,7 @@ def run_custom_pattern_matching(
             runs=runs,
             customRuleSets=custom_rule_sets,
             notes=notes,
+            ruleCategoryDecision=category_decision or {},
         )
 
     # ── resolve rules dir ───────────────────────────────────────────────
@@ -846,6 +932,7 @@ def run_custom_pattern_matching(
         runs=runs,
         customRuleSets=custom_rule_sets,
         notes=notes,
+        ruleCategoryDecision=category_decision or {},
     )
 
     # ── save summary ────────────────────────────────────────────────────

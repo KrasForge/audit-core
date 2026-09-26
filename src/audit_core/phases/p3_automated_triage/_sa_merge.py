@@ -156,6 +156,7 @@ def scope_beside(artifact: Path | str) -> dict:
 
 def merge_into(
     existing: dict | None, incoming: dict, scope: dict | None = None,
+    *, jev_scope: dict | None = None,
 ) -> dict:
     """Fold an *incoming* static-analysis doc into *existing*, preserving coverage.
 
@@ -170,7 +171,7 @@ def merge_into(
     """
     if not existing:
         return recompute_degraded_tools(
-            drop_out_of_scope_findings(dict(incoming), scope))
+            drop_out_of_scope_findings(dict(incoming), scope, jev_scope=jev_scope))
     out = dict(existing)
     out["runs"] = merge_runs(existing.get("runs"), incoming.get("runs"))
     for key, value in incoming.items():
@@ -183,10 +184,59 @@ def merge_into(
     # must not still look like it contributed. Applied at the merge as well as
     # at the write, so an in-memory consumer sees the same set. Idempotent.
     # (#3478, #3479, #3480)
-    return recompute_degraded_tools(drop_out_of_scope_findings(out, scope))
+    return recompute_degraded_tools(
+        drop_out_of_scope_findings(out, scope, jev_scope=jev_scope))
 
 
-def drop_out_of_scope_findings(data: dict, scope: dict | None = None) -> dict:
+#: Source suffixes whose files the typed model is asked about (3.3). An
+#: artefact anchor (`audit-output/.../intake.json`) is never target code to
+#: judge; the path rule's carve-out for it stands.
+_JEV_SCOPE_SUFFIXES = (".sol", ".vy", ".rs", ".cairo", ".move", ".fe", ".huff", ".yul")
+
+
+def jev_scope_beside(path: Path | str, data: dict, repo: Path | None = None) -> dict | None:
+    """Per-file "is this audited target code?" answers for *data*'s findings.
+
+    The imperative shell of Jev 3.3. Shares 0.2 / 1.1: each file is asked with
+    :func:`audit_core.jev_questions.in_scope_file_request`, the identical request
+    p0 and p1 make, so the answer is one cached decision with several
+    consumers. ``None`` without TYPESAFE_API_KEY (no request, no change), else
+    ``{finding file: {"probability", "jevDecisionId"}}``. (#3748)
+    """
+    from audit_core import jev
+
+    if not jev.enabled() or not isinstance(data, dict):
+        return None
+    from audit_core.jev_questions import in_scope_file_request
+    from audit_core.phases.p3_automated_triage import jev_triage as jt
+
+    p = Path(path)
+    repo = jt.resolve_repo(repo, p.parent)
+    files = sorted({
+        str(f.get("file") or "") for r in (data.get("runs") or []) if isinstance(r, dict)
+        for f in (r.get("findings") or []) if isinstance(f, dict)
+    } - {""})
+    files = [f for f in files if f.lower().endswith(_JEV_SCOPE_SUFFIXES)]
+    reqs, keep = [], []
+    for f in files:
+        state, qs = in_scope_file_request(repo, jt.rel_path(repo, f))
+        if state.get("skippedReason"):
+            continue
+        reqs.append((state, qs, f"{jt.P3_DIR}/static-analysis.json#outOfScopeJev[{f}]"))
+        keep.append(f)
+    out: dict[str, dict] = {}
+    with jev.session(jt.jev_root(p.parent), phase=jt.PHASE) as js:
+        for f, res in zip(keep, jt.ask_file_groups(js, reqs)):
+            ans = res.get("inScope") if res.ok else None
+            if ans is not None:
+                out[f] = {"probability": float(ans.probability or 0.0),
+                          "jevDecisionId": ans.decisionId}
+    return out or None
+
+
+def drop_out_of_scope_findings(
+    data: dict, scope: dict | None = None, *, jev_scope: dict | None = None,
+) -> dict:
     """Remove findings about code that is not the target. (#3478, #3479)
 
     Applied to the assembled artefact rather than to each analyzer, because the
@@ -215,11 +265,19 @@ def drop_out_of_scope_findings(data: dict, scope: dict | None = None) -> dict:
     guess. Without it this dropped 85 in-scope findings as "test" on a project
     whose audited contracts live under `test/`, while retaining 863 on the
     generated tree the same scope.json lists as `outOfScope`. (#3514)
+
+    *jev_scope* (from :func:`jev_scope_beside`) is the per-file "is this
+    audited target code?" probability. Where it has an answer, a finding is
+    dropped exactly when that probability is under the bench threshold, and
+    the path rule's verdict is recorded beside it in ``outOfScopeJev``; files
+    it did not answer keep the path rule. (Jev 3.3, #3748)
     """
+    from audit_core.phases.p3_automated_triage.jev_triage import SCOPE_THRESHOLD
     from audit_core.sol_scope import out_of_scope_finding
 
     dropped = 0
     reasons: dict[str, int] = {}
+    jev_rows: dict[str, dict] = {}
     for run in data.get("runs") or []:
         if not isinstance(run, dict):
             continue
@@ -229,6 +287,18 @@ def drop_out_of_scope_findings(data: dict, scope: dict | None = None) -> dict:
                 out_of_scope_finding(finding.get("file", ""), scope)
                 if isinstance(finding, dict) else ""
             )
+            ans = (jev_scope or {}).get(finding.get("file", "")) \
+                if isinstance(finding, dict) else None
+            if ans is not None:
+                heuristic = reason
+                drop = float(ans["probability"]) < SCOPE_THRESHOLD
+                reason = "jev: not audited target code" if drop else ""
+                jev_rows[finding.get("file", "")] = {
+                    "decision": "drop" if drop else "keep",
+                    "heuristicValue": heuristic or "keep",
+                    "jevDecisionId": ans["jevDecisionId"],
+                    "jevProbability": round(float(ans["probability"]), 4),
+                }
             if reason:
                 dropped += 1
                 reasons[reason] = reasons.get(reason, 0) + 1
@@ -251,6 +321,10 @@ def drop_out_of_scope_findings(data: dict, scope: dict | None = None) -> dict:
     for key, count in reasons.items():
         merged[key] = _as_count(merged.get(key)) + count
     data["outOfScopeDropReasons"] = dict(sorted(merged.items()))
+    if jev_rows:
+        # Only when the model answered: a no-key write carries no new key.
+        prev = data.get("outOfScopeJev") if isinstance(data.get("outOfScopeJev"), dict) else {}
+        data["outOfScopeJev"] = dict(sorted({**prev, **jev_rows}.items()))
     return data
 
 

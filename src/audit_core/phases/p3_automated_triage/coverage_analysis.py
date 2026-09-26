@@ -324,6 +324,90 @@ def prioritise_review_targets(
     return targets
 
 
+#: Rungs of the 3.17 value/privilege Score, lowest first; the top two map to
+#: ``critical``. Provisional until measured on bugbench.
+BLIND_SPOT_LEVELS = ["none", "low", "significant", "high"]
+_BLIND_SPOT_CRITICAL_LEVEL = 2
+_BLIND_SPOT_SKELETON_CHARS = 24_000
+
+
+def jev_score_review_targets(
+    repo: Path | None, targets: list[dict], zero_cov_functions: list[dict],
+    output_dir: Path | None,
+) -> list[dict]:
+    """Grade each blind spot by what its untested code controls. The shell.
+
+    ``priority`` came from a filename substring: an uncovered view helper in
+    ``FeeMath.sol`` was ``critical`` and an uncovered ``withdraw`` in a neutral
+    file ``high``. With TYPESAFE_API_KEY set, one Score per target file over its
+    uncovered function bodies (the file's skeleton when function coverage is
+    unknown) decides it, the substring value stays as ``heuristicValue``, and
+    the list is ordered by the Score. *targets* unchanged without a key.
+    (Jev 3.17, #3839)
+    """
+    from audit_core import jev
+
+    if not targets or not jev.enabled():
+        return targets
+    from audit_core.jev import Score
+    from audit_core.jev_state import function_state
+    from audit_core.phases.p3_automated_triage import jev_triage as jt
+
+    q = Score("How much value or privilege does this untested code control? "
+              "Judge from what the uncovered functions do: moving funds, changing "
+              "prices or shares, or granting roles rank high; views and pure helpers low.",
+              BLIND_SPOT_LEVELS)
+    items, owners = [], []
+    for t in targets:
+        f = str(t.get("file") or "")
+        bodies = {}
+        for zf in zero_cov_functions:
+            zfile = str(zf.get("file") or "")
+            if zfile and (zfile.endswith(f) or f.endswith(zfile)) and zf.get("line"):
+                st = function_state(repo, f, int(zf["line"]))
+                if st.get("function"):
+                    bodies[str(st.get("name"))] = st["function"]
+        state: dict = {"file": jt.rel_path(repo, f)}
+        if bodies:
+            state["uncoveredFunctions"] = bodies
+        else:
+            text = jt._read(repo, f)
+            if text is None:
+                continue
+            try:
+                from audit_core.phases.p1_fingerprinting.skeleton import skeletonize
+
+                skel = skeletonize(text, Path(f).suffix or ".sol")
+            except Exception:  # noqa: BLE001 - the skeleton is an aid
+                skel = text
+            if len(skel) > _BLIND_SPOT_SKELETON_CHARS:
+                continue
+            state["skeleton"] = skel
+        items.append((state, {"control": q}))
+        owners.append(t)
+    if not items:
+        return targets
+    with jev.session(jt.jev_root(output_dir), phase=jt.PHASE) as js:
+        results = js.ask_many(items, consumers=[
+            f"{jt.P3_DIR}/coverage-analysis.json#reviewTargets[{t.get('file', '')}]"
+            for t in owners])
+    scored: dict[int, int] = {}
+    for t, res in zip(owners, results):
+        ans = res.get("control") if res.ok else None
+        if ans is None:
+            continue
+        lvl = ans.level()
+        scored[id(t)] = lvl
+        t["heuristicValue"] = t["priority"]
+        t["priority"] = "critical" if lvl >= _BLIND_SPOT_CRITICAL_LEVEL else "high"
+        t.update(jt.prov(ans, jevLevel=BLIND_SPOT_LEVELS[lvl]))
+    if not scored:
+        return targets
+    rank = {"critical": 0, "high": 1}
+    return sorted(targets, key=lambda t: (rank.get(t["priority"], 2),
+                                          -scored.get(id(t), -1)))
+
+
 def _matches_sensitive_pattern(filename: str) -> bool:
     """Check if a filename matches any sensitive pattern."""
     lower = filename.lower()
@@ -1226,6 +1310,10 @@ def run_coverage_analysis(
 
     # Prioritise
     review_targets = prioritise_review_targets(zero_cov, low_branch, attack_surface, happy_path)
+    # Jev 3.17: a Score over the untested body replaces the filename test.
+    # Unchanged without a key. (#3839)
+    review_targets = jev_score_review_targets(
+        repo, review_targets, zero_cov_functions, output_dir)
     _log(f"review targets: {len(review_targets)}")
 
     # Build result

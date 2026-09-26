@@ -3516,6 +3516,13 @@ class StaticAnalysis(_Artefact):
     #: ``{excluded segment: count}`` behind that tally, so a future analyzer
     #: that reintroduces a leak shows up as a number rather than as silence.
     outOfScopeDropReasons: dict = field(default_factory=dict)
+    #: Jev 3.2: the rule categories the protocol-category Nouls selected, the
+    #: token intersection's selection as ``heuristicValue``, and each bucket's
+    #: decision. Written only when the model ran; pruned while empty. (#3740)
+    ruleCategoryDecision: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return _prune_unset(asdict(self), ("ruleCategoryDecision",))  # type: ignore[return-value]
 
 
 # ── correlation.json (declarative triage promotion, #1987/#2018) ─────────────
@@ -3535,6 +3542,12 @@ class CorrelationEntry:
     # (detector, file, line); this field used to be missing, so every verdict
     # keyed at line 0 and never reached the row it was computed for. (#3900)
     line: int = 0
+    #: The Jev 3.8 probability fed in as ``true_positive``, its decision id,
+    #: and the file-level-only decision it sat beside. Pruned while unset, so
+    #: a no-key run is byte-identical. (#3822)
+    jevProbability: float | None = None
+    jevDecisionId: str = ""
+    heuristicValue: str = ""
 
 
 @dataclass
@@ -3550,6 +3563,10 @@ class Correlation(_Artefact):
     needsReviewCount: int = 0
     blockedCount: int = 0
     notes: str = ""
+
+    def to_dict(self) -> dict:
+        # Jev fields only when the model's answer fed a decision. (#3822)
+        return _prune_unset(asdict(self))  # type: ignore[return-value]
 
 
 # ── taint.json (inter-procedural taint over Slither IR, #1988/#2018) ─────────
@@ -3815,6 +3832,27 @@ class ZkProvenance(_Artefact):
 
 # ── triage.json ───────────────────────────────────────────────────────────
 
+#: The Jev fields a triage row (and the other p3 rows that take a model
+#: answer) carries. Written only when the model actually answered, and pruned
+#: from ``to_dict`` while unset, so a run without ``TYPESAFE_API_KEY`` writes
+#: exactly the bytes it wrote before the fields existed. (#3783, #3850)
+JEV_ROW_FIELDS: tuple[str, ...] = (
+    "jevProbability", "jevDecisionId", "jevSignals", "heuristicValue",
+)
+
+
+def _prune_unset(obj: object, keys: tuple[str, ...] = JEV_ROW_FIELDS) -> object:
+    """Drop *keys* whose value is unset (None / "" / {} / []), recursively. Pure."""
+    if isinstance(obj, dict):
+        return {
+            k: _prune_unset(v, keys) for k, v in obj.items()
+            if not (k in keys and v in (None, "", {}, []))
+        }
+    if isinstance(obj, list):
+        return [_prune_unset(v, keys) for v in obj]
+    return obj
+
+
 @dataclass
 class ConfirmedLead:
     detector: str = ""
@@ -3835,6 +3873,20 @@ class ConfirmedLead:
     correlationGroup: str = ""
     llmReasoning: str = ""
     tool: str = ""   # reporting tool, for independent-corroboration checks (#1051)
+    #: The true-positive probability of the finding (Jev 3.8), the field a
+    #: bugbench threshold sweep reads (``--probability-field jevProbability``),
+    #: and its decision id in ``jev-decisions.json``. ``None`` means the model
+    #: did not score the row, which is not the same claim as a low score.
+    #: (#3783, #3850)
+    jevProbability: float | None = None
+    jevDecisionId: str = ""
+    #: The other model answers this row took, keyed by question (``severity``,
+    #: ``category``, ``styleOrGas``, ``benign``, ``threat``, ``contextFp``, …),
+    #: each with its ``jevDecisionId`` / ``jevProbability``. (#3715)
+    jevSignals: dict = field(default_factory=dict)
+    #: The heuristic value of every field a model answer replaced or sat beside
+    #: (``bucket``, ``severity``, ``category``, ``confidence``, …). (§2.3)
+    heuristicValue: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3852,6 +3904,20 @@ class SuspiciousItem:
     correlationGroup: str = ""
     llmReasoning: str = ""
     tool: str = ""   # reporting tool, for independent-corroboration checks (#1051)
+    #: The true-positive probability of the finding (Jev 3.8), the field a
+    #: bugbench threshold sweep reads (``--probability-field jevProbability``),
+    #: and its decision id in ``jev-decisions.json``. ``None`` means the model
+    #: did not score the row, which is not the same claim as a low score.
+    #: (#3783, #3850)
+    jevProbability: float | None = None
+    jevDecisionId: str = ""
+    #: The other model answers this row took, keyed by question (``severity``,
+    #: ``category``, ``styleOrGas``, ``benign``, ``threat``, ``contextFp``, …),
+    #: each with its ``jevDecisionId`` / ``jevProbability``. (#3715)
+    jevSignals: dict = field(default_factory=dict)
+    #: The heuristic value of every field a model answer replaced or sat beside
+    #: (``bucket``, ``severity``, ``category``, ``confidence``, …). (§2.3)
+    heuristicValue: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3861,6 +3927,20 @@ class DismissedItem:
     line: int = 0
     dismissalReason: str = ""
     llmReasoning: str = ""
+    #: The true-positive probability of the finding (Jev 3.8), the field a
+    #: bugbench threshold sweep reads (``--probability-field jevProbability``),
+    #: and its decision id in ``jev-decisions.json``. ``None`` means the model
+    #: did not score the row, which is not the same claim as a low score.
+    #: (#3783, #3850)
+    jevProbability: float | None = None
+    jevDecisionId: str = ""
+    #: The other model answers this row took, keyed by question (``severity``,
+    #: ``category``, ``styleOrGas``, ``benign``, ``threat``, ``contextFp``, …),
+    #: each with its ``jevDecisionId`` / ``jevProbability``. (#3715)
+    jevSignals: dict = field(default_factory=dict)
+    #: The heuristic value of every field a model answer replaced or sat beside
+    #: (``bucket``, ``severity``, ``category``, ``confidence``, …). (§2.3)
+    heuristicValue: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3882,6 +3962,11 @@ class Triage(_Artefact):
     # "unknown / not analysed" rather than "no leads". Default False. (#1279)
     degraded: bool = False
 
+    def to_dict(self) -> dict:
+        # The Jev row fields are written only when the model ran; unset, they
+        # are pruned so a no-key run stays byte-identical. (#3783)
+        return _prune_unset(asdict(self))  # type: ignore[return-value]
+
 
 # ── Known-exploit pattern matcher (Phase 3.2 extension) ──────────────────
 
@@ -3900,6 +3985,13 @@ class KnownExploitMatch:
     confidence: str = ""  # high | medium | low
     reference: str = ""
     notes: str = ""
+    #: Jev 3.18: P(the target exhibits this exploit's precondition), its
+    #: decision id, the match-strength Score, and the hit-count confidence it
+    #: replaced as ``heuristicValue``. Pruned while unset. (#3843)
+    jevProbability: float | None = None
+    jevDecisionId: str = ""
+    jevSignals: dict = field(default_factory=dict)
+    heuristicValue: str = ""
 
 
 @dataclass
@@ -3908,6 +4000,9 @@ class KnownExploitReport(_Artefact):
     patternsChecked: int = 0
     highConfidenceCount: int = 0
     notes: str = ""
+
+    def to_dict(self) -> dict:
+        return _prune_unset(asdict(self))  # type: ignore[return-value]
 
 
 # ── Phase 4.8 — Async-Composition Review Lane ────────────────────────────

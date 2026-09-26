@@ -277,15 +277,18 @@ def _emit(
     if path.name == "static-analysis.json" and isinstance(data, dict):
         from audit_core.phases.p3_automated_triage._sa_merge import (
             drop_out_of_scope_findings,
+            jev_scope_beside,
             recompute_degraded_tools,
             scope_beside,
         )
 
         # Scope first, then the summary. (#3478, #3479, #3480)
         # The engagement's scope.json is read beside the artefact so an explicit
-        # `inScope` entry outranks the directory-name guess. (#3514)
+        # `inScope` entry outranks the directory-name guess. (#3514) With a
+        # TYPESAFE_API_KEY the per-file target-code answer decides. (#3748)
         data = recompute_degraded_tools(
-            drop_out_of_scope_findings(dict(data), scope_beside(path)))
+            drop_out_of_scope_findings(dict(data), scope_beside(path),
+                                       jev_scope=jev_scope_beside(path, data)))
     # A diagnostic run's output must never be mistaken for engagement output.
     # Stamped at the write, which is the one place every producer passes
     # through, so skipping the phase gate is not free. (#3505)
@@ -4271,6 +4274,7 @@ def _cmd_fp_classification(args: argparse.Namespace) -> None:
         triage, fingerprint, actors,
         threat_model=threat_model,
         output_dir=triage_dir,
+        repo=repo,
     )
 
     triage_path = triage_dir / "triage.json"
@@ -4369,7 +4373,7 @@ def _cmd_triage_workflow(args: argparse.Namespace) -> None:
     )
     result = run_triage_workflow(
         static_analysis, threat_model, fingerprint, attack_surface,
-        output_dir=triage_dir, scope=scope,
+        output_dir=triage_dir, scope=scope, repo=repo,
     )
 
     triage_path = triage_dir / "triage.json"
@@ -4395,7 +4399,9 @@ def _cmd_correlate(args: argparse.Namespace) -> None:
         args.threat_model, output_dir / "p2_threat_modeling" / "threat-model.json",
         None, "threat-model.json",
     )
-    result = run_correlation(static_analysis or None, threat_model or None)
+    # triage.json carries the Jev 3.8 probability when the model ran. (#3822)
+    result = run_correlation(static_analysis or None, threat_model or None,
+                             triage=_read_json_or_none(triage_dir / "triage.json"))
     _emit(triage_dir / "correlation.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
@@ -4578,12 +4584,17 @@ def _cmd_standard_static_analyzers(args: argparse.Namespace) -> None:
     # Merge rather than overwrite: the source-level ``*_scan`` detectors fold their
     # rows into this same artefact, and writing ``result.to_dict()`` wholesale threw
     # away all 65 of them whenever the analyzers ran after ``scan_all``. (#3290)
-    from audit_core.phases.p3_automated_triage._sa_merge import merge_into
+    from audit_core.phases.p3_automated_triage._sa_merge import (
+        jev_scope_beside,
+        merge_into,
+    )
 
     existing = _load_json(None, sa_path, None, "static-analysis.json") if sa_path.exists() else None
+    incoming = result.to_dict()
     _emit(
         sa_path,
-        merge_into(existing, result.to_dict()),
+        merge_into(existing, incoming,
+                   jev_scope=jev_scope_beside(sa_path, incoming, repo)),
         markdown=getattr(args, "markdown", False),
     )
 

@@ -470,7 +470,57 @@ def collect_findings(output_dir: Path) -> list[dict]:
                         "tool": row.get("tool") or tool,
                         "source": row.get("source") or rel.split("/")[0],
                     })
-    return rows
+    return _join_triage_probabilities(Path(output_dir), rows)
+
+
+#: The triage-row fields a probability sweep can read off a scored row.
+_TRIAGE_PROBABILITY_FIELDS = ("jevProbability", "jevDecisionId")
+
+
+def _join_triage_probabilities(output_dir: Path, rows: list[dict]) -> list[dict]:
+    """Carry the p3 true-positive probability onto the rows bugbench scores.
+
+    The Jev 3.8 probability lands on the ``triage.json`` bucket rows, and the
+    rows this benchmark scores come from ``static-analysis.json``, which the
+    triage never rewrites. Without the join ``--probability-field
+    jevProbability`` would read every row as unscored and the sweep would
+    measure nothing. Keyed on (detector, file, line), then (file, line) so a
+    same-line duplicate the triage merged into its survivor takes the
+    survivor's score. A row the model never saw stays unscored, which the
+    sweep counts apart from a low score. A run without the model adds nothing.
+    (#3783)
+    """
+    path = output_dir / "p3_automated_triage" / "triage.json"
+    if not path.is_file():
+        return rows
+    try:
+        triage = json.loads(path.read_text(errors="replace"))
+    except (OSError, ValueError):
+        return rows
+    if not isinstance(triage, dict):
+        return rows
+    exact: dict[tuple, dict] = {}
+    loose: dict[tuple, dict] = {}
+    for key in ("confirmedLeads", "suspicious", "dismissed"):
+        for r in triage.get(key) or []:
+            if not isinstance(r, dict) or r.get("jevProbability") is None:
+                continue
+            fields = {k: r[k] for k in _TRIAGE_PROBABILITY_FIELDS if k in r}
+            exact.setdefault((r.get("detector"), r.get("file"), r.get("line")), fields)
+            prev = loose.get((r.get("file"), r.get("line")))
+            if prev is None or float(fields["jevProbability"]) > float(prev["jevProbability"]):
+                loose[(r.get("file"), r.get("line"))] = fields
+    if not exact:
+        return rows
+    out = []
+    for row in rows:
+        if row.get("jevProbability") is None:
+            hit = exact.get((row.get("detector"), row.get("file"), row.get("line"))) \
+                or loose.get((row.get("file"), row.get("line")))
+            if hit:
+                row = {**row, **hit}
+        out.append(row)
+    return out
 
 
 def collect_kill_rates(runs: dict[str, Path], corpus: dict) -> dict:
