@@ -2410,6 +2410,11 @@ class PrivilegeMatrixEntry:
     canSteal: bool = False
     canFreeze: bool = False
     canBrick: bool = False
+    #: Typed-model provenance per danger flag (``canSteal`` / ``canFreeze`` /
+    #: ``canBrick``): the Noul's probability and decision id, with the keyword
+    #: flag as ``heuristicValue``. The flags above are the Noul read at the
+    #: bench threshold. Absent without Jev. (#3844)
+    jev: dict | None = jev_field()
 
 
 @dataclass
@@ -2426,6 +2431,13 @@ class Hypothesis:
     weakestActor: str = ""
     profitability: str = ""
     feasibility: str = ""
+    #: P(this hypothesis applies to this target), from the typed model. Orders
+    #: the list so the agent opens the applicable ones first; no hypothesis is
+    #: removed for a low value. Absent (not zero) without Jev. (#3848)
+    applicability: float | None = jev_field()
+    #: Provenance for ``applicability`` and a model-chosen ``testStrategy``
+    #: (the template value kept as ``heuristicValue``). (#3848)
+    jev: dict | None = jev_field()
 
 
 @dataclass
