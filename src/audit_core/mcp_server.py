@@ -4023,6 +4023,7 @@ async def business_logic_review(
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     result = run_business_logic_review(
         inv or None, recon=recon or None, threat_model=tm or None, repo=r,
+        output_dir=p4,
     )
     return await _write_and_return(p4 / "business-logic-review.json", result, ctx)
 

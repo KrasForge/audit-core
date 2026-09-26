@@ -451,3 +451,93 @@ def test_48_pass5_read_after_update_is_suppressed(tmp_path, out):
     (sup,) = rep.jev["suppressedCallbackHazards"]
     assert sup["staleVariable"] == "totalAssets"
     assert sup["staleRead"]["heuristicValue"] is True
+
+
+# ── 4.9 / 4.10 business logic (#3896, #3899) ────────────────────────────────
+
+_BL = """contract V {
+    address owner;
+    uint256 x;
+    uint256 cap;
+    function _onlyOwner() internal view { require(msg.sender == owner); }
+    function setFee(uint256 v) external { _onlyOwner(); x = v; }
+    function mint(uint256 v) external { if (owner != address(0)) { x += v; } }
+}
+"""
+_FLOWS = {"flowSpecs": [
+    {"flow": "setFee", "preconditions": ["caller must be owner"]},
+    {"flow": "mint", "preconditions": ["caller must be owner"]},
+]}
+
+
+def test_49_no_key_token_presence(tmp_path, out):
+    _write(tmp_path, "src/V.sol", _BL)
+    res = run_business_logic_review(None, threat_model=_FLOWS, repo=tmp_path, output_dir=out)
+    st = {i["spec"]: i["status"] for i in res["items"]}
+    assert st == {"setFee": "unenforced", "mint": "enforced"}
+    _no_jev(res)
+
+
+def test_49_model_follows_helper_and_rejects_bare_token(tmp_path, out):
+    _write(tmp_path, "src/V.sol", _BL)
+
+    def fn(name, q, state):
+        return 0.9 if state.get("name") == "setFee" else 0.1
+
+    with _stub(fn):
+        res = run_business_logic_review(None, threat_model=_FLOWS, repo=tmp_path,
+                                        output_dir=out)
+    by = {i["spec"]: i for i in res["items"]}
+    assert by["setFee"]["status"] == "enforced"
+    assert by["mint"]["status"] == "unenforced"
+    layer = by["mint"]["jev"]["layers"]["preconditions"]
+    assert layer["heuristicValue"] is True and layer["items"][0]["enforced"] is False
+    assert jev.is_decision_id(layer["items"][0]["jevDecisionId"])
+
+
+_INV = {"accounting": [
+    {"description": "x never exceeds cap", "related": ["V.mint"]},
+    {"description": "fee only set by owner", "related": ["V.setFee"]},
+    {"description": "orphan invariant", "related": []},
+]}
+
+
+def test_410_no_key_constant_status(tmp_path, out):
+    _write(tmp_path, "src/V.sol", _BL)
+    res = run_business_logic_review(_INV, repo=tmp_path, output_dir=out)
+    assert {i["status"] for i in res["items"]} == {"unknown"}
+    _no_jev(res)
+
+
+def test_410_enforced_and_violated_differ(tmp_path, out):
+    _write(tmp_path, "src/V.sol", _BL)
+
+    def fn(name, q, state):
+        if name == "status":
+            return "violated" if "cap" in state["invariant"]["description"] else "enforced"
+        return 3
+
+    with _stub(fn):
+        res = run_business_logic_review(_INV, repo=tmp_path, output_dir=out)
+    by = {i["spec"]: i for i in res["items"]}
+    assert by["x never exceeds cap"]["status"] == "violated"
+    assert by["fee only set by owner"]["status"] == "enforced"
+    assert by["orphan invariant"]["status"] == "unknown" and "jev" not in by["orphan invariant"]
+    rec = by["x never exceeds cap"]["jev"]
+    assert rec["status"]["heuristicValue"] == "unknown"
+    assert by["x never exceeds cap"]["severity"] == "high"
+    assert rec["severity"]["heuristicValue"] == "medium"
+
+
+def test_410_low_confidence_stays_unknown(tmp_path, out):
+    _write(tmp_path, "src/V.sol", _BL)
+
+    def fn(name, q, state):
+        if name == "status":
+            return {"type": "choice", "choice": "violated", "confidence": 0.4,
+                    "probabilities": {"violated": 0.4}}
+        return 2
+
+    with _stub(fn):
+        res = run_business_logic_review(_INV, repo=tmp_path, output_dir=out)
+    assert {i["status"] for i in res["items"]} == {"unknown"}
