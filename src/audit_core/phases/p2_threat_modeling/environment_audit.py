@@ -1445,7 +1445,7 @@ _ASSUMPTION_STOPWORDS = frozenset({
 
 
 def _assumption_tokens(text: str) -> set[str]:
-    return {w for w in re.findall(r"[a-z][a-z0-9_]{3,}", text.lower())} - _ASSUMPTION_STOPWORDS
+    return set(re.findall(r"[a-z][a-z0-9_]{3,}", text.lower())) - _ASSUMPTION_STOPWORDS
 
 
 def enforcement_candidates(
@@ -1567,7 +1567,7 @@ def _ask_jev(
                        f"[{ext_deps[i].file}:{ext_deps[i].function}:"
                        f"{ext_deps[i].externalCall}]" for i, _ in work])
         read_answers: list[dict[str, JevAnswer] | None] = [None] * len(ext_deps)
-        for (i, _), res in zip(work, results):
+        for (i, _), res in zip(work, results, strict=True):
             read_answers[i] = res.answers
     return erc20, read_answers, True
 
@@ -1590,7 +1590,7 @@ def _ask_enforcement(
             consumers=[f"p2_threat_modeling/threat-model.json#environmentAssumptions"
                        f"[{a.assumption}].enforcedInCode" for a, _ in work],
         )
-        for (a, cands), res in zip(work, results):
+        for (a, cands), res in zip(work, results, strict=True):
             if res.answers:
                 apply_enforcement_answers(a, cands, res.answers)
 
@@ -1648,7 +1648,7 @@ def run_environment_audit(
     jev_erc20, read_answers, jev_ran = _ask_jev(
         repo, scope, value_flow, fingerprint, ext_deps,
         output_dir=output_dir, is_soroban=is_soroban)
-    for dep, answers in zip(ext_deps, read_answers):
+    for dep, answers in zip(ext_deps, read_answers, strict=True):
         if answers:
             apply_external_read_answers(dep, answers)
     suppressed: list[dict] = []

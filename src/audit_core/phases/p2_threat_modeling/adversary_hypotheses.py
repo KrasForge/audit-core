@@ -454,7 +454,7 @@ def _ask_plausibility(
             consumers=[f"p2_threat_modeling/adversary-hypotheses.json#hypotheses"
                        f"[{h.id}].plausibility" for h in hypotheses],
         )
-        for h, res in zip(hypotheses, results):
+        for h, res in zip(hypotheses, results, strict=True):
             if res.answers:
                 apply_precondition_answers(h, res.answers)
 

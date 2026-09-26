@@ -15,9 +15,9 @@ from audit_core.jev import JevAnswer, Noul, Question
 from audit_core.models import BugClass, RiskCluster, ThreatModel
 from audit_core.phases.p2_threat_modeling.jev_support import (
     P2_NOUL_THRESHOLD,
+    bodies,
     boundary_pairs,
     boundary_record,
-    bodies,
     merge_suppressed,
     session,
     stamp,
@@ -628,7 +628,7 @@ def _ask_patterns(
             consumers=[f"p2_threat_modeling/threat-model.json#riskClusters"
                        f"[boundary={b.get('name', '')}]" for _, b in items],
         )
-        for (i, _), res in zip(items, results):
+        for (i, _), res in zip(items, results, strict=True):
             if res.answers:
                 out[i] = res.answers
     return out

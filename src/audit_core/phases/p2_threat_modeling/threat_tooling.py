@@ -40,9 +40,9 @@ from audit_core.models import (
 from audit_core.phases.p2_threat_modeling.jev_support import (
     P2_CHOICE_THRESHOLD,
     P2_NOUL_THRESHOLD,
+    bodies,
     boundary_pairs,
     boundary_record,
-    bodies,
     merge_suppressed,
     session,
     source_files,
@@ -1684,7 +1684,7 @@ def _ask_leaves(
         consumers=[f"p2_threat_modeling/threat-model.json#attackTrees[{t.id}]"
                    f".leaf[{leaf.goal}]" for t, leaf in work],
     )
-    return {id(leaf): res.answers for (_t, leaf), res in zip(work, results) if res.answers}
+    return {id(leaf): res.answers for (_t, leaf), res in zip(work, results, strict=True) if res.answers}
 
 
 # ── leaf → hypothesis / shared-defense → invariant derivation ────────────────
@@ -2005,7 +2005,7 @@ def _ask_stride(js: object, repo: Path | None, boundaries: list, actors: dict | 
         consumers=[f"p2_threat_modeling/threat-model.json#riskClusters"
                    f"[stride:{b.get('name', '')}]" for _, b in items],
     )
-    return {i: res.answers for (i, _), res in zip(items, results) if res.answers}
+    return {i: res.answers for (i, _), res in zip(items, results, strict=True) if res.answers}
 
 
 def _in_scope_files(repo: Path | None, scope: dict | None) -> list[str]:
@@ -2121,7 +2121,7 @@ def run_threat_tooling(
     new_clusters.extend(stride_matrix_clusters)
 
     def _cluster_row(c: RiskCluster) -> dict:
-        row = {"name": c.name, "description": c.description,
+        row: dict = {"name": c.name, "description": c.description,
                "risks": c.risks, "relatedBoundaries": c.relatedBoundaries}
         if c.jev:
             row["jev"] = c.jev
@@ -2181,7 +2181,7 @@ def run_threat_tooling(
                                       suppressed=tree_suppressed)
     leaf_answers: dict[int, dict[str, JevAnswer]] = {}
     if jev_on and attack_trees:
-        boundaries = [b for b in (result.trustBoundaries or []) if isinstance(b, dict)]
+        boundaries: list[dict] = [b for b in cast(list, result.trustBoundaries or []) if isinstance(b, dict)]
         facts = {"ercsDetected": fp.get("ercsDetected") or [],
                  "valueCustody": (value_flow or {}).get("valueCustody") or {}}
         leaf_answers = _ask_leaves(js, repo, attack_trees, boundaries, actors, facts)

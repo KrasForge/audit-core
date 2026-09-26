@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 
-
 #: Typed-model (Jev) provenance fields that are written only when the model
 #: actually answered. A dataclass default is always serialised, so a new
 #: ``jev: {}`` on a Phase-2 record would have changed every artifact of a run

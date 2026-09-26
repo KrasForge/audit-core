@@ -582,7 +582,7 @@ def _ask_priorities(
             consumers=[f"p2_threat_modeling/threat-model.json#reviewQueue"
                        f"[{queue[i].entryPoint}].priority" for i, _ in work],
         )
-        answers = {i: ans for (i, _), res in zip(work, results)
+        answers = {i: ans for (i, _), res in zip(work, results, strict=True)
                    if (ans := res.get("priority")) is not None}
     return apply_priority_answers(queue, answers) if answers else queue
 

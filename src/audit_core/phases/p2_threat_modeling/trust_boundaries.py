@@ -722,7 +722,7 @@ def _ask_jev(
                        f"[actor={a.get('name', '')}]" for _, a in actor_list],
         )
         reason = ""
-        for (i, _), res in zip(actor_list, results):
+        for (i, _), res in zip(actor_list, results, strict=True):
             if res.answers:
                 actor_answers[i] = res.answers
             else:
@@ -734,7 +734,7 @@ def _ask_jev(
             consumers=[f"p2_threat_modeling/threat-model.json#trustBoundaries"
                        f"[dependency={d['name']}]" for d in deps],
         )
-        for d, res in zip(deps, dep_results):
+        for d, res in zip(deps, dep_results, strict=True):
             ans = res.get("runtime")
             if ans is not None:
                 runtime_answers[str(d["name"])] = ans

@@ -557,7 +557,7 @@ def ask_guard_joins(
                        f"[{fix.get('id')}:{_finding_id(row)}]" for fix, row in pairs],
         )
     out: list[dict] = []
-    for (fix, row), res in zip(pairs, results):
+    for (fix, row), res in zip(pairs, results, strict=True):
         ans = res.get("closes")
         if ans is None:
             continue
