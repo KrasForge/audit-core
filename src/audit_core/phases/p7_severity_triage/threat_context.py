@@ -103,6 +103,19 @@ class ThreatContext:
             self.unenforced_assumptions or self.risky_boundaries or self.bug_classes
         )
 
+    def items(self) -> list[tuple[str, str, str]]:
+        """Every joinable item as ``(key, kind, label)``, in join order.
+
+        ``key`` (``assumption:0``, ``boundary:2``, ``bugClass:1``) is how a
+        typed-model judgement names the item it answered about. (#3738)
+        """
+        out: list[tuple[str, str, str]] = []
+        for kind, rows in (("assumption", self.unenforced_assumptions),
+                           ("boundary", self.risky_boundaries),
+                           ("bugClass", self.bug_classes)):
+            out.extend((f"{kind}:{i}", kind, label) for i, (label, _k, _f) in enumerate(rows))
+        return out
+
 
 @dataclass
 class ThreatSignals:
@@ -201,17 +214,40 @@ def _finding_tokens(finding: dict) -> set[str]:
     return tokens
 
 
-def finding_threat_signals(finding: dict, ctx: ThreatContext) -> ThreatSignals:
+#: A typed-model judgement of one (finding, threat item) pair: P(the finding
+#: realises the item) and, for a joined value-at-risk item, the impact floor
+#: the model graded ("" to keep the item's keyword floor). (#3738)
+ItemJudgement = tuple[float, str]
+
+
+def finding_threat_signals(
+    finding: dict,
+    ctx: ThreatContext,
+    judged: dict[str, ItemJudgement] | None = None,
+    *,
+    join_threshold: float = 0.7,
+) -> ThreatSignals:
     """Join a single *finding* dict to the threat *ctx*.
 
     A signal fires when the finding shares at least one distinctive token with a
     threat-model item. Returns an all-false :class:`ThreatSignals` for an empty
     context or a tokenless finding, so the caller degrades to its pre-#1273
     behaviour.
+
+    *judged* replaces the token join with the typed model's answer per item
+    (keyed as :meth:`ThreatContext.items` names them). One shared token used to
+    be enough, so "lock" joined on ``block`` and ``clock``, and every spurious
+    join carried an impact floor that raised the grade and suppressed two
+    platform caps. With judgements, an item joins only at P >= *join_threshold*
+    (the most probable item of each kind), and a finding with no such item gets
+    no signal and no floor, exactly as an unmatched finding does. The floor
+    math (:func:`max_severity`) is unchanged. (#3738)
     """
     sig = ThreatSignals()
     if ctx.is_empty():
         return sig
+    if judged is not None:
+        return _judged_signals(ctx, judged, join_threshold)
     tokens = _finding_tokens(finding)
     if not tokens:
         return sig
@@ -233,4 +269,35 @@ def finding_threat_signals(finding: dict, ctx: ThreatContext) -> ThreatSignals:
             sig.matches_bug_class = True
             sig.reasons.append(f"matches predicted bug class '{label}'")
             break
+    return sig
+
+
+def _judged_signals(ctx: ThreatContext, judged: dict[str, ItemJudgement],
+                    threshold: float) -> ThreatSignals:
+    """:func:`finding_threat_signals` from typed-model judgements. Pure. (#3738)"""
+    sig = ThreatSignals()
+    kinds = (
+        ("assumption", ctx.unenforced_assumptions, "violates unenforced assumption"),
+        ("boundary", ctx.risky_boundaries, "crosses high-risk trust boundary"),
+        ("bugClass", ctx.bug_classes, "matches predicted bug class"),
+    )
+    for kind, rows, phrase in kinds:
+        best: tuple[float, int] | None = None
+        for i in range(len(rows)):
+            p = judged.get(f"{kind}:{i}", (0.0, ""))[0]
+            if p >= threshold and (best is None or p > best[0]):
+                best = (p, i)
+        if best is None:
+            continue
+        label, _keywords, keyword_floor = rows[best[1]]
+        sig.reasons.append(f"{phrase} '{label}'")
+        if kind == "assumption":
+            sig.violates_assumption = True
+        elif kind == "boundary":
+            sig.crosses_boundary = True
+        else:
+            sig.matches_bug_class = True
+            continue  # a bug class corroborates likelihood, never an impact floor
+        floor = judged.get(f"{kind}:{best[1]}", (0.0, ""))[1] or keyword_floor
+        sig.impact_floor = max_severity(sig.impact_floor, floor)
     return sig

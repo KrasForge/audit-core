@@ -1,0 +1,259 @@
+"""Phase 7 Jev consumers: 7.1-7.15 (#3719). The no-key path is unchanged; with a
+stub the answer fills its field beside the heuristic value and a decision id."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from audit_core import confidence, jev
+from audit_core.jev import StubTransport
+from audit_core.phases.p7_severity_triage import jev_signals as js7
+from audit_core.phases.p7_severity_triage.automated_severity_prep import (
+    run_automated_severity_prep,
+)
+
+SOL = "contract V {\n  uint x;\n  function f(uint a) external {\n    x = a;\n  }\n}\n"
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    r = tmp_path / "repo"
+    r.mkdir()
+    (r / "V.sol").write_text(SOL)
+    return r
+
+
+@pytest.fixture
+def out(tmp_path: Path) -> Path:
+    p = tmp_path / "out" / "p7_severity_triage"
+    p.mkdir(parents=True)
+    return p
+
+
+def _vf():
+    return {"findings": [
+        {"id": "F-1", "title": "x overwrite", "classification": "weird-class",
+         "file": "V.sol", "line": 4, "rootCause": "f sets x", "impact": "loss",
+         "description": "anyone can call f, permissionless"},
+        {"id": "F-2", "title": "other", "classification": "theft", "file": "V.sol",
+         "function": "f", "rootCause": "f sets x again", "impact": "drain"},
+    ]}
+
+
+TM = {"environmentAssumptions": [
+    {"assumption": "oracle price is fresh", "breakageConsequence": "drain"}]}
+
+
+def _prep(repo, out, vf=None, tm=None, scope=None):
+    return run_automated_severity_prep(
+        repo, vf or _vf(), {}, scope or {}, tm if tm is not None else TM,
+        output_dir=out).to_dict()
+
+
+def _stub(overrides=None, noul=0.95):
+    overrides = overrides or {}
+
+    def fn(name, q, state):
+        for key, val in overrides.items():
+            if name == key or (key.endswith("*") and name.startswith(key[:-1])):
+                return val
+        return noul if q["type"] == "noul" else None
+
+    return StubTransport(fn)
+
+
+def _ids_resolve(root: Path, data) -> None:
+    known = {r["id"] for r in jev.load_decisions(root)}
+    for did in set(__import__("re").findall(jev.DECISION_ID_RE_SRC, json.dumps(data))):
+        assert did in known
+
+
+# ── no key: byte-identical ──────────────────────────────────────────────────
+
+
+def test_no_key_prep_has_no_jev_fields_and_asks_nothing(repo, out, monkeypatch):
+    called = []
+    monkeypatch.setattr(js7, "finding_state", lambda *a, **k: called.append(1) or {})
+    data = _prep(repo, out)
+    blob = json.dumps(data)
+    assert '"jev"' not in blob and "JEV-" not in blob
+    assert not called
+    assert not (out.parent / jev.DECISIONS_FILE).exists()
+
+
+def test_models_drop_unset_jev_fields():
+    from audit_core.models import SeverityPrep, SeverityPrepFinding
+
+    d = SeverityPrep(findings=[SeverityPrepFinding(findingId="a")]).to_dict()
+    assert "jev" not in d["findings"][0]
+    d2 = SeverityPrep(findings=[SeverityPrepFinding(findingId="a", jev={"x": 1})]).to_dict()
+    assert d2["findings"][0]["jev"] == {"x": 1}
+
+
+# ── 7A with a stub ──────────────────────────────────────────────────────────
+
+
+def test_7a_one_request_per_finding_with_body(repo, out):
+    stub = _stub()
+    with jev.override_transport(stub):
+        _prep(repo, out)
+    assert len(stub.calls) == 2
+    st = stub.calls[0]["state"]
+    assert "x = a" in st["code"]["function"] and st["finding"]["id"] == "F-1"
+    qs = stub.calls[0]["questions"]
+    for name in ("accessLevel", "scope", "permanent", "directTheft", "protocolWide",
+                 "violatesAssumptions", "impactQuantified", "rootCauseNamesPath",
+                 "cantinaImpact", "cantinaLikelihood", "fundLoss", "realBug",
+                 "impactCategory", "threat.assumption:0", "threatFloor.assumption:0"):
+        assert name in qs, name
+    # 7.1: a mapped classification never consults the Choice (#3724)
+    assert "impactCategory" not in stub.calls[1]["questions"]
+
+
+def test_7_1_fills_unmapped_category_keeps_heuristic(repo, out):
+    with jev.override_transport(_stub({"impactCategory": "insolvency"})):
+        data = _prep(repo, out)
+    f1 = data["findings"][0]
+    assert f1["impactCategory"] == "Insolvency / bad debt"
+    rec = f1["jev"]["impactCategory"]
+    assert rec["heuristicValue"] == "" and rec["applied"] and jev.is_decision_id(rec["jevDecisionId"])
+    _ids_resolve(out.parent, data)
+
+
+def test_7_1_low_confidence_leaves_blank(repo, out):
+    low = {"type": "choice", "choice": "theft", "confidence": 0.3,
+           "probabilities": {"theft": 0.3}}
+    with jev.override_transport(_stub({"impactCategory": low})):
+        f1 = _prep(repo, out)["findings"][0]
+    assert f1["impactCategory"] == ""
+    assert f1["jev"]["impactCategory"]["answer"] == "unknown"
+    assert not f1["jev"]["impactCategory"]["applied"]
+
+
+def test_7_2_access_level_overrides_keyword_and_keeps_it(repo, out):
+    with jev.override_transport(_stub({"accessLevel": "privileged"})):
+        f1 = _prep(repo, out)["findings"][0]
+    assert f1["accessLevel"] == "privileged"
+    assert f1["jev"]["accessLevel"]["heuristicValue"] == "permissionless"
+
+
+def test_7_2_never_permissionless_below_threshold(repo, out):
+    low = {"type": "choice", "choice": "permissionless", "confidence": 0.5,
+           "probabilities": {"permissionless": 0.5}}
+    vf = _vf()
+    vf["findings"][0]["description"] = "a keeper path"
+    with jev.override_transport(_stub({"accessLevel": low})):
+        f1 = _prep(repo, out, vf)["findings"][0]
+    assert f1["accessLevel"] == "unknown"  # the keyword value stands
+    assert f1["jev"]["accessLevel"]["answer"] == "unknown"
+
+
+def test_7_3_scope(repo, out):
+    with jev.override_transport(_stub({"scope": "single-user"})):
+        f2 = _prep(repo, out)["findings"][1]
+    assert f2["scope"] == "single-user"
+    assert f2["jev"]["scope"]["heuristicValue"] == "protocol-wide"
+
+
+def test_7_4_triage_nouls_and_realistic_untouched(repo, out):
+    base = _prep(repo, out)["findings"][1]["triagePreFill"]
+    with jev.override_transport(_stub({"directTheft": 0.05, "permanent": 0.5})):
+        f2 = _prep(repo, out)["findings"][1]
+    assert f2["triagePreFill"]["directTheft"] is False
+    assert f2["jev"]["triagePreFill.directTheft"]["heuristicValue"] is True
+    # between 1-τ and τ the heuristic stands
+    assert f2["triagePreFill"]["permanent"] == base["permanent"]
+    assert not f2["jev"]["triagePreFill.permanent"]["applied"]
+    assert f2["triagePreFill"]["realistic"] == base["realistic"]
+
+
+def test_7_5_threat_join_below_threshold_is_no_join(repo, out):
+    vf = _vf()
+    vf["findings"][0]["rootCause"] = "oracle price freshness is not checked"
+    base = _prep(repo, out, vf)["findings"][0]
+    assert base["impactFloor"] == "High"  # the token join fires on 'oracle'
+    with jev.override_transport(_stub({"threat.*": 0.2})):
+        f1 = _prep(repo, out, vf)["findings"][0]
+    assert f1["impactFloor"] == ""
+    rec = f1["jev"]["threatSignals"]
+    assert rec["answer"] == [] and rec["heuristicValue"]
+
+
+def test_7_5_threat_join_floor_from_score(repo, out):
+    with jev.override_transport(_stub({"threat.*": 0.9, "threatFloor.*": 3})):
+        f1 = _prep(repo, out)["findings"][0]
+    assert f1["impactFloor"] == "Critical"
+    assert f1["jev"]["threatSignals"]["violatesAssumption"] is True
+
+
+def test_7_6_chainable_from_capability_noul(repo, out):
+    with jev.override_transport(_stub({"enables.*": 0.1})):
+        data = _prep(repo, out)
+    f1 = data["findings"][0]
+    assert f1["triagePreFill"]["chainable"] is False
+    assert f1["jev"]["triagePreFill.chainable"]["heuristicValue"] == ["F-2"]
+
+
+def test_7_7_confidence_signals(repo, out):
+    with jev.override_transport(_stub({"rootCauseNamesPath": 0.05})):
+        f1 = _prep(repo, out)["findings"][0]
+    assert f1["confidenceScore"]["rootCauseVerified"] is False
+    assert f1["jev"]["confidenceScore.rootCauseNamesPath"]["heuristicValue"] is True
+
+
+def test_7_8_cantina_axes(repo, out):
+    scope = {"engagement": {"platform": "cantina"}}
+    with jev.override_transport(_stub({"cantinaImpact": 2, "cantinaLikelihood": 2})):
+        f1 = _prep(repo, out, scope=scope)["findings"][0]
+    assert "Impact high × Likelihood high" in f1["platformRubric"]["rubricNotes"]
+    assert f1["jev"]["platformRubric.impactAxis"]["applied"]
+
+
+def test_7_9_duplicate_choice_none(repo, out):
+    with jev.override_transport(_stub({"duplicateOf": js7.DUPLICATE_NONE})):
+        f1 = _prep(repo, out)["findings"][0]
+    assert f1["duplicateLikelihood"]["closestMatch"] == ""
+    assert f1["jev"]["duplicateLikelihood"]["answer"] == "none"
+    assert "heuristicValue" in f1["jev"]["duplicateLikelihood"]
+
+
+def test_7_15_answered_but_weight_zero_is_unobserved(repo, out):
+    base = _prep(repo, out)["findings"][0]["confidence"]
+    with jev.override_transport(_stub()):
+        c = _prep(repo, out)["findings"][0]["confidence"]
+    assert c["value"] == base["value"] and c["band"] == base["band"]
+
+
+# ── 7.15 compute_confidence ─────────────────────────────────────────────────
+
+FINDINGS_715 = [
+    {"id": "a", "source": "manual", "poc": {"file": "t.sol"}},
+    {"id": "b", "source": "static"},
+    {"id": "c", "source": "manual", "economics": {"profitable": True, "determined": True}},
+]
+
+
+def test_7_15_absent_is_byte_identical():
+    for f in FINDINGS_715:
+        assert confidence.compute_confidence(f) == confidence.compute_confidence(f, jev_p=None)
+
+
+def test_7_15_observed_term_joins_mean_strong_count_and_rationale(monkeypatch):
+    monkeypatch.setattr(confidence, "JEV_WEIGHT", 0.3)
+    f = FINDINGS_715[0]
+    base = confidence.compute_confidence(f)
+    hi = confidence.compute_confidence(f, jev_p=0.95)
+    lo = confidence.compute_confidence(f, jev_p=0.05)
+    assert hi.value > base.value > lo.value
+    assert any(r.startswith("jev=0.95") for r in hi.rationale)
+    assert "strong" in " ".join(hi.rationale)
+
+
+def test_7_15_band_pin_at_shipped_weight():
+    # JEV_WEIGHT ships at 0: the answer is recorded, the band does not move.
+    assert confidence.JEV_WEIGHT == 0.0
+    bands = [confidence.compute_confidence(f, jev_p=0.01).band for f in FINDINGS_715]
+    assert bands == [confidence.compute_confidence(f).band for f in FINDINGS_715]

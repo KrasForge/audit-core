@@ -88,6 +88,37 @@ class JevDecisions(_Artefact):
     decisions: list[JevDecision] = field(default_factory=list)
 
 
+#: Fields a record carries only when the typed-decision model ran for it. They
+#: are dropped from the serialised form while unset, because a run without
+#: ``TYPESAFE_API_KEY`` must write an artefact byte-identical to one written
+#: before the model existed: an always-present ``"jev": {}`` would change every
+#: record of every run to say nothing. (#3710 §2, #3719)
+JEV_ONLY_FIELDS: frozenset[str] = frozenset({
+    "jev", "proposedSeverity", "tierProbabilities", "proposedDuplicateOf",
+})
+
+
+def drop_unset_jev_fields(obj: object) -> object:
+    """*obj* with every unset :data:`JEV_ONLY_FIELDS` key removed, recursively."""
+    if isinstance(obj, dict):
+        return {
+            k: drop_unset_jev_fields(v) for k, v in obj.items()
+            if not (k in JEV_ONLY_FIELDS and v in (None, "", {}, []))
+        }
+    if isinstance(obj, list):
+        return [drop_unset_jev_fields(v) for v in obj]
+    return obj
+
+
+class _JevArtefact(_Artefact):
+    """An artefact whose records may carry Jev-only fields (see above)."""
+
+    def to_dict(self) -> dict:
+        out = drop_unset_jev_fields(asdict(self))  # type: ignore[call-overload]
+        assert isinstance(out, dict)
+        return out
+
+
 # ── Phase 0 — scope.json ───────────────────────────────────────────────────
 
 
@@ -5999,10 +6030,23 @@ class SeverityDecisionTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: The typed-model pre-score: the most probable tier ("unknown" below the
+    #: confidence threshold) and the per-tier distribution. It orders the task
+    #: list; `apply_severity_decisions` never writes `finalSeverity` from it.
+    #: (#3800)
+    proposedSeverity: str = ""
+    tierProbabilities: dict = field(default_factory=dict)
+    #: Carried from the 7C record's own proposal (#3791), for the agent to confirm.
+    proposedDuplicateOf: str = ""
+    #: Typed-model answers that fed this record, per field: the model's
+    #: reading, the heuristic value it sat beside (`heuristicValue`), whether it
+    #: was applied, and the `jevDecisionId` in `jev-decisions.json`. Absent
+    #: unless the model ran. (#3800)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class SeverityDecisionTasks(_Artefact):
+class SeverityDecisionTasks(_JevArtefact):
     tasks: list[SeverityDecisionTask] = field(default_factory=list)
     taskCount: int = 0
     schemaHint: dict = field(default_factory=dict)
@@ -6259,10 +6303,15 @@ class SeverityPrepFinding:
     # (#1301). Trailing-optional; attached by 7A.3 once the phase signals are
     # available, and ranked / review-flagged by the report.
     confidence: CalibratedConfidence = field(default_factory=CalibratedConfidence)
+    #: Typed-model answers that fed this record, per field: the model's
+    #: reading, the heuristic value it sat beside (`heuristicValue`), whether it
+    #: was applied, and the `jevDecisionId` in `jev-decisions.json`. Absent
+    #: unless the model ran. (#3724-#3808)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class SeverityPrep(_Artefact):
+class SeverityPrep(_JevArtefact):
     findings: list[SeverityPrepFinding] = field(default_factory=list)
     #: Records `is_gradeable` refused, complete and machine-readable. The
     #: refusal used to exist only as English inside `coverageLimitations`, with
@@ -6352,10 +6401,15 @@ class SeverityCalibrationFinding:
     # Immunefi TVL→payout band (doc 7.3.1), populated only for immunefi scopes
     # when a funds-at-risk magnitude is known; empty otherwise. (#1189)
     immunefiPayout: ImmunefiPayoutBand = field(default_factory=ImmunefiPayoutBand)
+    #: Typed-model answers that fed this record, per field: the model's
+    #: reading, the heuristic value it sat beside (`heuristicValue`), whether it
+    #: was applied, and the `jevDecisionId` in `jev-decisions.json`. Absent
+    #: unless the model ran. (#3747, #3780, #3785)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class SeverityCalibration(_Artefact):
+class SeverityCalibration(_JevArtefact):
     findings: list[SeverityCalibrationFinding] = field(default_factory=list)
 
 
@@ -6452,10 +6506,19 @@ class TriagedFinding:
     # finding | property-violation | property-held | scaffold-artifact | duplicate
     #: The record this one duplicates, when ``recordKind == "duplicate"``. (#3534)
     duplicateOf: str = ""
+    #: A typed-model PROPOSAL that this record duplicates another in-scope
+    #: record, for the 7C agent to confirm. Never written into `duplicateOf` or
+    #: `recordKind`: `mark_duplicates` keeps those on the locus rule. (#3791)
+    proposedDuplicateOf: str = ""
+    #: Typed-model answers that fed this record, per field: the model's
+    #: reading, the heuristic value it sat beside (`heuristicValue`), whether it
+    #: was applied, and the `jevDecisionId` in `jev-decisions.json`. Absent
+    #: unless the model ran. (#3791, #3796)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class TriagedFindings(_Artefact):
+class TriagedFindings(_JevArtefact):
     findings: list[TriagedFinding] = field(default_factory=list)
     #: Merge-time warnings on the artefact itself: orphan records that appear in
     #: no 7A/7B artefact, and the duplicate clusters that were collapsed. The
