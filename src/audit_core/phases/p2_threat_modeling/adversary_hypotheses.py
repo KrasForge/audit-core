@@ -30,7 +30,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from audit_core.jev import JevAnswer, Noul, Question
 from audit_core.models import AdversaryHypotheses, AdversaryHypothesis
+from audit_core.phases.p2_threat_modeling.jev_support import session
 from audit_core.runner import log, save_raw
 
 PHASE = "2.1.7"
@@ -382,6 +384,81 @@ def _review_ref(lens: str, hid: str, est_profit: float) -> str:
     return ref
 
 
+# ── 2.13: plausibility from the lens preconditions (#3787) ──────────────────
+
+
+def precondition_questions(h: AdversaryHypothesis) -> dict[str, Question]:
+    """One Noul per stated precondition of the hypothesis, one request."""
+    return {
+        f"pre{i}": Noul(
+            f"For the '{h.lens}' hypothesis ({h.strategy}), does this precondition "
+            f"hold for THIS protocol, judged from its actors, their powers and where "
+            f"value is held: {pre}?")
+        for i, pre in enumerate(h.preconditions)
+    }
+
+
+def hypothesis_state(h: AdversaryHypothesis, actor_list: list[dict],
+                     value_flow: dict | None) -> dict:
+    return {
+        "hypothesis": {"lens": h.lens, "actors": h.actors, "strategy": h.strategy},
+        "actors": [{k: a.get(k) for k in ("name", "type", "trustLevel", "powers")
+                    if a.get(k)} for a in actor_list],
+        "valueCustody": (value_flow or {}).get("valueCustody") or {},
+    }
+
+
+def apply_precondition_answers(h: AdversaryHypothesis, answers: dict[str, JevAnswer]) -> None:
+    """Replace the formula plausibility with the preconditions' joint reading. Pure.
+
+    The preconditions are joint (all must hold), and the geometric mean of
+    their probabilities keeps the result on the same 0-1 scale the formula
+    used, so a model-scored and a formula-scored hypothesis still rank
+    against each other. ``estProfit`` stays the framework's number: number
+    extraction is not the model's job (docs/jev-integration.md §4). The
+    formula value is kept as ``heuristicValue``.
+    """
+    ans = [answers[k] for k in sorted(answers) if k.startswith("pre")]
+    if not ans:
+        return
+    probs = [max(0.0, min(1.0, float(a.value))) for a in ans]
+    prod = 1.0
+    for p in probs:
+        prod *= p
+    plaus = _clamp(prod ** (1.0 / len(probs)))
+    weakest = min(ans, key=lambda a: float(a.value))
+    h.jev["plausibility"] = {
+        "heuristicValue": h.plausibility,
+        **weakest.provenance(),
+        "preconditions": [{"precondition": h.preconditions[int(a.name[3:])], **a.provenance()}
+                          for a in ans if a.name[3:].isdigit()
+                          and int(a.name[3:]) < len(h.preconditions)],
+    }
+    h.plausibility = plaus
+    h.score = _clamp(h.estProfit * plaus)
+
+
+def _ask_plausibility(
+    hypotheses: list[AdversaryHypothesis],
+    actor_list: list[dict],
+    value_flow: dict | None,
+    output_dir: Path | None,
+) -> None:
+    """Ask each hypothesis's preconditions and fold them in. The shell."""
+    with session(output_dir) as js:
+        if not js.enabled or not hypotheses:
+            return
+        results = js.ask_many(
+            [(hypothesis_state(h, actor_list, value_flow), precondition_questions(h))
+             for h in hypotheses],
+            consumers=[f"p2_threat_modeling/adversary-hypotheses.json#hypotheses"
+                       f"[{h.id}].plausibility" for h in hypotheses],
+        )
+        for h, res in zip(hypotheses, results):
+            if res.answers:
+                apply_precondition_answers(h, res.answers)
+
+
 # ── orchestrator ─────────────────────────────────────────────────────────────
 
 def _rank_topk(
@@ -443,6 +520,7 @@ def run_adversary_hypotheses(
     hypotheses += _principal_agent_hypotheses(actor_list, signals)
     applicable = {h.lens for h in hypotheses}
 
+    _ask_plausibility(hypotheses, actor_list, value_flow, output_dir)
     hypotheses = _rank_topk(hypotheses, top_k, applicable)
 
     status = "run" if actors is not None else "planned"
