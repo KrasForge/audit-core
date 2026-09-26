@@ -470,6 +470,96 @@ def _scan_file(rel: str, raw_text: str) -> list[GasHotspot]:
     return hotspots
 
 
+# ── typed-model grading (#3789) ─────────────────────────────────────────────
+
+_LENGTH_OF_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\.\s*length\b")
+
+
+def _array_writers(text: str, arrays: set[str]) -> dict[str, list[str]]:
+    """``{array: [writer declarations]}``: who can grow each looped array.
+
+    The declaration (up to the body) carries the visibility and modifiers, which
+    is what separates "only the owner pushes" from "any caller pushes".
+    """
+    from audit_core.jev_state import functions
+
+    out: dict[str, list[str]] = {}
+    for fn in functions(text):
+        src = text[fn["start"]:fn["end"]]
+        header = " ".join(src.split("{", 1)[0].split())
+        for arr in arrays:
+            if re.search(rf"\b{re.escape(arr)}\s*(?:\[[^\]]*\]\s*)*\.push\s*\(", src):
+                out.setdefault(arr, []).append(header)
+    return out
+
+
+def jev_grade_hotspots(
+    hotspots: list[GasHotspot], texts: dict[str, str], *,
+    repo: Path, output_dir: Path | None,
+) -> dict[int, tuple[bool, float]]:
+    """5.13: can an attacker grow it, can a caller recover, how severe. Shell.
+
+    Each regex kind mapped to a fixed grade, so a loop over an array only the
+    owner can grow was graded like one any caller can grow. Per hotspot, one
+    request carries two Nouls (growth past the block gas limit by an
+    unprivileged caller; recovery once stuck) and a severity Score, with the
+    enclosing function, the looped arrays' writers and the contract context in
+    state. The Score becomes the severity label with the regex kind's fixed
+    grade kept as ``heuristicValue``; the hotspot list stays regex-extracted.
+    Returns ``{index: (attacker-growable, normalised score)}`` for the order,
+    ``{}`` when the model did not run.
+    """
+    from audit_core.phases.p5_dynamic_analysis import jev_dynamic as jd
+
+    if not hotspots:
+        return {}
+    with jd.session(output_dir) as js:
+        if not js.enabled:
+            runner.log(PHASE, f"hotspot grades kept their regex kind: {js.skippedReason}")
+            return {}
+        items = []
+        for h in hotspots:
+            text = texts.get(h.file, "")
+            fn = None
+            if text:
+                from audit_core.jev_state import function_body
+
+                fn = function_body(text, h.line)
+            scope = (fn or {}).get("source", "") + "\n" + h.snippet
+            arrays = set(_LENGTH_OF_RE.findall(scope)) | set(_PUSH.findall(h.snippet))
+            items.append((jd.code_state(repo, h.file, h.line, {
+                "hotspot": {"kind": h.kind, "growthClass": h.growthClass,
+                            "snippet": h.snippet, "rationale": h.rationale},
+                "arrayWriters": _array_writers(text, arrays) if text else {},
+            }), {"growth": jd.GAS_GROWTH, "recovery": jd.GAS_RECOVERY,
+                 "severity": jd.GAS_SEVERITY}))
+        base = "p5_dynamic_analysis/gas-dos.json#hotspots"
+        results = js.ask_many(items, consumers=[
+            {"growth": f"{base}[{h.file}:{h.line}].jev.growth",
+             "recovery": f"{base}[{h.file}:{h.line}].jev.recovery",
+             "severity": f"{base}[{h.file}:{h.line}].severity"} for h in hotspots])
+    order: dict[int, tuple[bool, float]] = {}
+    for i, (h, res) in enumerate(zip(hotspots, results, strict=True)):
+        if not res.answers:
+            continue
+        rec = dict(h.jev)
+        growth, recovery, sev = res.get("growth"), res.get("recovery"), res.get("severity")
+        if growth is not None:
+            rec["growth"] = jd.stamp(growth)
+        if recovery is not None:
+            rec["recovery"] = jd.stamp(recovery)
+        if sev is not None:
+            label = jd.GAS_SEVERITY_LEVELS[sev.level()]
+            rec["severity"] = jd.stamp(sev, answer=label, heuristicValue=h.severity)
+            h.severity = label
+        h.jev = rec
+        order[i] = (
+            growth.holds(jd.GAS_GROWTH_TAU) if growth is not None else True,
+            sev.normalized() if sev is not None else 0.0,
+        )
+    return order
+
+
 def _harness(hotspots: list[GasHotspot]) -> str:
     lines = [
         "// SPDX-License-Identifier: MIT",
@@ -824,14 +914,27 @@ def run_gas_dos_testing(
     selection = select_sol_sources(repo, scope)
     sol_files = selection.files
     hotspots: list[GasHotspot] = []
+    texts: dict[str, str] = {}
     for rel in sol_files:
         try:
             text = (repo / rel).read_text(errors="replace")
         except OSError:
             continue
+        texts[rel] = text
         hotspots.extend(_scan_file(rel, text))
 
     hotspots.sort(key=lambda h: (-severity_rank(h.severity), h.file, h.line))
+    # The model grades each hotspot from its code; the list itself stays the
+    # regex's. A hotspot only the owner can grow orders after every one an
+    # attacker can, whatever its Score. Without the key nothing changes. (#3789)
+    graded = jev_grade_hotspots(hotspots, texts, repo=repo, output_dir=output_dir)
+    if graded:
+        ranked = sorted(range(len(hotspots)), key=lambda i: (
+            0 if i in graded else 1,
+            0 if graded.get(i, (True, 0.0))[0] else 1,
+            -graded.get(i, (True, 0.0))[1],
+            hotspots[i].file, hotspots[i].line))
+        hotspots = [hotspots[i] for i in ranked]
     dropped = max(0, len(hotspots) - max_hotspots)
     hotspots = hotspots[:max_hotspots]
     for i, h in enumerate(hotspots, start=1):

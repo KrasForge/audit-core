@@ -790,3 +790,73 @@ def test_a_nameless_settle_rounding_up_what_is_owed_is_the_protocols(tmp_path):
     redeem = by["previewRedeem"]
     assert redeem.jev["credits"]["answer"] == "unknown"
     assert redeem.credits == {d.function: d for d in plain}["previewRedeem"].credits
+
+
+# ── 5.13: gas/DoS hotspot grading ────────────────────────────────────────────
+
+from audit_core.phases.p5_dynamic_analysis import gas_dos_testing as gdt  # noqa: E402
+
+_OWNER_LIST = """\
+pragma solidity ^0.8.0;
+contract A {
+    address[] public payees;
+    function addPayee(address r) external onlyOwner { payees.push(r); }
+    function payAll() external {
+        for (uint256 i = 0; i < payees.length; i++) {
+            payable(payees[i]).transfer(1 ether);
+        }
+    }
+}
+"""
+_OPEN_LIST = _OWNER_LIST.replace("contract A", "contract B").replace(" onlyOwner", "")
+
+
+def _gas_repo(tmp_path: Path) -> Path:
+    for rel, body in (("src/A.sol", _OWNER_LIST), ("src/B.sol", _OPEN_LIST)):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body)
+    return tmp_path
+
+
+def _locations(res: dict) -> list[tuple]:
+    return sorted((h["file"], h["line"], h["kind"]) for h in res["hotspots"])
+
+
+def test_gas_without_key_is_byte_identical(tmp_path, monkeypatch):
+    monkeypatch.setattr(gdt.runner, "which", lambda name: False)
+    repo = _gas_repo(tmp_path)
+    a = gdt.run_gas_dos_testing(repo, skip_tools=True)
+    b = gdt.run_gas_dos_testing(repo, skip_tools=True, output_dir=tmp_path / "out")
+    b["harnessScaffoldPath"] = a["harnessScaffoldPath"]
+    assert json.dumps(a) == json.dumps(b)
+    assert all("jev" not in h for h in b["hotspots"])
+
+
+def test_owner_only_growth_is_not_ordered_above_open_growth(tmp_path, monkeypatch):
+    monkeypatch.setattr(gdt.runner, "which", lambda name: False)
+    repo = _gas_repo(tmp_path)
+    plain = gdt.run_gas_dos_testing(repo, skip_tools=True)
+
+    def answer(name, q, state):
+        owner_only = any("onlyOwner" in w for ws in state["arrayWriters"].values() for w in ws)
+        if name == "growth":
+            return 0.1 if owner_only else 0.9
+        if name == "recovery":
+            return 0.2
+        return 2 if owner_only else 1      # the Score alone would put A first
+
+    with jev.override_transport(StubTransport(answer)):
+        res = gdt.run_gas_dos_testing(repo, skip_tools=True, output_dir=tmp_path / "out")
+    assert len(res["hotspots"]) == len(plain["hotspots"])
+    assert _locations(res) == _locations(plain)
+    files = [h["file"] for h in res["hotspots"]]
+    assert max(i for i, f in enumerate(files) if f == "src/B.sol") < min(
+        i for i, f in enumerate(files) if f == "src/A.sol")
+    owner = next(h for h in res["hotspots"] if h["file"] == "src/A.sol")
+    assert owner["jev"]["growth"]["jevProbability"] < jd.GAS_GROWTH_TAU
+    assert owner["severity"] == "high"
+    heuristic = {(h["file"], h["line"], h["kind"]): h["severity"] for h in plain["hotspots"]}
+    assert owner["jev"]["severity"]["heuristicValue"] == heuristic[
+        (owner["file"], owner["line"], owner["kind"])]
+    assert owner["jev"]["severity"]["jevDecisionId"] in _ids(tmp_path / "out")
