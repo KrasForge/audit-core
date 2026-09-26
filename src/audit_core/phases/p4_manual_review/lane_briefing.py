@@ -54,6 +54,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
+from audit_core.jev_state import match_brace
 from audit_core.runner import log
 
 PHASE = "4.17"
@@ -240,17 +241,10 @@ def _blank_comments(text: str) -> str:
 
 def _brace_block(text: str, start: int) -> tuple[str, int]:
     """Body between braces starting at ``start`` (the ``{``), plus its end index."""
-    depth = 0
-    i = start
-    while i < len(text):
-        if text[i] == "{":
-            depth += 1
-        elif text[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start + 1: i], i
-        i += 1
-    return text[start + 1:], len(text)
+    close = match_brace(text, start)
+    if close is None:
+        return text[start + 1:], len(text)
+    return text[start + 1: close], close
 
 
 def _line_of(text: str, offset: int) -> int:

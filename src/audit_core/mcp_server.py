@@ -8964,6 +8964,27 @@ def list_external_servers(
     return servers
 
 
+#: External APIs audit-core calls as a library, not through an MCP server. They
+#: are kept out of `_EXTERNAL_SERVERS` (which lists servers to wire into
+#: `.mcp.json`) and read beside it by `check_external_server_env`, so `/doctor`
+#: reports their key the same way. (#3865)
+_EXTERNAL_APIS: list[dict] = [
+    {
+        "name": "jev",
+        "tier": 2,
+        "package": "typesafe-sdk",
+        "install": "pip install audit-core[jev]",
+        "envVars": ["TYPESAFE_API_KEY"],
+        "phases": ["p0-p10 typed decisions"],
+        "feeds": ["jev-decisions.json"],
+        "description": (
+            "TypeSafe Jev typed-decision model (Noul / Choice / Score). Sends redacted "
+            "target source to a third party, so it stays off until the key is set."
+        ),
+    },
+]
+
+
 @mcp.tool()
 def check_external_server_env(name: str | None = None) -> dict:
     """Check which external MCP servers have their required env vars set.
@@ -8974,12 +8995,13 @@ def check_external_server_env(name: str | None = None) -> dict:
     import os
 
     results: dict[str, dict] = {}
-    servers = _EXTERNAL_SERVERS
+    known = _EXTERNAL_SERVERS + _EXTERNAL_APIS
+    servers = known
     if name:
-        servers = [s for s in _EXTERNAL_SERVERS if s["name"] == name]
+        servers = [s for s in known if s["name"] == name]
         if not servers:
             return {"error": f"unknown server: {name}",
-                    "available": [s["name"] for s in _EXTERNAL_SERVERS]}
+                    "available": [s["name"] for s in known]}
 
     for srv in servers:
         env_vars = srv["envVars"]

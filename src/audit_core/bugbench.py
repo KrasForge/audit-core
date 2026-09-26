@@ -528,11 +528,83 @@ def collect_kill_rates(runs: dict[str, Path], corpus: dict) -> dict:
     }
 
 
+#: The thresholds a probability filter is measured at before anything gives it
+#: a weight (docs/jev-integration.md §2.7). (#3879)
+DEFAULT_THRESHOLDS: tuple[float, ...] = (0.3, 0.5, 0.7)
+
+
+def finding_probability(finding: dict, field_path: str) -> float | None:
+    """The probability at dotted *field_path* in *finding*, or ``None``. Pure.
+
+    ``None`` means "not scored", which the sweep keeps apart from "scored
+    low": a finding the filter never saw is not a finding it rejected.
+    """
+    cur: object = finding
+    for part in field_path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    if isinstance(cur, bool) or not isinstance(cur, (int, float)):
+        return None
+    p = float(cur)
+    return p if 0.0 <= p <= 1.0 else None
+
+
+def threshold_sweep(
+    per_target: list[tuple[list, list[dict]]],
+    probability_field: str,
+    thresholds: tuple[float, ...] = DEFAULT_THRESHOLDS,
+) -> list[dict]:
+    """Recall and FP count of a probability filter at each τ. Pure. (#3879)
+
+    ``per_target`` is ``(labelled bugs, findings)`` per scored target. At each
+    τ the findings whose *probability_field* is ≥ τ are kept, the unscored
+    ones are counted apart (and kept, so the filter is measured only on what it
+    judged), and every target is re-scored. ``findingsKept + findingsDropped +
+    unscored == total`` on every row.
+    """
+    rows: list[dict] = []
+    for tau in thresholds:
+        scores: list[dict] = []
+        kept = dropped = unscored = total = 0
+        for bugs, findings in per_target:
+            keep: list[dict] = []
+            for f in findings:
+                if not isinstance(f, dict):
+                    continue
+                total += 1
+                p = finding_probability(f, probability_field)
+                if p is None:
+                    unscored += 1
+                    keep.append(f)
+                elif p >= tau:
+                    kept += 1
+                    keep.append(f)
+                else:
+                    dropped += 1
+            scores.append(score_target(bugs, keep))
+        agg = aggregate(scores)
+        rows.append({
+            "threshold": tau,
+            "lClassHit": agg["lClassHit"],
+            "lClassTotal": agg["lClassTotal"],
+            "lClassRecall": agg["lClassRecallLowerPct"],
+            "findingsKept": kept,
+            "findingsDropped": dropped,
+            "unscored": unscored,
+            "falsePositives": agg["unmatchedFindings"],
+            "falsePositiveBudgetPct": agg["falsePositiveBudgetPct"],
+        })
+    return rows
+
+
 def run_bugbench(
     ground_truth_dir: Path,
     runs: dict[str, Path],
     *,
     output_dir: Path | None = None,
+    probability_field: str | None = None,
+    thresholds: tuple[float, ...] = DEFAULT_THRESHOLDS,
 ) -> dict:
     """Score a set of completed runs against the corpus ground truth.
 
@@ -547,18 +619,27 @@ def run_bugbench(
     corpus = load_corpus(Path(ground_truth_dir))
     scores: list[dict] = []
     not_run: list[str] = []
+    scored_inputs: list[tuple[list, list[dict]]] = []
     for target, bugs in corpus.items():
         out = runs.get(target)
         if out is None:
             not_run.append(target)
             continue
-        scores.append(score_target(bugs, collect_findings(Path(out))))
+        findings = collect_findings(Path(out))
+        scored_inputs.append((bugs, findings))
+        scores.append(score_target(bugs, findings))
 
     summary: dict = {
         **aggregate(scores),
         "corpusTargets": len(corpus),
         "notScoredCount": len(not_run),
     }
+    if probability_field:
+        # The unfiltered figures above stay the headline, so a consumer of
+        # bugbench.json that does not know about the sweep reads today's shape.
+        summary["thresholdSweep"] = threshold_sweep(
+            scored_inputs, probability_field, tuple(thresholds))
+        summary["probabilityField"] = probability_field
     kill_rates = collect_kill_rates(runs, corpus)
     if kill_rates:
         summary["invariantKillRate"] = kill_rates

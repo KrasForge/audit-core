@@ -275,3 +275,33 @@ class TestGroundTruthLoading:
                                          "description": "x"}],
         }))
         assert list(load_corpus(tmp_path)) == ["003_x"]
+
+
+# ── probability threshold sweep (#3879) ──────────────────────────────────
+
+
+def test_threshold_sweep_rows_partition_findings():
+    from audit_core.bugbench import threshold_sweep
+
+    findings = [
+        {"title": "a", "file": "x.sol", "line": 1, "jevProbability": 0.9},
+        {"title": "b", "file": "x.sol", "line": 2, "jevProbability": 0.4},
+        {"title": "c", "file": "x.sol", "line": 3},
+    ]
+    rows = threshold_sweep([([], findings)], "jevProbability")
+    assert [r["threshold"] for r in rows] == [0.3, 0.5, 0.7]
+    for r in rows:
+        assert r["findingsKept"] + r["findingsDropped"] + r["unscored"] == 3
+        assert r["unscored"] == 1
+    assert rows[0]["findingsDropped"] == 0 and rows[1]["findingsDropped"] == 1
+
+
+def test_run_bugbench_without_flag_has_no_sweep(tmp_path):
+    from audit_core.bugbench import run_bugbench
+
+    gt = tmp_path / "gt"
+    gt.mkdir()
+    res = run_bugbench(gt, {})
+    assert "thresholdSweep" not in res["summary"]
+    res2 = run_bugbench(gt, {}, probability_field="jevProbability")
+    assert len(res2["summary"]["thresholdSweep"]) == 3

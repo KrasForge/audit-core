@@ -882,6 +882,24 @@ def _check_tool_defects(output_dir: Path) -> list[ValidationIssue]:
     ]
 
 
+def _check_jev_decisions(output_dir: Path) -> list[ValidationIssue]:
+    """Every field claiming a model origin must point at a record. (#3874)
+
+    A Jev answer lands in an artifact field with its decision id beside it.
+    An id with no record in `jev-decisions.json` makes that field
+    indistinguishable from a heuristic one while claiming otherwise, which is
+    an error. A record nothing consumed, or a key that was set and never used,
+    is a warning: both may be intended. The checks are in
+    :func:`audit_core.jev.validation_issues`.
+    """
+    from audit_core.jev import validation_issues
+
+    return [
+        ValidationIssue(severity=sev, artefact=art, path=path, message=msg)
+        for sev, art, path, msg in validation_issues(output_dir)
+    ]
+
+
 def _check_phase_fanout(output_dir: Path) -> list[ValidationIssue]:
     """A phase that ran but recorded no specialist participation. (#3697)
 
@@ -1109,6 +1127,7 @@ def validate_audit_output(output_dir: Path) -> dict:
         + _check_scaffold_poc_paths(output_dir)
         + _check_phase_fanout(output_dir)
         + _check_tool_defects(output_dir)
+        + _check_jev_decisions(output_dir)
         + _check_claim_contradictions(output_dir)
     )
     for pack_check in (

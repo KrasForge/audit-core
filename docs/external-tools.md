@@ -2,7 +2,7 @@
 
 <!-- BEGIN GENERATED: external-tools-intro (do not edit; see .claude/skills/sync-references/generate_external_tools.py) -->
 
-`audit-core` orchestrates 65 industry analysis tools but bundles none of them.
+`audit-core` orchestrates 66 industry analysis tools but bundles none of them.
 Every wrapped binary is optional: the framework is offline-first and its own
 phases never require an external tool to be present. When a tool is missing
 the wrapping subcommand no-ops with a `skippedReason` and the run keeps going,
@@ -258,7 +258,13 @@ tool listed for several phases is reused across them.
 | cargo-contract (ink!) | `cargo-contract` | 1 | ink! contract build tooling |
 | cosmwasm-check | `cosmwasm-check` | 1 | Validate CosmWasm Wasm artifacts |
 
-**65 tools in all.** `audit-core tools` probes every one of them and reports
+### Typed-decision model (1)
+
+| Tool | Binary | Phases | Role |
+|---|---|---|---|
+| Jev | `typesafe` | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 | Typed-decision model (Noul / Choice / Score) over function state; off until TYPESAFE_API_KEY is set |
+
+**66 tools in all.** `audit-core tools` probes every one of them and reports
 the same categories, phases and counts; the two cannot disagree because both
 read `tools_report.py::TOOLS`.
 

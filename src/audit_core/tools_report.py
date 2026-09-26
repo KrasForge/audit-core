@@ -21,7 +21,7 @@ class ToolSpec:
     name: str  # human display name
     binary: str  # binary probed on PATH
     category: str  # README-aligned category
-    phases: tuple[str, ...]  # pipeline phases that invoke it (p0..p9)
+    phases: tuple[str, ...]  # pipeline phases that invoke it (p0..p10)
     install: str = ""  # one-line install hint (empty = no scripted path / proprietary)
     #: One line saying what the tool *does*. The registry could say how to
     #: install a tool but not what it was for, so that sentence lived only in
@@ -331,7 +331,10 @@ PHASE_LABELS: dict[str, str] = {
     "p4": "Phase 4 manual review",
     "p5": "Phase 5 dynamic analysis",
     "p6": "Phase 6 exploit development",
+    "p7": "Phase 7 severity",
+    "p8": "Phase 8 reporting",
     "p9": "Phase 9 remediation",
+    "p10": "Phase 10 monitoring",
 }
 
 
@@ -737,6 +740,17 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("cosmwasm-check", "cosmwasm-check", "Toolchain", ("p1",),
              install="cargo install cosmwasm-check",
              role="Validate CosmWasm Wasm artifacts"),
+    # ── Typed decisions ──────────────────────────────────────────────────
+    # Jev is a hosted model consumed as a library, so it is an import probe
+    # (`module=`), like EVMole. The PyPI distribution is `typesafe-sdk`; the
+    # import name is `typesafe_sdk`. Being installed is only half the gate:
+    # `audit_core.jev` also needs TYPESAFE_API_KEY, because the model sends
+    # target source to a third party. (#3865, #3887)
+    ToolSpec("Jev", "typesafe", "Typed decisions",
+             ("p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10"),
+             install="pip install audit-core[jev]", module="typesafe_sdk", liveness=(),
+             role=("Typed-decision model (Noul / Choice / Score) over function state; "
+                   "off until TYPESAFE_API_KEY is set")),
 ]
 
 
@@ -790,6 +804,7 @@ CATEGORY_HEADINGS: dict[str, str] = {
     "Dynamic": "Dynamic / fuzzing",
     "Toolchain": "Toolchain: EVM + non-EVM packs",
     "ZK": "ZK circuits & trusted setup",
+    "Typed decisions": "Typed-decision model",
 }
 
 

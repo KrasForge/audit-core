@@ -43,6 +43,48 @@ class RunProvenance(_Artefact):
     generatedAt: str = ""
 
 
+# ── Typed-decision model provenance (cross-phase) — jev-decisions.json ─────
+# Every Jev answer is on the record, and the artifact field it fed carries its
+# id (`jevDecisionId`), so a model-filled field is never indistinguishable from
+# a heuristic one. `validate` checks every id resolves. (#3855, #3874)
+
+
+@dataclass
+class JevDecision(_Artefact):
+    """One typed-model answer and the field it fed."""
+
+    id: str = ""
+    question: str = ""
+    #: The consumer's key for the question within its request.
+    name: str = ""
+    primitive: str = ""  # noul | choice | score
+    options: list[str] = field(default_factory=list)  # Choice labels
+    levels: list[str] = field(default_factory=list)  # Score rubric, lowest first
+    #: Choice: the label. Noul: P(true). Score: the expected level (0-based).
+    answer: str | float | None = None
+    #: Noul: P(true). Choice: P(chosen label).
+    probability: float | None = None
+    probabilities: dict[str, float] = field(default_factory=dict)  # Choice
+    distribution: dict[str, float] = field(default_factory=dict)  # Score
+    confidence: float | None = None
+    modelVersion: str = ""
+    #: Digest over (state, ordered questions, model): also the cache key.
+    stateDigest: str = ""
+    #: The artifact path and field the answer fed, e.g.
+    #: `p3_automated_triage/triage.json#suspicious[3].llmReasoning`.
+    consumer: str = ""
+    phase: str = ""
+    cached: bool = False
+    at: str = ""
+
+
+@dataclass
+class JevDecisions(_Artefact):
+    """`jev-decisions.json`: every typed-model answer this run used."""
+
+    decisions: list[JevDecision] = field(default_factory=list)
+
+
 # ── Phase 0 — scope.json ───────────────────────────────────────────────────
 
 

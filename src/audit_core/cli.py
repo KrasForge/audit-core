@@ -5273,7 +5273,15 @@ def _cmd_bugbench(args: argparse.Namespace) -> None:
         wanted = {t.strip() for t in args.targets.split(",") if t.strip()}
         runs = {k: v for k, v in runs.items() if k in wanted}
     out_dir = args.output_dir.resolve() if args.output_dir else runs_root
-    result = run_bugbench(gt, runs)
+    thresholds = tuple(
+        float(t) for t in (getattr(args, "thresholds", "") or "").split(",") if t.strip()
+    )
+    kw: dict = {}
+    if getattr(args, "probability_field", None):
+        kw["probability_field"] = args.probability_field
+        if thresholds:
+            kw["thresholds"] = thresholds
+    result = run_bugbench(gt, runs, **kw)
     _emit(out_dir / "bugbench.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -11335,6 +11343,16 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Comma-separated subset of target names to score (default: all "
              "runs present). Targets with no run are reported as NOT SCORED, "
              "never as 0%% recall.",
+    )
+    p_bb.add_argument(
+        "--probability-field", dest="probability_field", default=None,
+        help="Dotted finding field holding P(true positive) (e.g. jevProbability). "
+             "Adds a thresholdSweep: recall and FP count with only findings at or "
+             "above each threshold kept. Findings without it count as unscored.",
+    )
+    p_bb.add_argument(
+        "--thresholds", default="0.3,0.5,0.7",
+        help="Comma-separated thresholds for --probability-field (default 0.3,0.5,0.7)",
     )
     p_bb.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_bb.add_argument(

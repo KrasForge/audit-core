@@ -1,6 +1,9 @@
 # Jev integration: the per-phase decision map
 
-Status: **survey and proposal**. Nothing here is built yet. Tracking: #3710
+Status: **Tier 0 built** (`audit_core/jev.py`, `audit_core/jev_state.py`, the
+`JevDecision` record, the `validate` check, the `/doctor` entry, the Phase 8 note
+and the bugbench sweep); the consumers are landing phase by phase. See §7 for how
+a consumer uses the client. Tracking: #3710
 (epic), with one group issue per section below (#3711 Tier 0, #3712 to #3722
 Phases 0 to 10, #3723 the defects in §5) and one sub-issue per table row. This document is the
 result of reading every phase module for the places where the framework makes a
@@ -498,3 +501,42 @@ each removes a class of the FP fixes the issue history is full of.
 10.12 delta pairing, 10.13 bounty dedup. These are the "decision in
 production" shape the model is marketed for, and the only tier where latency
 matters.
+
+## 7. Writing a consumer
+
+Every consumer follows the same five steps. `phases/p7_severity_triage` and the
+tests in `tests/test_jev.py` are the reference shape.
+
+1. **Build the state** in the shell (never in the pure core): a function's body
+   with `jev_state.function_state(repo, file, line_or_name, context={...})` or
+   `jev_state.locus_state(repo, "file:line")`, a whole file with
+   `jev_state.file_state`, or the finding / artifact record itself. A state with
+   a `skippedReason` is not asked about.
+2. **Ask every question about that state in one call**:
+
+   ```python
+   from audit_core import jev
+   from audit_core.jev import Choice, Noul, Score
+
+   with jev.session(output_dir.parent, phase="p7") as js:   # audit-output root
+       res = js.ask(state, {
+           "access": Choice("Who can reach the vulnerable write?", {...}),
+           "direct": Noul("Does exploiting this move funds out of the protocol?"),
+       }, consumer=f"p7_severity_triage/severity-prep.json#findings[{i}]")
+   ```
+
+   `jev.session(...)` writes `jev-decisions.json` on exit.
+3. **Degrade** when `res.answers is None`: keep the heuristic value and record
+   `res.skippedReason` where the artifact records skipped work (the tests run
+   with the key unset, so this path is the default).
+4. **Fill, never clobber.** A Choice fills a blank field, or overrides a keyword
+   guess only when `answer.label(threshold)` clears the bench threshold, keeping
+   the guess as `heuristicValue`. A Noul or Score feeds an order, a pre-score or
+   one term of a formula. Stamp `**answer.provenance()` (`jevDecisionId`,
+   `jevProbability`, `jevConfidence`) beside the value it fed. A model answer
+   never sets `status`, `verified`, `poc.verified`, `matchesRiskCluster` or
+   `recordKind`, and never overwrites an auditor's or the agent's value.
+5. **Test with a stub**: `with jev.override_transport(jev.StubTransport(fn)):`
+   runs the consumer with a fake key and deterministic answers; assert both the
+   answered path and the unchanged no-key path.
+

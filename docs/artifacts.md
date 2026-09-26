@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses. This reference
-  covers the 138 top-level `_Artefact` classes. Open `models.py` for element schemas.
+  covers the 140 top-level `_Artefact` classes. Open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -1163,6 +1163,26 @@ which tools ran vs. were skipped, so a consumer can judge how complete a run is.
 | `toolsSkipped` | `list[str]` | Absent-binary skips |
 | `degraded` / `completeness` | `bool` / `float` | Run-completeness signal |
 | `generatedAt` | `str` | Timestamp |
+
+### `jev-decisions.json`: `JevDecisions` / `JevDecision`
+Written at the audit-output root by `audit_core.jev` whenever a phase used the Jev
+typed-decision model (off unless `TYPESAFE_API_KEY` is set). One record per answer. The
+artifact field the answer fed carries the record's `JEV-xxxxxxxxxxxx` id
+(`jevDecisionId`), and `validate` reports an id with no record as an error. Answers are
+ranking signals, never verdicts. The request cache sits beside it in `jev-cache/` and is
+not an artefact. See [jev-integration](jev-integration.md).
+
+| Field | Type | Notes |
+|---|---|---|
+| `id` | `str` | `JEV-` + 12 hex, stable per (request, question, consumer) |
+| `question` / `name` | `str` | The question text and the consumer's key for it |
+| `primitive` | `str` | `noul` / `choice` / `score` |
+| `options` / `levels` | `list[str]` | Choice labels / Score rubric (lowest first) |
+| `answer` | `str \| float` | Choice label, Noul P(true), or Score expected level |
+| `probability` / `probabilities` / `distribution` | `float` / `dict` / `dict` | Noul or chosen-label probability; per-label; per-level |
+| `confidence` | `float \| None` | Choice / Score confidence |
+| `modelVersion` / `stateDigest` | `str` | Pinned model (and served model); digest of (state, questions, model), also the cache key |
+| `consumer` / `phase` | `str` | The artifact path and field the answer fed, e.g. `p7_severity_triage/severity-prep.json#findings[2].accessLevel` |
 
 ### `FindingIdentity`
 Canonical, phase-spanning identity for one finding: carries every id-space a finding

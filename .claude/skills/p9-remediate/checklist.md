@@ -13,8 +13,9 @@ Call `set_phase("p9")` first. **Run every tool below whose precondition the targ
 - [ ] `remediation_finalize` — Phase 9C — Finalise remediation: per-finding status, residual risk, sign-off → remediation.json.
 - [ ] `remediation_review` — Phase 9B — Semi-automated fix-diff review: classify fixes, regression risk, incomplete fixes.
 
-## External binaries this phase invokes (1)
+## External binaries this phase invokes (2)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
 - [ ] `cast` (cast) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup`
+- [ ] `typesafe` (Jev) — install: `pip install audit-core[jev]`

@@ -24,6 +24,22 @@ def _phase_gate_off(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _jev_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test reaches the real Jev API, whatever the developer's shell holds.
+
+    `audit_core.jev` is on whenever TYPESAFE_API_KEY is set, and it sends
+    target source to a third party. A test that wants a model answer uses
+    `jev.override_transport(StubTransport(...))`, which sets a fake key for
+    its block only. The memoised function state is per phase, so it is reset
+    per test too. (#3849, #3859)
+    """
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    from audit_core import jev_state
+
+    jev_state.reset_memo()
+
+
+@pytest.fixture(autouse=True)
 def _reset_mcp_phase_state():
     """Undo any ``set_phase`` a test performed, per session and shared. (#3473)
 

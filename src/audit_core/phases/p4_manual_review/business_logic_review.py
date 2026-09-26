@@ -21,6 +21,7 @@ import re
 from pathlib import Path
 
 from audit_core.exploit_chaining import SEVERITY_RANK, severity_rank
+from audit_core.jev_state import match_brace
 from audit_core.models import BusinessLogicReview, SpecConformanceItem
 
 PHASE = "business-logic-review"
@@ -383,16 +384,8 @@ def _function_body(source: str, name: str) -> str | None:
         break
     if brace == -1:
         return None
-    depth = 0
-    for i in range(brace, len(source)):
-        c = source[i]
-        if c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                return source[brace + 1:i]
-    return source[brace + 1:]
+    close = match_brace(source, brace)
+    return source[brace + 1:] if close is None else source[brace + 1:close]
 
 
 def _item_found(spec_item: str, haystack: frozenset[str]) -> bool:

@@ -14,8 +14,8 @@ Call `set_phase("p7")` first. **Run every tool below whose precondition the targ
 - [ ] `severity_prep` — Phase 7A — Severity prep: impact pre-fill, confidence scoring, platform rubrics.
 - [ ] `severity_triage` — Phase 7C — Severity triage: final severity judgment → triaged-findings.json.
 
-## External binaries this phase invokes (0)
+## External binaries this phase invokes (1)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
-_(none — pure reasoning/reporting phase; no external binary to install)_
+- [ ] `typesafe` (Jev) — install: `pip install audit-core[jev]`
