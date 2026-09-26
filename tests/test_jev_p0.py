@@ -359,3 +359,48 @@ def test_report_row_low_confidence_fills_nothing():
     with jev.override_transport(StubTransport(lambda n, q, s: low)):
         classify_report_rows(jev.session(None, phase="p0"), _TABLE_PROSE, rows, "u")
     assert rows[0].severity == "" and rows[0].jev["severity"]["value"] == "unknown"
+
+
+# ── 0.6: sponsor-declared known issues ──────────────────────────────────────
+
+_KNOWN_README = """\
+# P
+### Known Issues
+- The admin can pause withdrawals indefinitely, which is accepted.
+- See [docs](https://d)
+- Please look closely at the oracle integration and report anything odd.
+## Scope
+"""
+
+
+def test_known_issues_no_key_unchanged(tmp_path):
+    from audit_core.phases.p0_scoping.scope_recon import detect_known_issues
+
+    repo = tmp_path / "repo"
+    _w(repo, "README.md", _KNOWN_README)
+    titles = [e.title for e in detect_known_issues(repo)]
+    # The length gate keeps the nav link and the request to look closely.
+    assert len(titles) == 3
+
+
+def test_known_issues_typed(tmp_path):
+    from audit_core.phases.p0_scoping import jev_p0
+    from audit_core.phases.p0_scoping.scope_recon import (
+        _jev_known_issue_reader,
+        detect_known_issues,
+    )
+
+    repo = tmp_path / "repo"
+    _w(repo, "README.md", _KNOWN_README)
+
+    def fn(name, q, state):
+        return 0.9 if "pause" in state["sentence"] else 0.1
+
+    with jev.override_transport(StubTransport(fn)):
+        with jev_p0.session(tmp_path / "out" / "p0_scoping") as js:
+            entries = detect_known_issues(repo, sections=_jev_known_issue_reader(js))
+    assert [e.id for e in entries] == ["known-issues-1"]
+    e = entries[0]
+    # #3008: no invented severity, the section-derived id.
+    assert e.severity == "" and e.jev["declared"]["heuristicValue"] is True
+    _ids_resolve(tmp_path / "out")

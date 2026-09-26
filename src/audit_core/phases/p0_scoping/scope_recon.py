@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -879,6 +880,53 @@ _SECTION_BULLET = re.compile(r"^[ \t]*[-*+][ \t]+(?P<text>\S.*)$", re.MULTILINE)
 _README_NAMES = ("README.md", "readme.md", "Readme.md", "README.MD")
 
 
+#: A bullet shorter than this is a nav item or a bare link, not a declaration.
+#: The length half of the 0.6 heuristic. (#3550, #3745)
+_MIN_DECLARATION_CHARS = 12
+
+
+def known_issue_section_candidates(text: str, source: str) -> list[dict]:
+    """Every bullet under a sponsor-declared section, with the heuristic verdict.
+
+    Each item is ``{"entry", "heading", "sentence", "previous", "next",
+    "heuristic"}``. ``heuristic`` is the heading-plus-length gate
+    :func:`known_issues_from_sections` applies; a typed answer (0.6) reads the
+    same candidates and may overrule it in either direction. Pure. (#3745)
+    """
+    out: list[dict] = []
+    for m in _KNOWN_ISSUE_SECTION.finditer(text or ""):
+        level = len(m.group("hashes"))
+        body = text[m.end():]
+        # Stop at the next heading of the same or higher level.
+        stop = re.search(rf"^#{{1,{level}}}[ \t]", body, re.MULTILINE)
+        if stop:
+            body = body[:stop.start()]
+        label = re.sub(r"[ _-]+", "-", m.group("name").strip().lower())
+        heading = m.group(0).strip()
+        bullets = [b.group("text").strip().rstrip(".")
+                   for b in _SECTION_BULLET.finditer(body)]
+        for i, title in enumerate(bullets, start=1):
+            out.append({
+                "entry": KnownIssueEntry(
+                    id=f"{label}-{i}",
+                    title=title[:300],
+                    # NOT a severity: the sponsor graded nothing. Empty is the
+                    # honest value and `_severity_from_id` would invent one.
+                    severity="",
+                    status="acknowledged",
+                    source=source,
+                ),
+                "heading": heading,
+                "sentence": title[:300],
+                "previous": bullets[i - 2][:300] if i >= 2 else "",
+                "next": bullets[i][:300] if i < len(bullets) else "",
+                # A bare link or a one-word bullet is a nav item, not a
+                # declaration.
+                "heuristic": len(title) >= _MIN_DECLARATION_CHARS,
+            })
+    return out
+
+
 def known_issues_from_sections(text: str, source: str) -> list[KnownIssueEntry]:
     """Sponsor-declared issues under an explicit heading. Pure. (#3550)
 
@@ -892,34 +940,21 @@ def known_issues_from_sections(text: str, source: str) -> list[KnownIssueEntry]:
     none — inventing an `M-01` would give an unseverity-rated prose item the
     shape of a graded finding.
     """
-    out: list[KnownIssueEntry] = []
-    for m in _KNOWN_ISSUE_SECTION.finditer(text or ""):
-        level = len(m.group("hashes"))
-        body = text[m.end():]
-        # Stop at the next heading of the same or higher level.
-        stop = re.search(rf"^#{{1,{level}}}[ \t]", body, re.MULTILINE)
-        if stop:
-            body = body[:stop.start()]
-        label = re.sub(r"[ _-]+", "-", m.group("name").strip().lower())
-        for i, bullet in enumerate(_SECTION_BULLET.finditer(body), start=1):
-            title = bullet.group("text").strip().rstrip(".")
-            # A bare link or a one-word bullet is a nav item, not a declaration.
-            if len(title) < 12:
-                continue
-            out.append(KnownIssueEntry(
-                id=f"{label}-{i}",
-                title=title[:300],
-                # NOT a severity: the sponsor graded nothing. Empty is the
-                # honest value and `_severity_from_id` would invent one.
-                severity="",
-                status="acknowledged",
-                source=source,
-            ))
-    return out
+    return [c["entry"] for c in known_issue_section_candidates(text, source)
+            if c["heuristic"]]
 
 
-def detect_known_issues(repo: Path) -> list[KnownIssueEntry]:
-    """Scan the repository for known-issues / acknowledged-findings files."""
+def detect_known_issues(
+    repo: Path,
+    *,
+    sections: Callable[[str, str], list[KnownIssueEntry]] = known_issues_from_sections,
+) -> list[KnownIssueEntry]:
+    """Scan the repository for known-issues / acknowledged-findings files.
+
+    *sections* reads one document's sponsor-declared sections; the default is
+    the heading-plus-length gate, and a keyed run passes the 0.6 typed reader
+    over the same candidates. (#3745)
+    """
     entries: list[KnownIssueEntry] = []
     seen_ids: set[str] = set()
 
@@ -993,7 +1028,7 @@ def detect_known_issues(repo: Path) -> list[KnownIssueEntry]:
             rel = str(f.relative_to(repo))
         except (OSError, ValueError):
             continue
-        for entry in known_issues_from_sections(text, rel):
+        for entry in sections(text, rel):
             key = f"{rel}#{entry.id}"
             if key not in seen_ids:
                 seen_ids.add(key)
@@ -1197,7 +1232,12 @@ def run_scope_recon(
         )
 
     # ── known issues ────────────────────────────────────────────────────
-    known = detect_known_issues(repo)
+    # 0.6: with the key, one typed answer per bullet under a known-issue
+    # heading replaces the length gate. (#3745)
+    if js.enabled:
+        known = detect_known_issues(repo, sections=_jev_known_issue_reader(js))
+    else:
+        known = detect_known_issues(repo)
     # Retrieval is opt-in and a no-op by default; it returns the reason either
     # way. See `prior_audits`: the URL is read out of the audit target, so
     # following it is an outbound request on attacker-influenceable content.
@@ -1848,5 +1888,51 @@ def _jev_linked_audits(js: Any, repo: Path, scope: ScopeArtefact
             f"audit reports with confidence and are left out of previousAudits: "
             f"{', '.join(undecided[:3])}")]))
     return out
+
+
+def apply_known_issue_answers(candidates: list[dict], answers: list[Any]
+                              ) -> list[KnownIssueEntry]:
+    """The sponsor-declared entries a 0.6 answer keeps. Pure.
+
+    One Noul per bullet under a known-issue heading. At or above
+    ``KNOWN_ISSUE_TAU`` the bullet is a declaration, at or below
+    ``KNOWN_ISSUE_LOW`` it is not, and between the two the heading-plus-length
+    gate stands. The entry keeps the section-derived id and an empty
+    severity: the sponsor graded nothing, and the model is not asked to invent
+    a grade either (#3008). (#3745)
+    """
+    from audit_core.phases.p0_scoping import jev_p0
+
+    out: list[KnownIssueEntry] = []
+    for c, ans in zip(candidates, answers, strict=True):
+        heur = bool(c["heuristic"])
+        if ans is None:
+            if heur:
+                out.append(c["entry"])
+            continue
+        verdict = jev_p0.band(ans.probability, jev_p0.KNOWN_ISSUE_TAU, jev_p0.KNOWN_ISSUE_LOW)
+        keep = heur if verdict == "unknown" else verdict == "yes"
+        if keep:
+            entry = c["entry"]
+            entry.jev["declared"] = jev_p0.stamp(ans, heur, value=verdict)
+            out.append(entry)
+    return out
+
+
+def _jev_known_issue_reader(js: Any) -> Callable[[str, str], list[KnownIssueEntry]]:
+    """0.6 shell: a ``sections`` reader for :func:`detect_known_issues`."""
+    from audit_core.phases.p0_scoping import jev_p0
+
+    def read(text: str, source: str) -> list[KnownIssueEntry]:
+        cands = known_issue_section_candidates(text, source)
+        items = [({"source": source, "heading": c["heading"], "sentence": c["sentence"],
+                   "previous": c["previous"], "next": c["next"]},
+                  {"declared": jev_p0.KNOWN_ISSUE}) for c in cands]
+        results = js.ask_many(items, consumers=[
+            f"{_SCOPE}#knownIssues[{source}#{c['entry'].id}]" for c in cands])
+        answers = [res.get("declared") if res.ok else None for res in results]
+        return apply_known_issue_answers(cands, answers)
+
+    return read
 
 
