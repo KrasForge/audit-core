@@ -11,6 +11,7 @@ framework itself makes no generative-model calls.
 - **[Getting started](getting-started.md)**. Prerequisites, install, and running your first audit three ways (CLI, MCP server, Claude Code).
 - **[Architecture](architecture.md)**. The engine + ecosystem-pack model, the module map, the artifact flow, and the reasoning-layer boundary.
 - **[Glossary](glossary.md)**. The framework and smart-contract-security terms used throughout these docs.
+- **[Jev integration](jev-integration.md)**. Survey and proposal: the ~240 per-phase decision points a non-generative typed-decision model could answer, what it must never override, and the tiered roadmap.
 
 ## Core reference
 
