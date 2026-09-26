@@ -4022,7 +4022,7 @@ async def lifecycle_review(
     # Non-enum lifecycles never reach attack-surface.lifecycle, so without this
     # the lane reports "nothing to review" on a contract that has one. (#3309)
     sm = _upstream(o, "p2_threat_modeling", "state-machine-analysis.json")
-    result = run_lifecycle_review(atk or None, sm or None)
+    result = run_lifecycle_review(atk or None, sm or None, repo=r, output_dir=p4)
     return await _write_and_return(p4 / "lifecycle-review.json", result, ctx)
 
 
@@ -4051,6 +4051,7 @@ async def business_logic_review(
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     result = run_business_logic_review(
         inv or None, recon=recon or None, threat_model=tm or None, repo=r,
+        output_dir=p4,
     )
     return await _write_and_return(p4 / "business-logic-review.json", result, ctx)
 

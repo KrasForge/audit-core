@@ -28,3 +28,18 @@ lane("access-control") :- signal("access-control").
 lane("spec-conformance") :- signal("spec").
 // Business-logic is the always-on default lane whenever there is code to review.
 lane("business-logic") :- signal("contracts").
+
+// Typed-model lane signals (#3856). A `signal("model:<lane>")` is added only
+// when the model's P(this target has a surface the lane reviews) clears the
+// bench threshold, and only ever ADDS a lane: the heuristic signals above are
+// unchanged, so a run without the model derives exactly the lanes it did.
+lane("oracle-pricing") :- signal("model:oracle-pricing").
+lane("reentrancy-composition") :- signal("model:reentrancy-composition").
+lane("upgradeability") :- signal("model:upgradeability").
+lane("cross-chain") :- signal("model:cross-chain").
+lane("mev-ordering") :- signal("model:mev-ordering").
+lane("accounting") :- signal("model:accounting").
+lane("access-control") :- signal("model:access-control").
+lane("spec-conformance") :- signal("model:spec-conformance").
+lane("business-logic") :- signal("model:business-logic").
+lane("account-abstraction") :- signal("model:account-abstraction").

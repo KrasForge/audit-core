@@ -11,9 +11,11 @@ that into a ranked manual-review lane.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 from audit_core.exploit_chaining import severity_rank
 from audit_core.models import LifecycleReview, LifecycleReviewItem
+from audit_core.phases.p4_manual_review import jev_review
 
 PHASE = "lifecycle-review"
 
@@ -184,6 +186,9 @@ def _pick_invariant(hazard: str, state: str, candidates: list[str]) -> str:
 def run_lifecycle_review(
     attack_surface: dict | None,
     state_machines: dict | None = None,
+    *,
+    repo: Path | None = None,
+    output_dir: Path | None = None,
 ) -> dict:
     """Build the lifecycle-state review lane from ``attack-surface.json``.
 
@@ -192,6 +197,17 @@ def run_lifecycle_review(
     commitment never reaches ``attack-surface.lifecycle`` — which is why this lane
     reported "nothing to review here" on a contract with a textbook
     prepared → fulfilled|cancelled machine. (#3309)
+
+    With *repo* and *output_dir* (the p4 directory) and the typed model
+    available, each state is also asked four questions over its entry and
+    exit transition bodies: terminal (a Noul), hazard (a Choice over the five
+    labels), severity (a Score) and which upstream invariant the transitions
+    protect (a Choice). The terminal-stem prefixes misread compound and
+    in-progress names (#1106, #2424, #2368) and the invariant was the first
+    word-overlap; an explicit upstream ``terminal`` stays authoritative, and the
+    heuristic values stay beside the answers as ``heuristicValue``. Without
+    ``TYPESAFE_API_KEY`` nothing is asked and the payload is byte-identical.
+    (#3901)
 
     Returns a ``LifecycleReview`` payload.
     """
@@ -203,7 +219,7 @@ def run_lifecycle_review(
         i for i in _as_list(attack_surface.get("invariants")) if isinstance(i, str)
     ]
 
-    items: list[LifecycleReviewItem] = []
+    rows = []
     for s in states:
         if not isinstance(s, dict):
             continue
@@ -212,9 +228,31 @@ def run_lifecycle_review(
             continue
         entry = _as_str_list(s.get("entryFunctions"))
         exit_ = _as_str_list(s.get("exitFunctions"))
-        terminal = _is_terminal(name, bool(s.get("terminal")))
+        rows.append((name, entry, exit_, bool(s.get("terminal"))))
+    js = jev_review.session_for(output_dir) if repo is not None else None
+    answers = _jev_lifecycle_answers(repo, rows, upstream_inv, js) if js is not None else {}
+
+    items: list[LifecycleReviewItem] = []
+    for name, entry, exit_, explicit in rows:
+        terminal = _is_terminal(name, explicit)
         hazard, severity = _classify(entry, exit_, terminal=terminal)
         invariant = _pick_invariant(hazard, name, upstream_inv)
+        rec: dict = {}
+        if answers.get(name):
+            heuristic = {"terminal": terminal, "hazard": hazard, "severity": severity,
+                         "invariant": invariant}
+            vals, rec = jev_review.apply_lifecycle_answers(
+                explicit_terminal=explicit, heuristic=heuristic, answers=answers[name],
+                invariants=upstream_inv)
+            if (rec.get("hazard") or {}).get("value", "unknown") == "unknown":
+                # No confident hazard answer: re-derive it from the model's
+                # terminal reading, so a stem-misread end state leaves no-exit.
+                vals["hazard"], sev = _classify(entry, exit_, terminal=vals["terminal"])
+                if "severity" not in answers[name]:
+                    vals["severity"] = sev
+            if vals["invariant"] == invariant and vals["hazard"] != hazard:
+                vals["invariant"] = _pick_invariant(vals["hazard"], name, upstream_inv)
+            hazard, severity, invariant = vals["hazard"], vals["severity"], vals["invariant"]
         items.append(LifecycleReviewItem(
             state=name,
             entryFunctions=entry,
@@ -226,7 +264,10 @@ def run_lifecycle_review(
                 f"exit: {', '.join(exit_) or 'none'}), confirm: {invariant}"
             ),
             severity=severity,
+            jev=rec,
         ))
+    if js is not None:
+        js.flush()
 
     items.sort(key=lambda x: (-severity_rank(x.severity), x.state))
     for i, item in enumerate(items, start=1):
@@ -254,6 +295,33 @@ def run_lifecycle_review(
     # (#1921; entry/exit-less states are now reviewed rather than skipped, #2370)
     result = LifecycleReview(items=items, stateCount=len(items), notes=notes)
     return result.to_dict()
+
+
+def _jev_lifecycle_answers(repo: Path | None, rows: list, invariants: list[str], js) -> dict:
+    """Ask 4.11's four questions per state over its transition bodies. (#3901)
+
+    A state none of whose entry / exit functions resolves to a body is not
+    asked about: with no transition code in view the answer would be a guess.
+    """
+    files = jev_review.production_sources(repo)
+    asks, names = [], []
+    for name, entry, exit_, _explicit in rows:
+        bodies = []
+        for role, fns in (("entry", entry), ("exit", exit_)):
+            for fn in fns:
+                src = jev_review.function_source(repo, fn, files)
+                if src is not None:
+                    bodies.append({"role": role, **src})
+        if not bodies:
+            continue
+        state, qs = jev_review.lifecycle_request(name, bodies, invariants)
+        if not jev_review.fits(state):
+            continue
+        asks.append((state, qs))
+        names.append(name)
+    results = js.ask_many(asks, consumers=[
+        jev_review.consumer("lifecycle-review.json", f"items[{n}]") for n in names])
+    return {n: r.answers for n, r in zip(names, results, strict=True) if r.answers}
 
 
 def _states_from_shapes(state_machines: dict | None) -> list[dict]:

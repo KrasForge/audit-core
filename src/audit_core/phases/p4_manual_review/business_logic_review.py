@@ -23,6 +23,7 @@ from pathlib import Path
 from audit_core.exploit_chaining import SEVERITY_RANK, severity_rank
 from audit_core.jev_state import match_brace
 from audit_core.models import BusinessLogicReview, SpecConformanceItem
+from audit_core.phases.p4_manual_review import jev_review
 
 PHASE = "business-logic-review"
 
@@ -420,11 +421,24 @@ def _layer_missing(layer: object, haystack: frozenset[str]) -> bool:
     return False
 
 
-def _flow_items(flow_specs: object, source: str) -> list[SpecConformanceItem]:
+_LAYERS = ("preconditions", "state-transitions", "postconditions", "events")
+_LAYER_KEYS = {"preconditions": "preconditions", "state-transitions": "stateTransitions",
+               "postconditions": "postconditions", "events": "events"}
+
+
+def _flow_items(
+    flow_specs: object, source: str, *, spec_answers: dict | None = None,
+) -> list[SpecConformanceItem]:
     """Emit one enforced/unenforced conformance item per reconstructed flow.
 
     Degrades cleanly: with no source to diff against (``source`` empty) or no
     populated layers, the flow is skipped so the lane keeps its prior behaviour.
+
+    *spec_answers* (``{flow: {layer: [(item, JevAnswer)]}}``) are 4.9's "does
+    this body enforce '<item>'?" Nouls. The token test counts any shared
+    non-stopword token as enforcement and cannot follow a check into a called
+    internal function; an answered layer is enforced only when every item
+    clears the threshold, and the token verdict stays beside it. (#3896)
     """
     items: list[SpecConformanceItem] = []
     if not source.strip():
@@ -483,6 +497,10 @@ def _flow_items(flow_specs: object, source: str) -> list[SpecConformanceItem]:
                 missing.append(label)
         if populated == 0:
             continue
+        rec: dict = {}
+        if spec_answers and spec_answers.get(flow):
+            missing, rec = jev_review.apply_spec_answers(
+                missing, spec_answers[flow], list(_LAYERS))
         if missing:
             items.append(SpecConformanceItem(
                 spec=flow,
@@ -496,6 +514,7 @@ def _flow_items(flow_specs: object, source: str) -> list[SpecConformanceItem]:
                     f"finding if real"
                 ),
                 severity="high",
+                jev=rec,
             ))
         else:
             items.append(SpecConformanceItem(
@@ -510,8 +529,87 @@ def _flow_items(flow_specs: object, source: str) -> list[SpecConformanceItem]:
                     f"present"
                 ),
                 severity="informational",
+                jev=rec,
             ))
     return items
+
+
+def _jev_spec_answers(repo: Path, flow_specs: object, js) -> dict:
+    """Ask 4.9's per-item Nouls, every item of one flow in one request. (#3896)
+
+    Only a flow whose name resolves to a bodied function is asked about: the
+    state is that function with its contract context, so the model can follow
+    a check into a called helper or modifier.
+    """
+    from audit_core.jev_state import function_state
+
+    files = jev_review.production_sources(repo)
+    items, keys = [], []
+    for fs in _as_list(flow_specs):
+        if not isinstance(fs, dict):
+            continue
+        flow = str(fs.get("flow", "")).strip()
+        rel = jev_review.locate_function(repo, flow, files) if flow else None
+        if rel is None:
+            continue
+        texts: dict[str, str] = {}
+        qs = {}
+        for layer in _LAYERS:
+            for k, item in enumerate(_as_spec_list(fs.get(_LAYER_KEYS[layer]))):
+                if not _signal_tokens(item):
+                    continue  # un-checkable ≠ missing, as in the token test
+                texts[f"{layer}:{k}"] = item
+                qs[f"{layer}:{k}"] = jev_review.spec_item_question(layer, item)
+        if not qs:
+            continue
+        state = function_state(repo, rel, flow, context={"flow": flow})
+        if state.get("skippedReason"):
+            continue
+        items.append((state, qs))
+        keys.append((flow, texts))
+    results = js.ask_many(items, consumers=[
+        jev_review.consumer("business-logic-review.json", f"items[{flow}]")
+        for flow, _t in keys])
+    out: dict = {}
+    for (flow, texts), res in zip(keys, results, strict=True):
+        if not res.answers:
+            continue
+        per_layer: dict[str, list] = {}
+        for name, item in texts.items():
+            ans = res.get(name)
+            if ans is not None:
+                per_layer.setdefault(name.rsplit(":", 1)[0], []).append((item, ans))
+        out[flow] = per_layer
+    return out
+
+
+def _jev_invariant_status(repo: Path, items: list[SpecConformanceItem], js) -> None:
+    """Ask 4.10's status Choice and severity Score per documented invariant. (#3899)
+
+    The state is the invariant text plus the bodies of the functions its
+    ``related`` refs name. An invariant with no resolvable function is not
+    asked about and stays ``unknown``.
+    """
+    files = jev_review.production_sources(repo)
+    asks, targets = [], []
+    for it in items:
+        bodies = [b for b in (jev_review.function_source(repo, r, files) for r in it.enforcedAt)
+                  if b is not None]
+        if not bodies:
+            continue
+        state = {"invariant": {"description": it.spec, "category": it.category},
+                 "functions": bodies}
+        if not jev_review.fits(state):
+            continue
+        asks.append((state, {"status": jev_review.INVARIANT_STATUS,
+                             "severity": jev_review.INVARIANT_SEVERITY}))
+        targets.append(it)
+    results = js.ask_many(asks, consumers=[
+        jev_review.consumer("business-logic-review.json", f"items[{it.spec[:60]}]")
+        for it in targets])
+    for it, res in zip(targets, results, strict=True):
+        if res.answers:
+            jev_review.apply_invariant_answers(it, res.answers)
 
 
 def run_business_logic_review(
@@ -520,6 +618,7 @@ def run_business_logic_review(
     recon: dict | None = None,
     threat_model: dict | None = None,
     repo: Path | None = None,
+    output_dir: Path | None = None,
 ) -> dict:
     """Build the business-logic / spec-conformance review lane.
 
@@ -533,6 +632,10 @@ def run_business_logic_review(
     is emitted. With no ``flowSpecs[]`` or no *repo* the lane degrades to the
     invariants-as-prompts + spec-drift behaviour. Returns a
     ``BusinessLogicReview`` payload.
+
+    *output_dir* (the p4 directory) roots the typed-model session for 4.9 and
+    4.10. Without ``TYPESAFE_API_KEY`` nothing is asked and the payload is
+    byte-identical. (#3896, #3899)
     """
     # Guard truthy non-dict inputs (a list/scalar) so ``.get`` can't crash. (#1920)
     invariants = invariants if isinstance(invariants, dict) else {}
@@ -540,6 +643,9 @@ def run_business_logic_review(
     threat_model = threat_model if isinstance(threat_model, dict) else {}
 
     inv_items = _invariant_items(invariants)
+    js = jev_review.session_for(output_dir) if repo is not None else None
+    if js is not None:
+        _jev_invariant_status(repo, inv_items, js)
     drift_items = (
         _drift_items(recon.get("specDrift"))
         + _threat_drift_items(threat_model.get("specDriftFindings"))
@@ -559,7 +665,13 @@ def run_business_logic_review(
     drift_items = [by_key[k] for k in order]
 
     source, source_withheld = _gather_source_status(repo)
-    flow_items = _flow_items(threat_model.get("flowSpecs"), source)
+    spec_answers = (
+        _jev_spec_answers(repo, threat_model.get("flowSpecs"), js)
+        if js is not None and source.strip() else None
+    )
+    flow_items = _flow_items(threat_model.get("flowSpecs"), source, spec_answers=spec_answers)
+    if js is not None:
+        js.flush()
     # drift + unenforced flows are the real gaps → front of the list
     items = drift_items + flow_items + inv_items
 

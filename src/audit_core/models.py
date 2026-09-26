@@ -4179,6 +4179,38 @@ class AsyncCompositionReview(_Artefact):
     notes: str = ""
 
 
+# ── Phase 4 typed-model fields (Jev, #3716) ─────────────────────────────
+#: Record fields a Phase 4 artefact carries only when the typed-decision model
+#: ran for that record: the answer, the heuristic value it sat beside
+#: (`heuristicValue`) and its `jevDecisionId`. They are dropped from the
+#: serialised form while unset, because a run without ``TYPESAFE_API_KEY`` must
+#: write an artefact byte-identical to one written before the model existed; an
+#: always-present ``"jev": {}`` would change every record of every run to say
+#: nothing. (#3710 §2, #3716)
+P4_JEV_ONLY_FIELDS: frozenset[str] = frozenset({"jev", "guardKind"})
+
+
+def drop_unset_p4_jev_fields(obj: object) -> object:
+    """*obj* with every unset :data:`P4_JEV_ONLY_FIELDS` key removed, recursively."""
+    if isinstance(obj, dict):
+        return {
+            k: drop_unset_p4_jev_fields(v) for k, v in obj.items()
+            if not (k in P4_JEV_ONLY_FIELDS and v in (None, "", {}, []))
+        }
+    if isinstance(obj, list):
+        return [drop_unset_p4_jev_fields(v) for v in obj]
+    return obj
+
+
+class _P4JevArtefact(_Artefact):
+    """A Phase 4 artefact whose records may carry Jev-only fields (see above)."""
+
+    def to_dict(self) -> dict:
+        out = drop_unset_p4_jev_fields(asdict(self))  # type: ignore[call-overload]
+        assert isinstance(out, dict)
+        return out
+
+
 # ── Phase 4.6 — Lifecycle-State Review ───────────────────────────────────
 
 
@@ -4198,10 +4230,14 @@ class LifecycleReviewItem:
     invariant: str = ""
     reviewerPrompt: str = ""
     severity: str = "medium"
+    #: Typed-model answers that fed this record: the model's reading, the
+    #: heuristic value it sat beside (`heuristicValue`) and its `jevDecisionId`
+    #: in `jev-decisions.json`. Absent unless the model ran. (#3901)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class LifecycleReview(_Artefact):
+class LifecycleReview(_P4JevArtefact):
     items: list[LifecycleReviewItem] = field(default_factory=list)
     stateCount: int = 0
     notes: str = ""
@@ -4219,10 +4255,14 @@ class SpecConformanceItem:
     enforcedAt: list[str] = field(default_factory=list)
     reviewerPrompt: str = ""
     severity: str = "medium"
+    #: Typed-model answers that fed this record: the model's reading, the
+    #: heuristic value it sat beside (`heuristicValue`) and its `jevDecisionId`
+    #: in `jev-decisions.json`. Absent unless the model ran. (#3896, #3899)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class BusinessLogicReview(_Artefact):
+class BusinessLogicReview(_P4JevArtefact):
     items: list[SpecConformanceItem] = field(default_factory=list)
     invariantCount: int = 0
     driftCount: int = 0
@@ -7290,6 +7330,15 @@ class AuthEntry:
     function: str = ""
     modifiers: list[str] = field(default_factory=list)
     stateVarsWritten: list[str] = field(default_factory=list)
+    #: What restricts the caller, as the typed model reads the body: none |
+    #: owner/role | pause-only | initializer | per-record | unknown. The
+    #: identifier-tail test counts `whenNotPaused` as a guard (#2456, #2457);
+    #: this says which kind of guard it is. Absent unless the model ran. (#3861)
+    guardKind: str = ""
+    #: Typed-model answers that fed this record: the model's reading, the
+    #: heuristic value it sat beside (`heuristicValue`) and its `jevDecisionId`
+    #: in `jev-decisions.json`. Absent unless the model ran. (#3861)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7350,10 +7399,14 @@ class LaneRouting:
     signals: list[str] = field(default_factory=list)
     lanes: list[LaneDecisionEntry] = field(default_factory=list)
     skippedReason: str = ""
+    #: Typed-model answers that fed this record: the model's reading, the
+    #: heuristic value it sat beside (`heuristicValue`) and its `jevDecisionId`
+    #: in `jev-decisions.json`. Absent unless the model ran. (#3856)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class ReviewPrep(_Artefact):
+class ReviewPrep(_P4JevArtefact):
     transferSites: list[TransferSite] = field(default_factory=list)
     authSurface: list[AuthEntry] = field(default_factory=list)
     cveScan: list[CveFinding] = field(default_factory=list)
@@ -7382,6 +7435,10 @@ class AccountingVar:
     name: str = ""
     varType: str = ""
     role: str = ""
+    #: Typed-model answers that fed this record: the model's reading, the
+    #: heuristic value it sat beside (`heuristicValue`) and its `jevDecisionId`
+    #: in `jev-decisions.json`. Absent unless the model ran. (#3882)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7409,6 +7466,10 @@ class MevSurface:
     line: int = 0
     missingProtection: str = ""
     isValueChanging: bool = False
+    #: Typed-model answers that fed this record: the model's reading, the
+    #: heuristic value it sat beside (`heuristicValue`) and its `jevDecisionId`
+    #: in `jev-decisions.json`. Absent unless the model ran. (#3880)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7419,6 +7480,10 @@ class CoverageGapAgg:
     unresolvedSuspicious: list[str] = field(default_factory=list)
     unguardedStateWriters: list[str] = field(default_factory=list)
     synthesisBlindSpots: list[str] = field(default_factory=list)
+    #: Typed-model answers that fed this record: the model's reading, the
+    #: heuristic value it sat beside (`heuristicValue`) and its `jevDecisionId`
+    #: in `jev-decisions.json`. Absent unless the model ran. (#3877, #3861)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7436,6 +7501,10 @@ class AttackChecklistItem:
     objectiveLabel: str = ""
     relevant: bool = False
     notes: str = ""
+    #: Typed-model answers that fed this record: the model's reading, the
+    #: heuristic value it sat beside (`heuristicValue`) and its `jevDecisionId`
+    #: in `jev-decisions.json`. Absent unless the model ran. (#3873)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7467,6 +7536,10 @@ class CrossContractAccountingFlow:
     conservationStatus: str = ""  # "verified" | "unverified" | "suspicious"
     risk: str = ""
     note: str = ""
+    #: Typed-model answers that fed this record: the model's reading, the
+    #: heuristic value it sat beside (`heuristicValue`) and its `jevDecisionId`
+    #: in `jev-decisions.json`. Absent unless the model ran. (#3889)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7488,10 +7561,14 @@ class CallbackAccountingHazard:
     contract: str = ""
     risk: str = ""
     note: str = ""
+    #: Typed-model answers that fed this record: the model's reading, the
+    #: heuristic value it sat beside (`heuristicValue`) and its `jevDecisionId`
+    #: in `jev-decisions.json`. Absent unless the model ran. (#3889)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class CrossContractAccountingReport(_Artefact):
+class CrossContractAccountingReport(_P4JevArtefact):
     flows: list[CrossContractAccountingFlow] = field(default_factory=list)
     invariantLinks: list[CrossContractInvariantLink] = field(default_factory=list)
     callbackHazards: list[CallbackAccountingHazard] = field(default_factory=list)
@@ -7501,10 +7578,15 @@ class CrossContractAccountingReport(_Artefact):
     totalFlowsAnalyzed: int = 0
     suspiciousFlows: int = 0
     notes: str = ""
+    #: Typed-model bookkeeping for the report as a whole: the callback hazards
+    #: the heuristic raised and the model's "read in the callback window?"
+    #: answer suppressed, each with its `heuristicValue` and `jevDecisionId`.
+    #: Absent unless the model ran. (#3889)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class ReviewWorkspace(_Artefact):
+class ReviewWorkspace(_P4JevArtefact):
     accountingEquations: list[AccountingEquation] = field(default_factory=list)
     diffTargets: list[DiffTarget] = field(default_factory=list)
     mevSurfaces: list[MevSurface] = field(default_factory=list)
