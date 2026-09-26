@@ -104,5 +104,102 @@ def level_label(answer: JevAnswer, levels: tuple[str, ...] | list[str]) -> str:
     return str(levels[idx])
 
 
-__all__ = ["askable", "land", "level_label", "output_root", "record_skips", "stamp",
-           "tri_state"]
+# ── resolving a code label to a function body ───────────────────────────────
+
+
+def _bare(name: str) -> str:
+    """``Vault.withdraw(uint256)`` → ``withdraw``."""
+    return str(name or "").split("(", 1)[0].strip().rsplit(".", 1)[-1].strip()
+
+
+class SourceIndex:
+    """Where each in-scope function and contract lives, built once per run.
+
+    Phase 4 artefacts name code as ``Contract.fn``, ``fn(uint256)``, a contract
+    name or ``file.sol:line`` — never as the body a typed question has to be
+    asked over. This resolves the label once, over the in-scope Solidity set, so
+    a function in a test or a vendored library is never the body asked about.
+    Never raises: an unreadable tree resolves nothing.
+    """
+
+    def __init__(self, repo: Path | str | None) -> None:
+        self.repo = Path(repo) if repo is not None else None
+        self._rows: list[dict] | None = None
+
+    def rows(self) -> list[dict]:
+        if self._rows is None:
+            self._rows = self._build()
+        return self._rows
+
+    def _build(self) -> list[dict]:
+        if self.repo is None or not self.repo.is_dir():
+            return []
+        from audit_core.jev_state import enclosing_contract, functions
+        from audit_core.sol_scope import in_scope_sol_files
+
+        try:
+            rels = in_scope_sol_files(self.repo, None)
+        except (OSError, ValueError):
+            return []
+        out: list[dict] = []
+        for rel in rels:
+            try:
+                text = (self.repo / rel).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for fn in functions(text):
+                c = enclosing_contract(text, fn["start"])
+                out.append({"file": str(rel).replace("\\", "/"),
+                            "contract": c["name"] if c else "",
+                            "name": fn["name"], "line": fn["line"], "kind": fn["kind"]})
+        return out
+
+    def locate(self, label: str) -> tuple[str, int] | None:
+        """``(file, line)`` of the function *label* names, or ``None``."""
+        text = str(label or "").strip()
+        if not text:
+            return None
+        m = re.match(r"^(.+?\.(?:sol|vy)):(\d+)", text)
+        if m:
+            return m.group(1), int(m.group(2))
+        head = text.split("(", 1)[0].strip()
+        contract = head.rsplit(".", 1)[0] if "." in head else ""
+        name = _bare(head)
+        if not re.fullmatch(r"\w+", name or ""):
+            return None
+        rows = [r for r in self.rows() if r["name"] == name]
+        if contract:
+            rows = [r for r in rows if r["contract"] == contract] or rows
+        return (rows[0]["file"], rows[0]["line"]) if rows else None
+
+    def contract(self, name: str) -> tuple[str, int] | None:
+        """``(file, first function line)`` of contract *name*, or ``None``."""
+        base = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
+        base = base[:-4] if base.endswith(".sol") else base
+        for r in self.rows():
+            if r["contract"] == base:
+                return r["file"], r["line"]
+        return None
+
+
+def code_state(repo: Path | str | None, index: SourceIndex, label: str) -> dict:
+    """A function state for a function label, else a contract-skeleton state."""
+    from audit_core.jev_state import function_state
+
+    loc = index.locate(label)
+    if loc is not None:
+        return function_state(repo, loc[0], loc[1])
+    con = index.contract(label)
+    if con is not None:
+        st = function_state(repo, con[0], con[1])
+        if askable(st):
+            ctx = st.get("contract_context") or {}
+            return {"file": st.get("file"), "contract": ctx.get("contract"),
+                    "contract_context": ctx}
+        return st
+    return {"function": "", "skippedReason": (
+        f"Jev state not built. No in-scope function or contract for {label!r}.")}
+
+
+__all__ = ["SourceIndex", "askable", "code_state", "land", "level_label", "output_root",
+           "record_skips", "stamp", "tri_state"]

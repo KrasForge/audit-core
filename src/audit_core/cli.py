@@ -6510,9 +6510,18 @@ def _cmd_finding_proposals_prepare(args: argparse.Namespace) -> None:
         output_dir / "p0_scoping" / "scope.json",
         repo / "scope.json", "scope.json",
     )
+    # repo + the upstream facts turn on the Jev 4.18 / 4.19 pre-score and
+    # pre-fill (off without TYPESAFE_API_KEY). (#3916, #3917)
     result = prepare_finding_proposal_tasks(
         review_prep or {}, review_workspace or {},
         max_tasks=args.max_tasks, output_dir=p4_dir, scope=scope,
+        repo=repo,
+        threat_model=_read_json_or_none(
+            output_dir / "p2_threat_modeling" / "threat-model.json"),
+        fingerprint=_read_json_or_none(
+            output_dir / "p1_fingerprinting" / "fingerprint.json"),
+        expected_policies=_read_json_or_none(
+            output_dir / "p2_threat_modeling" / "expected-policies.json"),
     )
     _emit(p4_dir / "finding-proposal-tasks.json", result,
           markdown=getattr(args, "markdown", False))
@@ -6535,7 +6544,8 @@ def _cmd_finding_proposals_apply(args: argparse.Namespace) -> None:
     # payload to the phase's own normaliser, which accepts the list, the
     # {"proposals": [...]} wrapper and a single bare proposal. (#2369)
     proposals = _load_required_json(args.proposals, "finding proposals")
-    result = apply_finding_proposals(proposals, output_dir=p4_dir)
+    # repo turns on the Jev 4.20 same-bug match (off without the key). (#3918)
+    result = apply_finding_proposals(proposals, output_dir=p4_dir, repo=repo)
     _emit(p4_dir / "finding-proposals-applied.json", result,
           markdown=getattr(args, "markdown", False))
 

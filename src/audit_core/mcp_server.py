@@ -6279,6 +6279,13 @@ async def prepare_finding_proposals(
         prep, workspace, max_tasks=max_tasks, output_dir=p4,
         # Validate the anchors this step inherits. (#3521)
         scope=_upstream(o, "p0_scoping", "scope.json"),
+        # repo + the upstream facts turn on the Jev 4.18 / 4.19 pre-score and
+        # pre-fill (off without TYPESAFE_API_KEY). (#3916, #3917)
+        repo=r,
+        threat_model=_upstream(o, "p2_threat_modeling", "threat-model.json") or None,
+        fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json") or None,
+        expected_policies=_upstream(
+            o, "p2_threat_modeling", "expected-policies.json") or None,
     )
     return await _write_and_return(p4 / "finding-proposal-tasks.json", result, ctx)
 
@@ -6314,7 +6321,8 @@ async def apply_finding_proposals(
 
     r, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
-    result = _apply_fp(proposals, output_dir=p4)
+    # repo turns on the Jev 4.20 same-bug match (off without the key). (#3918)
+    result = _apply_fp(proposals, output_dir=p4, repo=r)
     return await _write_and_return(
         p4 / "finding-proposals-applied.json", result, ctx
     )
