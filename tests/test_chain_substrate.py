@@ -603,6 +603,20 @@ def test_consecutive_pairs_are_the_hops_of_a_chain():
 # ── Stage 5 (#3697): the ASP lane on typed atoms ─────────────────────────────
 
 
+def test_the_census_records_the_prose_to_code_atom_reduction(tmp_path):
+    """Stage 1's acceptance is a ratio (>10x fewer atoms on a normal
+    identifier surface), so the census carries both ends of it on every
+    grounded run instead of leaving it to a one-off measurement. An ungrounded
+    run IS the prose encoding and carries no ratio. (#3693)"""
+    findings = {"findings": [_ENABLER, _EXTRACTOR]}
+    grounded = run_optimal_exploit_chains(findings, repo=_target(tmp_path))
+    cm = grounded.capabilityModel
+    assert cm["proseAtoms"] > cm["capabilityAtoms"]
+    assert cm["atomReduction"] == round(cm["proseAtoms"] / cm["capabilityAtoms"], 2)
+    prose = run_optimal_exploit_chains(findings)
+    assert "atomReduction" not in prose.capabilityModel
+
+
 def test_the_asp_lane_gets_typed_atoms_when_the_target_is_read(tmp_path):
     """1981 word-atoms became a handful of state atoms, and the census says
     which substrate produced its numbers -- a census over prose and one over

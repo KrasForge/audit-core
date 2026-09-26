@@ -5660,6 +5660,13 @@ def _render_optimal_exploit_chains(d: dict) -> str:
             if cm.get("atomsGrounded") else
             "TOKENISED FROM PROSE -- no target tree was read, so these chains "
             "are not graded"))
+        if cm.get("atomReduction"):
+            # Stage 1's acceptance, as the run's own number. (#3693)
+            parts.append(_kv(
+                "Atom reduction from prose",
+                f"{cm.get('proseAtoms', 0)} prose atoms to "
+                f"{cm.get('capabilityAtoms', 0)} code atoms "
+                f"({cm['atomReduction']}x)"))
     parts += _chain_scorecard_block(d)
 
     for chain in d.get("chains", []) or []:
