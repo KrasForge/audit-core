@@ -996,3 +996,137 @@ class TestTheDropIsVisible:
     def test_an_empty_sweep_still_reports_what_it_considered(self, tmp_path):
         src = "contract C { function peek() external view returns (uint256) { return 1; } }"
         assert "out of 1 considered" in _sweep(tmp_path, src)["notes"]
+
+
+# ── Jev 4.13 / 4.14: labels and rank from the entrypoint body (#3907, #3908) ─
+
+_GATED = """pragma solidity ^0.8.0;
+contract Gate {
+    uint256 public lastCheckpoint;
+    address public keeper;
+    modifier whenKeeper() { require(msg.sender == keeper); _; }
+    // a project-local guard name the modifier regex does not know (#2460 shape)
+    function checkpoint(uint256 at) external whenKeeper {
+        lastCheckpoint = at;
+    }
+    function poke(uint256 v) external {
+        lastCheckpoint = v;
+        payable(msg.sender).transfer(v);
+    }
+}
+"""
+
+
+def _jev_repo(tmp_path, src=_GATED):
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "Gate.sol").write_text(src)
+    out = tmp_path / "out" / "p4_manual_review"
+    return repo, out
+
+
+def _stub(state_map):
+    from audit_core import jev
+
+    def fn(name, q, state):
+        eps = {e["id"]: e for e in state["entrypoints"]}
+        key, _, rest = name.partition(".")
+        fname = eps[key]["function"]
+        return state_map(fname, rest, q)
+
+    return jev.StubTransport(fn)
+
+
+class TestJevSweep:
+    def test_no_key_is_byte_identical(self, tmp_path):
+        repo, out = _jev_repo(tmp_path)
+        base = run_surface_sweep(repo)
+        wired = run_surface_sweep(repo, output_dir=out)
+        assert json.dumps(wired) == json.dumps(base)
+        assert "jev" not in json.dumps(wired)
+        assert not (out.parent / "jev-decisions.json").exists()
+
+    def test_labels_land_with_the_regex_value_beside_them(self, tmp_path):
+        from audit_core import jev
+
+        repo, out = _jev_repo(tmp_path)
+        base = {e["function"]: e for e in run_surface_sweep(repo)["entrypoints"]}
+        # The regex does not know `whenKeeper`, so it reads checkpoint as
+        # attacker-controlled; and `lastCheckpoint` is a neutral name, so the
+        # write is not a consequence at all.
+        assert base["checkpoint"]["privileged"] is False
+        assert base["checkpoint"]["attackerControlled"] is True
+
+        def answers(fname, rest, q):
+            if rest == "privileged":
+                return 0.95 if fname == "checkpoint" else 0.05
+            if rest == "attackerControlled":
+                return 0.05 if fname == "checkpoint" else 0.95
+            if rest == "rank":
+                return 3 if fname == "poke" else 0
+            if rest.endswith(".critical"):
+                return 0.9
+            return None  # sink kind: the stub's first label, "delegatecall"
+
+        stub = _stub(answers)
+        with jev.override_transport(stub):
+            r = run_surface_sweep(repo, output_dir=out)
+        eps = {e["function"]: e for e in r["entrypoints"]}
+        cp = eps["checkpoint"]
+        assert cp["privileged"] is True
+        assert cp["jev"]["privileged"]["heuristicValue"] is False
+        assert cp["attackerControlled"] is False
+        assert cp["jev"]["attackerControlled"]["heuristicValue"] is True
+        # A critical write to a neutrally named variable is labelled critical.
+        writes = [c for c in eps["poke"]["consequences"] if c["kind"] == "state-write"]
+        assert writes and "lastCheckpoint" in writes[0]["note"]
+        assert writes[0]["jev"]["kind"]["heuristicValue"] is None
+        # One request for the file, carrying the body.
+        assert len(stub.calls) == 1
+        assert "lastCheckpoint = v" in json.dumps(stub.calls[0]["state"])
+        ids = {d["id"] for d in jev.load_decisions(out.parent)}
+        assert cp["jev"]["privileged"]["jevDecisionId"] in ids
+        # 4.14: the Score orders the sweep and keeps the bucket beside it.
+        assert r["entrypoints"][0]["function"] == "poke"
+        assert eps["poke"]["rank"] == 3
+        assert eps["poke"]["jev"]["rank"]["heuristicValue"] in (0, 1, 2, 3)
+        on_disk = json.loads((out / "surface-sweep.json").read_text())
+        assert on_disk["entrypoints"][0]["function"] == "poke"
+
+    def test_undecided_noul_keeps_the_regex_label(self, tmp_path):
+        from audit_core import jev
+
+        repo, out = _jev_repo(tmp_path)
+        with jev.override_transport(_stub(lambda f, rest, q: 0.5 if "." not in rest else None)):
+            r = run_surface_sweep(repo, output_dir=out)
+        cp = next(e for e in r["entrypoints"] if e["function"] == "checkpoint")
+        assert cp["privileged"] is False
+        assert cp["jev"]["privileged"]["applied"] is False
+
+    def test_sink_kind_choice_relabels_above_threshold(self, tmp_path):
+        from audit_core import jev
+
+        repo, out = _jev_repo(tmp_path)
+
+        def answers(fname, rest, q):
+            if rest.endswith(".kind"):
+                return {"type": "choice", "choice": "value-transfer", "confidence": 0.95}
+            return 0.5
+
+        with jev.override_transport(_stub(answers)):
+            r = run_surface_sweep(repo, output_dir=out)
+        poke = next(e for e in r["entrypoints"] if e["function"] == "poke")
+        assert {c["kind"] for c in poke["consequences"]} == {"value-transfer"}
+        assert poke["consequences"][0]["jev"]["kind"]["heuristicValue"]
+
+    def test_render_orders_by_rank_then_bucket(self):
+        from audit_core.phases.p4_manual_review.surface_sweep import _order_key
+
+        a = {"function": "a", "attackerControlled": True, "multiConsequence": True}
+        b = {"function": "b", "attackerControlled": False, "multiConsequence": False}
+        assert sorted([b, a], key=_order_key)[0] is a  # no score: bucket order
+        b["rank"] = 3
+        a["rank"] = 0
+        assert sorted([a, b], key=_order_key)[0] is b
+        md = render_markdown({"entrypoints": [a, b]})
+        assert md.index("`.b`") < md.index("`.a`")
