@@ -21,7 +21,10 @@ from __future__ import annotations
 
 from typing import Any
 
-__all__ = ["dedupe_dynamic_results", "record_undecided", "UNDECIDED_RESULT"]
+__all__ = [
+    "annotate_merge_hints", "dedupe_dynamic_results", "merge_hint_pairs",
+    "record_undecided", "UNDECIDED_RESULT",
+]
 
 #: The `result` a run row carries when its tool decided no property. Distinct
 #: from `pass`/`fail` on purpose: "nothing was decided" is a third outcome, and
@@ -67,6 +70,79 @@ def dedupe_dynamic_results(data: dict) -> dict:
             kept.append(row)
         data[list_key] = kept
     return data
+
+
+#: Pairs asked about per bucket. Provisional: the hint exists for the handful of
+#: rows two tools reported for one property, not for a campaign's whole log.
+MAX_MERGE_HINT_PAIRS = 100
+
+#: The buckets a "same observation?" hint is asked for (#3767).
+_HINT_BUCKETS = ("violations", "testRuns")
+
+
+def merge_hint_pairs(data: dict) -> list[tuple[str, int, int]]:
+    """``(bucket, i, j)`` rows that share ``property`` but not their key. Pure.
+
+    These are exactly the rows :func:`dedupe_dynamic_results` keeps apart and a
+    reader would suspect are one observation: the same violation reported by
+    two tools, or with a differently formatted counterexample.
+    """
+    out: list[tuple[str, int, int]] = []
+    for bucket in _HINT_BUCKETS:
+        rows = data.get(bucket)
+        if not isinstance(rows, list):
+            continue
+        by_prop: dict[str, list[int]] = {}
+        for i, row in enumerate(rows):
+            if isinstance(row, dict) and str(row.get("property") or ""):
+                by_prop.setdefault(str(row["property"]), []).append(i)
+        pairs = [
+            (bucket, a, b)
+            for idx in by_prop.values()
+            for n, a in enumerate(idx) for b in idx[n + 1:]
+            if _row_key(rows[a], _KEYS[bucket]) != _row_key(rows[b], _KEYS[bucket])
+        ]
+        out.extend(pairs[:MAX_MERGE_HINT_PAIRS])
+    return out
+
+
+def annotate_merge_hints(data: dict, *, output_dir: Any = None) -> str:
+    """Stamp a "same observation?" hint on candidate row pairs. Shell. (#3767)
+
+    The exact-key collapse above stays the only thing that removes a row: two
+    tools' reports of one break, formatted differently, stay two rows. One Noul
+    per :func:`merge_hint_pairs` pair, with both rows in state, lands as a
+    ``mergeHint`` entry (the other row, the probability, the decision id) on
+    both rows, for the agent to act on. Returns the skip reason when the model
+    did not run, and then no row changes.
+    """
+    from audit_core.phases.p5_dynamic_analysis import jev_dynamic as jd
+
+    pairs = merge_hint_pairs(data)
+    if not pairs:
+        return ""
+
+    def _plain(row: dict) -> dict:
+        return {k: v for k, v in row.items() if k not in ("jev", "mergeHint")}
+
+    with jd.session(output_dir) as js:
+        if not js.enabled:
+            return js.skippedReason
+        results = js.ask_many(
+            [({"a": _plain(data[b][i]), "b": _plain(data[b][j])},
+              {"sameObservation": jd.SAME_OBSERVATION}) for b, i, j in pairs],
+            consumers=[f"p5_dynamic_analysis/test-results.json#{b}[{i}]~[{j}].mergeHint"
+                       for b, i, j in pairs])
+    for (bucket, i, j), res in zip(pairs, results, strict=True):
+        ans = res.get("sameObservation")
+        if ans is None:
+            continue
+        prov = jd.stamp(ans)
+        for mine, other in ((i, j), (j, i)):
+            row = data[bucket][mine]
+            row["mergeHint"] = [*(row.get("mergeHint") or []),
+                                {"with": f"{bucket}[{other}]", **prov}]
+    return ""
 
 
 def record_undecided(

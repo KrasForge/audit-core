@@ -1207,6 +1207,25 @@ def preserve_sibling_summaries(existing: dict | None, result: dict) -> dict:
         merged["degraded"] = True
     return merged
 
+def annotate_result_merge_hints(
+    result: DynamicAnalysisResults, *, output_dir: Path | None,
+) -> None:
+    """:func:`~audit_core.dyn_dedupe.annotate_merge_hints` on the model rows. Shell."""
+    from audit_core.dyn_dedupe import annotate_merge_hints, merge_hint_pairs
+
+    data = result.to_dict()
+    if not merge_hint_pairs(data):
+        return
+    skipped = annotate_merge_hints(data, output_dir=output_dir)
+    if skipped:
+        _log(f"result rows carry no same-observation hints: {skipped}")
+        return
+    for bucket, rows in (("violations", result.violations), ("testRuns", result.testRuns)):
+        for row, hinted in zip(rows, data.get(bucket) or [], strict=False):
+            if hinted.get("mergeHint"):
+                row.mergeHint = list(hinted["mergeHint"])
+
+
 def run_manual_dynamic_analysis(
     repo: Path,
     test_workspace: dict,
@@ -1418,6 +1437,10 @@ def run_manual_dynamic_analysis(
         result.testRuns.extend(extra_runs)
         result.notes += ws_note
         _log(f"carried forward {len(extra_runs)} entries from 5B test-workspace")
+
+    # "Same observation?" hints on rows the exact-key dedupe keeps apart. A
+    # hint, never a merge: the row set is the one collected above. (#3767)
+    annotate_result_merge_hints(result, output_dir=output_dir)
 
     # Save result
     if output_dir:

@@ -613,3 +613,66 @@ def test_certora_vacuity_is_advisory_per_proven_rule(tmp_path):
     assert by["impossible"]["jevProbability"] == pytest.approx(0.85)
     assert by["solvent"]["jevProbability"] == pytest.approx(0.05)
     assert all(a["jevDecisionId"] in _ids(tmp_path) for a in advice)
+
+
+# ── 5.9: same-observation merge hints ────────────────────────────────────────
+
+import copy  # noqa: E402
+
+from audit_core.dyn_dedupe import (  # noqa: E402
+    annotate_merge_hints,
+    dedupe_dynamic_results,
+    merge_hint_pairs,
+)
+from audit_core.models import SuiteRun, Violation  # noqa: E402
+
+
+def _dyn() -> dict:
+    return {"violations": [
+        {"property": "check_solvency", "method": "symbolic", "tool": "halmos",
+         "counterexample": "x=0x10", "severity": "high", "findingId": ""},
+        {"property": "check_solvency", "method": "formal", "tool": "certora",
+         "counterexample": "x = 16", "severity": "high", "findingId": ""},
+        {"property": "check_solvency", "method": "symbolic", "tool": "halmos",
+         "counterexample": "x=0x10", "severity": "high", "findingId": ""},
+        {"property": "other", "method": "symbolic", "tool": "halmos",
+         "counterexample": "", "severity": "high", "findingId": ""},
+    ], "testRuns": [], "provenProperties": []}
+
+
+def test_merge_hints_without_key_change_nothing(tmp_path):
+    data = dedupe_dynamic_results(_dyn())
+    before = json.dumps(data)
+    assert merge_hint_pairs(data) == [("violations", 0, 1)]
+    assert "TYPESAFE_API_KEY" in annotate_merge_hints(data, output_dir=tmp_path)
+    assert json.dumps(data) == before
+
+
+def test_merge_hint_is_a_hint_on_both_rows_never_a_merge(tmp_path):
+    plain = dedupe_dynamic_results(_dyn())
+    data = dedupe_dynamic_results(_dyn())
+    with jev.override_transport(StubTransport(lambda n, q, s: 0.92)):
+        assert annotate_merge_hints(data, output_dir=tmp_path) == ""
+    assert len(data["violations"]) == len(plain["violations"]) == 3
+    a, b = data["violations"][0], data["violations"][1]
+    assert a["mergeHint"][0]["with"] == "violations[1]"
+    assert b["mergeHint"][0]["with"] == "violations[0]"
+    assert a["mergeHint"][0]["jevDecisionId"] in _ids(tmp_path)
+    assert "mergeHint" not in data["violations"][2]
+    # Re-folding still collapses only the exact duplicates.
+    again = dedupe_dynamic_results(copy.deepcopy(data))
+    assert len(again["violations"]) == 3
+
+
+def test_result_rows_carry_the_hint_through_the_model(tmp_path):
+    result = DynamicAnalysisResults(
+        violations=[Violation(**{k: v for k, v in r.items()}) for r in _dyn()["violations"][:2]],
+        testRuns=[SuiteRun(property="p", tool="forge", result="fail")])
+    plain = json.dumps(result.to_dict())
+    mda.annotate_result_merge_hints(result, output_dir=tmp_path)
+    assert json.dumps(result.to_dict()) == plain
+    with jev.override_transport(StubTransport(lambda n, q, s: 0.7)):
+        mda.annotate_result_merge_hints(result, output_dir=tmp_path)
+    dumped = result.to_dict()
+    assert dumped["violations"][0]["mergeHint"][0]["jevProbability"] == pytest.approx(0.7)
+    assert "mergeHint" not in dumped["testRuns"][0]
