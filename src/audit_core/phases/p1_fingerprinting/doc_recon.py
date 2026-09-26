@@ -515,5 +515,20 @@ def run_doc_recon(
                 ))
         _log(f"previous audits: {len(recon.previousAudits)}")
 
+    # ── spec drift per (documented claim, function), row 1.12 ───────────
+    # Only when the model is available and p2 has already written the policy
+    # sentences; a keyless run leaves `specDrift` empty, as before. (#3863)
+    from audit_core.phases.p1_fingerprinting import jev_p1
+
+    js = jev_p1.session(output_dir)
+    if js.enabled:
+        from audit_core.phases.p1_fingerprinting import doc_recon_jev
+
+        policies = doc_recon_jev.load_policies(jev_p1.audit_root(output_dir))
+        if policies:
+            recon = doc_recon_jev.apply_jev(js, repo, scope, recon, policies)
+            _log(f"spec drift: {len(recon.specDrift)} claim(s) checked")
+        js.flush()
+
     _log("done")
     return recon
