@@ -7,9 +7,11 @@
     "durationDays": 0,
     "previousAuditsAvailable": false,
     "forkedFromKnown": "",
-    "scannerAlignment": ""
+    "scannerAlignment": "",
+    "jev": {}
   },
   "competitiveEdge": [],
   "coverageLimitation": "",
-  "notes": ""
+  "notes": "",
+  "jev": {}
 }

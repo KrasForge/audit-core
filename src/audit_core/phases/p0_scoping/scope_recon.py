@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 from audit_core.models import (
     EngagementSource,
@@ -1038,6 +1039,12 @@ def run_scope_recon(
     _log("starting scope recon")
 
     scope = ScopeArtefact()
+    # The typed-model session (#3712). Off without TYPESAFE_API_KEY, and every
+    # consumer below is reached only through `js.enabled`, so a run without the
+    # key never builds a state and writes what it always wrote.
+    from audit_core.phases.p0_scoping import jev_p0
+
+    js = jev_p0.session(output_dir)
 
     # ── the project root ────────────────────────────────────────────────
     # Resolved once, here, so the framework probe, the config-declared source
@@ -1093,6 +1100,12 @@ def run_scope_recon(
         for note in selection_notes:
             _log(note)
             scope.notes = "; ".join(filter(None, [scope.notes, note]))
+        # 0.2: a per-file typed answer refines the directory-list selection,
+        # which is kept beside it. (#3730)
+        if js.enabled:
+            in_files, excluded = _jev_in_scope(
+                js, repo, scope, in_files, excluded, output_dir)
+            scope.inScope = in_files
     # Record the exclusion decision instead of discarding it: p3
     # `standard_static_analyzers._build_filter_paths` reads `outOfScope` to build
     # slither's `--filter-paths`, so an empty list meant triage reported findings
@@ -1140,6 +1153,10 @@ def run_scope_recon(
 
     # ── upgrade model heuristic ─────────────────────────────────────────
     scope.upgradeModel, scope.upgradeSurface = scan_upgrade_patterns(repo)
+    # 0.1: nine family Nouls per in-scope file; the regex pair is kept beside
+    # them. (#3726)
+    if js.enabled and framework != "soroban":
+        _jev_upgrade_families(js, repo, scope)
     if scope.upgradeModel:
         _log(f"upgrade model: {scope.upgradeModel}")
     else:
@@ -1187,6 +1204,7 @@ def run_scope_recon(
     # step (the bounty competition + resolved repo link) would be clobbered.
     _merge_prior_source(scope, output_dir)
 
+    js.flush()
     _log("done")
     return scope
 
@@ -1356,20 +1374,7 @@ def scan_upgrade_patterns(repo: Path) -> tuple[str, str]:
     # contracts the hard-coded directory list could not find. Selection already
     # excludes vendored deps and test/mock/script dirs, so a proxy pattern in an
     # out-of-scope file still cannot yield a false upgradeModel. (#2687, #3001)
-    found: set[str] = set()
-    scanned = 0
-    for rel in select_solidity_files(repo)[0]:
-        try:
-            text = (repo / rel).read_text(errors="replace")
-        except OSError:
-            continue
-        scanned += 1
-        for model_name, pat in _UPGRADE_PATTERNS:
-            if pat.search(text):
-                found.add(model_name)
-        if _INITIALIZER_PATTERN.search(text):
-            found.add("InitializerBased")
-
+    found, scanned = _upgrade_hits(repo, select_solidity_files(repo)[0])
     if not scanned:
         return "", UPGRADE_SURFACE_UNKNOWN
     # An initializer alone is not an upgrade model — a one-shot constructor
@@ -1386,6 +1391,278 @@ def scan_upgrade_patterns(repo: Path) -> tuple[str, str]:
     return ", ".join(models), UPGRADE_SURFACE_DETECTED
 
 
+def _upgrade_hits(repo: Path, files: list[str]) -> tuple[set[str], int]:
+    """``(family names matched, files read)`` over *files*: the regex half of 0.1."""
+    found: set[str] = set()
+    scanned = 0
+    for rel in files:
+        try:
+            text = (repo / rel).read_text(errors="replace")
+        except OSError:
+            continue
+        scanned += 1
+        for model_name, pat in _UPGRADE_PATTERNS:
+            if pat.search(text):
+                found.add(model_name)
+        if _INITIALIZER_PATTERN.search(text):
+            found.add("InitializerBased")
+    return found, scanned
+
+
 def _detect_upgrade_model(repo: Path) -> str:
     """The upgrade-model string alone. See :func:`scan_upgrade_patterns`."""
     return scan_upgrade_patterns(repo)[0]
+
+
+# ── typed-model (Jev) consumers of scope.json (#3712) ─────────────────────
+#
+# Each row keeps its heuristic above untouched, so a run without
+# TYPESAFE_API_KEY is the run it always was: every consumer below is reached
+# only through an enabled session, and every value it changes keeps the
+# heuristic beside it in the row's `jev` map. The pure cores (`apply_*`) take
+# the answers as plain inputs; the `_jev_*` shells build states and ask.
+
+_SCOPE = "p0_scoping/scope.json"
+
+
+def _signoff_pins(output_dir: Path | None) -> set[str]:
+    """Files the client and auditor named explicitly in scope-signoff.json.
+
+    Those are the engagement's own in/out-of-scope decisions, and a model
+    answer never moves one. (#3730)
+    """
+    if output_dir is None:
+        return set()
+    try:
+        data = json.loads((output_dir / "scope-signoff.json").read_text(
+            encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    pins = {s for s in data.get("agreedInScope") or [] if isinstance(s, str)}
+    for ack in data.get("outOfScopeAcknowledgements") or []:
+        if isinstance(ack, dict) and isinstance(ack.get("item"), str):
+            pins.add(ack["item"])
+    return {p.strip().lstrip("./") for p in pins if p.strip()}
+
+
+def apply_in_scope_answers(
+    in_files: list[str],
+    excluded: list[str],
+    answers: dict[str, Any],
+    *,
+    pinned: set[str] | None = None,
+    skipped: dict[str, str] | None = None,
+) -> tuple[list[str], list[str], dict, list[str]]:
+    """``(inScope, outOfScope, jev annotation, undecided)`` from 0.2 answers. Pure.
+
+    *answers* maps a candidate file to its ``inScope`` Noul. At or above
+    ``IN_SCOPE_TAU`` the file is in scope, at or below ``IN_SCOPE_LOW`` it is
+    out, and between the two the directory-list bucket stands and the file is
+    listed as undecided: "empty ≠ clean", a file is never silently dropped on a
+    guess. A pinned file keeps its bucket. The directory list used to be the
+    whole answer, and audited source kept under ``test/`` gave an empty scope
+    (#2687, #3498). A model that would empty the scope is not believed: the
+    heuristic selection stands and the annotation says why. (#3730)
+    """
+    from audit_core.phases.p0_scoping import jev_p0
+
+    pinned = pinned or set()
+    heur_in = set(in_files)
+    new_in = set(in_files)
+    files: dict[str, dict] = {}
+    undecided: list[str] = []
+    for rel in sorted(answers):
+        ans = answers[rel]
+        heur = "in" if rel in heur_in else "out"
+        if ans is None:
+            continue
+        verdict = jev_p0.band(ans.probability, jev_p0.IN_SCOPE_TAU, jev_p0.IN_SCOPE_LOW)
+        if rel in pinned:
+            files[rel] = jev_p0.stamp(ans, heur, value=heur, pinned=True)
+            continue
+        if verdict == "unknown":
+            undecided.append(rel)
+            files[rel] = jev_p0.stamp(ans, heur, value="unknown")
+            continue
+        bucket = "in" if verdict == "yes" else "out"
+        files[rel] = jev_p0.stamp(ans, heur, value=bucket)
+        if bucket == "in":
+            new_in.add(rel)
+        else:
+            new_in.discard(rel)
+    for rel, reason in sorted((skipped or {}).items()):
+        files[rel] = {"skippedReason": reason,
+                      "heuristicValue": "in" if rel in heur_in else "out"}
+    ann: dict[str, Any] = {
+        "heuristicValue": {"inScope": sorted(heur_in), "outOfScope": sorted(excluded)},
+        "files": files,
+    }
+    if undecided:
+        ann["undecided"] = undecided
+    if heur_in and not new_in:
+        ann["notApplied"] = ("the typed answers would leave no file in scope, so the "
+                             "directory-list selection stands")
+        return sorted(heur_in), sorted(excluded), ann, undecided
+    out = (set(excluded) | (heur_in - new_in)) - new_in
+    return sorted(new_in), sorted(out), ann, undecided
+
+
+def _convention_dir_sources(repo: Path) -> list[str]:
+    """.sol files under the top-level `test/` / `script/` convention dirs.
+
+    Those names are excluded by convention, not because the code is never
+    audited: a project may keep its audited source there (#3498). The selection
+    records only the directory prefix, so the files are listed here for the
+    0.2 question to see. Foundry's own ``*.t.sol`` / ``*.s.sol`` suffixes are
+    unambiguous and not asked about.
+    """
+    out: list[str] = []
+    for name in sorted(_NON_SOURCE_DIRS - _ALWAYS_NON_SOURCE):
+        base = repo / name
+        if not base.is_dir():
+            continue
+        for sol in sorted(base.rglob("*.sol")):
+            if sol.name.endswith((".t.sol", ".s.sol")):
+                continue
+            rel = str(sol.relative_to(repo))
+            if not _excluded_sol(rel, relaxed=True):
+                out.append(rel)
+    return out
+
+
+def _jev_in_scope(js: Any, repo: Path, scope: ScopeArtefact, in_files: list[str],
+                  excluded: list[str], output_dir: Path | None
+                  ) -> tuple[list[str], list[str]]:
+    """0.2 shell: one ``inScope`` Noul per candidate .sol file. (#3730)"""
+    from audit_core.jev_questions import in_scope_file_request
+
+    candidates = sorted(set(in_files) | {e for e in excluded if e.endswith(".sol")}
+                        | set(_convention_dir_sources(repo)))
+    items, rels, skipped = [], [], {}
+    for rel in candidates:
+        state, qs = in_scope_file_request(repo, rel)
+        if "skippedReason" in state:
+            skipped[rel] = state["skippedReason"]
+            continue
+        items.append((state, qs))
+        rels.append(rel)
+    results = js.ask_many(items, consumers=[f"{_SCOPE}#inScope[{r}]" for r in rels])
+    answers: dict[str, Any] = {}
+    for rel, res in zip(rels, results, strict=True):
+        if res.ok and res.get("inScope") is not None:
+            answers[rel] = res.get("inScope")
+        else:
+            skipped[rel] = res.skippedReason or "Jev returned no answer for this file."
+    new_in, new_out, ann, undecided = apply_in_scope_answers(
+        in_files, excluded, answers, pinned=_signoff_pins(output_dir), skipped=skipped)
+    scope.jev["inScope"] = ann
+    if undecided:
+        note = (f"{len(undecided)} file(s) could not be placed in or out of scope "
+                f"with confidence and stay in their directory-list bucket: "
+                f"{', '.join(undecided[:5])}")
+        scope.notes = "; ".join(filter(None, [scope.notes, note]))
+        _log(note)
+    moved = sorted(set(new_in) ^ set(in_files))
+    if moved:
+        _log(f"Jev moved {len(moved)} file(s) across the scope line: {', '.join(moved[:5])}")
+    return new_in, new_out
+
+
+def apply_upgrade_answers(
+    heuristic: tuple[str, str],
+    initializer: bool,
+    answers: dict[str, dict[str, Any]],
+    scanned: list[str],
+) -> tuple[str, str, dict]:
+    """``(upgradeModel, upgradeSurface, jev annotation)`` from 0.1 answers. Pure.
+
+    *answers* maps each in-scope file to its per-family Nouls. A family's
+    probability is its highest over the files. It counts at or above
+    ``UPGRADE_FAMILY_TAU``, is ruled out at or below ``UPGRADE_FAMILY_LOW``,
+    and in between the regex answer for that family stands, because an
+    uncertain model has not refuted it. The claim keeps its three states:
+    ``detected`` when a family counts, ``none-found`` only when every family
+    was confidently ruled out on every scanned file, and ``unknown`` otherwise,
+    never the more probable option. The families are reported in the fixed
+    order, so the value is a property of the code and not of the walk
+    (#3001), and a clone factory the regex missed is reached from the code
+    (#3412). (#3726)
+    """
+    from audit_core.jev_questions import UPGRADE_FAMILIES
+    from audit_core.phases.p0_scoping import jev_p0
+
+    heur_model, heur_surface = heuristic
+    heur_fams = {m.strip() for m in heur_model.split(",") if m.strip()}
+    order = [m for m, _ in _UPGRADE_PATTERNS if m in UPGRADE_FAMILIES]
+    families: dict[str, dict] = {}
+    chosen: list[str] = []
+    verdicts: list[str] = []
+    for fam in order:
+        best = None
+        for rel in sorted(answers):
+            ans = answers[rel].get(fam)
+            if ans is not None and (best is None or ans.probability > best.probability):
+                best = ans
+        if best is None:
+            verdicts.append("unknown")
+            if fam in heur_fams:
+                chosen.append(fam)
+            continue
+        verdict = jev_p0.band(best.probability, jev_p0.UPGRADE_FAMILY_TAU,
+                              jev_p0.UPGRADE_FAMILY_LOW)
+        verdicts.append(verdict)
+        families[fam] = jev_p0.stamp(best, fam in heur_fams, value=verdict)
+        if verdict == "yes" or (verdict == "unknown" and fam in heur_fams):
+            chosen.append(fam)
+    complete = bool(scanned) and all(rel in answers for rel in scanned)
+    if chosen:
+        model = ", ".join(chosen + (["InitializerBased"] if initializer else []))
+        surface = UPGRADE_SURFACE_DETECTED
+    elif complete and all(v == "no" for v in verdicts):
+        model, surface = "", UPGRADE_SURFACE_NONE_FOUND
+    else:
+        model, surface = "", UPGRADE_SURFACE_UNKNOWN
+    ann = {
+        "upgradeModel": {"heuristicValue": heur_model, "families": families},
+        "upgradeSurface": {"heuristicValue": heur_surface, "value": surface,
+                           "filesAnswered": len(answers), "filesScanned": len(scanned)},
+    }
+    return model, surface, ann
+
+
+def _jev_upgrade_families(js: Any, repo: Path, scope: ScopeArtefact) -> None:
+    """0.1 shell: nine family Nouls per in-scope file, one request each. (#3726)"""
+    from audit_core.jev_questions import upgrade_family_request
+
+    files = [f for f in scope.inScope if f.endswith(".sol")]
+    found, _ = _upgrade_hits(repo, files)
+    items, rels, skipped = [], [], {}
+    for rel in files:
+        state, qs = upgrade_family_request(repo, rel)
+        if "skippedReason" in state:
+            skipped[rel] = state["skippedReason"]
+            continue
+        items.append((state, qs))
+        rels.append(rel)
+    results = js.ask_many(items, consumers=[f"{_SCOPE}#upgradeModel" for _ in rels])
+    answers: dict[str, dict[str, Any]] = {}
+    for rel, res in zip(rels, results, strict=True):
+        if res.ok:
+            answers[rel] = dict(res.answers or {})
+        else:
+            skipped[rel] = res.skippedReason
+    heuristic = (scope.upgradeModel, scope.upgradeSurface)
+    model, surface, ann = apply_upgrade_answers(
+        heuristic, "InitializerBased" in found, answers, files)
+    if skipped:
+        ann["upgradeSurface"]["skipped"] = skipped
+    scope.upgradeModel, scope.upgradeSurface = model, surface
+    scope.jev["upgradeModel"] = ann["upgradeModel"]
+    scope.jev["upgradeSurface"] = ann["upgradeSurface"]
+    if (model, surface) != heuristic:
+        _log(f"upgrade model (Jev): {model or surface} (regex: "
+             f"{heuristic[0] or heuristic[1]})")
+
+
