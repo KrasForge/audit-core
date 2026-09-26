@@ -511,3 +511,67 @@ def test_two_instance_break_carries_the_campaign_class():
          "jev": {"triageClass": {"jevDecisionId": "JEV-000000000000"}}}]})
     assert classed[0]["triageClass"] == "real-breach"
     assert classed[0]["jev"]["triageClass"]["jevDecisionId"] == "JEV-000000000000"
+
+
+# ── 5.7: forge result classification ─────────────────────────────────────────
+
+_FORGE_JSON = {"test/Vault.t.sol:VaultTest": {"test_results": {
+    "setUp()": {"status": "Failure", "reason": "setup failed: EvmError: Revert",
+                "counterexample": None, "decoded_logs": []},
+    "test_withdrawDrains()": {"status": "Failure",
+                              "reason": "assertion failed: 100 > 90",
+                              "counterexample": None, "decoded_logs": []},
+    "test_ok()": {"status": "Success", "reason": None, "counterexample": None,
+                  "decoded_logs": []},
+}}}
+
+
+def _forge_repo(tmp_path: Path) -> Path:
+    (tmp_path / "test").mkdir()
+    (tmp_path / "test" / "Vault.t.sol").write_text(
+        "contract VaultTest {\n"
+        "  function setUp() public { vault = new Vault(address(0)); }\n"
+        "  function test_withdrawDrains() public { assertGt(100, 90); }\n}\n")
+    (tmp_path / "forge.json").write_text(json.dumps(_FORGE_JSON))
+    return tmp_path
+
+
+def _forge_answer(name, q, state):
+    return "harness-setup" if "setup failed" in state["reason"] else "real-breach"
+
+
+def test_forge_parse_is_unchanged_with_and_without_the_model(tmp_path):
+    repo = _forge_repo(tmp_path)
+    raw = json.dumps(_FORGE_JSON)
+    plain = mda.parse_forge_test_results(raw)
+    runs, viols, _ = mda.collect_results_from_file(
+        repo / "forge.json", "forge", repo=repo, output_dir=tmp_path / "out")
+    assert [(r.property, r.result) for r in runs] == [(r.property, r.result) for r in plain]
+    dumped = DynamicAnalysisResults(testRuns=runs, violations=viols).to_dict()
+    assert all("triageClass" not in r and "jev" not in r for r in dumped["testRuns"])
+    with jev.override_transport(StubTransport(_forge_answer)):
+        failed: list = []
+        keyed = mda.parse_forge_test_results(raw, failed_items=failed)
+        mda.triage_forge_failures(failed, repo=repo, output_dir=tmp_path / "out")
+    assert [(r.property, r.result) for r in keyed] == [(r.property, r.result) for r in plain]
+
+
+def test_setup_revert_is_a_harness_artefact_not_a_property_failure(tmp_path):
+    repo = _forge_repo(tmp_path)
+    states: list[dict] = []
+
+    def answer(name, q, state):
+        states.append(state)
+        return _forge_answer(name, q, state)
+
+    with jev.override_transport(StubTransport(answer)):
+        runs, viols, _ = mda.collect_results_from_file(
+            repo / "forge.json", "forge", repo=repo, output_dir=tmp_path / "out")
+    by = {r.property: r for r in runs}
+    assert by["setUp()"].result == "fail" and by["setUp()"].triageClass == "harness-setup"
+    assert by["test_withdrawDrains()"].result == "fail"
+    assert by["test_withdrawDrains()"].triageClass == "real-breach"
+    assert by["test_ok()"].triageClass == ""                    # a pass is not asked about
+    assert any("new Vault" in s.get("setUpSource", "") for s in states)
+    assert {v.triageClass for v in viols} == {"harness-setup", "real-breach"}
+    assert by["setUp()"].jev["triageClass"]["jevDecisionId"] in _ids(tmp_path / "out")

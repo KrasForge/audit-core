@@ -419,6 +419,7 @@ def triage_counterexamples(
     expressions: Mapping[str, str] | None = None,
     test_sources: Mapping[str, str] | None = None,
     extra_questions: Any = None,
+    extra_state: Any = None,
 ) -> str:
     """5.6: class every violation row as a breach or a harness artefact. Shell.
 
@@ -437,7 +438,9 @@ def triage_counterexamples(
     *extra_questions*, a callable ``row -> {name: question}``, adds a
     producer's own advisory questions about the same state to the same request
     (one request per state); each answer is stamped under ``jev[name]`` and
-    changes nothing else.
+    changes nothing else. *extra_state*, a callable ``row -> dict``, adds what
+    only the producer knows about a row (forge's revert reason, the test and
+    ``setUp`` source) to its state.
     """
     if not rows:
         return ""
@@ -451,12 +454,13 @@ def triage_counterexamples(
             qs: dict[str, Any] = {"triageClass": COUNTEREXAMPLE_TRIAGE}
             extra = dict(extra_questions(row) if extra_questions else {})
             qs.update(extra)
-            items.append((
-                counterexample_state(
-                    row, repo=repo, raw_output=raw_output,
-                    expression=(expressions or {}).get(prop, ""),
-                    test_source=(test_sources or {}).get(prop, "")),
-                qs))
+            state = counterexample_state(
+                row, repo=repo, raw_output=raw_output,
+                expression=(expressions or {}).get(prop, ""),
+                test_source=(test_sources or {}).get(prop, ""))
+            if extra_state is not None:
+                state.update({k: v for k, v in extra_state(row).items() if v})
+            items.append((state, qs))
             key = f"{consumer}[{_get(row, 'tool') or ''}:{prop}]"
             cons.append({name: f"{key}.{'triageClass' if name == 'triageClass' else 'jev.' + name}"
                          for name in qs})

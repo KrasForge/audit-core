@@ -151,8 +151,17 @@ def _forge_duration_ms(duration: object) -> str:
     return ""
 
 
-def parse_forge_test_results(raw: str) -> list[SuiteRun]:
-    """Parse ``forge test --json`` output into *SuiteRun* entries."""
+def parse_forge_test_results(
+    raw: str, *, failed_items: list[tuple[SuiteRun, dict]] | None = None,
+) -> list[SuiteRun]:
+    """Parse ``forge test --json`` output into *SuiteRun* entries.
+
+    *failed_items*, when given, receives ``(run, details)`` for every run
+    parsed as ``fail``: the suite id and forge's revert reason, which the run
+    row does not keep. The typed model's triage (:func:`triage_forge_failures`)
+    needs them to tell a ``setUp`` revert from a broken property; the parse
+    itself, and every ``result`` it returns, are unchanged. (#3754)
+    """
     if not raw or not raw.strip():
         return []
     try:
@@ -204,7 +213,7 @@ def parse_forge_test_results(raw: str) -> list[SuiteRun]:
                     f"{t.get('reason') or ''} {counterexample}"):
                 result_str = _UNIMPLEMENTED
 
-            runs.append(SuiteRun(
+            run = SuiteRun(
                 method=method,
                 tool="forge",
                 target=suite_id,
@@ -217,8 +226,57 @@ def parse_forge_test_results(raw: str) -> list[SuiteRun]:
                 # Preserve a finding id if a finding-targeted harness tagged the
                 # test, so a failing run's violation joins back by id (#1270).
                 findingId=str(t.get("findingId") or ""),
-                ))
+                )
+            runs.append(run)
+            if failed_items is not None and result_str == "fail":
+                failed_items.append((run, {
+                    "suite": str(suite_id), "reason": str(t.get("reason") or ""),
+                }))
     return runs
+
+
+def _forge_failure_state(repo: Path, run: SuiteRun, details: dict) -> dict:
+    """The failing test's and its suite's ``setUp`` source, when they resolve."""
+    from audit_core.jev_state import function_body
+
+    out = {"suite": details.get("suite", ""), "reason": details.get("reason", "")}
+    rel = str(details.get("suite") or "").split(":", 1)[0]
+    if not rel:
+        return out
+    try:
+        text = (Path(repo) / rel).read_text(errors="replace")
+    except OSError:
+        return out
+    for key, name in (("testSource", run.property), ("setUpSource", "setUp")):
+        fn = function_body(text, name)
+        if fn is not None:
+            out[key] = fn["source"]
+    return out
+
+
+def triage_forge_failures(
+    failed: list[tuple[SuiteRun, dict]], *, repo: Path | None,
+    output_dir: Path | None,
+) -> None:
+    """5.7: class each failed forge run with the shared 5.6 Choice. Shell.
+
+    forge's ``Failure`` maps to ``fail`` whether a property broke or the
+    suite's ``setUp`` reverted, so the violation join could not tell them
+    apart. ``result`` stays ``fail`` because that is what forge measured; the
+    class (``harness-setup`` for a setUp revert) and its decision id are added
+    beside it. Without the key nothing is added. (#3754)
+    """
+    from audit_core.phases.p5_dynamic_analysis.jev_dynamic import triage_counterexamples
+
+    if not failed or repo is None:
+        return
+    details = {id(run): d for run, d in failed}
+    skipped = triage_counterexamples(
+        [run for run, _ in failed], repo=repo, output_dir=output_dir,
+        consumer="p5_dynamic_analysis/test-results.json#testRuns",
+        extra_state=lambda run: _forge_failure_state(repo, run, details[id(run)]))
+    if skipped:
+        _log(f"forge failures were not triaged: {skipped}")
 
 
 def _infer_method_from_name(name: str) -> str:
@@ -641,8 +699,16 @@ def scan_result_files(directory: Path) -> list[tuple[Path, str]]:
 def collect_results_from_file(
     path: Path,
     fmt: str,
+    *,
+    repo: Path | None = None,
+    output_dir: Path | None = None,
 ) -> tuple[list[SuiteRun], list[Violation], list[ProvenProperty]]:
-    """Parse a single result file into model entries."""
+    """Parse a single result file into model entries.
+
+    With *repo* given, each failed forge run is classed by the typed model
+    when the key is set (:func:`triage_forge_failures`), and its violation
+    carries the same class. (#3754)
+    """
     try:
         raw = path.read_text(errors="replace")
     except OSError:
@@ -653,7 +719,9 @@ def collect_results_from_file(
     proven: list[ProvenProperty] = []
 
     if fmt == "forge":
-        runs = parse_forge_test_results(raw)
+        failed: list[tuple[SuiteRun, dict]] = []
+        runs = parse_forge_test_results(raw, failed_items=failed)
+        triage_forge_failures(failed, repo=repo, output_dir=output_dir)
         # Extract violations from failed runs, carrying any finding id the run
         # preserved so the violation can join back to its finding by id (#1270).
         for r in runs:
@@ -665,6 +733,8 @@ def collect_results_from_file(
                     counterexample=r.counterexample,
                     severity="",
                     findingId=r.findingId,
+                    triageClass=r.triageClass,
+                    jev=dict(r.jev),
                 ))
     elif fmt == "echidna":
         runs, viols = parse_echidna_results(raw)
@@ -1218,7 +1288,8 @@ def run_manual_dynamic_analysis(
             if path in seen_paths:
                 continue
             seen_paths.add(path)
-            runs, viols, proven = collect_results_from_file(path, fmt)
+            runs, viols, proven = collect_results_from_file(
+                path, fmt, repo=repo, output_dir=output_dir)
             all_runs.extend(runs)
             all_violations.extend(viols)
             all_proven.extend(proven)
