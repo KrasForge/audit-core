@@ -343,7 +343,7 @@ def composition_questions() -> dict:
     qs: dict = {"primary": Choice(
         "Which primary kind of system is this code? Judge from the interfaces it "
         "implements and its external functions, not from constant names or comments.",
-        {**{lb: None for lb in PRIMARY_LABELS}, "none": "none of the listed kinds"})}
+        {**dict.fromkeys(PRIMARY_LABELS), "none": "none of the listed kinds"})}
     for mixin in MIXIN_LABELS:
         qs[mixin] = Noul(f"Does this system implement the {mixin} capability itself, "
                          f"not merely name a constant or library that sounds like it?")

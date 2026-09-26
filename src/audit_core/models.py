@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 
-
 #: The per-object annotation map a typed-model (Jev) answer is stamped into:
 #: ``{<field it fed>: {"jevDecisionId", "jevProbability", "heuristicValue", …}}``.
 #: A model that did not run must leave an artefact byte-identical to the one

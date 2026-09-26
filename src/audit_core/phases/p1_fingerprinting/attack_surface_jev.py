@@ -60,7 +60,7 @@ def apply_jev(js: JevSession, repo: Path, scans: list, entries: list[AttackSurfa
     slots = [i for i, e in enumerate(entries)
              if e.target in by_path and e.entryFunctions
              and e.rationale.endswith("external calls")]
-    items = []
+    items: list[tuple[dict, dict] | None] = []
     for i in slots:
         e = entries[i]
         st = jev_p1.file_state(repo, e.target)
@@ -81,7 +81,7 @@ def apply_jev(js: JevSession, repo: Path, scans: list, entries: list[AttackSurfa
                 bodies[fn] = fb["source"]
         st["entrypoints"] = bodies
         st["facts"] = _facts(e.target, list(e.entryFunctions), actors, value_flow)
-        items.append((st, {fn: ENTRY_RISK for fn in e.entryFunctions}))
+        items.append((st, dict.fromkeys(e.entryFunctions, ENTRY_RISK)))
     live = [(i, it) for i, it in zip(slots, items, strict=True) if it is not None]
     results = js.ask_many([it for _i, it in live], consumers=[
         jev_p1.consumer("attack-surface.json", f"attackSurface[{entries[i].target}]")
@@ -89,7 +89,7 @@ def apply_jev(js: JevSession, repo: Path, scans: list, entries: list[AttackSurfa
     scored: dict[int, float] = {}
     for (i, _it), res in zip(live, results, strict=True):
         e = entries[i]
-        answers = {fn: a for fn, a in (res.answers or {}).items()}
+        answers = dict(res.answers or {})
         if not answers:
             continue
         best_fn, best = max(answers.items(), key=lambda kv: (kv[1].level(), kv[0]))

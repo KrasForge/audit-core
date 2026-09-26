@@ -1780,7 +1780,6 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
 
 def _cmd_dependency_scan(args: argparse.Namespace) -> None:
     from audit_core.models import jev_asdict
-
     from audit_core.phases.p1_fingerprinting.dependency_scan import (
         run_dependency_scan,
     )
@@ -1839,7 +1838,6 @@ def _cmd_dependency_scan(args: argparse.Namespace) -> None:
 
 def _cmd_test_scan(args: argparse.Namespace) -> None:
     from audit_core.models import jev_asdict
-
     from audit_core.phases.p1_fingerprinting.test_scan import run_test_scan
 
     repo = args.repo.resolve()

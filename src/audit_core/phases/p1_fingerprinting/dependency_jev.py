@@ -104,7 +104,7 @@ def apply_dependencies(js: JevSession, repo: Path, texts: dict[str, str],
             if not dep.files and dep.name not in scope_names:
                 continue  # the #2821 false dependency: no file really uses it
         fams = dep.jev.get("bugFamilies") or {}
-        for fam, row in fams.items():
+        for row in fams.values():
             row["guardObserved"] = bool(row["files"]) and all(
                 r["guardObserved"] for r in row["files"].values())
         if fams:

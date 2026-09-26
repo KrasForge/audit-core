@@ -133,7 +133,7 @@ def _power_question(options: list[str]) -> Choice:
         "Which of these actors can call this function and exercise its power? Judge "
         "from the modifiers and the role or sender checks in the body, including checks "
         "inside helpers it calls. Answer only from the listed actors.",
-        {**{o: None for o in options}, ANYONE: "any address, with no role",
+        {**dict.fromkeys(options), ANYONE: "any address, with no role",
          UNKNOWN: "the body does not show who can call it"},
     )
 
