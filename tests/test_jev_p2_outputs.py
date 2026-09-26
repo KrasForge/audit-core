@@ -214,3 +214,111 @@ def test_violation_join_uses_the_model_when_tokens_miss(tmp_path):
     assert len(joined) == 1
     prov = joined[0]["matchingFindings"][0]["jev"]["violation"]
     assert prov["heuristicValue"] is False and prov["jevDecisionId"] in _ids(tmp_path)
+
+
+# ── 2.26 / 2.27: world model ────────────────────────────────────────────────
+
+BRIDGES = """pragma solidity ^0.8.0;
+contract BridgeA {
+    mapping(uint64 => bool) public usedNonce;
+    mapping(address => uint256) public unrelated;
+    mapping(address => uint256) public credit;
+    function sendA(bytes calldata p) external { emit Sent(p); }
+    function receiveA(uint64 nonce, bytes calldata p) external {
+        require(!usedNonce[nonce], "replay");
+        usedNonce[nonce] = true;
+    }
+    event Sent(bytes p);
+}
+contract BridgeB {
+    function sendB(bytes calldata p) external { emit Sent(p); }
+    function receiveB(uint64 nonce, bytes calldata p) external { p; nonce; }
+    event Sent(bytes p);
+}
+"""
+
+
+@pytest.fixture
+def bridge_repo(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "Bridges.sol").write_text(BRIDGES)
+    return repo
+
+
+def _code_scan():
+    f = "src/Bridges.sol"
+    return {"messagePatterns": [
+        {"pattern": "send", "contract": "BridgeA", "function": "sendA", "file": f, "line": 6},
+        {"pattern": "receive", "contract": "BridgeA", "function": "receiveA", "file": f,
+         "line": 7},
+        {"pattern": "nonce-check", "contract": "BridgeA", "function": "receiveA", "file": f,
+         "line": 8, "snippet": "require(!usedNonce[nonce])"},
+        {"pattern": "send", "contract": "BridgeB", "function": "sendB", "file": f, "line": 14},
+        {"pattern": "receive", "contract": "BridgeB", "function": "receiveB", "file": f,
+         "line": 15},
+    ], "oappFeatures": [], "bugCandidates": []}
+
+
+def _catalog(repo, out):
+    from audit_core.phases.p2_threat_modeling.world_model import run_message_catalog
+
+    return run_message_catalog(repo, code_scan=_code_scan(), output_dir=out)
+
+
+def test_message_catalog_no_key_is_byte_identical(bridge_repo, tmp_path):
+    a = _catalog(bridge_repo, tmp_path / "a" / "p2_threat_modeling")
+    assert _dump(a) == _dump(_catalog(bridge_repo, None))
+    assert all("jev" not in e and "pairedHandler" not in e for e in a["edges"])
+    assert {e["replayProtected"] for e in a["edges"]} == {True}  # protocol-wide
+    assert not (tmp_path / "a" / jev.DECISIONS_FILE).exists()
+
+
+def _edge_answers(name, q, state):
+    recv = (state.get("receive") or {}).get("function") or ""
+    if name == "replayProtected":
+        return 0.95 if "usedNonce" in recv else 0.05
+    if name == "failable":
+        return 0.5  # not confident: must land as unknown, never True
+    if name == "handler":
+        return "BridgeA.receiveA" if "sendA" in state["send"]["function"] else "none"
+    return 0.9
+
+
+def test_message_catalog_per_edge_semantics(bridge_repo, tmp_path):
+    root = tmp_path / "out"
+    with jev.override_transport(StubTransport(_edge_answers)):
+        cat = _catalog(bridge_repo, root / "p2_threat_modeling")
+    by = {e["srcFunction"]: e for e in cat["edges"]}
+    assert by["sendA"]["replayProtected"] is True
+    assert by["sendB"]["replayProtected"] is False
+    assert by["sendB"]["jev"]["replayProtected"]["heuristicValue"] is True
+    assert by["sendA"]["failable"] == "unknown"  # #2556: no longer hard True
+    assert by["sendA"]["pairedHandler"] == "BridgeA.receiveA"
+    assert "pairedHandler" not in by["sendB"]
+    assert by["sendA"]["jev"]["ordered"]["jevDecisionId"] in _ids(root)
+
+
+def test_cross_instance_binds_the_chosen_ledger(bridge_repo, tmp_path):
+    from audit_core.phases.p2_threat_modeling.world_model import (
+        _value_holding_state,
+        run_cross_instance_invariants,
+    )
+
+    ledgers = _value_holding_state(bridge_repo)
+    assert ledgers[0] != "credit" and "credit" in ledgers
+    catalog = {"edges": [{"id": "MSG-001"}]}
+    plain = run_cross_instance_invariants(bridge_repo, message_catalog=catalog)
+    assert "jev" not in plain["invariants"][0]
+
+    def answers(name, q, state):
+        return "credit" if name == "ledger" else "none"
+
+    root = tmp_path / "out"
+    with jev.override_transport(StubTransport(answers)):
+        out = run_cross_instance_invariants(bridge_repo, message_catalog=catalog,
+                                            output_dir=root / "p2_threat_modeling")
+    cons = next(i for i in out["invariants"] if i["family"] == "conservation")
+    assert "credit" in cons["expression"] and "backingOf(credit)" in cons["expression"]
+    assert cons["jev"]["ledger"]["heuristicValue"] == ledgers[0]
+    assert cons["jev"]["ledger"]["jevDecisionId"] in _ids(root)

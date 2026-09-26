@@ -8260,12 +8260,21 @@ class MessageEdge:
     dstFile: str = ""
     dstLine: int = 0
     payloadShape: str = ""   # best-effort encode/decode signature, or "opaque"
-    # delivery semantics — the attack surface each edge exposes
-    ordered: bool = False           # ordered-nonce delivery enforced
-    replayProtected: bool = False   # nonce/guid dedup present
-    peerAuthenticated: bool = False  # trusted-remote / peer check present
-    failable: bool = True           # message can fail / be retried
+    # delivery semantics — the attack surface each edge exposes. Protocol-wide
+    # booleans from the pass that fired; with Jev set, the per-edge answer
+    # (``True`` / ``False`` / ``"unknown"`` when the model is not confident),
+    # so an unmeasured edge never reads as protected. (#3858)
+    ordered: bool | str = False           # ordered-nonce delivery enforced
+    replayProtected: bool | str = False   # nonce/guid dedup present
+    peerAuthenticated: bool | str = False  # trusted-remote / peer check present
+    failable: bool | str = True           # message can fail / be retried
     notes: str = ""
+    #: The receive-side handler the model paired this send with (Jev 2.26).
+    #: Advisory beside ``dstHandler``, never written over it. (#3858)
+    pairedHandler: str | None = jev_field()
+    #: Provenance per delivery property the model answered, the protocol-wide
+    #: flag kept as ``heuristicValue``. Absent without Jev. (#3858)
+    jev: dict | None = jev_field()
 
 
 @dataclass
@@ -8306,6 +8315,9 @@ class CrossInstanceInvariant:
     coversExamples: list[str] = field(default_factory=list)
     confidence: str = ""     # "" = deterministic template
     tested: bool = False     # is there a harness that checks it?
+    #: Provenance for the ledger / backing names the model chose (Jev 2.27),
+    #: the positional pick kept as ``heuristicValue``. Absent without Jev. (#3862)
+    jev: dict | None = jev_field()
 
 
 @dataclass

@@ -28,7 +28,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
+from audit_core import jev
 from audit_core.models import (
     CrossInstanceInvariant,
     CrossInstanceInvariants,
@@ -80,6 +82,108 @@ def _is_cross_chain_target(fingerprint: dict | None) -> bool:
         str(fp.get(k) or "") for k in ("category", "protocolCategory", "protocol")
     ).lower()
     return any(c in blob for c in _CROSS_CHAIN_CATEGORIES)
+
+
+# ── Jev 2.26: delivery semantics per edge ───────────────────────────────────
+
+#: A delivery-property Noul reads ``True`` at or above this, ``False`` at or
+#: below its complement, and ``"unknown"`` between: an unmeasured edge must
+#: not read as protected. Provisional until measured on bugbench
+#: (docs/jev-integration.md §2.7). (#3858)
+DELIVERY_THRESHOLD = 0.7
+HANDLER_CONFIDENCE = jev.DEFAULT_CHOICE_CONFIDENCE
+DELIVERY_PROPERTIES: dict[str, str] = {
+    "ordered": ("Is this message delivered in order: does the receive side "
+                "enforce a strictly increasing nonce for this channel?"),
+    "replayProtected": ("Is this message replay-protected on THIS edge: does the "
+                        "receive side record a nonce or guid and reject a second "
+                        "delivery of the same message?"),
+    "peerAuthenticated": ("Does the receive side check that the message comes from "
+                          "the trusted peer contract on the source chain, not only "
+                          "from the messaging endpoint?"),
+    "failable": ("Can delivery of this message fail or revert on the receive "
+                 "side (a revert, out of gas, a paused handler) and leave it "
+                 "undelivered?"),
+}
+_SITE_PATTERNS = ("nonce-check", "guid-check", "verify", "retry")
+
+
+def edge_request(edge: MessageEdge, repo: Path, sites: list[dict],
+                 handlers: list[str]) -> tuple[dict, dict] | None:
+    """``(state, questions)`` for one edge, or ``None`` with no send body."""
+    from audit_core.jev import Choice, Noul
+    from audit_core.jev_state import function_state
+
+    send = function_state(repo, edge.srcFile, edge.srcLine) if edge.srcFile else {}
+    if not send or send.get("skippedReason"):
+        return None
+    recv: dict = {}
+    if edge.dstFile and edge.dstLine:
+        st = function_state(repo, edge.dstFile, edge.dstLine)
+        if not st.get("skippedReason"):
+            recv = {"name": st.get("name"), "function": st.get("function")}
+    state = {
+        "edge": {k: getattr(edge, k) for k in (
+            "id", "srcContract", "srcFunction", "dstContract", "dstHandler", "payloadShape")},
+        "send": {"name": send.get("name"), "function": send.get("function")},
+        "receive": recv,
+        "sites": sites,
+    }
+    qs: dict[str, Any] = {k: Noul(v) for k, v in DELIVERY_PROPERTIES.items()}
+    if handlers:
+        qs["handler"] = Choice(
+            "Which receive-side handler processes the message this function sends?",
+            {**dict.fromkeys(handlers[:254]), "none": "no listed handler"})
+    return state, qs
+
+
+def apply_edge_answers(edge: MessageEdge, answers: dict | None) -> None:
+    """Land one edge's answers on it. Pure (mutates the edge). (#3858)"""
+    if not answers:
+        return
+    from audit_core.phases.p2_threat_modeling.jev_support import tri_state
+
+    prov: dict[str, Any] = {}
+    for prop in DELIVERY_PROPERTIES:
+        a = answers.get(prop)
+        if a is None:
+            continue
+        prov[prop] = {**a.provenance(), "heuristicValue": getattr(edge, prop)}
+        setattr(edge, prop, tri_state(a, DELIVERY_THRESHOLD))
+    h = answers.get("handler")
+    if h is not None:
+        label = h.label(HANDLER_CONFIDENCE)
+        if label not in ("unknown", "none"):
+            edge.pairedHandler = label
+            prov["pairedHandler"] = {**h.provenance(), "heuristicValue": edge.dstHandler}
+    edge.jev = prov or None
+
+
+def ask_edge_semantics(repo: Path, edges: list[MessageEdge], patterns: list,
+                       receives: list[dict], output_dir: Path | None) -> None:
+    """One request per edge; answers land on the edges. The shell. (#3858)"""
+    from audit_core.phases.p2_threat_modeling.jev_support import output_root
+
+    handlers = list(dict.fromkeys(_qual(r) for r in receives))
+    items, targets = [], []
+    for edge in edges:
+        files = {edge.srcFile, edge.dstFile} - {""}
+        sites = [{"pattern": p.get("pattern"), "file": p.get("file"), "line": p.get("line"),
+                  "snippet": str(p.get("snippet") or "")[:160]}
+                 for p in patterns if isinstance(p, dict)
+                 and p.get("pattern") in _SITE_PATTERNS and p.get("file") in files]
+        req = edge_request(edge, Path(repo), sites, handlers)
+        if req is None:
+            continue
+        items.append(req)
+        targets.append(edge)
+    if not items:
+        return
+    with jev.session(output_root(output_dir), phase="p2") as js:
+        results = js.ask_many(items, consumers=[
+            f"p2_threat_modeling/message-catalog.json#edges[{e.id}]" for e in targets])
+    for edge, res in zip(targets, results, strict=True):
+        apply_edge_answers(edge, res.answers)
 
 
 def run_message_catalog(
@@ -233,6 +337,9 @@ def run_message_catalog(
                     + retry_note
                 ),
             ))
+
+    if edges and jev.enabled():
+        ask_edge_semantics(repo, edges, patterns, receives, output_dir)
 
     note = (
         f"{len(edges)} message edge(s) from {len(sends)} send / "
@@ -397,6 +504,10 @@ def run_cross_instance_invariants(
     # tell a derived property from boilerplate. (#3306)
     ledgers = _value_holding_state(repo)
     ledger = ledgers[0] if ledgers else ""
+    backing = f"backingOf({ledger})" if ledger else ""
+    binding: dict | None = None
+    if n >= 2 and len(ledgers) > 1 and jev.enabled():
+        ledger, backing, binding = ask_ledger_binding(repo, ledgers, output_dir)
 
     invariants: list[CrossInstanceInvariant] = []
     if n >= 2:
@@ -410,7 +521,7 @@ def run_cross_instance_invariants(
             parameterised = "{ledger}" in expr or "{backing}" in expr
             if parameterised and ledger:
                 bound = (expr.replace("{ledger}", ledger)
-                             .replace("{backing}", f"backingOf({ledger})"))
+                             .replace("{backing}", backing))
                 conf = f"bound to target state: {ledger}"
             elif parameterised:
                 bound = expr
@@ -433,6 +544,7 @@ def run_cross_instance_invariants(
                 coversExamples=list(covers),
                 confidence=conf,
                 tested=False,
+                jev=dict(binding) if (binding and parameterised) else None,
             ))
 
     note = (
@@ -453,3 +565,85 @@ def run_cross_instance_invariants(
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
+
+
+# ── Jev 2.27: which state variable is the ledger, which its backing ─────────
+
+#: Confidence the ledger / backing Choices must clear to replace the
+#: positional pick. Provisional until measured on bugbench (§2.7). (#3862)
+BINDING_CONFIDENCE = jev.DEFAULT_CHOICE_CONFIDENCE
+
+
+def _declaration_sites(repo: Path, names: list[str]) -> list[dict]:
+    """``{name, file, declaration}`` for each candidate's first declaration."""
+    import re
+
+    from audit_core.sol_scope import in_scope_sol_files
+
+    root = Path(repo)
+    out: dict[str, dict] = {}
+    try:
+        rels = in_scope_sol_files(root, None)
+    except OSError:
+        return []
+    for rel in rels:
+        try:
+            lines = (root / rel).read_text(errors="replace").split("\n")
+        except OSError:
+            continue
+        for line in lines:
+            for n in names:
+                if n not in out and re.search(rf"\b{re.escape(n)}\s*[;=]", line):
+                    out[n] = {"name": n, "file": str(rel), "declaration": line.strip()[:200]}
+    return [out.get(n, {"name": n}) for n in names]
+
+
+def apply_ledger_binding(ledgers: list[str], answers: dict | None
+                         ) -> tuple[str, str, dict | None]:
+    """``(ledger, backing expression, provenance)``. Pure. (#3862)
+
+    The template that binds the two names is unchanged; the model only
+    chooses which names. Below the confidence bar the positional pick stands.
+    """
+    ledger = ledgers[0] if ledgers else ""
+    backing = f"backingOf({ledger})" if ledger else ""
+    if not answers or not ledgers:
+        return ledger, backing, None
+    prov: dict[str, Any] = {}
+    la = answers.get("ledger")
+    if la is not None:
+        label = la.label(BINDING_CONFIDENCE)
+        if label in ledgers:
+            prov["ledger"] = {**la.provenance(), "heuristicValue": ledgers[0]}
+            ledger = label
+            backing = f"backingOf({ledger})"
+    ba = answers.get("backing")
+    if ba is not None:
+        label = ba.label(BINDING_CONFIDENCE)
+        if label in ledgers and label != ledger:
+            prov["backing"] = {**ba.provenance(), "heuristicValue": backing}
+            backing = label
+    return ledger, backing, (prov or None)
+
+
+def ask_ledger_binding(repo: Path, ledgers: list[str], output_dir: Path | None
+                       ) -> tuple[str, str, dict | None]:
+    """Two Choices over the target's value-holding state. The shell. (#3862)"""
+    from audit_core.jev import Choice
+    from audit_core.phases.p2_threat_modeling.jev_support import output_root
+
+    options = ledgers[:254]
+    state = {"candidates": _declaration_sites(repo, options)}
+    qs = {
+        "ledger": Choice(
+            "Which state variable is the ledger: the record of what the protocol "
+            "owes its users across instances?", options),
+        "backing": Choice(
+            "Which state variable is the backing or reserve the ledger must stay "
+            "covered by? Pick 'none' when the contract keeps no such variable.",
+            {**dict.fromkeys(options), "none": "no variable holds the backing"}),
+    }
+    with jev.session(output_root(output_dir), phase="p2") as js:
+        res = js.ask(state, qs,
+                     consumer="p2_threat_modeling/cross-instance-invariants.json#binding")
+    return apply_ledger_binding(ledgers, res.answers)

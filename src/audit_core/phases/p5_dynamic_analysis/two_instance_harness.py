@@ -215,7 +215,10 @@ def _wiring(
 
     edges = [e for e in (message_catalog or {}).get("edges") or [] if isinstance(e, dict)]
     replay_protected = [
-        e for e in edges if e.get("replayProtected") or e.get("replay_protected")
+        # `is True`: a per-edge Jev answer can be "unknown", which is truthy
+        # and would count an unmeasured edge as protected. (#3858)
+        e for e in edges
+        if e.get("replayProtected") is True or e.get("replay_protected") is True
     ]
     if edges:
         replay_body = (
