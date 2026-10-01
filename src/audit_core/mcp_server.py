@@ -2092,7 +2092,7 @@ async def review_allocation(
         run_review_allocation,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p2 = o / "p2_threat_modeling"
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     triage = _upstream(o, "p3_automated_triage", "triage.json")
@@ -2102,7 +2102,7 @@ async def review_allocation(
     result = run_review_allocation(
         tm or None, budget_hours=budget_hours, triage=triage or None,
         expected_policies=expected_policies or None,
-        fingerprint=fingerprint or None)
+        fingerprint=fingerprint or None, repo=r, jev_output_dir=o)
     return await _write_and_return(
         p2 / "review-allocation.json",
         _stamped("review_allocation", o, result.to_dict()), ctx)

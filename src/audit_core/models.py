@@ -2619,6 +2619,10 @@ class AllocatedLocus:
     #: Why the risk weight is what it is, one phrase per contribution. An
     #: unexplained weight is a number the reviewer cannot argue with.
     drivers: list[str] = field(default_factory=list)
+    #: The typed-model answers that routed this locus and scored it, each with
+    #: its decision id and the keyword answer as ``heuristicValue``. Empty, and
+    #: so absent from the artifact, when the model is off. (#3802, #3810)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

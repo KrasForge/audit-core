@@ -180,6 +180,33 @@ def policy_targets(expected_policies: dict | None) -> frozenset[str]:
     return frozenset(o for o in out if o)
 
 
+def structural_lanes(
+    entry: dict,
+    *,
+    policies: frozenset[str] = frozenset(),
+    aa_surface: bool = False,
+) -> list[str]:
+    """The lanes routed by evidence rather than by name. Pure. (#3413)
+
+    Split out of :func:`lanes_for` so the typed-model routing (#3802) can keep
+    them as hard includes: a detected AA surface, an external call beside a
+    state write and a reconstructed policy are evidence, and a model answer
+    sits beside evidence, it does not replace it.
+    """
+    entry_point = str(entry.get("entryPoint") or "")
+    lanes: list[str] = []
+    bare = entry_point.rsplit(".", 1)[-1].split("(", 1)[0]
+    if aa_surface and bare.lower() in _AA_ENTRY_POINTS:
+        lanes.append("account-abstraction")
+    if _str_list(entry.get("externalCalls")) and _str_list(
+        entry.get("stateVarsReadWritten")
+    ):
+        lanes.append("reentrancy-composition")
+    if bare and bare in policies:
+        lanes.append("spec-conformance")
+    return lanes
+
+
 def lanes_for(
     entry: dict,
     *,
@@ -205,17 +232,7 @@ def lanes_for(
     """
     entry_point = str(entry.get("entryPoint") or "")
     access = str(entry.get("accessControl") or "")
-    lanes: list[str] = []
-
-    bare = entry_point.rsplit(".", 1)[-1].split("(", 1)[0]
-    if aa_surface and bare.lower() in _AA_ENTRY_POINTS:
-        lanes.append("account-abstraction")
-    if _str_list(entry.get("externalCalls")) and _str_list(
-        entry.get("stateVarsReadWritten")
-    ):
-        lanes.append("reentrancy-composition")
-    if bare and bare in policies:
-        lanes.append("spec-conformance")
+    lanes = structural_lanes(entry, policies=policies, aa_surface=aa_surface)
 
     haystack = f"{access} {entry_point}".lower()
     for needle, lane in _LANE_TABLE:
@@ -342,6 +359,153 @@ def score_locus(
     return risk, hours, drivers
 
 
+# ── typed-model routing and scoring (#3802, #3810) ────────────────────────
+#
+# The keyword table routes on the function's NAME and four of the seven risk
+# terms read queue fields nothing fills, so on a real run every funded locus
+# scored the same and the knapsack tie-broke (#3570). One typed request per
+# locus asks the code itself: a Noul per lane, a Choice of the primary lane, a
+# Score for risk and one for hours. The answers are ranking inputs to the same
+# deterministic knapsack; the keyword answers ride beside them as
+# ``heuristicValue``, and the structural routes stay hard includes.
+
+
+def jev_lanes(
+    heuristic: list[str], structural: list[str], result: object,
+) -> tuple[list[str], dict]:
+    """``(lanes, record)`` for one locus from its typed answers. Pure. (#3802)
+
+    A lane the model says yes to is added; a keyword lane it says a confident
+    no to is dropped; a keyword lane it is unsure about stays, because an
+    unsure answer is not evidence that the lane is wrong. Structural lanes are
+    never dropped. With no lane answered the heuristic routing is returned
+    unchanged and the record is empty.
+    """
+    from audit_core import jev
+    from audit_core.jev_questions import lane_key
+
+    get = getattr(result, "get", None)
+    if get is None:
+        return heuristic, {}
+    answered: dict[str, dict] = {}
+    yes: list[str] = []
+    no: set[str] = set()
+    for lane in P4_LANES:
+        a = get(lane_key(lane))
+        if a is None:
+            continue
+        state = jev.noul_state(a)
+        answered[lane] = a.record(state=state)
+        if state == "yes":
+            yes.append(lane)
+        elif state == "no":
+            no.add(lane)
+    if not answered:
+        return heuristic, {}
+    record: dict = {"heuristicValue": list(heuristic), "lanes": answered}
+    primary = get("primaryLane")
+    first: list[str] = []
+    if primary is not None:
+        label = jev.choice_label(primary)
+        record["primaryLane"] = primary.record(
+            heuristicValue=heuristic[0] if heuristic else "")
+        if label in P4_LANES and label not in no:
+            first.append(label)
+    lanes: list[str] = []
+    for lane in [*first, *structural, *yes, *(h for h in heuristic if h not in no)]:
+        if lane not in lanes:
+            lanes.append(lane)
+    return lanes or ["business-logic"], record
+
+
+def jev_scores(
+    risk: int, hours: int, drivers: list[str], result: object,
+) -> tuple[int, int, list[str], dict]:
+    """``(risk, hours, drivers, record)`` with the typed Scores applied. Pure. (#3810)
+
+    The model risk level replaces the additive stack, but a phase-3 triage
+    lead still lifts it: a confirmed lead is evidence, not a guess. Hours come
+    from the effort Score, clamped to the same per-locus ceiling.
+    """
+    from audit_core.jev_questions import LOCUS_HOURS_LEVELS, LOCUS_RISK_LEVELS
+
+    get = getattr(result, "get", None)
+    if get is None:
+        return risk, hours, drivers, {}
+    record: dict = {}
+    a = get("risk")
+    if a is not None:
+        lifted = "a phase-3 triage lead already points here" in drivers
+        new_risk = 1 + round(float(a.value) * 3) + (3 if lifted else 0)
+        record["risk"] = a.record(heuristicValue=risk)
+        drivers = [*drivers, (
+            f"typed-model risk level {float(a.value):.2f} of "
+            f"{len(LOCUS_RISK_LEVELS) - 1} replaces the additive weight {risk}")]
+        risk = new_risk
+    b = get("hours")
+    if b is not None:
+        new_hours = max(1, min(1 + round(float(b.value)), _MAX_LOCUS_HOURS,
+                               len(LOCUS_HOURS_LEVELS)))
+        record["hours"] = b.record(heuristicValue=hours)
+        hours = new_hours
+    return risk, hours, drivers, record
+
+
+def ask_locus_questions(
+    threat_model: dict | None,
+    repo: Path | None,
+    *,
+    expected_policies: dict | None = None,
+    fingerprint: dict | None = None,
+    output_dir: Path | None = None,
+) -> dict:
+    """``{entryPoint: JevResult}`` for every locus whose code could be read.
+
+    The shell half of #3802 / #3810: one request per locus, all of them
+    concurrent. Returns ``{}`` with the model off, so the caller's keyless
+    path is the code path it always was.
+    """
+    from audit_core import jev
+    from audit_core.jev import Score
+    from audit_core.jev_questions import (
+        LOCUS_HOURS_LEVELS,
+        LOCUS_RISK_LEVELS,
+        code_state,
+        lane_questions,
+    )
+
+    if not jev.enabled() or repo is None:
+        return {}
+    fp = fingerprint or {}
+    facts = {
+        "category": fp.get("category") or "",
+        "ercsDetected": list(fp.get("ercsDetected") or []),
+        "accountAbstractionSurface": has_aa_surface(fingerprint),
+        "policyTargets": sorted(policy_targets(expected_policies))[:60],
+    }
+    questions = {
+        **lane_questions(),
+        "risk": Score("How much review risk does this function carry?",
+                      LOCUS_RISK_LEVELS),
+        "hours": Score("How many reviewer-hours does a careful review of this "
+                       "function take?", LOCUS_HOURS_LEVELS),
+    }
+    ids: list[str] = []
+    reqs: list[tuple] = []
+    for entry in _rows(threat_model, "reviewQueue"):
+        ep = str(entry.get("entryPoint") or "").strip()
+        if not ep or ep in ids:
+            continue
+        state = code_state(repo, ep, context={"queueEntry": entry, "facts": facts})
+        if "skippedReason" in state:
+            continue
+        ids.append(ep)
+        reqs.append((state, questions,
+                     f"p2_threat_modeling/review-allocation.json#allocations[{ep}]"))
+    results = jev.ask_many(reqs, output_dir=output_dir, phase="p2")
+    return {ep: r for ep, r in zip(ids, results) if r}
+
+
 def build_allocation(
     threat_model: dict | None,
     *,
@@ -349,6 +513,7 @@ def build_allocation(
     triage: dict | None = None,
     expected_policies: dict | None = None,
     fingerprint: dict | None = None,
+    jev_answers: dict | None = None,
 ) -> ReviewAllocation:
     """The whole ``review-allocation.json`` payload. Pure.
 
@@ -359,6 +524,10 @@ def build_allocation(
     *expected_policies* and *fingerprint* are what make the spec-conformance and
     account-abstraction lanes reachable; both optional, and their absence narrows
     the routing rather than failing it. (#3413)
+
+    *jev_answers* is :func:`ask_locus_questions`' output: per entry point, the
+    typed routing and scores (#3802, #3810). Absent or empty, the allocation is
+    the keyword one, byte for byte.
     """
     queue = _rows(threat_model, "reviewQueue")
     if not queue:
@@ -407,6 +576,17 @@ def build_allocation(
         except (TypeError, ValueError):
             priority = 3
         lanes = lanes_for(entry, policies=policies, aa_surface=aa_surface)
+        jev_record: dict = {}
+        answer = (jev_answers or {}).get(entry_point)
+        if answer:
+            lanes, routing = jev_lanes(
+                lanes,
+                structural_lanes(entry, policies=policies, aa_surface=aa_surface),
+                answer)
+            risk, hours, drivers, scores = jev_scores(risk, hours, drivers, answer)
+            if routing:
+                jev_record["routing"] = routing
+            jev_record.update(scores)
         scored.append({
             "id": entry_point,
             "priority": priority,
@@ -418,6 +598,7 @@ def build_allocation(
             # the hours still sum to the budget. `lanes` carries the rest.
             "lane": lanes[0],
             "lanes": lanes,
+            "jev": jev_record,
         })
 
     if not scored:
@@ -460,6 +641,7 @@ def build_allocation(
             lane=s["lane"],
             lanes=s["lanes"],
             drivers=s["drivers"],
+            jev=s["jev"],
         )
         for s in scored
     ]
@@ -579,12 +761,24 @@ def run_review_allocation(
     expected_policies: dict | None = None,
     fingerprint: dict | None = None,
     output_dir: Path | None = None,
+    repo: Path | None = None,
+    jev_output_dir: Path | None = None,
 ) -> ReviewAllocation:
-    """Allocate the review budget and write ``review-allocation.json``. The shell."""
+    """Allocate the review budget and write ``review-allocation.json``. The shell.
+
+    *repo* is what the typed model reads the loci's code from, and
+    *jev_output_dir* (else *output_dir*) is where its answers are recorded.
+    Both are inert with the model off. (#3802, #3810)
+    """
     _log(f"allocating {budget_hours} reviewer-hour(s) across the review queue")
+    answers = ask_locus_questions(
+        threat_model, repo, expected_policies=expected_policies,
+        fingerprint=fingerprint, output_dir=jev_output_dir or output_dir,
+    )
     result = build_allocation(
         threat_model, budget_hours=budget_hours, triage=triage,
         expected_policies=expected_policies, fingerprint=fingerprint,
+        jev_answers=answers,
     )
     if result.status == "skipped":
         _log(f"skipped: {result.skippedReason}")
