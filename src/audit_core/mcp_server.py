@@ -1269,6 +1269,7 @@ async def dependency_scan(
     ctx: Context | None = None,
 ) -> dict:
     """Phase 1.2.4 — External dependencies, lifecycle risks, coverage gaps."""
+    from audit_core.models import _strip_empty_jev
     from audit_core.phases.p1_fingerprinting.dependency_scan import (
         run_dependency_scan,
     )
@@ -1282,7 +1283,7 @@ async def dependency_scan(
         r, scope, fp, prov, output_dir=p1, skip_tools=skip_tools,
     )
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    existing_fp["dependencies"] = [asdict(d) for d in result]
+    existing_fp["dependencies"] = [_strip_empty_jev(asdict(d)) for d in result]
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 

@@ -1017,6 +1017,11 @@ class Dependency:
     #: math all come from. `_read_lib_package` already read this; it went to a
     #: raw text file instead of the artefact. (#3564)
     resolved: str = ""
+    #: Typed-decision answers: ``isIntegration`` per file, whether the import
+    #: really is this dependency rather than a same-named local interface
+    #: (#2821). Never removes a dependency. Absent without
+    #: ``TYPESAFE_API_KEY``. (#3857)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1077,6 +1082,11 @@ class IntegrationHazard:
     guardFound: bool = False
     risk: str = ""  # critical | high | medium | low
     note: str = ""
+    #: Typed-decision answers: ``isIntegration`` (is this really the
+    #: protocol), ``guardPresent`` (beside ``guardFound``) and ``guardObserved``
+    #: when the guard is present above the bar. Ranks the row, never removes
+    #: it. Absent without ``TYPESAFE_API_KEY``. (#3857)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

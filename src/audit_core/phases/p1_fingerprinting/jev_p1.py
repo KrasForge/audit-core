@@ -1018,3 +1018,118 @@ def decide_value_flow_roles(
         label = jev.choice_label(a)
         if label != "unknown":
             vf.accountingModel = label
+
+
+# ── 1.11 dependency families at the call site (#3857) ───────────────────────
+
+_IMPORT_RE = re.compile(r"^\s*import\b[^;]*;", re.MULTILINE)
+
+
+def _file_header(text: str) -> dict[str, str]:
+    """What identifies an integration: the imports and the declared interfaces."""
+    from audit_core.phases.p1_fingerprinting.skeleton import skeletonize_solidity
+    from audit_core.phases.p3_automated_triage._solparse import strip_noncode
+
+    return {"imports": "\n".join(m.group(0).strip() for m in _IMPORT_RE.finditer(text)),
+            "skeleton": skeletonize_solidity(strip_noncode(text)).strip()}
+
+
+def _is_integration_question(protocol: str) -> Noul:
+    return Noul(
+        f"Is this file really integrating {protocol} (the external protocol), "
+        f"rather than declaring or using a same-named local interface?")
+
+
+def rank_integration_hazards(
+    repo: Path, hazards: list, *, output_dir: Path | None,
+) -> list:
+    """Two Nouls per hazard row, one request per file, and the list re-ranked.
+
+    Every matched pack attached its whole hazard list, and a generic ``IPool``
+    read as an Aave dependency (#2821). Per row: is this really the integration,
+    and is the hazard's guard present at this call site? Both land on the row
+    with their decision ids beside ``guardFound``. A guard the model observes
+    above the bar marks the row ``guardObserved`` and sorts it below the
+    unguarded rows of the same risk, and nothing is removed from the list:
+    a probability is a ranking signal, not a verdict.
+    """
+    from audit_core.source_bodies import function_at_line
+
+    by_file: dict[str, list[tuple[int, Any]]] = {}
+    for i, h in enumerate(hazards):
+        by_file.setdefault(h.file, []).append((i, h))
+    reqs, kept = [], []
+    for rel, rows in sorted(by_file.items()):
+        text = _read(repo, rel)
+        if not text:
+            continue
+        facts, qs, cons = [], {}, {}
+        for i, h in rows:
+            loc = function_at_line(text, h.line)
+            facts.append({"row": i, "protocol": h.protocol, "version": h.version,
+                          "line": h.line, "hazard": h.hazard,
+                          "requiredGuard": h.requiredGuard,
+                          "function": text[loc[1]:loc[3] + 1] if loc else ""})
+            qs[f"h{i}.isIntegration"] = _is_integration_question(h.protocol)
+            qs[f"h{i}.guardPresent"] = Noul(
+                f"Row {i}: is the guard for this hazard present at this call site? "
+                f"Hazard: {h.hazard}. Guard: {h.requiredGuard}.")
+            cons[f"h{i}.isIntegration"] = (
+                f"p1_fingerprinting/integration-hazards.json#integrationHazards[{rel}:{h.line}]"
+                f".isIntegration")
+            cons[f"h{i}.guardPresent"] = (
+                f"p1_fingerprinting/integration-hazards.json#integrationHazards[{rel}:{h.line}]"
+                f".guardFound")
+        state = {"file": rel, **_file_header(text), "hazards": facts}
+        reqs.append((state, qs, cons))
+        kept.append(rows)
+    for rows, res in zip(kept, jev.ask_many(reqs, output_dir=output_dir, phase=PHASE),
+                         strict=True):
+        if not res:
+            continue
+        for i, h in rows:
+            a_int, a_guard = res.get(f"h{i}.isIntegration"), res.get(f"h{i}.guardPresent")
+            rec: dict[str, Any] = {}
+            if a_int is not None:
+                rec["isIntegration"] = a_int.record()
+            if a_guard is not None:
+                rec["guardPresent"] = a_guard.record(heuristicValue=h.guardFound)
+                if jev.noul_state(a_guard) == "yes":
+                    rec["guardObserved"] = True
+            if rec:
+                h.jev = rec
+    from audit_core.phases.p1_fingerprinting.integration_version_packs import _hazard_order
+
+    return sorted(hazards, key=lambda h: (_hazard_order(h)[0],
+                                          bool((h.jev or {}).get("guardObserved")),
+                                          *_hazard_order(h)[1:]))
+
+
+def check_dependency_integrations(
+    repo: Path, deps: list, *, output_dir: Path | None,
+) -> None:
+    """Per (dependency, file): is the import really that dependency? (#2821)
+
+    The answer sits on the dependency under ``jev.isIntegration`` keyed by
+    file, beside the regex match that put it there. A dependency is never
+    removed on the answer alone.
+    """
+    by_file: dict[str, list[Any]] = {}
+    for d in deps:
+        for rel in d.files:
+            by_file.setdefault(rel, []).append(d)
+    reqs, kept = [], []
+    for rel, ds in sorted(by_file.items()):
+        text = _read(repo, rel)
+        if not text:
+            continue
+        qs = {f"dep.{d.name}": _is_integration_question(d.name) for d in ds}
+        cons = {f"dep.{d.name}": f"{FP}#dependencies[{d.name}].files[{rel}]" for d in ds}
+        reqs.append(({"file": rel, **_file_header(text)}, qs, cons))
+        kept.append((rel, ds))
+    for (rel, ds), res in zip(kept, jev.ask_many(reqs, output_dir=output_dir, phase=PHASE),
+                              strict=True):
+        for d in ds:
+            a = res.get(f"dep.{d.name}") if res else None
+            if a is not None:
+                d.jev.setdefault("isIntegration", {})[rel] = a.record(heuristicValue=True)

@@ -1780,6 +1780,7 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
 def _cmd_dependency_scan(args: argparse.Namespace) -> None:
     from dataclasses import asdict
 
+    from audit_core.models import _strip_empty_jev
     from audit_core.phases.p1_fingerprinting.dependency_scan import (
         run_dependency_scan,
     )
@@ -1831,7 +1832,7 @@ def _cmd_dependency_scan(args: argparse.Namespace) -> None:
             fp_data = json.loads(fp_path.read_text())
         except (json.JSONDecodeError, OSError):
             pass
-    fp_data["dependencies"] = [asdict(d) for d in deps]
+    fp_data["dependencies"] = [_strip_empty_jev(asdict(d)) for d in deps]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
