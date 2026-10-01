@@ -4578,6 +4578,11 @@ class GasHotspot:
     snippet: str = ""
     severity: str = "medium"
     rationale: str = ""
+    #: Typed-model ``growable`` / ``recoverable`` Nouls and the ``severity``
+    #: Score that ordered this hotspot, with the fixed regex grade as its
+    #: heuristicValue (#3789). ``severity`` above is never changed by them.
+    #: Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

@@ -900,3 +900,73 @@ def test_undetermined_or_unsure_keeps_the_name_based_answer(stub, tmp_path):
     by_body = credits_from_bodies(diff_vectors(on, ex), repo=tmp_path, path="Pool.sol",
                                   output_dir=tmp_path)
     assert diff_vectors(on, ex, credits_by_function=by_body)[0].credits == "unknown"
+
+
+# ── 5.13 gas/DoS hotspot order from growth and recovery (#3789) ────────────
+
+GAS_SRC = """pragma solidity ^0.8.20;
+contract Q {
+    address public owner;
+    address[] public admins;
+    address[] public users;
+    modifier onlyOwner() { require(msg.sender == owner); _; }
+    function addAdmin(address a) external onlyOwner { admins.push(a); }
+    function sweepAdmins() external {
+        for (uint256 i = 0; i < admins.length; i++) { admins[i] = address(0); }
+    }
+    function join() external { users.push(msg.sender); }
+    function sweepUsers() external {
+        for (uint256 i = 0; i < users.length; i++) { users[i] = address(0); }
+    }
+}
+"""
+
+
+def _gas(tmp_path, output_dir=None):
+    from audit_core.phases.p5_dynamic_analysis.gas_dos_testing import run_gas_dos_testing
+
+    src = tmp_path / "src"
+    src.mkdir(exist_ok=True)
+    (src / "Q.sol").write_text(GAS_SRC)
+    return run_gas_dos_testing(tmp_path, skip_tools=True, output_dir=output_dir)
+
+
+def _loc(res):
+    return sorted((h["file"], h["line"], h["kind"], h["id"]) for h in res["hotspots"])
+
+
+def _growable_by_writer(state, q):
+    return 0.1 if any("onlyOwner" in w for w in state.get("arrayWriters", [])) else 0.9
+
+
+def test_gas_order_keyless_is_untouched(keyless, tmp_path):
+    res = _gas(tmp_path)
+    assert "jev" not in _walk_keys(res)
+
+
+def test_owner_grown_loop_is_not_ordered_above_a_user_grown_one(keyless, tmp_path,
+                                                                 monkeypatch):
+    off = _gas(tmp_path)
+    monkeypatch.setenv(jev.API_KEY_ENV, "k")
+    jev.set_transport(Stub({"growable": _growable_by_writer, "recoverable": 0.2,
+                            "severity": 2.0}))
+    out = tmp_path / "audit" / "p5_dynamic_analysis"
+    out.mkdir(parents=True)
+    on = _gas(tmp_path, output_dir=out)
+    # same hotspots, same locations, same ids, same fixed grade
+    assert _loc(on) == _loc(off)
+    assert sorted((h["id"], h["severity"]) for h in on["hotspots"]) == sorted(
+        (h["id"], h["severity"]) for h in off["hotspots"])
+    loops = [h for h in on["hotspots"] if h["kind"] != "unbounded-growth"]
+    admin = next(i for i, h in enumerate(on["hotspots"]) if "admins" in h["snippet"]
+                 and h in loops)
+    user = next(i for i, h in enumerate(on["hotspots"]) if "users" in h["snippet"]
+                and h in loops)
+    assert user < admin
+    # ...where the regex order alone had put the owner-grown loop first
+    off_idx = {h["id"]: i for i, h in enumerate(off["hotspots"])}
+    assert off_idx[on["hotspots"][admin]["id"]] < off_idx[on["hotspots"][user]["id"]]
+    admin_row = on["hotspots"][admin]
+    assert admin_row["jev"]["growable"]["state"] == "no"
+    assert admin_row["jev"]["severity"]["heuristicValue"] == admin_row["severity"]
+    assert admin_row["jev"]["recoverable"]["decisionId"] in _decisions(tmp_path / "audit")

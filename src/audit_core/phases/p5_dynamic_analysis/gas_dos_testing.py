@@ -797,6 +797,112 @@ def _relative_harness_path(
     return hpath.name
 
 
+_GROWABLE_QUESTION = (
+    "Can an unprivileged caller grow the collection this code iterates or "
+    "pushes to until processing it exceeds the block gas limit? Look at who "
+    "can call the functions that add to it: an onlyOwner / role-gated writer "
+    "is not an unprivileged caller.")
+
+_DOS_SEVERITY_LEVELS = (
+    "informational: bounded in practice or only the operator can grow it",
+    "low: growth is possible but costly and recoverable",
+    "medium: an attacker can degrade a function, with a recovery path",
+    "high: an attacker can permanently brick a function that moves or "
+    "releases value",
+)
+
+_DOS_SEVERITY = (
+    "How severe is this gas / DoS hotspot on this target, given who can grow "
+    "the structure and whether a caller can recover once it is stuck?")
+
+
+def _array_writers(text: str, snippet: str) -> list[str]:
+    """Signatures of the functions that push to an array the hotspot names.
+
+    The signature, not the body: the modifiers on it (``onlyOwner``, a role
+    check) are what decides whether an unprivileged caller can grow the array.
+    Pure.
+    """
+    names = set(re.findall(r"(\w+)\s*(?:\[[^\]]*\]\s*)*\.(?:length|push)\b", snippet))
+    if not names:
+        return []
+    from audit_core.source_bodies import match_brace
+
+    out: list[str] = []
+    for m in re.finditer(r"\bfunction\s+\w+\s*\([^)]*\)[^{;]*\{", text):
+        body = text[m.end(): match_brace(text, m.end() - 1)]
+        pushed = {p.group(1) for p in _PUSH.finditer(body)}
+        if pushed & names:
+            out.append(" ".join(m.group(0).rstrip("{").split()))
+    return out[:12]
+
+
+def order_hotspots(
+    hotspots: list[GasHotspot], *, repo: Path, output_dir: Path | None,
+) -> list[GasHotspot]:
+    """Order the hotspots by growth, recovery and a severity Score. (#3789)
+
+    Each regex kind maps to a fixed grade, so a loop over an array only the
+    owner can grow was graded and ranked like one any caller can grow. One
+    request per hotspot asks "can an unprivileged caller grow this past the
+    limit?", "can a caller recover once it is stuck?" (the question 7.11
+    shares) and a severity Score, with the enclosing function, the array's
+    writers and the contract skeleton in state. A hotspot the model says no
+    caller can grow sorts after the rest; inside each group the Score orders.
+    ``severity`` and the list itself are not changed; the fixed grade sits
+    beside the Score as ``heuristicValue``. Off: returns *hotspots* as given.
+    """
+    from audit_core import jev
+    from audit_core.jev import Noul, Score
+    from audit_core.jev_questions import DOS_RECOVERABLE
+    from audit_core.jev_state import function_state
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    if not jev.enabled() or not hotspots:
+        return hotspots
+    texts: dict[str, str] = {}
+    requests = []
+    qs = {
+        "growable": Noul(_GROWABLE_QUESTION, true="an unprivileged caller can",
+                         false="only a privileged role, or nobody, can"),
+        "recoverable": DOS_RECOVERABLE,
+        "severity": Score(_DOS_SEVERITY, _DOS_SEVERITY_LEVELS),
+    }
+    for h in hotspots:
+        if h.file not in texts:
+            try:
+                texts[h.file] = _blank_sol((repo / h.file).read_text(errors="replace"))
+            except OSError:
+                texts[h.file] = ""
+        ctx = {"hotspot": {"kind": h.kind, "growthClass": h.growthClass,
+                           "rationale": h.rationale, "snippet": h.snippet},
+               "arrayWriters": _array_writers(texts[h.file], h.snippet)}
+        state = function_state(repo, h.file, h.line, context=ctx)
+        if "skippedReason" in state:
+            state = {"file": h.file, "line": h.line, **ctx}
+        requests.append((state, qs, f"p5_dynamic_analysis/gas-dos.json#hotspots[{h.id}]"))
+    results = jev_p5.ask_rows(requests, output_dir=output_dir)
+    keys: dict[str, tuple[int, float]] = {}
+    for h, res in zip(hotspots, results, strict=True):
+        if not res:
+            continue
+        rec: dict = {}
+        grow, recover, sev = res.get("growable"), res.get("recoverable"), res.get("severity")
+        if grow is not None:
+            rec["growable"] = grow.record(state=jev.noul_state(grow))
+        if recover is not None:
+            rec["recoverable"] = recover.record(state=jev.noul_state(recover))
+        if sev is not None:
+            rec["severity"] = sev.record(heuristicValue=h.severity)
+        h.jev = {**h.jev, **rec}
+        keys[h.id] = (1 if grow is not None and jev.noul_state(grow) == "no" else 0,
+                      -float(sev.value) if sev is not None else 0.0)
+    if not keys:
+        return hotspots
+    pos = {h.id: i for i, h in enumerate(hotspots)}
+    return sorted(hotspots, key=lambda h: (*keys.get(h.id, (0, 0.0)), pos[h.id]))
+
+
 def run_gas_dos_testing(
     repo: Path,
     *,
@@ -836,6 +942,10 @@ def run_gas_dos_testing(
     hotspots = hotspots[:max_hotspots]
     for i, h in enumerate(hotspots, start=1):
         h.id = f"G{i:04d}"
+    # The cap and the ids come from the regex order above, so the hotspot list
+    # has the same length and locations with or without the model; only the
+    # order of what survived the cap can change. (#3789)
+    hotspots = order_hotspots(hotspots, repo=repo, output_dir=output_dir)
 
     harness_path = ""
     if output_dir is not None and hotspots:
