@@ -1,0 +1,487 @@
+"""Phase 5 typed-decision consumers (#3717, children #3725 to #3794).
+
+Every test here pins one of three things per issue: (a) the keyless path is
+untouched, asserted with a transport that fails the test if it is ever called;
+(b) with a stub transport the documented effect appears, and only that effect;
+(c) the issue's own acceptance bullets. No test validates a stage by an
+expected finding appearing: the stub decides the answer, so what is under test
+is where the answer lands and what it may not touch.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+
+import pytest
+
+from audit_core import jev, jev_state
+
+# ── stub transport ─────────────────────────────────────────────────────────
+
+
+class Stub:
+    """A transport whose answer per question name is set by the test.
+
+    ``answers[name]`` is a value or ``callable(state, wire_question) -> value``:
+    a float for a Noul (the probability), a label for a Choice (answered at
+    0.9 confidence), a float level for a Score.
+    """
+
+    def __init__(self, answers: dict | None = None) -> None:
+        self.answers = answers or {}
+        self.calls: list[tuple] = []
+
+    def __call__(self, state, questions, model):
+        self.calls.append((state, questions, model))
+        out = {}
+        for name, q in questions.items():
+            spec = self.answers.get(name)
+            if callable(spec):
+                spec = spec(state, q)
+            if q["type"] == "noul":
+                out[name] = {"type": "noul", "noul": 0.5 if spec is None else float(spec)}
+            elif q["type"] == "choice":
+                labels = list(q["criteria"])
+                label = labels[0] if spec is None else str(spec)
+                conf = 0.9
+                if isinstance(spec, tuple):
+                    label, conf = spec
+                probs = {lab: (conf if lab == label else (1 - conf) / max(1, len(labels) - 1))
+                         for lab in labels}
+                out[name] = {"type": "choice", "choice": label, "confidence": conf,
+                             "probabilities": probs}
+            else:
+                n = len(q["criteria"])
+                level = 0.0 if spec is None else float(spec)
+                top = min(n - 1, max(0, round(level)))
+                probs = {str(i): (0.8 if i == top else 0.2 / max(1, n - 1)) for i in range(n)}
+                out[name] = {"type": "score", "score": level, "confidence": 0.8,
+                             "probabilities": probs}
+        return {"model": "jev-test-1", "usage": {}, "answers": out}
+
+
+@pytest.fixture(autouse=True)
+def _reset():
+    jev_state.reset_memo()
+    yield
+    jev.set_transport(None)
+    jev_state.reset_memo()
+
+
+@pytest.fixture
+def keyless(monkeypatch):
+    """No key, and a transport that fails the test if anything reaches it."""
+    monkeypatch.delenv(jev.API_KEY_ENV, raising=False)
+
+    def boom(*a, **k):
+        raise AssertionError("the transport must not be called without a key")
+
+    jev.set_transport(boom)
+    return boom
+
+
+@pytest.fixture
+def stub(monkeypatch):
+    monkeypatch.setenv(jev.API_KEY_ENV, "test-key")
+    s = Stub()
+    jev.set_transport(s)
+    return s
+
+
+def _decisions(root: Path) -> dict[str, dict]:
+    data = json.loads((root / "jev-decisions.json").read_text())
+    return {d["id"]: d for d in data["decisions"]}
+
+
+def _walk_keys(obj) -> set[str]:
+    keys: set[str] = set()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            keys.add(k)
+            keys |= _walk_keys(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            keys |= _walk_keys(v)
+    return keys
+
+
+# ── 5.6 / 5.7 counterexample triage (#3750, #3754) ─────────────────────────
+
+FORGE_FAILS = json.dumps({
+    "test/Vault.t.sol:VaultTest": {
+        "duration": "1s",
+        "test_results": {
+            "test_deposit()": {"status": "Failure",
+                               "reason": "setUp() failed: EvmError: Revert",
+                               "counterexample": None, "decoded_logs": []},
+            "invariant_solvent()": {"status": "Failure",
+                                    "reason": "assertion failed: 9 <= 10",
+                                    "counterexample": {"calldata": "0x01"},
+                                    "decoded_logs": []},
+            "test_ok()": {"status": "Success", "reason": None,
+                          "counterexample": None, "decoded_logs": []},
+        },
+    }
+})
+
+
+def _by_reason(state, q):
+    text = json.dumps(state)
+    if "setUp" in text:
+        return "harness-setup"
+    if "ghost_" in text:
+        return "fee/donation-sink"
+    return "real-breach"
+
+
+def _collect(tmp_path: Path):
+    from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+        run_manual_dynamic_analysis,
+    )
+
+    out = tmp_path / "audit" / "p5_dynamic_analysis"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "forge-results.json").write_text(FORGE_FAILS)
+    (out / "generic.json").write_text(json.dumps({
+        "testRuns": [], "provenProperties": [],
+        "violations": [{"property": "ghost_value_conservation", "method": "invariant-fuzz",
+                        "tool": "forge", "counterexample": "fee taken on withdraw",
+                        "severity": "high", "findingId": ""}],
+    }))
+    return run_manual_dynamic_analysis(tmp_path, {}, output_dir=out, skip_tools=True)
+
+
+def test_triage_keyless_is_untouched(keyless, tmp_path):
+    result = _collect(tmp_path).to_dict()
+    keys = _walk_keys(result)
+    assert "triageClass" not in keys and "jev" not in keys
+    assert "proposedFindingId" not in keys
+    assert not (tmp_path / "audit" / "jev-decisions.json").exists()
+
+
+def test_triage_rows_and_status_identical_with_and_without_model(keyless, tmp_path, monkeypatch):
+    off = _collect(tmp_path).to_dict()
+    monkeypatch.setenv(jev.API_KEY_ENV, "k")
+    jev.set_transport(Stub({"triageClass": _by_reason}))
+    on = _collect(tmp_path).to_dict()
+    assert len(on["violations"]) == len(off["violations"])
+    assert [v["severity"] for v in on["violations"]] == [v["severity"] for v in off["violations"]]
+    assert [r["result"] for r in on["testRuns"]] == [r["result"] for r in off["testRuns"]]
+    # Dropping the model-only keys gives back the keyless artifact exactly.
+    for row in on["violations"] + on["testRuns"]:
+        row.pop("triageClass", None)
+        row.pop("jev", None)
+    assert on == off
+
+
+def test_every_violation_carries_a_class_and_a_resolving_decision(stub, tmp_path):
+    stub.answers["triageClass"] = _by_reason
+    result = _collect(tmp_path).to_dict()
+    recs = _decisions(tmp_path / "audit")
+    for v in result["violations"]:
+        assert v["triageClass"] in {
+            "real-breach", "harness-setup", "unrealistic-precondition",
+            "assertion-bug", "fee/donation-sink", "unknown"}
+        did = v["jev"]["triageClass"]["decisionId"]
+        assert recs[did]["consumer"].startswith(
+            "p5_dynamic_analysis/test-results.json#violations[")
+    sink = next(v for v in result["violations"] if v["property"] == "ghost_value_conservation")
+    assert sink["triageClass"] == "fee/donation-sink"
+    assert sink["severity"] == "high"  # the class never moves the severity
+
+
+def test_setup_revert_is_classed_harness_setup_and_stays_fail(stub, tmp_path):
+    stub.answers["triageClass"] = _by_reason
+    result = _collect(tmp_path)
+    runs = {r.property: r for r in result.testRuns}
+    assert runs["test_deposit()"].result == "fail"
+    assert runs["test_deposit()"].triageClass == "harness-setup"
+    assert runs["invariant_solvent()"].result == "fail"
+    assert runs["invariant_solvent()"].triageClass not in ("", "harness-setup")
+    assert runs["test_ok()"].triageClass == ""  # a pass is never asked about
+
+
+def test_parse_forge_test_results_is_unchanged_by_the_model(stub):
+    from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+        parse_forge_test_results,
+    )
+
+    runs = parse_forge_test_results(FORGE_FAILS)
+    assert [(r.property, r.result) for r in runs] == [
+        ("test_deposit()", "fail"), ("invariant_solvent()", "fail"), ("test_ok()", "pass")]
+    assert all(r.triageClass == "" and r.jev == {} for r in runs)
+    assert stub.calls == []
+
+
+def test_low_confidence_triage_lands_as_unknown(stub, tmp_path):
+    stub.answers["triageClass"] = ("real-breach", 0.4)
+    result = _collect(tmp_path)
+    assert {v.triageClass for v in result.violations} == {"unknown"}
+
+
+def test_stub_failures_never_reach_the_model(stub):
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import _to_violations
+
+    rows = _to_violations([{"name": "invariant_x", "reason": "invariant_x not implemented"}])
+    assert rows == []
+    assert stub.calls == []
+
+
+def test_halmos_rows_are_triaged_in_place(stub, tmp_path):
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+    from audit_core.phases.p5_dynamic_analysis.halmos_harness import _to_violations
+
+    rows = _to_violations([{"name": "check_solvent", "counterexample": "x = 0"}])
+    before = copy.deepcopy(rows)
+    stub.answers["triageClass"] = "unrealistic-precondition"
+    jev_p5.triage_dict_rows(rows, repo=tmp_path, output_dir=tmp_path,
+                            consumer="p5_dynamic_analysis/test-results.json#violations(halmos)")
+    assert rows[0]["triageClass"] == "unrealistic-precondition"
+    assert {k: v for k, v in rows[0].items() if k not in ("triageClass", "jev")} == before[0]
+
+
+def test_triage_state_carries_the_failing_test_body(stub, tmp_path):
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    t = tmp_path / "test"
+    t.mkdir()
+    (t / "Inv.t.sol").write_text(
+        "contract InvTest {\n  function invariant_solvent() public {\n"
+        "    assertLe(a, b);\n  }\n}\n")
+    state = jev_p5.counterexample_state(tmp_path, {"property": "invariant_solvent()",
+                                                   "counterexample": "seq"})
+    assert "assertLe(a, b)" in state["function"]
+    assert state["failure"]["counterexample"] == "seq"
+
+
+def test_two_instance_break_carries_the_triage_through():
+    from audit_core.phases.p5_dynamic_analysis.two_instance_harness import (
+        HARNESS_INVARIANTS,
+        harness_violations,
+    )
+
+    prop = sorted(HARNESS_INVARIANTS)[0]
+    manifest = {"status": "scaffolded", "assertedInvariants": ["CI-1"]}
+    plain = {"violations": [{"property": prop, "counterexample": "c"}]}
+    tagged = {"violations": [{"property": prop, "counterexample": "c",
+                              "triageClass": "real-breach",
+                              "jev": {"triageClass": {"decisionId": "JEV-x"}}}]}
+    assert "triageClass" not in harness_violations(manifest, plain)[0]
+    row = harness_violations(manifest, tagged)[0]
+    assert row["triageClass"] == "real-breach"
+    assert row["jev"]["triageClass"]["decisionId"] == "JEV-x"
+
+
+# ── 5.10 violation-to-finding join proposal (#3773) ────────────────────────
+
+def _findings():
+    return {"findings": [
+        {"id": "F-001", "title": "Vault can become insolvent after a fee-on-transfer deposit",
+         "rootCause": "deposit credits the requested amount"},
+        {"id": "F-002", "title": "Owner can pause forever"},
+    ]}
+
+
+def test_reworded_violation_gets_a_proposal_not_a_confirmation(stub, tmp_path):
+    from audit_core.models import Violation
+    from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+        propose_finding_joins,
+        update_findings_with_violations,
+    )
+
+    stub.answers["proposedFindingId"] = "F-001"
+    viols = [Violation(property="invariant_solvent", tool="forge",
+                       counterexample="deposit(fee token)")]
+    findings = _findings()
+    propose_finding_joins(findings, viols, output_dir=tmp_path)
+    assert viols[0].proposedFindingId == "F-001"
+    did = viols[0].jev["proposedFindingId"]["decisionId"]
+    assert did in _decisions(tmp_path)
+    updated = update_findings_with_violations(findings, viols)
+    f1 = next(f for f in updated["findings"] if f["id"] == "F-001")
+    assert "dynamicallyConfirmed" not in f1  # a proposal never confirms
+    dyn = next(f for f in updated["findings"] if f["id"] == "DYN-001")
+    assert dyn["dynamicallyConfirmed"] is True  # and never suppresses DYN-NNN
+    assert dyn["proposedFindingId"] == "F-001"
+
+
+def test_confirmed_set_identical_with_and_without_model(keyless, tmp_path, monkeypatch):
+    from audit_core.models import Violation
+    from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+        propose_finding_joins,
+        update_findings_with_violations,
+    )
+
+    def run():
+        viols = [Violation(property="invariant_solvent", tool="forge"),
+                 Violation(property="x", findingId="F-002", tool="forge")]
+        f = _findings()
+        propose_finding_joins(f, viols, output_dir=tmp_path)
+        out = update_findings_with_violations(f, viols)
+        return {x["id"] for x in out["findings"] if x.get("dynamicallyConfirmed")}, out
+
+    off_ids, off = run()
+    assert "proposedFindingId" not in _walk_keys(off) and "jev" not in _walk_keys(off)
+    monkeypatch.setenv(jev.API_KEY_ENV, "k")
+    jev.set_transport(Stub({"proposedFindingId": "F-001"}))
+    on_ids, _ = run()
+    assert on_ids == off_ids
+
+
+def test_id_matched_violation_is_not_asked(stub, tmp_path):
+    from audit_core.models import Violation
+    from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+        propose_finding_joins,
+    )
+
+    propose_finding_joins(_findings(), [Violation(property="x", findingId="F-002")],
+                          output_dir=tmp_path)
+    assert stub.calls == []
+
+
+def test_none_answer_writes_no_proposal(stub, tmp_path):
+    from audit_core.models import Violation
+    from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+        propose_finding_joins,
+    )
+
+    stub.answers["proposedFindingId"] = "none"
+    v = Violation(property="unrelated")
+    propose_finding_joins(_findings(), [v], output_dir=tmp_path)
+    assert v.proposedFindingId == ""
+    assert v.jev["proposedFindingId"]["answer"] == "none"
+
+
+# ── 5.8 SMTChecker reachability, Certora vacuity (#3759) ───────────────────
+
+SMT_SRC = (
+    "pragma solidity ^0.8.0;\ncontract A {\n  uint x;\n"
+    "  function dec(uint a) external {\n    x = x - a;\n  }\n}\n")
+
+
+def _smt_result():
+    from audit_core.phases.p5_dynamic_analysis import smtchecker as smt
+
+    findings = [{"target": "underflow", "file": "A.sol", "line": 5,
+                 "message": "Underflow happens here", "counterexample": "a = 1",
+                 "code": "3944", "engine": "chc"}]
+    return {"engine": "chc", "skippedReason": "", "findings": findings,
+            "violations": smt._to_violations(findings)}
+
+
+def test_smtchecker_annotation_keyless_is_untouched(keyless, tmp_path):
+    from audit_core.phases.p5_dynamic_analysis import smtchecker as smt
+
+    (tmp_path / "A.sol").write_text(SMT_SRC)
+    r = _smt_result()
+    before = copy.deepcopy(r)
+    smt.annotate_counterexamples(r, repo=tmp_path, output_dir=tmp_path)
+    assert r == before
+    assert smt.fold_into_static_analysis(None, r) == smt.fold_into_static_analysis(None, before)
+
+
+def test_smtchecker_reachability_is_advisory(stub, tmp_path):
+    from audit_core.phases.p5_dynamic_analysis import smtchecker as smt
+
+    (tmp_path / "A.sol").write_text(SMT_SRC)
+    stub.answers.update({"reachable": 0.15, "triageClass": "real-breach"})
+    r = _smt_result()
+    plain_run = smt.build_run(copy.deepcopy(r))
+    smt.annotate_counterexamples(r, repo=tmp_path, output_dir=tmp_path)
+    # one request carries both questions about the one function
+    assert len(stub.calls) == 1 and set(stub.calls[0][1]) == {"triageClass", "reachable"}
+    assert "x = x - a" in stub.calls[0][0]["function"]
+    v = r["violations"][0]
+    assert v["severity"] == "high" and v["triageClass"] == "real-breach"
+    assert v["jev"]["reachable"]["state"] == "no"
+    # build_run returns the same rows; the fold carries the probability beside them
+    assert smt.build_run(r) == plain_run
+    folded = smt.fold_into_static_analysis(None, r)
+    row = folded["runs"][0]["findings"][0]
+    assert row["severity"] == "high"
+    assert row["jev"]["reachable"]["probability"] == pytest.approx(0.15)
+    assert row["jev"]["reachable"]["decisionId"] in _decisions(tmp_path)
+
+
+SPEC = """
+rule solvent(env e) {
+    require totalAssets() == 0;
+    require totalAssets() > 5;
+    assert totalSupply() <= totalAssets();
+}
+
+rule trivially_true(env e) {
+    assert true;
+}
+"""
+
+
+def test_certora_vacuity_names_are_unchanged_and_rows_get_a_probability(stub, tmp_path):
+    from audit_core.phases.p5_dynamic_analysis import certora_spec as cs
+
+    spec = tmp_path / "s.spec"
+    spec.write_text(SPEC)
+    names_before = cs.vacuous_rule_names(spec)
+    rows = cs._to_proven(["solvent"])
+    stub.answers["vacuous"] = 0.9
+    cs.annotate_vacuity(rows, spec, repo=tmp_path, contract="Vault", output_dir=tmp_path)
+    assert cs.vacuous_rule_names(spec) == names_before == {"trivially_true"}
+    assert [r["property"] for r in rows] == ["solvent"]
+    assert rows[0]["jev"]["vacuous"]["state"] == "yes"
+    assert "require totalAssets() > 5" in stub.calls[0][0]["rule"]
+
+
+def test_certora_vacuity_keyless_is_untouched(keyless, tmp_path):
+    from audit_core.phases.p5_dynamic_analysis import certora_spec as cs
+
+    spec = tmp_path / "s.spec"
+    spec.write_text(SPEC)
+    rows = cs._to_proven(["solvent"])
+    before = copy.deepcopy(rows)
+    cs.annotate_vacuity(rows, spec, repo=tmp_path, contract="Vault", output_dir=tmp_path)
+    assert rows == before
+
+
+# ── 5.9 same-observation merge hints (#3767) ───────────────────────────────
+
+def _dyn_doc():
+    return {
+        "violations": [
+            {"property": "invariant_solvent", "method": "invariant-fuzz", "tool": "forge",
+             "counterexample": "[Sequence] deposit(1)", "severity": "high", "findingId": ""},
+            {"property": "invariant_solvent", "method": "invariant-fuzz", "tool": "forge",
+             "counterexample": "[Sequence] deposit(1)", "severity": "high", "findingId": ""},
+            {"property": "invariant_solvent", "method": "symbolic", "tool": "halmos",
+             "counterexample": "amount = 1", "severity": "high", "findingId": ""},
+            {"property": "other", "method": "symbolic", "tool": "halmos",
+             "counterexample": "y", "severity": "high", "findingId": ""},
+        ],
+        "testRuns": [], "provenProperties": [],
+    }
+
+
+def test_dedupe_removes_the_same_rows_with_and_without_hints(stub, tmp_path):
+    from audit_core.dyn_dedupe import dedupe_dynamic_results, same_observation_hints
+
+    stub.answers["sameObservation"] = 0.85
+    plain = dedupe_dynamic_results(_dyn_doc())
+    hinted = same_observation_hints(dedupe_dynamic_results(_dyn_doc()), output_dir=tmp_path)
+    assert len(hinted["violations"]) == len(plain["violations"]) == 3
+    a, b, c = hinted["violations"]
+    assert a["jev"]["mergeHint"][0]["withIndex"] == 1
+    assert b["jev"]["mergeHint"][0]["withIndex"] == 0
+    assert "jev" not in c  # nothing shares its property
+    assert a["jev"]["mergeHint"][0]["decisionId"] in _decisions(tmp_path)
+    # a re-dedupe of the hinted document removes nothing more
+    assert len(dedupe_dynamic_results(copy.deepcopy(hinted))["violations"]) == 3
+    assert len(stub.calls) == 1
+
+
+def test_merge_hints_keyless_is_untouched(keyless, tmp_path):
+    from audit_core.dyn_dedupe import dedupe_dynamic_results, same_observation_hints
+
+    doc = dedupe_dynamic_results(_dyn_doc())
+    before = copy.deepcopy(doc)
+    assert same_observation_hints(doc, output_dir=tmp_path) == before

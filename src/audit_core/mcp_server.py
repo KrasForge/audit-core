@@ -5829,9 +5829,14 @@ async def test_results(
         scope=scope or None,
         skip_tools=skip_tools,
     )
+    from audit_core.dyn_dedupe import same_observation_hints
+
+    # Merge hints go on the document as written (#3767); a no-op without the key.
     return await _write_and_return(
         p5 / "test-results.json",
-        preserve_sibling_summaries(prior_results, result.to_dict()), ctx)
+        same_observation_hints(
+            preserve_sibling_summaries(prior_results, result.to_dict()), output_dir=p5),
+        ctx)
 
 
 # ── Phase 6 Tools ──────────────────────────────────────────────────────

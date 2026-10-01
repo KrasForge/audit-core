@@ -715,6 +715,14 @@ def run_halmos(
     parsed = parse_halmos_output(out)
     result["ran"] = True
     result["violations"] = _to_violations(parsed["violations"])
+    # Counterexample triage (#3750): a symbolic counterexample is as likely to
+    # be an unconstrained harness input as a breach. The class lands beside the
+    # violation; its severity is unchanged. A no-op without TYPESAFE_API_KEY.
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    jev_p5.triage_dict_rows(
+        result["violations"], repo=repo, output_dir=output_dir,
+        consumer=f"{jev_p5.P5}/test-results.json#violations(halmos)")
     result["provenProperties"] = _to_proven(parsed["proven"])
     result["inconclusiveProperties"] = [
         {"property": u["name"], "tool": "halmos", "verdict": u["verdict"]}

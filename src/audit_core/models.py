@@ -4042,6 +4042,12 @@ class SuiteRun:
     # carries through to the derived Violation (#1270); read by p7 reproduction
     # detection (testRuns[].findingId). Empty for untagged/tool-native output.
     findingId: str = ""
+    #: The typed-model counterexample class of a ``fail`` run (#3754): one of
+    #: ``jev_p5.TRIAGE_CLASSES`` or ``unknown``. ``result`` stays what forge
+    #: measured; this sits beside it. Empty, and absent from the artifact, when
+    #: the model did not run.
+    triageClass: str = ""
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4052,6 +4058,31 @@ class Violation:
     counterexample: str = ""
     severity: str = ""
     findingId: str = ""
+    #: Counterexample triage (#3750): breach, harness artefact, unreachable
+    #: precondition, wrong assertion, or fee/donation sink, or ``unknown`` below
+    #: the confidence bar. One more signal beside ``severity``, never a change
+    #: to it. Empty, and absent from the artifact, when the model did not run.
+    triageClass: str = ""
+    #: The finding this violation most likely restates (#3773): a PROPOSAL for
+    #: the agent to apply. It never sets ``dynamicallyConfirmed`` and never
+    #: stops the ``DYN-NNN`` entry being created.
+    proposedFindingId: str = ""
+    jev: dict = field(default_factory=dict)
+
+
+#: Row keys a keyless run never writes. Declared on the row dataclasses so the
+#: model has one shape, and dropped from the artifact while empty so a run
+#: without TYPESAFE_API_KEY writes the bytes it wrote before they existed.
+#: (#3750, #3773)
+_MODEL_ONLY_ROW_KEYS = ("triageClass", "proposedFindingId")
+
+
+def drop_empty_model_keys(row: dict) -> dict:
+    """*row* without an empty model-only key (and without an empty ``jev``)."""
+    return {
+        k: v for k, v in row.items()
+        if not ((k in _MODEL_ONLY_ROW_KEYS or k == "jev") and not v)
+    }
 
 
 @dataclass
@@ -4094,6 +4125,15 @@ class DynamicAnalysisResults(_Artefact):
     #: artefact where it was true. A list keyed by tool cannot be mistaken for
     #: the caller's own. (#3597, #3562)
     undecidedLanes: list[dict] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        d = _Artefact.to_dict(self)
+        for key in ("testRuns", "violations"):
+            rows = d.get(key)
+            if isinstance(rows, list):
+                d[key] = [drop_empty_model_keys(r) if isinstance(r, dict) else r
+                          for r in rows]
+        return d
 
 
 # ── Phase 5 — Invariant/harness derivation (invariant-derivation.json) ──────
