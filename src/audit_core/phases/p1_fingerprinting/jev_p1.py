@@ -683,3 +683,72 @@ def assign_trust_levels(
         a.jev["trustLevel"] = ans.record(heuristicValue=a.trustLevel)
         if label != "unknown":
             a.trustLevel = label
+
+
+# ── 1.8 is a listed function reachable by an unprivileged caller (#3840) ────
+
+_HELPER_CALL_RE = re.compile(r"\b(_\w+)\s*\(")
+_MODIFIER_DECL_RE = re.compile(r"\bmodifier\s+(\w+)")
+
+
+def _guard_context(text: str, fn: str) -> dict[str, str]:
+    """The bodies of the guard helpers *fn* calls and the modifiers it carries.
+
+    A guard behind a helper call (``_requireOwner()``) or a role library is
+    invisible to the modifier-and-``msg.sender`` check, and a pause modifier
+    reads as auth. The model can only tell them apart if their bodies are in
+    the state.
+    """
+    from audit_core.source_bodies import function_body_span, match_brace
+
+    span = function_body_span(text, fn)
+    if span is None:
+        return {}
+    header = text[span[0]:span[1]]
+    body = text[span[1]:span[2] + 1]
+    out: dict[str, str] = {}
+    for name in dict.fromkeys(_HELPER_CALL_RE.findall(body)):
+        hs = function_body_span(text, name)
+        if hs is not None:
+            out[name] = text[hs[0]:hs[2] + 1]
+    for m in _MODIFIER_DECL_RE.finditer(text):
+        name = m.group(1)
+        if re.search(rf"\b{re.escape(name)}\b", header):
+            brace = text.find("{", m.end())
+            if brace != -1:
+                out[f"modifier {name}"] = text[m.start():match_brace(text, brace) + 1]
+    return out
+
+
+def rank_unguarded(
+    repo: Path, candidates: list[tuple[str, str, str]], *, output_dir: Path | None,
+) -> dict[str, dict]:
+    """Row 1.8's Noul for each listed function, as ``{listing: {key: record}}``.
+
+    *candidates* are ``(listing, function, file)`` with ``listing`` one of
+    ``missingAuthFunctions`` / ``unprotectedSetters``. The answer is a ranking
+    signal: a function stays listed whatever it says, with the probability
+    beside it, and rows 2.9 and 4.2 read the same decision id. The heuristic's
+    verdict ("unguarded") is kept as ``heuristicValue``.
+    """
+    reqs, kept = [], []
+    texts: dict[str, str] = {}
+    for listing, fn, rel in candidates:
+        if rel not in texts:
+            texts[rel] = _read(repo, rel)
+        state = jev_state.function_state(
+            repo, rel, fn, context={"guards": _guard_context(texts[rel], fn)})
+        if "skippedReason" in state:
+            continue
+        reqs.append((state, {"reachable": jev_questions.UNPRIVILEGED_REACH},
+                     {"reachable": jev_questions.unprivileged_reach_consumer(listing, fn)}))
+        kept.append((listing, fn, rel))
+    out: dict[str, dict] = {}
+    for (listing, fn, rel), res in zip(
+            kept, jev.ask_many(reqs, output_dir=output_dir, phase=PHASE), strict=True):
+        ans = res.get("reachable") if res else None
+        if ans is None:
+            continue
+        key = fn if listing == "missingAuthFunctions" else f"{fn} ({rel})"
+        out.setdefault(listing, {})[key] = ans.record(heuristicValue="unguarded", file=rel)
+    return out

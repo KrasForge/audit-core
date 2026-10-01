@@ -1665,6 +1665,26 @@ def _apply_jev(
     notes.append(note)
     # After the powers settle, so the trust question sees the final powers.
     jev_p1.assign_trust_levels(repo, result.actors, source_files, output_dir=output_dir)
+
+    # Each listed unguarded function keeps its place; the probability that an
+    # unprivileged caller reaches its state write sits beside it. (#3840)
+    candidates: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for f in source_files:
+        try:
+            text = f.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for fn in evm_missing_auth_functions(text):
+            if fn in result.missingAuthFunctions and fn not in seen:
+                seen.add(fn)
+                candidates.append(("missingAuthFunctions", fn, str(f.relative_to(repo))))
+    for res in scan_results:
+        for s in res.unprotected_setters:
+            candidates.append(("unprotectedSetters", s, res.path))
+    ranked = jev_p1.rank_unguarded(repo, candidates, output_dir=output_dir)
+    if ranked:
+        result.jev.update(ranked)
     if notes := [n for n in notes if n]:
         result.coverageLimitation = "; ".join([result.coverageLimitation, *notes]
                                               if result.coverageLimitation else notes)

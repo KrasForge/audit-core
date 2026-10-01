@@ -139,3 +139,49 @@ def test_1_7_intake_set_trust_level_is_unchanged(tmp_path, monkeypatch):
     out = _actors(tmp_path, _write(tmp_path / "repo", _VAULT), scope)
     assert _by_name(out)["owner"]["trustLevel"] == "trusted"
     assert not any("trustLevel" in c[1] and c[0]["actor"] == "owner" for c in stub.calls)
+
+
+# ── 1.8 reachable by an unprivileged caller (#3840) ─────────────────────────
+
+
+def _reach_rule(probs: dict[str, float]):
+    def rule(name, q, state):
+        if name == "reachable":
+            return probs.get(state.get("name"), 0.5)
+        return None
+    return rule
+
+
+def test_1_8_listed_functions_carry_probability_and_stay_listed(tmp_path, monkeypatch):
+    from audit_core import jev
+
+    stub = keyed(monkeypatch, _reach_rule({"setFeeTo": 0.1, "setPauseFlag": 0.9,
+                                           "addMinter": 0.95}))
+    out = _actors(tmp_path, _write(tmp_path / "repo", _VAULT))
+    setters = out["jev"]["unprotectedSetters"]
+    # A helper-call guard is not listed as unprotected above the bar...
+    assert setters["setFeeTo (src/V.sol)"]["probability"] < jev.NOUL_YES
+    # ...and a pause-only modifier is.
+    assert setters["setPauseFlag (src/V.sol)"]["probability"] >= jev.NOUL_YES
+    # Nothing is dropped from either list by the answer.
+    assert any("setFeeTo" in b for b in out["trustBoundaries"])
+    assert out["missingAuthFunctions"] == ["addMinter"]
+    rec = out["jev"]["missingAuthFunctions"]["addMinter"]
+    assert rec["heuristicValue"] == "unguarded" and rec["file"] == "src/V.sol"
+    assert rec["decisionId"] in _decision_ids(tmp_path / "out")
+    # The guard helper's body and the pause modifier's body are in the state.
+    states = {c[0]["name"]: c[0] for c in stub.calls if "reachable" in c[1]}
+    assert "_requireOwner" in states["setFeeTo"]["guards"]
+    assert "modifier whenNotPaused" not in states["setPauseFlag"]["guards"]  # not declared here
+
+
+def test_1_8_consumer_names_the_listing_rows_2_9_and_4_2_read(tmp_path, monkeypatch):
+    import json
+
+    from audit_core import jev
+
+    keyed(monkeypatch, _reach_rule({}))
+    _actors(tmp_path, _write(tmp_path / "repo", _VAULT))
+    data = json.loads((tmp_path / "out" / jev.DECISIONS_FILE).read_text())
+    consumers = {d["consumer"] for d in data["decisions"] if d["name"] == "reachable"}
+    assert "p1_fingerprinting/actors.json#missingAuthFunctions.addMinter" in consumers
