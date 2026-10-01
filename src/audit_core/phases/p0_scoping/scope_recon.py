@@ -15,6 +15,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core import jev
 from audit_core.models import (
     EngagementSource,
     KnownIssueEntry,
@@ -1088,6 +1089,12 @@ def run_scope_recon(
         # against, and both used to happen silently. (#3498)
         selection_notes: list[str] = []
         in_files, excluded = select_solidity_files(repo, selection_notes)
+        # The directory list is a guess about what a file IS. With the typed
+        # model on, each file is asked directly, and a confident answer moves
+        # it; the directory-list bucket stays beside it. Off: unchanged. (#3730)
+        if jev.enabled() and output_dir is not None:
+            in_files, excluded = _jev_file_scope(
+                scope, repo, in_files, excluded, output_dir, selection_notes)
         scope.inScope = in_files
         _log(f"found {len(in_files)} Solidity files in scope")
         for note in selection_notes:
@@ -1140,6 +1147,8 @@ def run_scope_recon(
 
     # ── upgrade model heuristic ─────────────────────────────────────────
     scope.upgradeModel, scope.upgradeSurface = scan_upgrade_patterns(repo)
+    if jev.enabled() and output_dir is not None and framework != "soroban":
+        _jev_upgrade_surface(scope, repo, output_dir)
     if scope.upgradeModel:
         _log(f"upgrade model: {scope.upgradeModel}")
     else:
@@ -1389,3 +1398,209 @@ def scan_upgrade_patterns(repo: Path) -> tuple[str, str]:
 def _detect_upgrade_model(repo: Path) -> str:
     """The upgrade-model string alone. See :func:`scan_upgrade_patterns`."""
     return scan_upgrade_patterns(repo)[0]
+
+
+# ── typed-model consumers (Jev, #3712) ─────────────────────────────────────
+# Each runs only when ``jev.enabled()``. The keyword answer is computed first,
+# exactly as before, and kept beside the model's as ``heuristicValue``; a
+# low-confidence answer never moves anything and lands as ``unknown``.
+
+#: Files asked about per recon. A whole-repo fallback walk can enumerate a
+#: vendored tree; past this many the model is not asked at all and the
+#: directory list stands, said in the notes.
+_JEV_MAX_SCOPE_FILES = 400
+
+_SCOPE_CONSUMER = "p0_scoping/scope.json#jev"
+
+
+def apply_file_scope_answers(
+    in_files: list[str], excluded: list[str], states: dict[str, str],
+) -> tuple[list[str], list[str], list[str]]:
+    """``(in-scope, excluded, unresolved)`` after the per-file answers. Pure.
+
+    *states* maps a file to ``yes`` / ``no`` / ``unknown`` (``jev.noul_state``
+    of "is this audited target code?"). Only a confident answer moves a file;
+    an ``unknown`` one stays in the directory-list bucket and is returned as
+    unresolved so the caller can say so, because "empty is not clean". Directory
+    prefixes (``lib/``) are never asked about and never move. (#3730)
+    """
+    ins, outs = set(in_files), set(excluded)
+    unresolved: list[str] = []
+    for rel, state in sorted(states.items()):
+        if state == "yes" and rel in outs:
+            outs.discard(rel)
+            ins.add(rel)
+        elif state == "no" and rel in ins:
+            ins.discard(rel)
+            outs.add(rel)
+        elif state == "unknown":
+            unresolved.append(rel)
+    return sorted(ins), sorted(outs), unresolved
+
+
+def _jev_scope_candidates(in_files: list[str], excluded: list[str]) -> list[str]:
+    """The files worth asking about: every selected file, and every excluded
+    FILE that is not under an unambiguous vendored or build directory."""
+    out = list(in_files)
+    for rel in excluded:
+        if rel.endswith("/") or _excluded_sol(rel, relaxed=True):
+            continue
+        out.append(rel)
+    return sorted(set(out))
+
+
+def _jev_file_scope(
+    scope: ScopeArtefact, repo: Path, in_files: list[str], excluded: list[str],
+    output_dir: Path, notes: list[str],
+) -> tuple[list[str], list[str]]:
+    """Ask "is this audited target code?" per file and apply it. (#3730)
+
+    The answer is recorded once, in ``scope.jev.inScope.files``, so p1's
+    ``_classify_sol_files`` and p3's ``drop_out_of_scope_findings`` read the
+    same decision id instead of asking again (``jev_questions.in_scope_record``).
+    The recon builds scope.json from scratch, so there is no auditor-set entry
+    to clobber here; ``scope_signoff`` and a hand edit stay authoritative later.
+    """
+    from audit_core.jev_questions import IN_SCOPE_FILE, SCOPE_JEV_KEY, source_view
+
+    candidates = _jev_scope_candidates(in_files, excluded)
+    if not candidates:
+        return in_files, excluded
+    if len(candidates) > _JEV_MAX_SCOPE_FILES:
+        notes.append(
+            f"the typed model was not asked which files are target code: "
+            f"{len(candidates)} candidate files is over the "
+            f"{_JEV_MAX_SCOPE_FILES}-file limit, so the directory list stands")
+        return in_files, excluded
+    selected = set(in_files)
+    reqs, asked = [], []
+    for rel in candidates:
+        state = source_view(repo, rel, skeleton_only=True)
+        if "skippedReason" in state:
+            continue
+        reqs.append(({"path": rel, "skeleton": state["skeleton"]},
+                     {SCOPE_JEV_KEY: IN_SCOPE_FILE},
+                     f"{_SCOPE_CONSUMER}.{SCOPE_JEV_KEY}.files[{rel}]"))
+        asked.append(rel)
+    results = jev.Session(output_dir, "p0").ask_many(reqs)
+    states: dict[str, str] = {}
+    records: dict[str, dict] = {}
+    for rel, r in zip(asked, results):
+        a = r.get(SCOPE_JEV_KEY)
+        if a is None:
+            continue
+        states[rel] = jev.noul_state(a)
+        records[rel] = a.record(
+            state=states[rel],
+            heuristicValue="in-scope" if rel in selected else "out-of-scope")
+    if not records:
+        return in_files, excluded
+    new_in, new_out, unresolved = apply_file_scope_answers(in_files, excluded, states)
+    moved_in = sorted(set(new_in) - selected)
+    moved_out = sorted(selected - set(new_in))
+    block: dict = {"files": records}
+    if moved_in:
+        block["movedIn"] = moved_in
+    if moved_out:
+        block["movedOut"] = moved_out
+    if unresolved:
+        block["unresolved"] = unresolved
+    scope.jev[SCOPE_JEV_KEY] = block
+    if moved_in or moved_out:
+        notes.append(
+            f"the typed model moved {len(moved_in)} file(s) into scope and "
+            f"{len(moved_out)} out of it against the directory list (see "
+            f"jev.inScope; the directory-list answer is kept as heuristicValue)")
+    if unresolved:
+        notes.append(
+            f"the typed model could not place {len(unresolved)} file(s) as "
+            f"target code or not, so they stay where the directory list put "
+            f"them, unconfirmed: {', '.join(unresolved[:5])}")
+    return new_in, new_out
+
+
+def resolve_upgrade_states(
+    per_file: dict[str, dict[str, str]], families: list[str],
+) -> dict[str, str]:
+    """Per family: ``yes`` if any file says yes, ``no`` if every file says no,
+    otherwise ``unknown``. Pure, and independent of file order. (#3726)"""
+    out: dict[str, str] = {}
+    for fam in families:
+        states = [per_file[f].get(fam, "unknown") for f in sorted(per_file)]
+        if "yes" in states:
+            out[fam] = "yes"
+        elif states and all(s == "no" for s in states):
+            out[fam] = "no"
+        else:
+            out[fam] = "unknown"
+    return out
+
+
+def upgrade_claim_from_states(
+    family_states: dict[str, str], *, initializer: bool, complete: bool,
+) -> tuple[str, str]:
+    """``(upgradeModel, upgradeSurface)`` from per-family states. Pure.
+
+    ``detected`` when a family is a confident yes, ``none-found`` only when
+    every family is a confident no over every file in scope, else ``unknown``
+    with an empty model: a low-confidence answer is never read as the more
+    probable option. The order is ``_UPGRADE_PATTERNS``' order, so the value
+    is a property of the code and never of the walk. (#3726, #3001)
+    """
+    found = [m for m, _ in _UPGRADE_PATTERNS if family_states.get(m) == "yes"]
+    if found:
+        if initializer:
+            found.append("InitializerBased")
+        return ", ".join(found), UPGRADE_SURFACE_DETECTED
+    if complete and family_states and all(v == "no" for v in family_states.values()):
+        return "", UPGRADE_SURFACE_NONE_FOUND
+    return "", UPGRADE_SURFACE_UNKNOWN
+
+
+def _jev_upgrade_surface(scope: ScopeArtefact, repo: Path, output_dir: Path) -> None:
+    """Nine Nouls per in-scope contract, one request each, into the claim. (#3726)
+
+    p1's ``UPGRADE_PATTERNS`` (row 1.4) reads ``scope.jev.upgradeSurface``
+    rather than running rules of its own.
+    """
+    from audit_core.jev_questions import source_view, upgrade_family_questions
+
+    files = [f for f in scope.inScope if f.endswith(".sol")]
+    if not files:
+        return
+    questions = upgrade_family_questions()
+    reqs, asked = [], []
+    initializer = False
+    for rel in files:
+        state = source_view(repo, rel)
+        if "skippedReason" in state:
+            continue
+        if _INITIALIZER_PATTERN.search(state.get("source") or state.get("skeleton") or ""):
+            initializer = True
+        reqs.append((state, questions, f"{_SCOPE_CONSUMER}.upgradeSurface.files[{rel}]"))
+        asked.append(rel)
+    results = jev.Session(output_dir, "p0").ask_many(reqs)
+    per_file: dict[str, dict[str, str]] = {}
+    records: dict[str, dict] = {}
+    for rel, r in zip(asked, results):
+        if not r:
+            continue
+        per_file[rel] = {}
+        records[rel] = {}
+        for fam in questions:
+            a = r.get(fam)
+            per_file[rel][fam] = jev.noul_state(a)
+            if a is not None:
+                records[rel][fam] = a.record(state=per_file[rel][fam])
+    if not records:
+        return
+    heuristic = {"upgradeModel": scope.upgradeModel,
+                 "upgradeSurface": scope.upgradeSurface}
+    fam_states = resolve_upgrade_states(per_file, list(questions))
+    scope.upgradeModel, scope.upgradeSurface = upgrade_claim_from_states(
+        fam_states, initializer=initializer, complete=len(per_file) == len(files))
+    scope.jev["upgradeSurface"] = {
+        "heuristicValue": heuristic,
+        "families": fam_states,
+        "files": records,
+    }

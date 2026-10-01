@@ -187,6 +187,11 @@ class ScopeArtefact(_Artefact):
     degraded: bool = False
     completeness: float = 1.0
     notes: str = ""
+    #: Typed-model provenance (``audit_core.jev``): the per-file in-scope answer
+    #: (#3730), the per-family upgrade answer (#3726), the seeded assumptions
+    #: (#3795), each with its decision id and the heuristic value it sits
+    #: beside. Empty, and so absent from scope.json, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 0M — targets.json (multi-target / monorepo engagement) ───────────
