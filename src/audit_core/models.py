@@ -3384,6 +3384,11 @@ class CorrelationEntry:
     decision: str = ""                             # promote | needs-review | blocked
     detector: str = ""
     file: str = ""
+    #: The finding's line. ``apply_correlation`` joins a verdict to its triage
+    #: row on ``(detector, file, line)``, and without this field every verdict
+    #: was keyed at line 0, so none reached the row it was computed for and a
+    #: ``blocked`` verdict suppressed nothing. (#3900)
+    line: int = 0
     # Why-provenance: the leaf facts (e.g. ``always_promote_detector("...")``,
     # ``threat_review_lane("Vault.sol")``) the correlation rules fired on.
     why: list[str] = field(default_factory=list)
