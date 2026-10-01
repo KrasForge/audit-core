@@ -6001,6 +6001,18 @@ def _render_reaudit_delta(d: dict) -> str:
         ]],
     ))
 
+    decisions = [x for x in (d.get("changeDecisions") or []) if isinstance(x, dict)]
+    if decisions:
+        parts.append(_h2(f"Per-Change Decisions ({len(decisions)})"))
+        parts.append(_table(
+            ["Change", "Class", "Action", "Re-enter Phase", "Reason"],
+            [[
+                str(x.get("change", "")), str(x.get("kind", "")),
+                str(x.get("action", "")), str(x.get("reAuditPhase", "") or "n/a"),
+                str(x.get("reason", "")),
+            ] for x in decisions],
+        ))
+
     new = d.get("new", []) or []
     if new:
         parts.append(_h2(f"New ({len(new)})"))

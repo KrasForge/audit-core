@@ -8816,9 +8816,32 @@ class IncidentResponse:
 
 @dataclass
 class DiffTrigger:
-    trigger: str = ""  # upgrade | new-deployment | param-change | dependency-bump
+    # upgrade | new-deployment | param-change | dependency-bump | code-change
+    trigger: str = ""
     action: str = ""  # re-scope | diff-aware-audit | full-reaudit | no-op
     reAuditPhase: str = ""
+
+
+@dataclass
+class ChangeDecision:
+    """One change's re-audit decision in ``reaudit-delta.json``. (#3909)
+
+    The p10 docs described a per-change classifier (no-op / diff-aware audit /
+    re-scope) that did not exist: the only decision table was the static
+    ``DiffTrigger`` list, every row ``re-scope``, so the answer was always the
+    most expensive one and there was no field for a classifier to fill.
+    ``reaudit_delta.classify_change`` writes this record by a deterministic rule;
+    a reviewer (row 10.7) may override it with a reason.
+    """
+
+    change: str = ""
+    #: upgrade | new-deployment | param-change | dependency-bump | code-change
+    kind: str = ""
+    #: no-op | diff-aware-audit | full-reaudit | re-scope
+    action: str = ""
+    #: The phase the re-audit re-enters ("" for no-op).
+    reAuditPhase: str = ""
+    reason: str = ""
 
 
 @dataclass

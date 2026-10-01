@@ -1733,7 +1733,7 @@ def _load_findings(path: Path) -> list[dict]:
 def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
     from audit_core.gitdiff import UnresolvableRef, changed_files
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.reaudit_delta import run_reaudit_delta
+    from audit_core.reaudit_delta import run_reaudit_delta, scope_in_scope
 
     repo = args.repo.resolve()
     if not repo.is_dir():
@@ -1771,6 +1771,9 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
         baseline_ref=since or str(getattr(args, "baseline", "") or ""),
         changed_files=changed,
         sources=sources,
+        # Without the engagement's scope no change is provably a no-op. (#3909)
+        in_scope=scope_in_scope(
+            _read_json_or_none(output_dir / "p0_scoping" / "scope.json")),
     )
 
     out_path = output_dir / "p10_monitoring" / "reaudit-delta.json"

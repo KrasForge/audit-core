@@ -18,7 +18,8 @@ def test_empty_inputs(tmp_path):
     assert isinstance(mon, Monitoring)
     assert mon.status == "monitoring-active"
     # Default diff triggers always present.
-    assert len(mon.continuousAudit.diffTriggers) == 4
+    # The four on-chain classes plus `code-change` (#3909).
+    assert len(mon.continuousAudit.diffTriggers) == 5
     assert mon.monitoringPlan.monitors == []
 
 

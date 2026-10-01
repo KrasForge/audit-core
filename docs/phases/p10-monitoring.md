@@ -28,8 +28,13 @@ and incident re-enters it, and a value-flow or upgrade-model change re-enters
    pause drill, escalation tree and war-room, bug-bounty scope and payout tiers, and the
    calibrated thresholds. Then sign off IR-readiness.
 4. **Arm the re-audit loop.** Wire diff-detection against the audited baseline and classify
-   every on-chain change into a re-scope decision: no-op, targeted diff-audit, or full
-   re-scope. Watch the governance and timelock queue, not just executed upgrades.
+   every change into a re-scope decision: no-op, targeted diff-audit, full re-audit, or
+   re-scope. `reaudit_delta` writes a deterministic default per change into
+   `changeDecisions` (out-of-scope change: `no-op`; in-scope code change: `diff-aware-audit`,
+   or `full-reaudit` when its import closure reaches every in-scope file; upgrade, deployment,
+   parameter change or dependency bump: `re-scope` with the phase to re-enter). You review it
+   and override where the rule is wrong. Watch the governance and timelock queue, not just
+   executed upgrades.
 
 The framework generates the scaffolds. **You** are the reasoning layer that ties each
 monitor to a real invariant, assigns an owner, and decides when a change re-opens the
@@ -125,7 +130,7 @@ reverse-dependency closure, writing `reaudit-delta.json`.
 | `monitor_compile` | 10.8 | Compile those patterns to Forta / OZ Defender / Tenderly configurations, into `compiled-monitors.json` |
 | `monitor_scaffold` | 10B | Emit runnable Forta / OZ Defender / Tenderly / CI scaffolds + the IR runbook under `scaffolds/` |
 | `monitor_finalize` | 10C | Populate ownership, IR, bounty, thresholds. IR-readiness sign-off, then finalizes `monitoring.json` |
-| `reaudit_delta` | none | Diff-aware re-audit: bucket findings vs a baseline. Classify each change as no-op, targeted diff-audit, or full re-scope, writing `reaudit-delta.json` |
+| `reaudit_delta` | none | Diff-aware re-audit: bucket findings vs a baseline. Classify each change (`changeDecisions`: no-op, diff-aware-audit, full-reaudit or re-scope, with the phase to re-enter and the reason), writing `reaudit-delta.json` |
 
 The CLI mirrors these one-to-one: `monitoring-setup`/`ms`, `invariant-monitor`/`inv-monitor`,
 `exploit-monitor`/`exp-monitor`, `monitor-compile`/`mcompile`, `monitor-scaffold`/`mscaf`,
@@ -156,7 +161,7 @@ schemas: [artifacts › p10](../artifacts.md).
 | `monitoring.json` | `Monitoring` | `monitoringPlan` (monitors + owners + thresholds), `incidentResponse`, `continuousAudit`, `bugBounty`, `invariantCoverage`, `scaffolds`, `findingTraceability`, `status` |
 | `monitor-patterns.json` | `MonitorPatterns` | `sources` (per-origin outcome), `patterns` (the CEP patterns, each citing the property it enforces), `skipped` (what could not be lowered, and why) |
 | `compiled-monitors.json` | `CompiledMonitors` | `monitors` (one backend config per pattern per backend), `deployability` (per backend: the credential env var), `unlowered`, `statefulHandlers` |
-| `reaudit-delta.json` | (element type) | Per-change re-scope classification vs the audited baseline |
+| `reaudit-delta.json` | (element type) | `scope` (changed files + import closure), `changeDecisions` (one `ChangeDecision` per change: `change`, `kind`, `action`, `reAuditPhase`, `reason`), findings delta vs the audited baseline |
 | `scaffolds/` | `MonitorScaffold` files | The emitted stubs (below) |
 
 The emitted scaffolds:
