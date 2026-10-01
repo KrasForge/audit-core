@@ -1165,6 +1165,11 @@ class Fingerprint(_Artefact):
     storagePatterns: dict = field(default_factory=dict)
     panicCount: int = 0
     unwrapCount: int = 0
+    #: Typed-decision answers beside the heuristic values they sit next to,
+    #: keyed by the field they fed (``scope``, ``category``, ``ercsDetected``,
+    #: ``upgradeModel``, ``compositionModel``). Empty, and so absent from the
+    #: artifact, on a run without ``TYPESAFE_API_KEY``. (#3713)
+    jev: dict = field(default_factory=dict)
 
 
 # ── actors.json ─────────────────────────────────────────────────────────────

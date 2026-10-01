@@ -11,6 +11,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core import jev
 from audit_core.models import Compiler, Fingerprint, Optimizer, Scope
 from audit_core.phases.p3_automated_triage._solparse import strip_noncode
 from audit_core.runner import log, run, save_raw, slither_compile_flags, which
@@ -1091,6 +1092,20 @@ def run_surface_scan(
     out_scope: list[str] = [str(s) for s in (scope.get("outOfScope") or []) if s]
     scope_filtered = bool(in_scope or out_scope)
 
+    # The typed model asks the question the path segment only guesses at: is
+    # this file the audited code? Shared with p0 (row 0.2), so the two phases
+    # cannot disagree about one file. Off without the key. (#3801)
+    jev_limitation = ""
+    if not is_soroban and jev.enabled():
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        source_files, test_files, dep_files, records, jev_limitation = (
+            jev_p1.reclassify_sol_files(
+                repo, source_files, test_files, dep_files,
+                in_scope=in_scope, out_scope=out_scope, output_dir=output_dir))
+        if records:
+            fp.jev["scope"] = records
+
     # scope.json outranks the path-name guess, so promote before narrowing.
     # Both branches below only ever narrow, which is why a correct scope.json
     # could not repair a misclassification. (#3499)
@@ -1122,6 +1137,10 @@ def run_surface_scan(
             f"List the real source paths in scope.json inScope to override it."
         )
         _log(fp.coverageLimitation)
+
+    if jev_limitation:
+        fp.coverageLimitation = "; ".join(
+            x for x in (fp.coverageLimitation, jev_limitation) if x)
 
     fp.scope = Scope(
         contracts=[
