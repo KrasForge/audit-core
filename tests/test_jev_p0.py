@@ -656,3 +656,71 @@ def test_apply_segment_tier_keeps_global_factors():
     apply_segment_tier(seg, "complex", [(0.8, "well-documented-prior-audits")])
     assert seg.multiplier == 1.6 and seg.auditorDays == 1.6
     assert seg.factors == ["typed-model:complex", "well-documented-prior-audits"]
+
+
+# ── 0.10 vendored-dep diff relevance ───────────────────────────────────────
+
+LIB_SRC = ("pragma solidity ^0.8.0;\n// Guarded vault\ncontract Lib {\n"
+           "  function pull() external nonReentrant {}\n}\n")
+
+
+def _git(cwd: Path, *args: str) -> None:
+    import subprocess
+
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
+                   env={"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+                        "HOME": str(cwd), "PATH": "/usr/bin:/bin:/usr/local/bin"})
+
+
+def _vendored_repo(root: Path, edited: str) -> Path:
+    repo = write(root, {"src/Vault.sol": "import 'oz/Lib.sol';\ncontract Vault {}\n",
+                        "lib/oz/Lib.sol": LIB_SRC})
+    _git(repo, "init", "-q")
+    lib = repo / "lib" / "oz"
+    _git(lib, "init", "-q")
+    _git(lib, "add", "-A")
+    _git(lib, "commit", "-q", "-m", "v")
+    (lib / "Lib.sol").write_text(edited)
+    return repo
+
+
+def _relevance_policy(state, name, q):
+    removed = [ln for ln in state["diff"].splitlines()
+               if ln.startswith("-") and "nonReentrant" in ln]
+    return 0.92 if removed else 0.08
+
+
+@pytest.mark.parametrize("edited,expected", [
+    (LIB_SRC.replace("// Guarded vault", "// Guarded vault, reviewed"), "no"),
+    (LIB_SRC.replace(" nonReentrant", ""), "yes"),
+])
+def test_vendored_relevance_is_advisory_beside_the_measured_row(tmp_path, stub, edited, expected):
+    from audit_core.phases.p0_scoping.provenance_check import (
+        check_vendored_deps,
+        jev_vendored_relevance,
+    )
+
+    stub.policy = _relevance_policy
+    repo = _vendored_repo(tmp_path / "r", edited)
+    deps = check_vendored_deps(repo)
+    measured = [(d.path, d.locallyModified, d.diffSummary) for d in deps]
+    out = tmp_path / "o" / "p0_scoping"
+    jev_vendored_relevance([d for d in deps if d.locallyModified], repo,
+                           {"inScope": ["src/Vault.sol"]}, out)
+    # The measured git-status result is byte-identical; only the advisory differs.
+    assert [(d.path, d.locallyModified, d.diffSummary) for d in deps] == measured
+    rec = deps[0].jev["securityRelevant"]
+    assert rec["state"] == expected
+    sent = stub.calls[-1][0]
+    assert sent["importedBy"] == ["src/Vault.sol"]
+    assert_ids_resolve(out.parent)
+
+
+def test_vendored_relevance_keyless_never_asks(tmp_path, keyless):
+    from audit_core.phases.p0_scoping.provenance_check import run_provenance_check
+
+    repo = _vendored_repo(tmp_path / "r", LIB_SRC.replace(" nonReentrant", ""))
+    prov = run_provenance_check(repo, {}, output_dir=tmp_path / "o" / "p0_scoping",
+                                skip_tools=True).to_dict()
+    assert all("jev" not in d for d in prov["vendoredDeps"])

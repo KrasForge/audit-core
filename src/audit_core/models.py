@@ -345,6 +345,10 @@ class VendoredDep:
     path: str = ""
     locallyModified: bool = False
     diffSummary: str | None = None
+    #: Typed-model advisory: does the diff change a security property of the
+    #: library (#3772)? Never replaces ``locallyModified``, which is measured.
+    #: Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

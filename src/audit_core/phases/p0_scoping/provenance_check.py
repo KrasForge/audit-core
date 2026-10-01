@@ -1157,6 +1157,14 @@ def run_provenance_check(
         vendored_failed: list[str] = []
         prov.vendoredDeps = check_vendored_deps(repo, degraded=vendored_failed)
         modified = [v for v in prov.vendoredDeps if v.locallyModified]
+        # Advisory only: whether a modification matters is a judgement the
+        # git status cannot make, and the measured state beside it is never
+        # touched. Off: unchanged. (#3772)
+        if modified and output_dir is not None:
+            from audit_core import jev
+
+            if jev.enabled():
+                jev_vendored_relevance(modified, repo, scope, output_dir)
         if modified:
             _log(f"WARNING: {len(modified)} vendored dep(s) locally modified")
         elif vendored_failed:
@@ -1231,3 +1239,76 @@ def run_provenance_check(
 
     _log("done")
     return prov
+
+
+# ── typed-model consumer (Jev): 0.10 ───────────────────────────────────────
+
+
+def _vendored_question():
+    from audit_core.jev import Noul
+
+    return Noul(
+        "Does this local modification of a vendored library change a security "
+        "property of the library (an access check, a reentrancy guard, a "
+        "validation, arithmetic, an external call or an event the protocol "
+        "relies on), as opposed to comments, formatting or tests?",
+        true="changes a security property",
+        false="does not change a security property",
+    )
+
+
+#: The diff a modified dep is judged on. Over this many characters the dep is
+#: not asked about (the cap is never met by truncating the diff).
+_VENDORED_DIFF_CHARS = 60_000
+
+
+def _vendored_diff(repo: Path, dep: VendoredDep) -> str:
+    """The modification itself: tracked hunks plus the untracked-file list."""
+    child = repo / dep.path
+    if not (child / ".git").exists():
+        return ""
+    result = _run(["git", "diff", "--no-color", "--no-ext-diff"], cwd=child, timeout=30)
+    diff = result.stdout if result.returncode == 0 else ""
+    return "\n".join(filter(None, [diff, dep.diffSummary or ""]))
+
+
+def _importers(repo: Path, scope: dict, lib_name: str) -> list[str]:
+    out = []
+    for rel in scope.get("inScope", []) or []:
+        if not isinstance(rel, str):
+            continue
+        try:
+            text = (repo / rel).read_text(errors="replace")
+        except OSError:
+            continue
+        if lib_name and lib_name in text:
+            out.append(rel)
+    return out
+
+
+def jev_vendored_relevance(
+    modified: list[VendoredDep], repo: Path, scope: dict, output_dir: Path,
+) -> None:
+    """One advisory Noul per modified vendored dep, beside the measured row.
+
+    Writes ``jev.securityRelevant`` (``yes`` / ``no`` / ``unknown`` and the
+    decision id) and nothing else: ``locallyModified``, ``diffSummary`` and
+    the ``provenance.*Status`` claims are measured and stay as they are.
+    """
+    from audit_core import jev
+
+    reqs, deps = [], []
+    for dep in modified:
+        diff = _vendored_diff(repo, dep)
+        if not diff or len(diff) > _VENDORED_DIFF_CHARS:
+            continue
+        lib = dep.path.split("/", 1)[-1]
+        reqs.append(({"library": dep.path, "diff": diff,
+                      "importedBy": _importers(repo, scope if isinstance(scope, dict) else {}, lib)},
+                     {"securityRelevant": _vendored_question()},
+                     f"p0_scoping/provenance.json#vendoredDeps[{dep.path}].jev"))
+        deps.append(dep)
+    for dep, r in zip(deps, jev.Session(output_dir, "p0").ask_many(reqs)):
+        a = r.get("securityRelevant")
+        if a is not None:
+            dep.jev["securityRelevant"] = a.record(state=jev.noul_state(a))
