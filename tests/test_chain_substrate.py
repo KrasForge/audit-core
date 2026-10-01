@@ -900,6 +900,63 @@ def test_requires_broken_coverage_measures_the_ninety_percent_criterion():
     assert cov["requiresBrokenAuthored"] == 2
     assert cov["unauthored"] == ["C"]
     assert cov["coverage"] < 0.9
+    assert cov["meetsCriterion"] is False
+
+
+def test_requires_broken_must_name_an_invariant_the_run_actually_breaks(tmp_path):
+    """An id drawn from OUTSIDE the closed vocabulary -- the set of invariants
+    some finding's `invariantViolated` names -- is a precondition no step can
+    supply: nothing in the run breaks it. It used to read exactly like a real
+    precondition. The vocabulary is computed over the WHOLE finding list, so an
+    invariant broken only by a finding the pool held out still counts. (#3695)"""
+    from audit_core.phases.p6_exploit_development.chain_substrate import (
+        invariant_vocabulary,
+    )
+    nodes = [
+        {"id": "A", "poc": {"verified": True}, "invariantViolated": "ratioHolds"},
+        {"id": "B", "poc": {"verified": True},
+         REQUIRES_BROKEN: ["ratioHolds"]},            # in-vocabulary: fine
+        {"id": "C", "poc": {"verified": True},
+         REQUIRES_BROKEN: ["raticHolds"]},            # typo: in no finding
+    ]
+    assert invariant_vocabulary(nodes) == {"ratioholds"}
+    cov = requires_broken_coverage(nodes)
+    assert cov["offVocabulary"] == ["raticholds"]
+    assert cov["vocabularySize"] == 1
+
+
+def test_the_coverage_criterion_gates_publication_on_both_lanes(tmp_path):
+    """STAGE 3 MECHANICAL ACCEPTANCE, as a gate rather than a decoration. Below
+    the 90% threshold, or naming an invariant no finding breaks, the chain set
+    is not publishable -- the requires half of every typed edge is unauthored,
+    so the edges are one-sided. It used to be attached to the card AFTER
+    `publishable` had already been decided. (#3695)"""
+    from audit_core.phases.p6_exploit_development.chain_substrate import (
+        REQUIRES_BROKEN_MIN_COVERAGE,
+    )
+    assert REQUIRES_BROKEN_MIN_COVERAGE == 0.90
+    # Three poc-verified findings touching one shared variable; none decides its
+    # requires side, so coverage is 0.
+    undecided = [{**_ENABLER, "id": f"U-{i}"} for i in range(3)] + [_EXTRACTOR]
+    res = run_chained_exploit(
+        {"findings": undecided}, repo=_target(tmp_path), output_dir=tmp_path)
+    card = res["scorecard"]
+    assert card["requiresBrokenCoverage"]["coverage"] == 0.0
+    assert card["publishable"] is False
+    assert "requiresBroken" in card["notPublishableBecause"]
+    # An off-vocabulary id is named as a blocker too.
+    off = [{**_ENABLER, "id": "E-1", "invariantViolated": "ratioHolds",
+            "poc": {"verified": True}},
+           {**_EXTRACTOR, REQUIRES_BROKEN: ["ratioDoesNotExist"]}]
+    res2 = run_chained_exploit(
+        {"findings": off}, repo=_target(tmp_path), output_dir=tmp_path)
+    assert "no finding breaks" in res2["scorecard"]["notPublishableBecause"]
+    # The ASP lane gates on the same coverage.
+    asp = run_optimal_exploit_chains(
+        {"findings": undecided}, repo=_target(tmp_path))
+    if asp.status not in ("skipped",):
+        assert asp.scorecard["publishable"] is False
+        assert "requiresBroken" in asp.scorecard["notPublishableBecause"]
 
 
 # ── Stage 4 (#3696): execution as ground truth ───────────────────────────────
