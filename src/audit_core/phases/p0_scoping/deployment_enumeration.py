@@ -1306,7 +1306,7 @@ def jev_preclassify(instances: list[ContractInstance], repo: Path, scope: dict,
                      f"p0_scoping/deployment-set.json#chains[{inst.chain}]"
                      f".instances[{inst.address}].jev"))
         targets.append(inst)
-    for inst, r in zip(targets, jev.Session(output_dir, "p0").ask_many(reqs)):
+    for inst, r in zip(targets, jev.Session(output_dir, "p0").ask_many(reqs), strict=True):
         a = r.get("kind")
         if a is None:
             continue

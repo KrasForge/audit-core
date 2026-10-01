@@ -870,7 +870,7 @@ def _jev_segment_tiers(
             for seg in segments]
     global_factors = _codebase_factors(target_profile)
     unsure: list[str] = []
-    for seg, r in zip(segments, jev.Session(output_dir, "p0").ask_many(reqs)):
+    for seg, r in zip(segments, jev.Session(output_dir, "p0").ask_many(reqs), strict=True):
         a = r.get("complexity")
         if a is None:
             continue

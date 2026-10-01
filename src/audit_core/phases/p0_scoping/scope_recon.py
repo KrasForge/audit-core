@@ -979,7 +979,7 @@ def _jev_known_issues_from_sections(
              f"p0_scoping/scope.json#knownIssues[{source}#{b.id}].jev")
             for b in bullets]
     out: list[KnownIssueEntry] = []
-    for b, r in zip(bullets, jev.Session(output_dir, "p0").ask_many(reqs)):
+    for b, r in zip(bullets, jev.Session(output_dir, "p0").ask_many(reqs), strict=True):
         a = r.get("knownIssue")
         state = jev.noul_state(a)
         keep = state == "yes" or (b.accepted and state != "no")
@@ -1600,7 +1600,7 @@ def _jev_file_scope(
     results = jev.Session(output_dir, "p0").ask_many(reqs)
     states: dict[str, str] = {}
     records: dict[str, dict] = {}
-    for rel, r in zip(asked, results):
+    for rel, r in zip(asked, results, strict=True):
         a = r.get(SCOPE_JEV_KEY)
         if a is None:
             continue
@@ -1697,7 +1697,7 @@ def _jev_upgrade_surface(scope: ScopeArtefact, repo: Path, output_dir: Path) -> 
     results = jev.Session(output_dir, "p0").ask_many(reqs)
     per_file: dict[str, dict[str, str]] = {}
     records: dict[str, dict] = {}
-    for rel, r in zip(asked, results):
+    for rel, r in zip(asked, results, strict=True):
         if not r:
             continue
         per_file[rel] = {}
@@ -1750,7 +1750,7 @@ def _jev_screen_audit_files(
     results = jev.Session(output_dir, "p0").ask_many(reqs)
     out: list[PreviousAuditEntry] = []
     dropped: list[str] = []
-    for (entry, accepted), r in zip(candidates, results):
+    for (entry, accepted), r in zip(candidates, results, strict=True):
         a = r.get("isAuditReport")
         state = jev.noul_state(a)
         if not (state == "yes" or (accepted and state != "no")):

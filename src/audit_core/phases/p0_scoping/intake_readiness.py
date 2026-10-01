@@ -660,7 +660,7 @@ def jev_doc_checks(repo: Path, scope: dict, output_dir: Path
     results = jev.Session(output_dir, "p0").ask_many(reqs)
     states: dict[str, dict[str, str]] = {}
     records: dict[str, dict[str, dict]] = {q: {} for q in DOC_QUESTIONS}
-    for p, r in zip(docs, results):
+    for p, r in zip(docs, results, strict=True):
         if not r:
             continue
         rel = p.relative_to(repo).as_posix()
@@ -738,7 +738,7 @@ def _non_standard_tokens(repo: Path, scope: dict, output_dir: Path
         return None
     states: dict[str, str] = {}
     records: dict[str, dict] = {}
-    for rel, r in zip(rels, jev.Session(output_dir, "p0").ask_many(reqs)):
+    for rel, r in zip(rels, jev.Session(output_dir, "p0").ask_many(reqs), strict=True):
         a = r.get("nonStandardToken")
         if a is not None:
             states[rel] = jev.noul_state(a)

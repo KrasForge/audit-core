@@ -1308,7 +1308,7 @@ def jev_vendored_relevance(
                      {"securityRelevant": _vendored_question()},
                      f"p0_scoping/provenance.json#vendoredDeps[{dep.path}].jev"))
         deps.append(dep)
-    for dep, r in zip(deps, jev.Session(output_dir, "p0").ask_many(reqs)):
+    for dep, r in zip(deps, jev.Session(output_dir, "p0").ask_many(reqs), strict=True):
         a = r.get("securityRelevant")
         if a is not None:
             dep.jev["securityRelevant"] = a.record(state=jev.noul_state(a))

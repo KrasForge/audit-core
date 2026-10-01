@@ -771,7 +771,7 @@ def jev_reconcile_dependencies(
                       "vendored": _vendored_status(output_dir, e.path)},
                      questions,
                      f"p0_scoping/scope-conflicts.json#dependencyReconciliation[{e.name}].jev"))
-    for e, r in zip(entries, jev.Session(output_dir, "p0").ask_many(reqs)):
+    for e, r in zip(entries, jev.Session(output_dir, "p0").ask_many(reqs), strict=True):
         rec, why = r.get("recommendation"), r.get("reason")
         if rec is None:
             continue

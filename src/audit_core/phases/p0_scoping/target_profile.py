@@ -941,7 +941,7 @@ def _jev_zk_math(
     results = jev.Session(output_dir, "p0").ask_many(reqs)
     states: dict[str, str] = {}
     records: dict[str, dict] = {}
-    for rel, r in zip(rels, results):
+    for rel, r in zip(rels, results, strict=True):
         a = r.get("zkOrMathHeavy")
         if a is None:
             continue

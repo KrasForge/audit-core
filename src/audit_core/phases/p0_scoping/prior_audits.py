@@ -227,7 +227,7 @@ def jev_screen_linked_audits(
     out: list[PreviousAuditEntry] = []
     limits: list[str] = []
     dropped: list[str] = []
-    for c, r in zip(candidates, results):
+    for c, r in zip(candidates, results, strict=True):
         a = r.get("isAuditReport")
         state = jev.noul_state(a)
         entry = by_url.get(c.href)
@@ -305,7 +305,7 @@ def jev_fill_report_rows(
         rows.append(e)
     if not reqs:
         return entries
-    for e, r in zip(rows, jev.Session(output_dir, "p0").ask_many(reqs)):
+    for e, r in zip(rows, jev.Session(output_dir, "p0").ask_many(reqs), strict=True):
         for field_name in ("severity", "status"):
             a = r.get(field_name)
             if a is None:
