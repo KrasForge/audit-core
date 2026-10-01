@@ -210,8 +210,8 @@ def apply_triage(row: dict, result: JevResult) -> None:
     if a is None:
         return
     row[TRIAGE_FIELD] = triage_label(a)
-    rec = row.get("jev") if isinstance(row.get("jev"), dict) else {}
-    rec = dict(rec)
+    prior = row.get("jev")
+    rec: dict = dict(prior) if isinstance(prior, dict) else {}
     rec[TRIAGE_FIELD] = a.record()
     row["jev"] = rec
 

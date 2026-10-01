@@ -734,7 +734,7 @@ class DischargeDecision:
     jev: Mapping = field(default_factory=dict, hash=False)
 
     def to_dict(self) -> dict:
-        out = {
+        out: dict[str, object] = {
             "id": self.id, "verdictId": self.verdictId, "verdict": self.verdict,
             "decision": self.decision, "reason": self.reason,
         }

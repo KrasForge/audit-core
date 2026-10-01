@@ -853,7 +853,7 @@ def order_hotspots(
     beside the Score as ``heuristicValue``. Off: returns *hotspots* as given.
     """
     from audit_core import jev
-    from audit_core.jev import Noul, Score
+    from audit_core.jev import Noul, Question, Score
     from audit_core.jev_questions import DOS_RECOVERABLE
     from audit_core.jev_state import function_state
     from audit_core.phases.p5_dynamic_analysis import jev_p5
@@ -862,7 +862,7 @@ def order_hotspots(
         return hotspots
     texts: dict[str, str] = {}
     requests = []
-    qs = {
+    qs: dict[str, Question] = {
         "growable": Noul(_GROWABLE_QUESTION, true="an unprivileged caller can",
                          false="only a privileged role, or nobody, can"),
         "recoverable": DOS_RECOVERABLE,

@@ -792,13 +792,14 @@ def rank_and_pair(
     requests, pair_lists = [], []
     for key, members in groups.items():
         pairs: list[tuple[str, str]] = []
-        for i, a in enumerate(members):
-            arts_a = {str(s.get("artifact")) for s in a.sources if isinstance(s, dict)}
-            for b in members[i + 1:]:
-                arts_b = {str(s.get("artifact")) for s in b.sources if isinstance(s, dict)}
+        for i, first in enumerate(members):
+            arts_a = {str(s.get("artifact")) for s in first.sources if isinstance(s, dict)}
+            for second in members[i + 1:]:
+                arts_b = {str(s.get("artifact")) for s in second.sources
+                          if isinstance(s, dict)}
                 if arts_a == arts_b:
                     continue  # one artefact restating itself is the exact key's job
-                pairs.append((a.id, b.id))
+                pairs.append((first.id, second.id))
         pairs = pairs[:_MAX_PAIRS_PER_CONTRACT]
         if not pairs:
             continue

@@ -2620,7 +2620,7 @@ def _jev_match_runs(
         return []
     if len(run_names) > _MAX_RUN_CANDIDATES:
         return []
-    options: dict[str, str | None] = {name: None for name in run_names}
+    options: dict[str, str | None] = dict.fromkeys(run_names)
     options["none"] = "no listed run checks this invariant"
     question = {"run": Choice.of(_RUN_MATCH, options)}
     results = jev_p5.ask_rows(
