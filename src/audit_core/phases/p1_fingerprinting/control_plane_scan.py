@@ -1663,6 +1663,8 @@ def _apply_jev(
         repo, result.actors, source_files, _rescue_function_names(scan_results),
         output_dir=output_dir)
     notes.append(note)
+    # After the powers settle, so the trust question sees the final powers.
+    jev_p1.assign_trust_levels(repo, result.actors, source_files, output_dir=output_dir)
     if notes := [n for n in notes if n]:
         result.coverageLimitation = "; ".join([result.coverageLimitation, *notes]
                                               if result.coverageLimitation else notes)

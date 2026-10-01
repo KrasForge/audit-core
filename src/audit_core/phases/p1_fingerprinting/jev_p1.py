@@ -584,3 +584,102 @@ def assign_powers(
             f"the typed model could not say which actor holds {len(unsure)} "
             f"power(s), so the modifier-table attribution stands for them: {shown}")
     return actors, limitation
+
+
+# ── 1.7 actor trustLevel (#3835) ────────────────────────────────────────────
+
+TRUST_LEVELS: dict[str, str] = {
+    "trusted": "a fixed, privileged party the protocol relies on (deployer-set "
+               "owner or admin, a governance timelock)",
+    "semi-trusted": "a party with bounded, operational power (a keeper, a "
+                    "relayer, an operator that can be replaced)",
+    "untrusted": "any caller can hold the role, or obtain it without a "
+                 "privileged grant",
+    "unknown": "the code does not show how the role is granted",
+}
+
+_GRANT_NAME_RE = re.compile(
+    r"^(?:_?grantRole|_?revokeRole|renounceRole|_?setupRole|_?transferOwnership|"
+    r"acceptOwnership|initialize)$")
+_CTOR_RE = re.compile(r"\bconstructor\s*\(")
+_FN_NAME_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+
+
+def _granting_bodies(texts: dict[str, str], actor: str) -> dict[str, str]:
+    """Bodies of the functions that grant or transfer *actor*'s role.
+
+    The role-management calls by name, any ``set``/``add``/``remove``/``update``
+    function naming the actor, and the constructor (a deploy-time assignment).
+    Capped so one actor's state stays inside the client cap.
+    """
+    from audit_core.source_bodies import match_brace
+
+    token = actor.replace("-", "").lower()
+    out: dict[str, str] = {}
+    used = 0
+    for rel, text in sorted(texts.items()):
+        spans: list[tuple[str, int]] = []
+        for m in _FN_NAME_RE.finditer(text):
+            name = m.group(1)
+            low = name.lower()
+            if _GRANT_NAME_RE.match(name) or (
+                    token and token in low
+                    and low.startswith(("set", "add", "remove", "update", "change"))):
+                spans.append((name, m.start()))
+        for m in _CTOR_RE.finditer(text):
+            spans.append(("constructor", m.start()))
+        for name, start in spans:
+            brace = text.find("{", start)
+            semi = text.find(";", start)
+            if brace == -1 or (semi != -1 and semi < brace):
+                continue
+            body = text[start:match_brace(text, brace) + 1]
+            if used + len(body) > _MAX_BODY_CHARS:
+                return out
+            out[f"{rel}:{name}"] = body
+            used += len(body)
+    return out
+
+
+def assign_trust_levels(
+    repo: Path, actors: list, files: list[Path], *, output_dir: Path | None,
+) -> None:
+    """Fill a blank ``trustLevel`` from the actor's powers and how it is granted.
+
+    Blank today, and the value seeds the p2 boundaries and the p7 access level,
+    so a blank propagated into every platform cap downstream. One Choice per
+    actor; a confident answer fills the blank, an unsure one leaves it ``""``,
+    never the most probable level. A value from scope.json (intake or the
+    auditor) is never clobbered, and the synthetic ``_pauser``/``_rescuer``
+    placeholders are not asked about.
+    """
+    texts: dict[str, str] = {}
+    for f in files:
+        try:
+            texts[_rel(repo, f)] = f.read_text(errors="replace")
+        except OSError:
+            continue
+    question = Choice.of(
+        "How far can the protocol trust whoever holds this role, judging from "
+        "the role's powers and how it is granted?", TRUST_LEVELS)
+    reqs, kept = [], []
+    for a in actors:
+        if a.trustLevel or a.type == "scope-defined" or a.name.startswith("_"):
+            continue
+        state = {
+            "actor": a.name, "discoveredBy": a.type, "powers": list(a.powers),
+            "enforcedBy": dict(a.enforcedBy), "timelocked": a.timelocked,
+            "grantingFunctions": _granting_bodies(texts, a.name),
+        }
+        reqs.append((state, {"trustLevel": question},
+                     f"{ACTORS}#actors[{a.name}].trustLevel"))
+        kept.append(a)
+    for a, res in zip(kept, jev.ask_many(reqs, output_dir=output_dir, phase=PHASE),
+                      strict=True):
+        ans = res.get("trustLevel") if res else None
+        if ans is None:
+            continue
+        label = jev.choice_label(ans)
+        a.jev["trustLevel"] = ans.record(heuristicValue=a.trustLevel)
+        if label != "unknown":
+            a.trustLevel = label

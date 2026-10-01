@@ -103,3 +103,39 @@ def test_1_6_scope_defined_actor_is_never_clobbered(tmp_path, monkeypatch):
     out = _actors(tmp_path, _write(tmp_path / "repo", _VAULT), scope)
     assert _by_name(out)["treasurer"]["powers"] == ["sweep (src/V.sol)"]
     assert all(c[0].get("name") != "sweep" for c in stub.calls)
+
+
+# ── 1.7 actor trustLevel (#3835) ────────────────────────────────────────────
+
+
+def _trust_rule(levels: dict[str, tuple[str, float]]):
+    def rule(name, q, state):
+        if name == "trustLevel":
+            return levels.get(state.get("actor"), ("unknown", 0.9))
+        return None
+    return rule
+
+
+def test_1_7_trust_level_filled_with_a_decision_id(tmp_path, monkeypatch):
+    stub = keyed(monkeypatch, _trust_rule({"owner": ("trusted", 0.85),
+                                           "guardian": ("semi-trusted", 0.5)}))
+    out = _actors(tmp_path, _write(tmp_path / "repo", _VAULT))
+    actors = _by_name(out)
+    assert actors["owner"]["trustLevel"] == "trusted"
+    assert actors["owner"]["jev"]["trustLevel"]["decisionId"] in _decision_ids(tmp_path / "out")
+    assert actors["owner"]["jev"]["trustLevel"]["heuristicValue"] == ""
+    # Unsure: blank stays blank, never the most probable level.
+    assert actors["guardian"]["trustLevel"] == ""
+    # The granting path is part of the state the question is asked about.
+    owner_state = next(c[0] for c in stub.calls
+                       if "trustLevel" in c[1] and c[0]["actor"] == "owner")
+    assert "src/V.sol:transferOwnership" in owner_state["grantingFunctions"]
+    assert "src/V.sol:constructor" in owner_state["grantingFunctions"]
+
+
+def test_1_7_intake_set_trust_level_is_unchanged(tmp_path, monkeypatch):
+    stub = keyed(monkeypatch, _trust_rule({"owner": ("untrusted", 0.95)}))
+    scope = {"actors": [{"name": "owner", "trustLevel": "trusted"}]}
+    out = _actors(tmp_path, _write(tmp_path / "repo", _VAULT), scope)
+    assert _by_name(out)["owner"]["trustLevel"] == "trusted"
+    assert not any("trustLevel" in c[1] and c[0]["actor"] == "owner" for c in stub.calls)
