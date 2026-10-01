@@ -124,6 +124,79 @@ def _assumptions_from_weird_erc20(fingerprint: dict) -> list[EnvironmentAssumpti
     return results
 
 
+# ── typed-decision model: which weird-ERC20 behaviours matter here (#3749) ──
+#
+# The checklist above is emitted whole as soon as ERC-20 is detected, so a
+# target that only moves whitelisted tokens through SafeERC20 carries the same
+# twelve assumptions as one that trusts `amount` on any token. With the model
+# on, one request asks a Noul per behaviour over the value-moving functions and
+# the p1 token-compatibility rows. A "no" moves the assumption to
+# threat-model.json `jev.suppressedAssumptions` with its probability and
+# decision id, so nothing is lost; any other answer keeps it, with the record.
+
+
+def _value_moving_refs(repo: Path, scope: dict, value_flow: dict | None) -> list:
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    rows = [r for r in (value_flow or {}).get("tokenCompatibilityMatrix") or []
+            if isinstance(r, dict)]
+    wanted = {(str(r.get("file") or ""), str(r.get("function") or "")) for r in rows}
+    refs = [r for r in jev_p2.source_index(repo, scope) if (r.file, r.name) in wanted]
+    if not refs:
+        refs = jev_p2.candidate_functions(
+            repo, ["safetransferfrom", "transferfrom", "safetransfer", "transfer"], scope=scope)
+    return refs[:jev_p2.MAX_FUNCTIONS]
+
+
+def _jev_weird_erc20(
+    assumptions: list[EnvironmentAssumption],
+    repo: Path,
+    scope: dict,
+    value_flow: dict | None,
+    output_dir: Path | None,
+    suppressed: list[dict],
+) -> list[EnvironmentAssumption]:
+    """The weird-ERC20 assumptions the token code depends on. Unchanged when off."""
+    from audit_core import jev
+    from audit_core.jev import Noul
+
+    if not assumptions or not jev.enabled():
+        return assumptions
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    by_text = {a: b for b, a, _c in _WEIRD_ERC20_BEHAVIOURS}
+    questions = {
+        by_text[a.assumption]: Noul(
+            f"Does the token-handling code shown depend on this assumption "
+            f"holding: '{a.assumption}'? It does when a token that breaks it "
+            f"would break this code; it does not when the code already handles "
+            f"such a token or cannot receive one.")
+        for a in assumptions if a.assumption in by_text
+    }
+    if not questions:
+        return assumptions
+    rows = [r for r in (value_flow or {}).get("tokenCompatibilityMatrix") or []
+            if isinstance(r, dict)][:12]
+    state = jev_p2.code_state(repo, _value_moving_refs(repo, scope, value_flow),
+                              context={"tokenCompatibility": rows})
+    r = jev_p2.session(output_dir).ask(
+        state, questions, f"{jev_p2.THREAT_MODEL}#environmentAssumptions[weird-erc20]")
+    if not r:
+        return assumptions
+    kept: list[EnvironmentAssumption] = []
+    for a in assumptions:
+        ans = r.get(by_text.get(a.assumption, ""))
+        if ans is None:
+            kept.append(a)
+            continue
+        if jev.noul_state(ans) == "no":
+            suppressed.append({"assumption": a.assumption, **ans.record()})
+            continue
+        a.jev = {**a.jev, "dependsOn": ans.record()}
+        kept.append(a)
+    return kept
+
+
 def _run_erc20_verifier(
     repo: Path,
     output_dir: Path,
@@ -1554,6 +1627,7 @@ def run_environment_audit(
     _log("starting environment and assumption audit")
 
     assumptions: list[EnvironmentAssumption] = []
+    suppressed: list[dict] = []
     assumptions.extend(_assumptions_from_fingerprint(fingerprint))
     assumptions.extend(_assumptions_from_attack_surface(attack_surface))
     assumptions.extend(_assumptions_from_value_flow(value_flow))
@@ -1582,7 +1656,9 @@ def run_environment_audit(
     else:
         assumptions.extend(_assumptions_from_chain_checks(fingerprint, environment))
         # Weird-ERC20 checklist
-        assumptions.extend(_assumptions_from_weird_erc20(fingerprint))
+        assumptions.extend(_jev_weird_erc20(
+            _assumptions_from_weird_erc20(fingerprint), repo, scope, value_flow,
+            output_dir, suppressed))
         # ERC-20 verifier tool
         if not skip_tools:
             tool_dir = output_dir / "env-tools" if output_dir else repo / "env-tools"
@@ -1622,6 +1698,10 @@ def run_environment_audit(
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)
+    if suppressed:
+        from audit_core.phases.p2_threat_modeling.jev_p2 import merge_tm_jev
+
+        merge_tm_jev(result, existing_tm, "suppressedAssumptions", suppressed)
 
     lines = [
         "=== Phase 2.1.3: Environment and Assumption Audit ===",

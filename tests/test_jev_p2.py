@@ -531,3 +531,66 @@ def test_2_5_low_confidence_keeps_regex_labels(keyed, read_repo, out):
     d = deps[0]
     assert (d.dependencyType, d.temporalWindow, d.risk, d.validationFound) == before
     assert d.jev["risk"]["heuristicValue"] == before[2]
+
+
+# ── 2.6 weird-ERC20 assumptions the token code depends on (#3749) ──────────
+
+SAFE_SOL = """\
+pragma solidity ^0.8.0;
+contract S {
+    using SafeERC20 for IERC20;
+    mapping(address => bool) public whitelisted;
+    function deposit(IERC20 t, uint256 amount) external {
+        require(whitelisted[address(t)]);
+        uint256 before = t.balanceOf(address(this));
+        t.safeTransferFrom(msg.sender, address(this), amount);
+        credit[msg.sender] += t.balanceOf(address(this)) - before;
+    }
+}
+"""
+
+
+def _run_env(repo, out, existing=None):
+    from audit_core.phases.p2_threat_modeling.environment_audit import run_environment_audit
+
+    vf = {"tokenCompatibilityMatrix": [{"function": "deposit", "file": "src/S.sol"}]}
+    return run_environment_audit(repo, {"ercsDetected": ["ERC-20"]}, {}, vf, {}, {},
+                                 existing or {}, output_dir=out, skip_tools=True).to_dict()
+
+
+@pytest.fixture
+def safe_repo(tmp_path):
+    r = tmp_path / "s"
+    (r / "src").mkdir(parents=True)
+    (r / "src" / "S.sol").write_text(SAFE_SOL)
+    return r
+
+
+def _weird(tm):
+    from audit_core.phases.p2_threat_modeling.environment_audit import _WEIRD_ERC20_BEHAVIOURS
+
+    texts = {a for _b, a, _c in _WEIRD_ERC20_BEHAVIOURS}
+    return [a for a in tm["environmentAssumptions"] if a["assumption"] in texts]
+
+
+def test_2_6_keyless_emits_all_twelve(keyless, safe_repo, out):
+    tm = _run_env(safe_repo, out)
+    assert len(_weird(tm)) == 12
+    assert _no_jev_anywhere(tm)
+
+
+def test_2_6_suppressed_assumptions_are_recorded_not_lost(keyed, safe_repo, out):
+    from audit_core.phases.p2_threat_modeling.environment_audit import _jev_weird_erc20  # noqa: F401
+
+    handled = {"fee-on-transfer", "missing-return-values", "multiple-entry-points",
+               "rebasing", "blocklist"}
+    fake = keyed(lambda s, n, q: noul(0.05) if n in handled else
+                 (noul(0.9) if q["type"] == "noul" else None))
+    tm = _run_env(safe_repo, out)
+    weird = _weird(tm)
+    assert len(weird) < 12
+    sup = tm["jev"]["suppressedAssumptions"]
+    assert len(weird) + len(sup) == 12
+    assert all(s["decisionId"] in _recorded(out) for s in sup)
+    # the twelve questions went in one request
+    assert sum(1 for _s, q in fake.calls if "fee-on-transfer" in q) == 1
