@@ -700,6 +700,145 @@ def build(sources: Mapping[str, object]) -> ConsolidatedInvariants:
     )
 
 
+# ── typed-decision ranking and pairing (#3731) ──────────────────────────────
+#
+# Inside an evidence tier the order was category, then the first 80 characters
+# of the description: an alphabetical sort standing in for a priority. And the
+# cross-source dedup is a lowercase-alphanumeric key, which measured zero
+# overlap at Jaccard 0.5: the same property arriving from p2 and p4 in
+# different words was never merged. Both stay as they are. With the model on,
+# a Score reorders entries WITHIN their tier, and a same-property Noul over
+# cross-source pairs is recorded as a merge proposal. The tier, the ids and the
+# entry set are never touched by an answer.
+
+_PRIORITY_LEVELS = (
+    "not worth a harness: a restatement of something trivially enforced",
+    "low: a narrow property unlikely to be violated",
+    "medium: a real property whose violation would be a minor bug",
+    "high: a property whose violation would lose or lock funds",
+    "critical: a core solvency or authorization property the protocol "
+    "cannot be safe without",
+)
+
+_PRIORITY = (
+    "How important is it to harness this invariant on this target: if the "
+    "code broke it, how bad would the bug be, and how plausible is a break?")
+
+_SAME_PROPERTY = (
+    "Do invariants {a} and {b} below state the same property about the code, "
+    "in different words? Two properties over the same variables that assert "
+    "different things are not the same.")
+
+#: Pairs per request. All pairs for one contract go in ONE request; a contract
+#: with more cross-source pairs than this keeps the first ones in rank order.
+_MAX_PAIRS_PER_CONTRACT = 40
+_ARTEFACT = "p5_dynamic_analysis/invariants-consolidated.json"
+_SOL_PATH_RE = re.compile(r"[\w./-]+\.(?:sol|vy|rs|cairo|move)\b")
+
+
+def _contract_key(entry: ConsolidatedInvariant) -> str:
+    """The source file an entry is about, read off its locus or operands."""
+    for text in (entry.locus, *entry.related):
+        m = _SOL_PATH_RE.search(text or "")
+        if m:
+            return m.group(0)
+    return ""
+
+
+def _entry_state(entry: ConsolidatedInvariant) -> dict:
+    return {
+        "id": entry.id, "description": entry.description,
+        "category": entry.category, "expression": entry.expression,
+        "evidence": entry.evidence, "locus": entry.locus,
+        "sources": sorted({str(s.get("artifact") or "") for s in entry.sources
+                           if isinstance(s, dict)}),
+    }
+
+
+def rank_and_pair(
+    result: ConsolidatedInvariants, *, repo: Path | None, output_dir: Path | None,
+) -> ConsolidatedInvariants:
+    """Reorder inside each tier by Score; propose same-property pairs. In place.
+
+    Off: returns *result* unchanged without building a request.
+    """
+    from audit_core import jev
+    from audit_core.jev import Noul, Score
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    entries = result.invariants
+    if not jev.enabled() or not entries:
+        return result
+
+    # One Score per entry.
+    score_q = {"priority": Score(_PRIORITY, _PRIORITY_LEVELS)}
+    scored = jev_p5.ask_rows(
+        [(_entry_state(e), score_q, f"{_ARTEFACT}#invariants[{e.id}]") for e in entries],
+        output_dir=output_dir)
+    scores: dict[str, float] = {}
+    for pos, (e, res) in enumerate(zip(entries, scored, strict=True)):
+        a = res.get("priority") if res else None
+        if a is None:
+            continue
+        scores[e.id] = float(a.value)
+        e.jev = {**e.jev, "priority": a.record(heuristicValue=pos)}
+
+    # One request per contract carrying all of its cross-source pairs.
+    groups: dict[str, list[ConsolidatedInvariant]] = {}
+    for e in entries:
+        groups.setdefault(_contract_key(e), []).append(e)
+    proposals: list[dict] = []
+    by_id = {e.id: e for e in entries}
+    requests, pair_lists = [], []
+    for key, members in groups.items():
+        pairs: list[tuple[str, str]] = []
+        for i, a in enumerate(members):
+            arts_a = {str(s.get("artifact")) for s in a.sources if isinstance(s, dict)}
+            for b in members[i + 1:]:
+                arts_b = {str(s.get("artifact")) for s in b.sources if isinstance(s, dict)}
+                if arts_a == arts_b:
+                    continue  # one artefact restating itself is the exact key's job
+                pairs.append((a.id, b.id))
+        pairs = pairs[:_MAX_PAIRS_PER_CONTRACT]
+        if not pairs:
+            continue
+        involved = sorted({x for p in pairs for x in p})
+        state = {"contract": key, "invariants": [_entry_state(by_id[x]) for x in involved]}
+        qs = {f"same_{a}_{b}": Noul(_SAME_PROPERTY.format(a=a, b=b),
+                                   true="the same property", false="different properties")
+              for a, b in pairs}
+        requests.append((state, qs, f"{_ARTEFACT}#jev.mergeProposals"))
+        pair_lists.append(pairs)
+    for pairs, res in zip(pair_lists, jev_p5.ask_rows(requests, output_dir=output_dir),
+                          strict=True):
+        if not res:
+            continue
+        for a_id, b_id in pairs:
+            ans = res.get(f"same_{a_id}_{b_id}")
+            if ans is None or jev.noul_state(ans) != "yes":
+                continue
+            source_ids = [
+                str(s.get("id") or "") for x in (a_id, b_id)
+                for s in by_id[x].sources if isinstance(s, dict) and s.get("id")]
+            rec = ans.record(ids=[a_id, b_id], sourceIds=source_ids)
+            proposals.append(rec)
+            for here, other in ((a_id, b_id), (b_id, a_id)):
+                row = by_id[here]
+                row.jev = {**row.jev, "sameProperty": [
+                    *row.jev.get("sameProperty", []), ans.record(withId=other)]}
+    if proposals:
+        result.jev = {**result.jev, "mergeProposals": proposals}
+
+    # Reorder inside each tier only. The ids were assigned by the
+    # deterministic sort and are kept, so a reference to INV-007 from another
+    # artifact means the same entry with or without the model.
+    if scores:
+        original = {e.id: i for i, e in enumerate(entries)}
+        result.invariants = sorted(entries, key=lambda e: (
+            -EVIDENCE_RANK.get(e.evidence, 0), -scores.get(e.id, -1.0), original[e.id]))
+    return result
+
+
 #: Which loader key holds each not-adopted artefact, for the ``excluded`` count.
 _SOURCE_OF: dict[str, str] = {
     "p2_threat_modeling/assumption-liveness.json": "assumption_liveness",
@@ -722,6 +861,7 @@ def run_consolidate_invariants(
     from audit_core.runner import log
 
     result = build(sources)
+    rank_and_pair(result, repo=repo, output_dir=output_dir)
     log(PHASE, (
         f"consolidated {result.coverage['total']} invariant(s) from "
         f"{result.totalCandidates} candidate(s) across {len(result.bySource)} "

@@ -2855,6 +2855,9 @@ class ConsolidatedInvariant:
     #: A ready-made regression test — the fix must make this one pass.
     witness: str = ""
     machineCheckable: bool = False
+    #: Typed-model answers: the in-tier ``priority`` Score and any
+    #: ``sameProperty`` merge proposals (#3731). Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2870,6 +2873,10 @@ class ConsolidatedInvariants(_Artefact):
     #: artefact exists to expose.
     excluded: list[dict] = field(default_factory=list)
     notes: str = ""
+    #: ``mergeProposals``: same-property pairs the typed model proposed, each
+    #: naming both entries and every source id behind them (#3731). Proposals
+    #: only; no entry is merged by them. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 # ── reference-differential.json ─────────────────────────────────────────────

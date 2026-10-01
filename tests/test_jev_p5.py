@@ -613,3 +613,99 @@ def test_low_confidence_run_match_stays_untested(stub, tmp_path):
     stub.answers["run"] = ("invariant_backingCoversShares", 0.5)
     agg = _agg(tmp_path)
     assert agg["untestedInvariants"] == 2
+
+
+# ── 5.3 consolidated ranking and same-property pairing (#3731) ─────────────
+
+CONSOLIDATION_SOURCES = {
+    "invariants": {
+        "accounting": [
+            {"id": "INV-A", "description": "totalAssets covers every share",
+             "related": ["vault (contracts/Vault.sol)"]},
+            {"id": "INV-B", "description": "fees accrue monotonically",
+             "related": ["vault (contracts/Vault.sol)"]},
+            {"id": "INV-C", "description": "the oracle price is never zero",
+             "related": ["oracle (contracts/Oracle.sol)"]},
+        ],
+    },
+    "untested_invariants": {"invariants": [
+        {"id": "UI-001", "description": "a withdrawal can never leave shares unbacked",
+         "source": "contracts/Vault.sol:88"},
+    ]},
+}
+
+
+def _consolidate(tmp_path):
+    from audit_core.phases.p5_dynamic_analysis.invariant_consolidation import (
+        run_consolidate_invariants,
+    )
+
+    out = tmp_path / "audit" / "p5_dynamic_analysis"
+    out.mkdir(parents=True, exist_ok=True)
+    return run_consolidate_invariants(tmp_path, copy.deepcopy(CONSOLIDATION_SOURCES),
+                                      output_dir=out)
+
+
+def _tiers(result):
+    return [(e["evidence"], e["id"]) for e in result["invariants"]]
+
+
+def test_consolidation_keyless_is_untouched(keyless, tmp_path):
+    from audit_core.phases.p5_dynamic_analysis.invariant_consolidation import build
+
+    on_disk = _consolidate(tmp_path).to_dict()
+    assert on_disk == build(copy.deepcopy(CONSOLIDATION_SOURCES)).to_dict()
+    assert "jev" not in _walk_keys(on_disk)
+
+
+def _priority(state, q):
+    return {"totalAssets covers every share": 4.0}.get(state.get("description"), 1.0)
+
+
+def _same(state, q):
+    text = q["instructions"]
+    ids = {i["id"]: i["description"] for i in state["invariants"]}
+    descs = [d for k, d in ids.items() if k in text]
+    return 0.92 if any("unbacked" in d for d in descs) and any(
+        "covers every share" in d for d in descs) else 0.1
+
+
+def test_order_changes_inside_a_tier_only(keyless, tmp_path, monkeypatch):
+    off = _consolidate(tmp_path).to_dict()
+    monkeypatch.setenv(jev.API_KEY_ENV, "k")
+    jev.set_transport(Stub({"priority": _priority}))
+    on = _consolidate(tmp_path).to_dict()
+    # same entries, same ids, same tier membership
+    assert sorted(_tiers(on)) == sorted(_tiers(off))
+    tier = lambda r: [e["evidence"] for e in r["invariants"]]  # noqa: E731
+    assert tier(on) == tier(off)
+    src = [e for e in on["invariants"] if e["evidence"] == "source-derived"]
+    assert src[0]["description"] == "totalAssets covers every share"
+    off_src = [e for e in off["invariants"] if e["evidence"] == "source-derived"]
+    assert off_src[0]["description"] != "totalAssets covers every share"
+    for e in on["invariants"]:
+        assert e["jev"]["priority"]["primitive"] == "score"
+
+
+def test_same_property_two_ways_yields_one_merge_proposal(stub, tmp_path):
+    stub.answers["priority"] = 2.0
+    # every same_* question is answered by the description match above
+    original = stub.__call__
+
+    def call(state, questions, model):
+        raw = original(state, questions, model)
+        for name, q in questions.items():
+            if name.startswith("same_"):
+                raw["answers"][name] = {"type": "noul", "noul": _same(state, q)}
+        return raw
+
+    jev.set_transport(call)
+    result = _consolidate(tmp_path).to_dict()
+    proposals = result["jev"]["mergeProposals"]
+    assert len(proposals) == 1
+    assert set(proposals[0]["sourceIds"]) == {"INV-A", "UI-001"}
+    # proposals only: nothing was merged
+    assert len(result["invariants"]) == 4
+    marked = [e for e in result["invariants"] if e.get("jev", {}).get("sameProperty")]
+    assert len(marked) == 2
+    assert proposals[0]["decisionId"] in _decisions(tmp_path / "audit")
