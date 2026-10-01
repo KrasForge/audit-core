@@ -880,3 +880,64 @@ def test_2_11_low_confidence_keeps_the_ladders(keyed, out):
     plain = derive_threat_hypotheses([tree])[0]
     for f in ("testStrategy", "weakestActor", "profitability", "feasibility"):
         assert getattr(with_model, f) == getattr(plain, f)
+
+
+# ── 2.12 does fixing guard G close finding F? (#3782) ──────────────────────
+
+
+def _cutset_and_findings():
+    from audit_core.phases.p2_threat_modeling.mitigation_cutset import build_cut_set
+    from tests.test_p2_optimizers import _scenarios, _scn
+
+    paths = _scenarios(
+        _scn("SCN-001", ["reentrant settleAuction callback"], "high"),
+        _scn("SCN-002", ["unbounded fee accrual floors ibRatio"], "low"),
+        _scn("SCN-003", ["Storage slot collision after upgrade (shifted layout)"]),
+    )
+    findings = {"findings": [
+        {"id": "H-01", "title": "settleAuction is reentrant",
+         "description": "the callback re-enters settleAuction"},
+        {"id": "H-02", "title": "fee accrual floors ibRatio to zero",
+         "description": "unbounded accrual"},
+    ]}
+    return build_cut_set(paths).to_dict(), findings
+
+
+def test_2_12_keyless_fix_order_unchanged(keyless, repo, tmp_path):
+    from audit_core.phases.p2_threat_modeling.mitigation_cutset import remediation_priority
+
+    cut, findings = _cutset_and_findings()
+    p9 = tmp_path / "audit-output" / "p9_remediation"
+    assert (remediation_priority(cut, findings=findings)
+            == remediation_priority(cut, findings=findings, repo=repo, output_dir=p9))
+
+
+def test_2_12_model_no_drops_a_join_and_records_it(keyed, repo, tmp_path):
+    from audit_core.phases.p2_threat_modeling.mitigation_cutset import remediation_priority
+
+    def answer(state, name, q):
+        fid = state.get("finding", {}).get("id")
+        return noul(0.95) if fid == "H-01" else noul(0.05)
+
+    keyed(answer)
+    cut, findings = _cutset_and_findings()
+    p9 = tmp_path / "audit-output" / "p9_remediation"
+    order, notes = remediation_priority(cut, findings=findings, repo=repo, output_dir=p9)
+    ids = [fid for row in order for fid in row["findingIds"]]
+    assert ids == ["H-01"]
+    assert "close none of this audit's findings" in notes
+    row = order[0]
+    assert row["jev"]["joins"]["H-01"]["decisionId"] in _recorded(p9)
+    recs = jev.load_decisions(p9)["decisions"]
+    assert all(r["consumer"].startswith("p9_remediation/remediation.json#") for r in recs)
+
+
+def test_2_12_unsure_keeps_the_token_join(keyed, repo, tmp_path):
+    from audit_core.phases.p2_threat_modeling.mitigation_cutset import remediation_priority
+
+    keyed()  # 0.5 everywhere
+    cut, findings = _cutset_and_findings()
+    p9 = tmp_path / "audit-output" / "p9_remediation"
+    plain, _ = remediation_priority(cut, findings=findings)
+    with_model, _ = remediation_priority(cut, findings=findings, repo=repo, output_dir=p9)
+    assert [r["findingIds"] for r in with_model] == [r["findingIds"] for r in plain]

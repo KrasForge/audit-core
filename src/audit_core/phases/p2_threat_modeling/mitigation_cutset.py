@@ -478,6 +478,98 @@ def _joins(
     return len(overlap) >= 2 and bool(overlap - common)
 
 
+# ── typed-decision model: does fixing the guard close the finding? (#3782) ──
+#
+# The join above is two shared distinctive words, "not a verified causal
+# link" (#3685). It stays the candidate generator. With the model on, every
+# candidate (guard, finding) pair is asked one Noul, all of a finding's guards
+# in one request over the finding record and the code at its locus. A "no"
+# drops the join (recorded under the row's jev.droppedJoins), any other answer
+# keeps it (jev.joins), the kept ids are ordered by probability, and a guard
+# left with no join is dropped like any unjoined guard. The p2 cut set and its
+# ASP enumeration are untouched: the join only exists here, where p9 has the
+# findings, so this is where it is asked; row 9.14 reads the result from
+# remediation.json.
+
+_REMEDIATION = "p9_remediation/remediation.json"
+
+
+def _finding_state(repo: Path, row: dict) -> dict:
+    from audit_core.jev_state import function_state
+
+    record = {k: row.get(k) for k in ("id", "title", "severity", "rootCause", "description",
+                                       "impact", "category", "file", "line", "function")
+              if row.get(k)}
+    file = str(row.get("file") or "")
+    where = row.get("function") or row.get("line")
+    if file and where:
+        fs = function_state(repo, file, where if isinstance(where, str) else int(where),
+                            context={"finding": record})
+        if "skippedReason" not in fs:
+            return fs
+    return {"finding": record}
+
+
+def _jev_refine_joins(
+    kept: list[dict], rows: list[dict], unjoined: list[str],
+    repo: Path, output_dir: Path | None,
+) -> None:
+    """Check each token join with the model. In place; nothing with it off."""
+    from audit_core import jev
+    from audit_core.jev import Noul
+
+    if not jev.enabled():
+        return
+    by_id = {_finding_id(r): r for r in rows if _finding_id(r)}
+    guards_of: dict[str, list[dict]] = {}
+    for fix in kept:
+        for fid in fix["findingIds"]:
+            guards_of.setdefault(fid, []).append(fix)
+    requests = []
+    order: list[str] = []
+    for fid, fixes in guards_of.items():
+        row = by_id.get(fid)
+        if row is None:
+            continue
+        questions = {
+            f"closes:{fix['id'] or fix['guard']}": Noul(
+                f"Does applying this guard close the finding (remove its root "
+                f"cause, not just one symptom)? Guard: {fix['guard']}")
+            for fix in fixes
+        }
+        requests.append((_finding_state(repo, row), questions,
+                         f"{_REMEDIATION}#mitigationPriority[finding={fid}]"))
+        order.append(fid)
+    session = jev.Session(output_dir=output_dir, phase="p9")
+    answers = dict(zip(order, session.ask_many(requests), strict=True))
+
+    for fix in list(kept):
+        name = f"closes:{fix['id'] or fix['guard']}"
+        keep: list[tuple[float, int, str]] = []
+        joins: dict[str, dict] = {}
+        dropped: dict[str, dict] = {}
+        for pos, fid in enumerate(fix["findingIds"]):
+            r = answers.get(fid)
+            a = r.get(name) if r else None
+            if a is None:
+                keep.append((-1.0, pos, fid))
+                continue
+            if jev.noul_state(a) == "no":
+                dropped[fid] = a.record(heuristicValue=True)
+                continue
+            joins[fid] = a.record(heuristicValue=True)
+            keep.append((a.probability, pos, fid))
+        if not joins and not dropped:
+            continue
+        keep.sort(key=lambda t: (-t[0], t[1]))
+        fix["findingIds"] = [fid for _p, _i, fid in keep]
+        fix["findingsClosed"] = len(fix["findingIds"])
+        fix["jev"] = {k: v for k, v in (("joins", joins), ("droppedJoins", dropped)) if v}
+        if not fix["findingIds"]:
+            kept.remove(fix)
+            unjoined.append(str(fix.get("id") or fix.get("guard")))
+
+
 def _finding_rows(findings: object) -> list[dict]:
     """The finding dicts in a ``{"findings": [...]}`` payload or a bare list."""
     rows = findings.get("findings") if isinstance(findings, dict) else findings
@@ -551,8 +643,13 @@ def remediation_priority(
     scope: dict | None = None,
     fingerprint: dict | None = None,
     target_profile: dict | None = None,
+    repo: Path | None = None,
+    output_dir: Path | None = None,
 ) -> tuple[list[dict], str]:
     """The ranked fix order p9 carries into ``remediation.json``, and why.
+
+    With *repo* given and the typed-decision model on, each token join is
+    then checked by the model (:func:`_jev_refine_joins`, #3782).
 
     Returns ``(rows, notes)``.
 
@@ -634,6 +731,9 @@ def remediation_priority(
             "topPlausibility": str(fix.get("topPlausibility") or ""),
             "soleGuardFor": list(fix.get("soleGuardFor") or []),
         })
+
+    if kept and repo is not None:
+        _jev_refine_joins(kept, rows, unjoined, repo, output_dir)
 
     dropped_note = ""
     if gated:

@@ -1205,6 +1205,8 @@ def run_automated_remediation(
         scope=scope,
         fingerprint=fingerprint,
         target_profile=target_profile,
+        repo=repo,
+        output_dir=output_dir,
     )
     if rem.mitigationPriority:
         sources = {str(r.get("source") or "") for r in rem.mitigationPriority}
