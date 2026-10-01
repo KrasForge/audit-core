@@ -16,6 +16,7 @@ correct implementation that produces FEWER chains passes.
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from pathlib import Path
 
 from audit_core.phases.p6_exploit_development.chain_execution import (
@@ -132,6 +133,93 @@ def test_a_finding_with_no_poc_and_no_precondition_is_held_out_of_the_pool():
     assert not pool_exclusion({"id": "X", "poc": {"verified": True}})
     assert not pool_exclusion({"id": "X", "preconditions": ["a funded vault"]})
     assert not pool_exclusion({"id": "X", REQUIRES_BROKEN: ["solvency"]})
+
+
+def test_a_self_contained_marker_is_not_a_precondition():
+    """"none (self-contained)" is the DECISION that a finding needs nothing.
+    It used to qualify a finding for the pool on its own, so a finding with no
+    PoC and no precondition got in by saying it needs nothing, and could then
+    take an enabler slot. It still counts as an authored decision for Stage 3;
+    it is just not a precondition. (#3692, #3695)"""
+    marker_only = {"id": "X", "status": "investigation",
+                   "poc": {"verified": False}, REQUIRES_BROKEN: [SELF_CONTAINED]}
+    assert pool_exclusion(marker_only)
+    assert authored_requires_broken(marker_only)
+
+
+#: A mixed pool for the Stage-0 properties. Every finding below either
+#: qualifies (verified PoC, prose precondition, or an invariant-naming
+#: `requiresBroken`) or plainly does not. The non-qualifying ones share code
+#: tokens with the qualifying ones on purpose: that is how they got stapled on
+#: as enablers on the reported run.
+_STAGE0_POOL = [
+    _ENABLER, _EXTRACTOR, _UNRELATED,
+    {"id": "N-1", "title": "unlock rounding", "classification": "access-control",
+     "severity": "high", "status": "investigation", "poc": {"verified": False},
+     "callSequence": ["unlock(1)"], "impact": "globalLockedAmount drifts"},
+    {"id": "N-2", "title": "lock griefing", "classification": "access-control",
+     "severity": "medium", "status": "investigation",
+     "poc": {"verified": False}, REQUIRES_BROKEN: [SELF_CONTAINED],
+     "callSequence": ["lock(attacker, 1)"], "impact": "balances skew"},
+    {"id": "T-1", "title": "typed enabler", "classification": "access-control",
+     "severity": "medium", "status": "investigation",
+     "poc": {"verified": False}, REQUIRES_BROKEN: ["noDoubleMintInOneBlock"],
+     "callSequence": ["unlock(5)"], "impact": "ratio collapses"},
+]
+
+
+def _qualifies(node: dict) -> bool:
+    poc = node.get("poc") or {}
+    return bool(poc.get("verified")) or bool(node.get("preconditions")) or bool(
+        invariant_atoms(node)[1])
+
+
+def test_no_unqualified_finding_ever_occupies_an_enabler_slot(tmp_path):
+    """STAGE 0 MECHANICAL ACCEPTANCE: a finding with no precondition and no
+    verified PoC never occupies an enabler slot. Stated as a property over
+    every chain both lanes emit, on both substrates, rather than as a chain
+    that has to appear: a run that emits NO chains passes. (#3692)"""
+    by_id = {n["id"]: n for n in _STAGE0_POOL}
+    findings = {"findings": _STAGE0_POOL}
+    runs = [
+        run_chained_exploit(findings, repo=_target(tmp_path), output_dir=tmp_path),
+        run_chained_exploit(findings),
+    ]
+    chains = [c for r in runs for c in r["chains"]]
+    for result in (run_optimal_exploit_chains(findings, repo=_target(tmp_path)),
+                   run_optimal_exploit_chains(findings)):
+        chains += [asdict(c) for c in result.chains]   # empty without clingo
+    for chain in chains:
+        for step in chain["steps"]:
+            if step["role"] == "enabler":
+                assert _qualifies(by_id[step["findingId"]]), (
+                    f"{step['findingId']} took an enabler slot with neither a "
+                    f"verified PoC nor a precondition")
+    for res in runs:
+        held = {e["id"] for e in res["excludedNodes"]}
+        assert {"N-1", "N-2"} <= held
+        assert "T-1" not in held
+
+
+def test_no_chain_is_graded_above_its_max_member_without_a_verified_hop(tmp_path):
+    """STAGE 0 MECHANICAL ACCEPTANCE, the other half, over both lanes: a chain
+    whose severity exceeds its most severe member must have EVERY transition
+    executed and held. Nothing here executes, so no chain may exceed it.
+    (#3692)"""
+    from audit_core.exploit_chaining import severity_rank
+    by_id = {n["id"]: n for n in _STAGE0_POOL}
+    findings = {"findings": _STAGE0_POOL}
+    chains = run_chained_exploit(
+        findings, repo=_target(tmp_path), output_dir=tmp_path)["chains"]
+    chains += [asdict(c) for c in run_optimal_exploit_chains(
+        findings, repo=_target(tmp_path)).chains]
+    for chain in chains:
+        top = max(severity_rank(by_id[s["findingId"]]["severity"])
+                  for s in chain["steps"])
+        if severity_rank(chain["combinedSeverity"]) > top:
+            lk = chain.get("linkage") or {}
+            assert lk.get("transitions") and (
+                lk.get("verified") == lk.get("transitions"))
 
 
 def test_the_excluded_finding_is_recorded_with_its_reason(tmp_path):
