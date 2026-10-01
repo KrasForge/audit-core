@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 
 from audit_core.models import EnvironmentAssumption, ExternalStateDependency, ThreatModel
 from audit_core.runner import log, save_raw, which
@@ -1568,7 +1569,7 @@ def _apply_enforcement(a: EnvironmentAssumption, cands: list, result) -> None:
     from audit_core import jev
 
     per: dict[str, dict] = {}
-    yes: list[tuple[float, object]] = []
+    yes: list[tuple[float, Any]] = []
     states: list[str] = []
     for i, c in enumerate(cands):
         ans = result.get(f"enforces{i}")

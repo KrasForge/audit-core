@@ -580,8 +580,6 @@ def test_2_6_keyless_emits_all_twelve(keyless, safe_repo, out):
 
 
 def test_2_6_suppressed_assumptions_are_recorded_not_lost(keyed, safe_repo, out):
-    from audit_core.phases.p2_threat_modeling.environment_audit import _jev_weird_erc20  # noqa: F401
-
     handled = {"fee-on-transfer", "missing-return-values", "multiple-entry-points",
                "rebasing", "blocklist"}
     fake = keyed(lambda s, n, q: noul(0.05) if n in handled else
@@ -789,8 +787,10 @@ def test_2_9_guarded_vault_scores_the_inflation_leaf_lower(keyed, tmp_path, out)
     assert g_leaf.jev["feasibility"]["heuristicValue"] == "high"
     assert g_leaf.jev["feasibility"]["decisionId"] in _recorded(out)
     # the rollup is the unchanged min/max over the scored leaves
-    from audit_core.phases.p2_threat_modeling.threat_tooling import _rollup_feasibility
     import copy
+
+    from audit_core.phases.p2_threat_modeling.threat_tooling import _rollup_feasibility
+
     root = copy.deepcopy(g_tree.root)
     assert _rollup_feasibility(root) == g_tree.root.feasibility
 
@@ -803,8 +803,7 @@ def test_2_10_boundary_text_naming_a_missing_guard_does_not_mitigate(keyed, tmp_
         "validation": "first depositor inflation attack prevented by virtual shares check",
     }]}
     r = _vault_repo(tmp_path, "p", PLAIN_VAULT)
-    # the word-overlap heuristic marks the leaf mitigated
-    from audit_core.phases.p2_threat_modeling.threat_tooling import _annotate_defenses  # noqa: F401
+    # the word-overlap heuristic marks the leaf mitigated (heuristicValue below)
     keyed(lambda s, n, q: noul(0.05) if n == "mitigated" else None)
     trees = build_attack_trees(VAULT_FP, tm, output_dir=out, repo=r)
     _t, leaf = _leaf(trees, INFLATION)

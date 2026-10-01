@@ -14,7 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from audit_core import jev
-from audit_core.jev import Choice, JevResult, Noul, Score
+from audit_core.jev import Choice, JevResult, Noul, Question, Score
 from audit_core.models import ThreatModel, TrustBoundary
 from audit_core.runner import log, save_raw
 
@@ -153,7 +153,7 @@ def _boundaries_from_actors(
 
 _RISK_LEVELS: tuple[str, ...] = ("low", "medium", "high", "critical")
 
-_ACTOR_QUESTIONS = {
+_ACTOR_QUESTIONS: dict[str, Question] = {
     "realActor": Noul(
         "Is this a real actor of the protocol: a principal that holds at least "
         "one power over the code shown, rather than an empty or placeholder "

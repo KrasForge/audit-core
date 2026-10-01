@@ -27,6 +27,7 @@ import sys
 from pathlib import Path
 from typing import cast
 
+from audit_core.jev import JevResult
 from audit_core.models import (
     AttackTree,
     AttackTreeNode,
@@ -645,7 +646,7 @@ def _stride_questions() -> dict:
 
 def _ask_stride_answers(
     trust_boundaries: list, repo: Path | None, output_dir: Path | None,
-) -> dict[int, object]:
+) -> dict[int, JevResult]:
     from audit_core import jev
 
     if repo is None or not jev.enabled():
@@ -1573,7 +1574,7 @@ def _build_attack_trees(
     *,
     output_dir: Path | None = None,
     repo: Path | None = None,
-) -> tuple[list[AttackTree], dict[str, object]]:
+) -> tuple[list[AttackTree], dict[str, JevResult]]:
     """The trees, and the per-leaf model answers (by goal) the hypotheses read."""
     trust_boundaries = existing_tm.get("trustBoundaries", [])
     risk_clusters = existing_tm.get("riskClusters", [])
@@ -1698,7 +1699,7 @@ def _leaf_questions(boundaries: list[dict]) -> dict:
 def _ask_leaf_answers(
     trees: list[AttackTree], boundaries: list, fingerprint: dict,
     repo: Path | None, output_dir: Path | None,
-) -> dict[str, object]:
+) -> dict[str, JevResult]:
     """``goal -> JevResult`` for every distinct leaf goal. Empty with the model off."""
     from audit_core import jev
 
@@ -1729,7 +1730,7 @@ def _ask_leaf_answers(
 
 
 def _apply_leaf_answers(
-    trees: list[AttackTree], boundaries: list, answers: dict[str, object],
+    trees: list[AttackTree], boundaries: list, answers: dict[str, JevResult],
 ) -> None:
     """Feasibility on every leaf, mitigation on template leaves; then re-roll."""
     from audit_core import jev
@@ -1759,8 +1760,8 @@ def _apply_leaf_answers(
                     by = r.get("mitigatedBy")
                     if st == "yes":
                         leaf.mitigated = True
-                        label = jev.choice_label(by) if by is not None else "unknown"
-                        if label in names:
+                        label = jev.choice_label(by)
+                        if by is not None and label in names:
                             leaf.mitigatedBy = label
                             rec["mitigatedBy"] = by.record(heuristicValue=rec["mitigated"]["heuristicMitigatedBy"])
                     elif st == "no":
@@ -2025,7 +2026,7 @@ def _answered_hypothesis(leaf: AttackTreeNode, cluster: str, result) -> Hypothes
 
 
 def derive_threat_hypotheses(
-    trees: list[AttackTree], leaf_answers: dict[str, object] | None = None,
+    trees: list[AttackTree], leaf_answers: dict[str, JevResult] | None = None,
 ) -> list[Hypothesis]:
     """Turn attack-tree structure into Phase-5-ready hypotheses.
 
@@ -2170,7 +2171,7 @@ def run_threat_tooling(
     # Merge clusters into existing. A cluster the model decided keeps its
     # record; the key is absent otherwise, so keyless bytes are unchanged.
     def _cluster_row(c: RiskCluster) -> dict:
-        row = {"name": c.name, "description": c.description,
+        row: dict = {"name": c.name, "description": c.description,
                "risks": c.risks, "relatedBoundaries": c.relatedBoundaries}
         if c.jev:
             row["jev"] = c.jev

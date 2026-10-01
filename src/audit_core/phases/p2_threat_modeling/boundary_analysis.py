@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from audit_core.jev import JevResult
 from audit_core.models import BugClass, RiskCluster, ThreatModel
 from audit_core.runner import log, save_raw
 
@@ -574,7 +575,7 @@ def _pattern_questions() -> dict:
 
 def _ask_pattern_answers(
     repo: Path, boundaries: list, output_dir: Path | None,
-) -> dict[int, object]:
+) -> dict[int, JevResult]:
     """One request per boundary. Empty with the model off: nothing is asked."""
     from audit_core import jev
 
