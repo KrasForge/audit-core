@@ -2916,6 +2916,10 @@ class ReferenceDivergence:
     note: str = ""
     #: A concrete argument tuple that reproduces the divergence: a p6 PoC seed.
     pocSeed: str = ""
+    #: The typed-model ``credits`` answer from the function body, with the
+    #: name-based classification as its heuristicValue (#3784). The measured
+    #: values above are never touched by it. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

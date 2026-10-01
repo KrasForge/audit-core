@@ -824,3 +824,79 @@ def test_score_orders_only_the_contingent_pool(stub, tmp_path):
     for rec in _decisions(tmp_path).values():
         assert rec["consumer"].startswith(
             "p5_dynamic_analysis/invariant-suite.json#dischargeGate.decisions[c")
+
+
+# ── 5.12 rounding beneficiary from the body (#3784) ────────────────────────
+
+SETTLE_SRC = """pragma solidity ^0.8.20;
+contract Pool {
+    function _settle(uint256 debt, uint256 rate) public pure returns (uint256 owed) {
+        // the amount the caller owes the protocol
+        owed = mulDivUp(debt, rate, 1e18);
+    }
+}
+"""
+
+
+def _refdiff_vectors():
+    from audit_core.phases.p5_dynamic_analysis.reference_differential import Observation
+
+    onchain = [Observation("_settle", (10, 3), 1), Observation("_settle", (7, 1), 1)]
+    exact = [Observation("_settle", (10, 3), 0), Observation("_settle", (7, 1), 1)]
+    return onchain, exact
+
+
+def _measured(divs):
+    return [(d["function"], d["args"], d["onchain"], d["reference"], d["delta"],
+             d["direction"]) for d in divs]
+
+
+def test_rounding_credits_keyless_is_untouched(keyless, tmp_path):
+    from audit_core.phases.p5_dynamic_analysis.reference_differential import (
+        credits_from_bodies,
+        diff_vectors,
+    )
+
+    (tmp_path / "Pool.sol").write_text(SETTLE_SRC)
+    on, ex = _refdiff_vectors()
+    divs = diff_vectors(on, ex)
+    assert credits_from_bodies(divs, repo=tmp_path, path="Pool.sol", output_dir=tmp_path) == {}
+    assert divs[0].credits == "unknown" and divs[0].jev == {}
+
+
+def test_settle_rounding_up_is_classed_protocol_from_its_body(stub, tmp_path):
+    from audit_core.models import ReferenceDifferential
+    from audit_core.phases.p5_dynamic_analysis.reference_differential import (
+        credits_from_bodies,
+        diff_vectors,
+    )
+
+    (tmp_path / "Pool.sol").write_text(SETTLE_SRC)
+    stub.answers["credits"] = lambda s, q: (
+        "protocol" if "mulDivUp" in s.get("function", "") else "undetermined")
+    on, ex = _refdiff_vectors()
+    plain = diff_vectors(on, ex)
+    by_body = credits_from_bodies(plain, repo=tmp_path, path="Pool.sol", output_dir=tmp_path)
+    divs = diff_vectors(on, ex, credits_by_function=by_body)
+    assert divs[0].credits == "protocol"
+    rec = divs[0].jev["credits"]
+    assert rec["heuristicValue"] == "unknown" and rec["decisionId"] in _decisions(tmp_path)
+    # the measured deltas are byte-identical with and without the model
+    as_dict = lambda ds: ReferenceDifferential(divergences=list(ds)).to_dict()["divergences"]  # noqa: E731
+    assert _measured(as_dict(divs)) == _measured(as_dict(plain))
+    # the measured direction went into the state, beside the body
+    assert "ceil" in json.dumps(stub.calls[0][0]["measuredRounding"])
+
+
+def test_undetermined_or_unsure_keeps_the_name_based_answer(stub, tmp_path):
+    from audit_core.phases.p5_dynamic_analysis.reference_differential import (
+        credits_from_bodies,
+        diff_vectors,
+    )
+
+    (tmp_path / "Pool.sol").write_text(SETTLE_SRC)
+    stub.answers["credits"] = ("protocol", 0.5)
+    on, ex = _refdiff_vectors()
+    by_body = credits_from_bodies(diff_vectors(on, ex), repo=tmp_path, path="Pool.sol",
+                                  output_dir=tmp_path)
+    assert diff_vectors(on, ex, credits_by_function=by_body)[0].credits == "unknown"
