@@ -752,3 +752,112 @@ def rank_unguarded(
         key = fn if listing == "missingAuthFunctions" else f"{fn} ({rel})"
         out.setdefault(listing, {})[key] = ans.record(heuristicValue="unguarded", file=rel)
     return out
+
+
+# ── value-flow helpers ──────────────────────────────────────────────────────
+
+VF = "p1_fingerprinting/value-flow.json"
+
+
+def _helper_bodies(texts: dict[str, str], calls: Iterable[str]) -> dict[str, str]:
+    """Bodies of the library/helper functions value moves through.
+
+    ``LibAsset.transferAsset`` resolves to ``transferAsset`` in any in-scope
+    file; the first declaration with a body wins. Capped.
+    """
+    from audit_core.source_bodies import function_body_span
+
+    out: dict[str, str] = {}
+    used = 0
+    for call in dict.fromkeys(calls):
+        name = call.rsplit(".", 1)[-1].strip("() ")
+        if not name:
+            continue
+        for rel, text in sorted(texts.items()):
+            span = function_body_span(text, name)
+            if span is None:
+                continue
+            body = text[span[0]:span[2] + 1]
+            if used + len(body) <= _MAX_BODY_CHARS:
+                out[call] = body
+                used += len(body)
+            break
+    return out
+
+
+def _texts(repo: Path, files: Iterable[Path]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for f in files:
+        try:
+            out[_rel(repo, f)] = f.read_text(errors="replace")
+        except OSError:
+            continue
+    return out
+
+
+# ── 1.9 the token-compatibility unknown rows (#3846) ────────────────────────
+
+#: The seven weird-token behaviours, as each Noul names them.
+TOKEN_BEHAVIOURS: dict[str, str] = {
+    "feeOnTransfer": "a fee-on-transfer token (it credits the received amount, "
+                     "not the nominal one)",
+    "rebasing": "a rebasing token whose balances change without a transfer",
+    "erc777Callback": "a token that calls back into the receiver or sender "
+                      "during a transfer (ERC-777 hooks), i.e. reentrancy",
+    "zeroDecimals": "a token with 0 or unusual decimals",
+    "noReturnTransfer": "a token whose transfer returns no bool or returns false "
+                        "instead of reverting",
+    "pausable": "a token that can be paused so a transfer reverts",
+    "blocklist": "a token with a blocklist that makes a transfer to some "
+                 "address revert",
+}
+
+
+def answer_token_compat_unknowns(
+    repo: Path, matrix: list, files: list[Path], ercs: list[str], *,
+    output_dir: Path | None,
+) -> int:
+    """Decide the ``unknown`` rows with the helper body in the state.
+
+    The pass reports ``unknown`` when value leaves through a library or helper
+    it cannot follow (Connext's ``LibAsset.transferAsset``). Only those rows
+    are asked; rows the pass decided are not. A confident yes writes ``safe``,
+    a confident no ``unsafe``, and anything between stays ``unknown``, so the
+    four-state shape holds and a low-confidence answer never becomes the more
+    probable verdict. ``notApplicable`` stays a deterministic precondition.
+
+    Returns how many rows were asked about.
+    """
+    texts = _texts(repo, files)
+    reqs, kept = [], []
+    for entry in matrix:
+        dims = [d for d in TOKEN_BEHAVIOURS if getattr(entry, d).status == "unknown"]
+        if not dims:
+            continue
+        state = jev_state.function_state(
+            repo, entry.file, entry.function,
+            context={"helpers": _helper_bodies(texts, entry.indirectCalls),
+                     "tokens": list(ercs)})
+        if "skippedReason" in state:
+            continue
+        qs = {d: Noul(f"Is this function safe against {TOKEN_BEHAVIOURS[d]}, "
+                      f"following the value through the helper bodies given?")
+              for d in dims}
+        cons = {d: f"{VF}#tokenCompatibilityMatrix[{entry.file}:{entry.function}].{d}.status"
+                for d in dims}
+        reqs.append((state, qs, cons))
+        kept.append((entry, dims))
+    for (entry, dims), res in zip(
+            kept, jev.ask_many(reqs, output_dir=output_dir, phase=PHASE), strict=True):
+        for d in dims:
+            a = res.get(d) if res else None
+            if a is None:
+                continue
+            check = getattr(entry, d)
+            state = jev.noul_state(a)
+            if state == "yes":
+                check.status, check.safe = "safe", True
+            elif state == "no":
+                check.status, check.safe = "unsafe", False
+            check.jev = a.record(heuristicValue="unknown")
+    return len(kept)

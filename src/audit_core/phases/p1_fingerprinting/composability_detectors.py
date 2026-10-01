@@ -33,6 +33,7 @@ from audit_core.models import (
     ReadOnlyReentrancyEntry,
     ReturnValueAssumption,
     TokenCompatibilityEntry,
+    _strip_empty_jev,
 )
 from audit_core.runner import log
 
@@ -274,7 +275,9 @@ def run_token_compatibility_matrix(
 
     emitted = entries[:_ENTRY_CAP]
     data = {
-        "tokenCompatibilityMatrix": [asdict(e) for e in emitted],
+        # An empty `jev` object is dropped, as `_Artefact.to_dict` does, so the
+        # keyless artifact is unchanged. (#3846)
+        "tokenCompatibilityMatrix": [_strip_empty_jev(asdict(e)) for e in emitted],
         "summary": {
             "functionsAnalysed": len(entries),
             **_token_compat_summary(entries),

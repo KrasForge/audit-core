@@ -1356,6 +1356,11 @@ class TokenCompatibilityCheck:
     safe: bool = False
     pattern: str = ""
     status: str = "unknown"
+    #: The typed answer that decided an ``unknown`` row, with ``heuristicValue``
+    #: ``"unknown"`` beside it. Only an ``unknown`` row is ever asked, and an
+    #: unsure answer leaves it ``unknown``. Absent without
+    #: ``TYPESAFE_API_KEY``. (#3846)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
