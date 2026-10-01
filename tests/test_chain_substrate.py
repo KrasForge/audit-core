@@ -325,6 +325,88 @@ def test_a_stopword_can_never_be_the_sole_linking_atom():
     ) == {"globallockedamount"}
 
 
+#: Findings written the way auditors write them: a sentence or two of narrative
+#: per field, naming a function or two along the way. This is the shape that
+#: produced 1981 prose atoms on the reported run.
+_PROSE_POOL = [
+    {"id": f"P-{i}", "classification": cls, "severity": "high",
+     "poc": {"verified": True}, "callSequence": [call],
+     "title": title, "impact": impact, "preconditions": [pre]}
+    for i, (cls, call, title, impact, pre) in enumerate([
+        ("access-control", "unlock(100)",
+         "Unlock can be called before the lock period has elapsed",
+         "An attacker who front-runs the advertised campaign end can withdraw "
+         "their entire position early, which collapses the burn ratio enough "
+         "that every later minter is priced against stale accounting.",
+         "The attacker must already hold a locked position that is large "
+         "enough to move the ratio materially within a single block."),
+        ("theft", "mintToAddress(attacker)",
+         "Boosted mint reads a ratio the same block can manipulate",
+         "Rewards minted in the same block as an unlock are computed against "
+         "the collapsed ratio, so the recipient receives several times their "
+         "fair allocation, paid out of other depositors' share.",
+         "Some other transaction in the same block must have reduced the "
+         "global locked amount before this mint executes."),
+        ("dos", "lock(attacker, 1)",
+         "Dust locks inflate the per-user bookkeeping without bound",
+         "Repeated one-wei locks grow the attacker's bookkeeping so that any "
+         "operation iterating over it eventually exceeds the block gas limit, "
+         "permanently freezing the affected position for its owner.",
+         "Nothing beyond a funded wallet with enough gas for many small "
+         "transactions spread across several blocks."),
+        ("misconfiguration", "setPaused(true)",
+         "Pause flag can be toggled without any timelock",
+         "An administrator, or anyone who compromises that key, can halt "
+         "withdrawals instantly with no advance notice to depositors, which "
+         "traps funds during exactly the window users would want to exit.",
+         "Control of the administrative key, which the documentation describes "
+         "as a multisig although nothing on-chain enforces that."),
+    ])
+]
+
+
+def test_grounding_cuts_the_pools_atoms_by_more_than_ten_times(tmp_path):
+    """STAGE 1 MECHANICAL ACCEPTANCE: on a target with a normal identifier
+    surface the atom count drops by more than 10x. Measured on the atoms the
+    FINDINGS carry, which is what the reported 1981 -> 90 counts. The card used
+    to report the identifier table's size as `atomCount`, so the ratio could
+    not be read off any run. (#3693)"""
+    from audit_core.phases.p6_exploit_development.chain_substrate import (
+        MIN_ATOM_REDUCTION,
+    )
+    findings = {"findings": _PROSE_POOL}
+    grounded = run_chained_exploit(
+        findings, repo=_target(tmp_path), output_dir=tmp_path)["scorecard"]
+    assert grounded["atomsGrounded"] is True
+    assert grounded["atomCount"] > 0, "grounding must not empty the pool"
+    assert grounded["proseAtomCount"] > MIN_ATOM_REDUCTION * grounded["atomCount"]
+    assert grounded["atomReduction"] > MIN_ATOM_REDUCTION
+    # The table size is still reported, under a name that says what it is.
+    assert grounded["vocabularySize"] >= grounded["atomCount"]
+    # Ungrounded, the two substrates are one and the same, so the ratio is 1.
+    prose = run_chained_exploit(findings)["scorecard"]
+    assert prose["atomCount"] == prose["proseAtomCount"]
+    assert prose["atomReduction"] == 1.0
+    # The ASP lane reports the same census.
+    asp = run_optimal_exploit_chains(findings, repo=_target(tmp_path))
+    if asp.status != "skipped":
+        assert asp.scorecard["atomCount"] == grounded["atomCount"]
+
+
+def test_every_grounded_pool_atom_is_a_target_identifier_or_invariant(tmp_path):
+    """The fail-closed property, over the pool rather than over one call: every
+    atom a grounded run decides on is a state variable or function the target
+    declares, or a namespaced invariant id. No prose survives. (#3693)"""
+    from audit_core.phases.p6_exploit_development.chained_exploit import (
+        _produced_state,
+        _required_state,
+    )
+    vocab = _vocab(tmp_path)
+    for node in _PROSE_POOL:
+        for atom in _produced_state(node, vocab) | _required_state(node, vocab):
+            assert atom in vocab.atoms or atom.startswith("broken:")
+
+
 # ── Stage 2 (#3694): direction from read/write sets ──────────────────────────
 
 

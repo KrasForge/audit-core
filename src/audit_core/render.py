@@ -5570,9 +5570,17 @@ def _chain_scorecard_block(d: dict) -> list[str]:
          "pool-restricted"],
         ["Atoms code-grounded",
          f"{card.get('atomsGrounded', False)} "
-         f"({card.get('atomCount', 0)} atoms, "
-         f"{card.get('atomSource', '') or 'none read'})",
+         f"({card.get('atomSource', '') or 'none read'})",
          "true"],
+        # The atoms the FINDINGS carry, against what the same findings carry
+        # as prose. This row used to print the identifier table's size as
+        # "(N atoms)", which could not show whether grounding cut anything.
+        # (#3693)
+        ["Atoms in the pool",
+         f"{card.get('atomCount', 0)} (prose: "
+         f"{card.get('proseAtomCount', 0)}, "
+         f"{card.get('atomReduction', 0)}x fewer)",
+         "> 10x fewer than prose"],
     ]
     cov = card.get("requiresBrokenCoverage") or {}
     if cov:
