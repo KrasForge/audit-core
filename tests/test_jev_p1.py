@@ -181,7 +181,7 @@ def test_1_1_scope_json_entries_are_never_reclassified(tmp_path, monkeypatch):
     fp = run_surface_scan(repo, {"outOfScope": ["test/Core.sol"]}, {},
                           output_dir=_p1(tmp_path), skip_tools=True).to_dict()
     assert fp["scope"]["contracts"] == []
-    assert all(c[0].get("file") != "test/Core.sol" for c in stub.calls)
+    assert all(c[0].get("file") != "test/Core.sol" for c in stub.calls if "inScope" in c[1])
 
 
 def test_1_1_p0_and_p1_share_one_decision_id(tmp_path, monkeypatch):
@@ -198,7 +198,7 @@ def test_1_1_p0_and_p1_share_one_decision_id(tmp_path, monkeypatch):
     assert fp["jev"]["scope"]["test/Core.sol"]["decisionId"] == \
         p0["test/Core.sol"].get("inScope").decisionId
     # The second phase's question about the same file was served from the cache.
-    assert all(c[0].get("file") != "test/Core.sol" for c in stub.calls[n:])
+    assert all(c[0].get("file") != "test/Core.sol" for c in stub.calls[n:] if "inScope" in c[1])
 
 
 # ── 1.2 protocol category (#3806) ───────────────────────────────────────────
@@ -272,3 +272,70 @@ def test_1_2_unsure_answer_keeps_both_values(tmp_path, monkeypatch):
     rec = fp["jev"]["categoryDisagreement"]
     assert rec["resolvedTo"] == "unresolved"
     assert rec["phase0"] == "bridge" and rec["phase1"] == "governance-timelock"
+
+
+# ── 1.3 the ERC set (#3818) ─────────────────────────────────────────────────
+
+_ERC_TARGET = {
+    # Calls an ERC-20; implements none. The regex reads `transfer` as ERC-20.
+    "src/Router.sol": (
+        "pragma solidity ^0.8.0;\n"
+        "interface IERC20 { function transfer(address,uint256) external returns (bool); }\n"
+        "contract Router {\n"
+        "  function pay(IERC20 t, address to, uint256 a) external { t.transfer(to, a); }\n"
+        "}\n"),
+    # A permit with a non-canonical parameter order the regex misses (#3257).
+    "src/Token.sol": (
+        "pragma solidity ^0.8.0;\n"
+        "contract Token {\n"
+        "  mapping(address => uint256) public nonces;\n"
+        "  function permit(uint256 value, address owner, address spender, uint256 deadline,"
+        " uint8 v, bytes32 r, bytes32 s) external { nonces[owner]++; }\n"
+        "}\n"),
+}
+
+
+def _erc_rule(yes: dict[str, set[str]], unsure: dict[str, set[str]] | None = None):
+    def rule(name, q, state):
+        if not name.startswith("erc."):
+            return None
+        erc, f = name[4:], state["file"]
+        if erc in (unsure or {}).get(f, set()):
+            return 0.5
+        return 0.95 if erc in yes.get(f, set()) else 0.05
+    return rule
+
+
+def test_1_3_keyless_is_unchanged(tmp_path, keyless):
+    from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
+
+    repo = _write(tmp_path / "repo", _ERC_TARGET)
+    fp = run_surface_scan(repo, {}, {}, output_dir=_p1(tmp_path), skip_tools=True).to_dict()
+    assert fp["ercsDetected"] == ["ERC-20"]
+    assert not _has_jev(fp)
+
+
+def test_1_3_one_answer_per_erc_arbitrates_the_regex(tmp_path, monkeypatch):
+    from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
+
+    repo = _write(tmp_path / "repo", _ERC_TARGET)
+    keyed(monkeypatch, _erc_rule({"src/Token.sol": {"ERC-2612"}}))
+    fp = run_surface_scan(repo, {}, {}, output_dir=_p1(tmp_path), skip_tools=True).to_dict()
+    assert fp["ercsDetected"] == ["ERC-2612"]
+    rec = fp["jev"]["ercsDetected"]
+    assert rec["heuristicValue"] == ["ERC-20"]
+    ids = _decision_ids(tmp_path / "out")
+    # Both differences from the regex union carry a decision id.
+    assert rec["perFile"]["src/Router.sol"]["ERC-20"]["decisionId"] in ids
+    assert rec["perFile"]["src/Router.sol"]["ERC-20"]["heuristicValue"] is True
+    assert rec["perFile"]["src/Token.sol"]["ERC-2612"]["decisionId"] in ids
+
+
+def test_1_3_unsure_keeps_the_regex_and_says_so(tmp_path, monkeypatch):
+    from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
+
+    repo = _write(tmp_path / "repo", _ERC_TARGET)
+    keyed(monkeypatch, _erc_rule({}, {"src/Router.sol": {"ERC-20"}}))
+    fp = run_surface_scan(repo, {}, {}, output_dir=_p1(tmp_path), skip_tools=True).to_dict()
+    assert fp["ercsDetected"] == ["ERC-20"]
+    assert "ERC-20 in src/Router.sol" in fp["coverageLimitation"]

@@ -233,3 +233,122 @@ def resolve_disagreement(
         return "", rec
     rec["resolvedTo"] = "unresolved"
     return current, rec
+
+
+# ── 1.3 the ERC set, one Noul per ERC per contract (#3818) ──────────────────
+
+#: What each ERC is, and the functions whose bodies show whether a contract
+#: implements it rather than calls it.
+ERC_FACTS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "ERC-20": ("the ERC-20 fungible-token interface",
+               ("totalSupply", "balanceOf", "transfer", "transferFrom", "approve", "allowance")),
+    "ERC-721": ("the ERC-721 non-fungible-token interface",
+                ("ownerOf", "safeTransferFrom", "setApprovalForAll", "getApproved", "tokenURI")),
+    "ERC-1155": ("the ERC-1155 multi-token interface",
+                 ("balanceOfBatch", "safeBatchTransferFrom", "safeTransferFrom")),
+    "ERC-4626": ("the ERC-4626 tokenised-vault interface",
+                 ("deposit", "mint", "withdraw", "redeem", "totalAssets",
+                  "convertToShares", "convertToAssets")),
+    "ERC-2771": ("ERC-2771 meta-transactions through a trusted forwarder",
+                 ("isTrustedForwarder", "_msgSender", "_msgData")),
+    "ERC-1967": ("the ERC-1967 proxy storage-slot layout",
+                 ("upgradeTo", "upgradeToAndCall", "_getImplementation", "_setImplementation")),
+    "ERC-2612": ("ERC-2612 permit (signed approvals) on its own token",
+                 ("permit", "nonces", "DOMAIN_SEPARATOR")),
+    "ERC-4337": ("an ERC-4337 account or paymaster",
+                 ("validateUserOp", "validatePaymasterUserOp")),
+    "ERC-1271": ("ERC-1271 contract-signature validation",
+                 ("isValidSignature",)),
+}
+
+#: Cap on the bodies one ERC request carries, so a large contract's state
+#: stays well inside the client cap.
+_MAX_BODY_CHARS = 60_000
+
+
+def _erc_question(erc: str) -> Noul:
+    what = ERC_FACTS.get(erc, (erc, ()))[0]
+    return Noul(
+        f"Does this contract implement (not merely call or import) {erc}, "
+        f"i.e. {what}?",
+        true=f"the contract itself implements {erc}",
+        false=f"the contract only calls, imports or mentions {erc}, or has nothing to do with it",
+    )
+
+
+def _bodies(code: str, names: Iterable[str]) -> dict[str, str]:
+    from audit_core.source_bodies import function_body_span
+
+    out: dict[str, str] = {}
+    used = 0
+    for n in dict.fromkeys(names):
+        span = function_body_span(code, n)
+        if span is None:
+            continue
+        body = code[span[0]:span[2] + 1]
+        if used + len(body) > _MAX_BODY_CHARS:
+            break
+        out[n] = body
+        used += len(body)
+    return out
+
+
+def decide_ercs(
+    repo: Path, files: list[Path], patterns: dict[str, re.Pattern], heuristic: list[str],
+    *, output_dir: Path | None,
+) -> tuple[list[str], dict, str] | None:
+    """The ERC set, with the per-contract answer arbitrating the regex.
+
+    ``safeTransferFrom`` read as ERC-721 under SafeERC20 (#2920), a plain
+    ``_msgSender`` read as ERC-2771 (#2922), a permit implementation was missed
+    (#3257). Asked per file, of its comment-stripped skeleton plus the bodies of
+    the functions the ERC defines. A confident yes adds the ERC, a confident no
+    removes the regex hit for that file, and an unsure answer keeps the regex
+    value for that file and names it in the returned limitation.
+
+    Returns ``(ercs, record, limitation)``, or ``None`` when nothing was answered.
+    """
+    from audit_core.phases.p1_fingerprinting.skeleton import skeletonize_solidity
+    from audit_core.phases.p3_automated_triage._solparse import strip_noncode
+
+    names = [e for e in patterns if e in ERC_FACTS]
+    reqs: list[tuple[Any, dict, dict]] = []
+    meta: list[tuple[str, set[str]]] = []
+    for f in sorted(files):
+        try:
+            text = f.read_text(errors="replace")
+        except OSError:
+            continue
+        rel = _rel(repo, f)
+        code = strip_noncode(text)
+        hits = {e for e, p in patterns.items() if p.search(text)}
+        fn_names = [fn for e in names for fn in ERC_FACTS[e][1]]
+        state = {"file": rel, "skeleton": skeletonize_solidity(code).strip(),
+                 "bodies": _bodies(code, fn_names)}
+        qs = {f"erc.{e}": _erc_question(e) for e in names}
+        reqs.append((state, qs, {k: f"{FP}#ercsDetected.{k[4:]}" for k in qs}))
+        meta.append((rel, hits))
+    results = jev.ask_many(reqs, output_dir=output_dir, phase=PHASE)
+    if not any(results):
+        return None
+    found: set[str] = set()
+    per_file: dict[str, dict] = {}
+    unsure: list[str] = []
+    for (rel, hits), res in zip(meta, results, strict=True):
+        for e in patterns:
+            a = res.get(f"erc.{e}") if res else None
+            state = jev.noul_state(a)
+            if a is not None:
+                per_file.setdefault(rel, {})[e] = a.record(heuristicValue=e in hits)
+            if state == "yes" or (state == "unknown" and e in hits):
+                found.add(e)
+            if state == "unknown" and e in hits:
+                unsure.append(f"{e} in {rel}")
+    ercs = sorted(found)
+    limitation = ""
+    if unsure:
+        shown = ", ".join(unsure[:8]) + (" …" if len(unsure) > 8 else "")
+        limitation = (
+            f"the typed model was unsure whether {len(unsure)} regex ERC hit(s) "
+            f"are implementations, so the regex value is kept for them: {shown}")
+    return ercs, {"heuristicValue": list(heuristic), "perFile": per_file}, limitation

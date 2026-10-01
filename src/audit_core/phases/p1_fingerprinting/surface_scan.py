@@ -1248,6 +1248,19 @@ def run_surface_scan(
          sys_tokens, primary_name) = _scan_source_content(source_files)
         fp.category = ", ".join(categories) if categories else ""
         fp.ercsDetected = ercs
+        # Per contract, "does it implement (not merely call) X?" arbitrates the
+        # regex, which reads SafeERC20 as ERC-721 and `_msgSender` as ERC-2771
+        # and missed a permit. The regex union stays as heuristicValue. (#3818)
+        if jev.enabled():
+            from audit_core.phases.p1_fingerprinting import jev_p1
+
+            decided = jev_p1.decide_ercs(
+                repo, source_files, ERC_PATTERNS, ercs, output_dir=output_dir)
+            if decided is not None:
+                fp.ercsDetected, fp.jev["ercsDetected"], erc_note = decided
+                if erc_note:
+                    fp.coverageLimitation = "; ".join(
+                        x for x in (fp.coverageLimitation, erc_note) if x)
         fp.assemblyUsed = assembly
         if upgrades:
             fp.upgradeModel = ", ".join(upgrades)
