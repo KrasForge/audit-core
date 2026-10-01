@@ -29,8 +29,11 @@ import os
 import re
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
+from audit_core import jev
+from audit_core.jev import Answer, Choice, Noul
 from audit_core.models import KnownIssueEntry, PreviousAuditEntry
 
 __all__ = [
@@ -112,8 +115,36 @@ def detect_linked_audits(repo: Path) -> list[PreviousAuditEntry]:
 
     Recorded with the URL even when nothing is fetched.
     """
-    out: list[PreviousAuditEntry] = []
+    return [_linked_entry(c) for c in _link_candidates(repo) if c.accepted]
+
+
+@dataclass(frozen=True, slots=True)
+class _LinkCandidate:
+    """A README link the regex considered, and whether it accepted it."""
+
+    label: str
+    href: str
+    #: The link and up to :data:`_HEADING_WINDOW` characters before it: the
+    #: same neighbourhood the heading test reads.
+    context: str
+    accepted: bool
+
+
+def _linked_entry(c: _LinkCandidate) -> PreviousAuditEntry:
+    return PreviousAuditEntry(
+        auditor=_auditor_of(c.label, c.href), date=_date_of(c.href), url=c.href)
+
+
+def _link_candidates(repo: Path) -> list[_LinkCandidate]:
+    """Every link under an audit heading or naming an audit, in document order.
+
+    ``accepted`` is the regex verdict :func:`detect_linked_audits` returns. The
+    rejected ones are kept only for the typed-model pass (#3736), which may
+    admit one on a confident answer; a keyless run never reads them.
+    """
+    out: list[_LinkCandidate] = []
     seen: set[str] = set()
+    seen_rejected: set[str] = set()
     for path in _doc_files(repo):
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
@@ -132,17 +163,159 @@ def detect_linked_audits(repo: Path) -> list[PreviousAuditEntry]:
             # a badge, a CI status, the auditor's home page -- would otherwise
             # be recorded as a report. Require it to look like a document, or
             # to name an audit outright.
-            if under_heading and not named and not _looks_like_a_document(href):
+            accepted = not (under_heading and not named
+                            and not _looks_like_a_document(href))
+            if href in seen or (not accepted and href in seen_rejected):
                 continue
-            if href in seen:
-                continue
-            seen.add(href)
-            out.append(PreviousAuditEntry(
-                auditor=_auditor_of(label, href),
-                date=_date_of(href),
-                url=href,
-            ))
+            (seen if accepted else seen_rejected).add(href)
+            context = text[max(0, m.start() - _HEADING_WINDOW):m.end()]
+            out.append(_LinkCandidate(label, href, context, accepted))
     return out
+
+
+# ── typed-model consumers (Jev): 0.3, 0.4, 0.5 ─────────────────────────────
+# One question definition for "is this an audit report?", asked of a vendored
+# file (0.3, scope_recon) and of a README link (0.4, here), so the two cannot
+# drift apart. (#3732, #3736)
+
+AUDIT_REPORT = Noul(
+    "Is this document, or the document this link points at, a security audit "
+    "report on the code (a review by an audit firm or a contest, with "
+    "findings), rather than a design document, a specification, a threat "
+    "model, a coverage report or a firm's home page?",
+    true="a security audit report",
+    false="not an audit report",
+)
+
+#: The firms the filename hints know, plus the two honest non-answers.
+def audit_firm_question() -> Choice:
+    from audit_core.phases.p0_scoping.scope_recon import _AUDITOR_HINTS
+
+    firms = list(dict.fromkeys(_AUDITOR_HINTS.values()))
+    return Choice.of("Which firm or contest platform produced this audit report?",
+                     [*firms, "other", "unknown"])
+
+
+def firm_from_answer(answer: Answer | None) -> str:
+    """The firm a confident Choice names, or ``""`` (never a guess)."""
+    label = jev.choice_label(answer)
+    return "" if label in ("unknown", "other") else label
+
+
+def jev_screen_linked_audits(
+    repo: Path, entries: list[PreviousAuditEntry], output_dir: Path,
+) -> tuple[list[PreviousAuditEntry], list[str]]:
+    """Ask the 0.3 question about every candidate link. (#3736)
+
+    Returns ``(entries, limitations)``. A regex-accepted link is dropped only on
+    a confident "not an audit report"; a regex-rejected link is admitted only on
+    a confident "is one". An unsure answer changes nothing and, for a link the
+    regex rejected, is named in *limitations* rather than asserted either way.
+    The regex verdict is kept on the entry as ``heuristicValue``.
+    """
+    candidates = _link_candidates(repo)
+    accepted_urls = {c.href for c in candidates if c.accepted}
+    candidates = [c for c in candidates if c.accepted or c.href not in accepted_urls]
+    if not candidates:
+        return entries, []
+    reqs = [({"linkText": c.label, "href": c.href, "context": c.context},
+             {"isAuditReport": AUDIT_REPORT},
+             f"p0_scoping/scope.json#previousAudits[url={c.href}].jev")
+            for c in candidates]
+    results = jev.Session(output_dir, "p0").ask_many(reqs)
+    by_url = {e.url: e for e in entries if e.url}
+    out: list[PreviousAuditEntry] = []
+    limits: list[str] = []
+    dropped: list[str] = []
+    for c, r in zip(candidates, results):
+        a = r.get("isAuditReport")
+        state = jev.noul_state(a)
+        entry = by_url.get(c.href)
+        if c.accepted:
+            if entry is None:
+                continue
+            if a is not None:
+                entry.jev["isAuditReport"] = a.record(
+                    state=state, heuristicValue="audit-report")
+            if state == "no":
+                dropped.append(c.href)
+                continue
+            out.append(entry)
+        elif state == "yes" and a is not None:
+            new = _linked_entry(c)
+            new.jev["isAuditReport"] = a.record(state=state, heuristicValue="not-a-report")
+            out.append(new)
+        elif state == "unknown" and a is not None:
+            limits.append(
+                f"the typed model could not tell whether {c.href} is a prior "
+                f"audit report, so it is not listed")
+    # Entries the candidate walk did not see (none today) are kept as they were.
+    out += [e for e in entries if e.url not in {c.href for c in candidates}]
+    if dropped:
+        limits.append(
+            f"{len(dropped)} linked document(s) the README regex read as audit "
+            f"reports were dropped on a confident typed-model answer: "
+            f"{', '.join(dropped[:3])}")
+    return out, limits
+
+
+# ── 0.5: severity and status of a prior-report row (#3739) ─────────────────
+
+REPORT_SEVERITIES = ("critical", "high", "medium", "low", "informational", "unknown")
+REPORT_STATUSES = ("fixed", "mitigated", "acknowledged", "unknown")
+
+_ROW_QUESTIONS = {
+    "severity": Choice.of(
+        "What severity does the report assign to this finding row?", REPORT_SEVERITIES),
+    "status": Choice.of(
+        "What is this finding's fix status according to the report: fixed, "
+        "mitigated (partially fixed), or acknowledged (not fixed)?", REPORT_STATUSES),
+}
+
+#: Lines of the report above a row sent with it: the table header, or the
+#: paragraph that introduces the finding.
+_ROW_CONTEXT_LINES = 4
+
+
+def _row_context(text: str, issue_id: str) -> str:
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if re.match(rf"^\s*{re.escape(issue_id)}\b", line):
+            return "\n".join(lines[max(0, i - _ROW_CONTEXT_LINES):i + 2])
+    return ""
+
+
+def jev_fill_report_rows(
+    text: str, entries: list[KnownIssueEntry], output_dir: Path,
+) -> list[KnownIssueEntry]:
+    """Fill a row's BLANK severity / status from two Choices. (#3739)
+
+    The table-layout parse stays the source of the id and title, and any
+    severity or status it read is never overwritten: the model answers only
+    where the layout gave nothing, and an unsure answer leaves the field blank.
+    The layout value is recorded beside the answer as ``heuristicValue``.
+    """
+    reqs, rows = [], []
+    for e in entries:
+        ctx = _row_context(text, e.id)
+        if not ctx:
+            continue
+        reqs.append(({"row": ctx, "id": e.id, "title": e.title}, _ROW_QUESTIONS,
+                     f"p0_scoping/scope.json#knownIssues[{e.source}#{e.id}].jev"))
+        rows.append(e)
+    if not reqs:
+        return entries
+    for e, r in zip(rows, jev.Session(output_dir, "p0").ask_many(reqs)):
+        for field_name in ("severity", "status"):
+            a = r.get(field_name)
+            if a is None:
+                continue
+            current = getattr(e, field_name)
+            label = jev.choice_label(a)
+            e.jev[field_name] = a.record(heuristicValue=current)
+            if not current and label != "unknown":
+                setattr(e, field_name, label)
+    return entries
 
 
 #: Extensions a linked *report* carries. A bare domain or a `/blog/` path under
@@ -276,6 +449,7 @@ def fetch_linked_issues(
     *,
     fetch: bool | None = None,
     timeout: int = 60,
+    output_dir: Path | None = None,
 ) -> tuple[list[KnownIssueEntry], list[str]]:
     """``(known issues, limitations)`` from the linked reports. (#3493)
 
@@ -327,6 +501,8 @@ def fetch_linked_issues(
                     f"(install poppler's pdftotext, or pypdf)")
                 continue
             found = parse_report_findings(text, url)
+            if found and output_dir is not None and jev.enabled():
+                found = jev_fill_report_rows(text, found, output_dir)
             if not found:
                 limits.append(
                     f"{url} was retrieved and read, but no findings table was "

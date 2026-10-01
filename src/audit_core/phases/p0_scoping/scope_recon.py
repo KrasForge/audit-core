@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from audit_core import jev
@@ -25,8 +26,13 @@ from audit_core.models import (
     TargetRepo,
 )
 from audit_core.phases.p0_scoping.prior_audits import (
+    AUDIT_REPORT,
+    audit_firm_question,
     detect_linked_audits,
+    extract_report_text,
     fetch_linked_issues,
+    firm_from_answer,
+    jev_screen_linked_audits,
 )
 from audit_core.redact import redact
 from audit_core.runner import log, run, save_raw
@@ -741,7 +747,19 @@ def _hint_in_filename(stem: str, hint: str) -> bool:
 
 def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
     """Scan the repository for previous audit report files."""
-    entries: list[PreviousAuditEntry] = []
+    return [e for e, accepted in _audit_file_candidates(repo) if accepted]
+
+
+def _audit_file_candidates(repo: Path) -> list[tuple[PreviousAuditEntry, bool]]:
+    """Every audit-report candidate file, and whether the filename filter took it.
+
+    The rejected half (a file under a generic ``security/`` or ``reports/`` dir
+    whose name does not read as an audit) is kept only for the typed-model pass
+    (#3732), which may admit one on a confident answer; a keyless run never
+    reads it.
+    """
+    entries: list[tuple[PreviousAuditEntry, bool]] = []
+    rejected: list[Path] = []
     seen_paths: set[str] = set()
 
     # Look in known audit directories. A file under an UNAMBIGUOUS audit
@@ -762,6 +780,8 @@ def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
                     continue
                 if strict or _AUDIT_FILE_PATTERNS.search(f.stem):
                     candidates.append(f)
+                else:
+                    rejected.append(f)
 
     # Also check top-level files matching audit patterns. Guarded like every
     # other detector in this module: `run_scope_recon` used to raise
@@ -773,7 +793,8 @@ def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
                 if _AUDIT_FILE_PATTERNS.search(f.stem):
                     candidates.append(f)
 
-    for f in candidates:
+    for f, accepted in [*((c, True) for c in candidates),
+                        *((r, False) for r in rejected)]:
         try:
             rel = str(f.relative_to(repo))
         except ValueError:
@@ -802,11 +823,11 @@ def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
             elif dm.group(5):
                 date = dm.group(5)
 
-        entries.append(PreviousAuditEntry(
+        entries.append((PreviousAuditEntry(
             auditor=auditor,
             date=date,
             reportPath=rel,
-        ))
+        ), accepted))
 
     return entries
 
@@ -878,7 +899,37 @@ def known_issues_from_sections(text: str, source: str) -> list[KnownIssueEntry]:
     none — inventing an `M-01` would give an unseverity-rated prose item the
     shape of a graded finding.
     """
-    out: list[KnownIssueEntry] = []
+    return [_section_entry(b, source) for b in section_bullets(text) if b.accepted]
+
+
+@dataclass(frozen=True, slots=True)
+class SectionBullet:
+    """One bullet under a known-issues heading, and the length gate's verdict."""
+
+    id: str
+    title: str
+    heading: str
+    #: The bullets either side, the context a reader needs to tell a
+    #: declaration from a navigation item. (#3745)
+    neighbours: tuple[str, ...]
+    accepted: bool
+
+
+def _section_entry(b: SectionBullet, source: str) -> KnownIssueEntry:
+    return KnownIssueEntry(
+        id=b.id,
+        title=b.title[:300],
+        # NOT a severity: the sponsor graded nothing. Empty is the
+        # honest value and `_severity_from_id` would invent one.
+        severity="",
+        status="acknowledged",
+        source=source,
+    )
+
+
+def section_bullets(text: str) -> list[SectionBullet]:
+    """Every bullet under a known-issues heading, in order. Pure. (#3550)"""
+    out: list[SectionBullet] = []
     for m in _KNOWN_ISSUE_SECTION.finditer(text or ""):
         level = len(m.group("hashes"))
         body = text[m.end():]
@@ -887,25 +938,70 @@ def known_issues_from_sections(text: str, source: str) -> list[KnownIssueEntry]:
         if stop:
             body = body[:stop.start()]
         label = re.sub(r"[ _-]+", "-", m.group("name").strip().lower())
-        for i, bullet in enumerate(_SECTION_BULLET.finditer(body), start=1):
-            title = bullet.group("text").strip().rstrip(".")
-            # A bare link or a one-word bullet is a nav item, not a declaration.
-            if len(title) < 12:
-                continue
-            out.append(KnownIssueEntry(
-                id=f"{label}-{i}",
-                title=title[:300],
-                # NOT a severity: the sponsor graded nothing. Empty is the
-                # honest value and `_severity_from_id` would invent one.
-                severity="",
-                status="acknowledged",
-                source=source,
-            ))
+        titles = [b.group("text").strip().rstrip(".")
+                  for b in _SECTION_BULLET.finditer(body)]
+        for i, title in enumerate(titles, start=1):
+            out.append(SectionBullet(
+                id=f"{label}-{i}", title=title, heading=m.group(0).strip(),
+                neighbours=tuple(titles[max(0, i - 2):i - 1] + titles[i:i + 1]),
+                # A bare link or a one-word bullet is a nav item, not a
+                # declaration.
+                accepted=len(title) >= 12))
     return out
 
 
-def detect_known_issues(repo: Path) -> list[KnownIssueEntry]:
-    """Scan the repository for known-issues / acknowledged-findings files."""
+KNOWN_ISSUE_DECLARATION = jev.Noul(
+    "Does this bullet declare a known, accepted issue or limitation of the "
+    "protocol that the sponsor will not treat as a valid finding, rather than "
+    "a navigation link, a heading or general prose?",
+    true="declares a known, accepted issue",
+    false="not a declaration",
+)
+
+
+def _jev_known_issues_from_sections(
+    text: str, source: str, output_dir: Path,
+) -> list[KnownIssueEntry]:
+    """:func:`known_issues_from_sections` with a Noul per bullet. (#3745)
+
+    The length gate's answer stands unless the model is confident: a gated-in
+    bullet is dropped on a confident no, a gated-out one admitted on a
+    confident yes. Severity stays ``""`` and the id stays the section's
+    synthetic one either way, so no prose item gains a grade (#3008).
+    """
+    bullets = section_bullets(text)
+    if not bullets:
+        return []
+    reqs = [({"bullet": b.title, "heading": b.heading,
+              "neighbours": list(b.neighbours)},
+             {"knownIssue": KNOWN_ISSUE_DECLARATION},
+             f"p0_scoping/scope.json#knownIssues[{source}#{b.id}].jev")
+            for b in bullets]
+    out: list[KnownIssueEntry] = []
+    for b, r in zip(bullets, jev.Session(output_dir, "p0").ask_many(reqs)):
+        a = r.get("knownIssue")
+        state = jev.noul_state(a)
+        keep = state == "yes" or (b.accepted and state != "no")
+        if not keep:
+            continue
+        entry = _section_entry(b, source)
+        if a is not None:
+            entry.jev["knownIssue"] = a.record(
+                state=state,
+                heuristicValue="declared" if b.accepted else "not-declared")
+        out.append(entry)
+    return out
+
+
+def detect_known_issues(
+    repo: Path, *, output_dir: Path | None = None,
+) -> list[KnownIssueEntry]:
+    """Scan the repository for known-issues / acknowledged-findings files.
+
+    *output_dir* is read only by the typed-model pass over sponsor sections
+    (#3745); without ``TYPESAFE_API_KEY`` it changes nothing.
+    """
+    use_jev = output_dir is not None and jev.enabled()
     entries: list[KnownIssueEntry] = []
     seen_ids: set[str] = set()
 
@@ -979,7 +1075,10 @@ def detect_known_issues(repo: Path) -> list[KnownIssueEntry]:
             rel = str(f.relative_to(repo))
         except (OSError, ValueError):
             continue
-        for entry in known_issues_from_sections(text, rel):
+        found = (_jev_known_issues_from_sections(text, rel, output_dir)
+                 if use_jev and output_dir is not None
+                 else known_issues_from_sections(text, rel))
+        for entry in found:
             key = f"{rel}#{entry.id}"
             if key not in seen_ids:
                 seen_ids.add(key)
@@ -1161,6 +1260,14 @@ def run_scope_recon(
     # known-issue screening at all. (#3493)
     prev_audits = detect_previous_audits(repo)
     linked = detect_linked_audits(repo)
+    jev_limits: list[str] = []
+    if jev.enabled() and output_dir is not None:
+        # The filename and the link regex guess what a document is; the model
+        # reads it. Off: unchanged. (#3732, #3736)
+        prev_audits, limits = _jev_screen_audit_files(repo, output_dir)
+        jev_limits += limits
+        linked, limits = jev_screen_linked_audits(repo, linked, output_dir)
+        jev_limits += limits
     scope.previousAudits = prev_audits + linked
     if scope.previousAudits:
         _log(
@@ -1169,11 +1276,13 @@ def run_scope_recon(
         )
 
     # ── known issues ────────────────────────────────────────────────────
-    known = detect_known_issues(repo)
+    known = detect_known_issues(repo, output_dir=output_dir)
     # Retrieval is opt-in and a no-op by default; it returns the reason either
     # way. See `prior_audits`: the URL is read out of the audit target, so
     # following it is an outbound request on attacker-influenceable content.
-    fetched, fetch_limits = fetch_linked_issues(linked)
+    fetched, fetch_limits = fetch_linked_issues(linked, output_dir=output_dir)
+    if jev_limits:
+        scope.notes = "; ".join(filter(None, [scope.notes, *jev_limits]))
     scope.knownIssues = known + fetched
     if scope.knownIssues:
         _log(f"known issues: {len(scope.knownIssues)} acknowledged findings "
@@ -1604,3 +1713,59 @@ def _jev_upgrade_surface(scope: ScopeArtefact, repo: Path, output_dir: Path) -> 
         "families": fam_states,
         "files": records,
     }
+
+
+#: The first page of a vendored report: enough for a title page, a table of
+#: contents and the firm's name, and far under the state cap.
+_FIRST_PAGE_CHARS = 4000
+
+
+def _jev_screen_audit_files(
+    repo: Path, output_dir: Path,
+) -> tuple[list[PreviousAuditEntry], list[str]]:
+    """Ask "is this an audit report?" and "which firm?" per candidate. (#3732)
+
+    One request per document carries both questions. A filename-accepted file
+    is dropped only on a confident no (the #2702 design doc), a
+    filename-rejected one admitted only on a confident yes. The firm Choice
+    fills ``auditor`` only when the filename named none and the answer is
+    confident and not ``other``; it never replaces a filename match. The date
+    stays a regex extraction (a date is not a typed-model answer, docs §4).
+    """
+    candidates = _audit_file_candidates(repo)
+    if not candidates:
+        return [], []
+    questions = {"isAuditReport": AUDIT_REPORT, "firm": audit_firm_question()}
+    reqs = []
+    for entry, _accepted in candidates:
+        page = extract_report_text(repo / entry.reportPath)[:_FIRST_PAGE_CHARS]
+        reqs.append(({"filename": entry.reportPath, "firstPage": page}, questions,
+                     f"p0_scoping/scope.json#previousAudits[{entry.reportPath}].jev"))
+    results = jev.Session(output_dir, "p0").ask_many(reqs)
+    out: list[PreviousAuditEntry] = []
+    dropped: list[str] = []
+    for (entry, accepted), r in zip(candidates, results):
+        a = r.get("isAuditReport")
+        state = jev.noul_state(a)
+        if not (state == "yes" or (accepted and state != "no")):
+            if accepted:
+                dropped.append(entry.reportPath)
+            continue
+        if a is not None:
+            entry.jev["isAuditReport"] = a.record(
+                state=state,
+                heuristicValue="audit-report" if accepted else "not-a-report")
+        f = r.get("firm")
+        if f is not None:
+            entry.jev["firm"] = f.record(heuristicValue=entry.auditor)
+            firm = firm_from_answer(f)
+            if not entry.auditor and firm:
+                entry.auditor = firm
+        out.append(entry)
+    limits = []
+    if dropped:
+        limits.append(
+            f"{len(dropped)} file(s) whose name reads as an audit report were "
+            f"not listed as prior audits on a confident typed-model answer: "
+            f"{', '.join(dropped[:3])}")
+    return out, limits

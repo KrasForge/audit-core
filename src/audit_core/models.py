@@ -118,6 +118,9 @@ class PreviousAuditEntry:
     date: str = ""
     url: str = ""
     reportPath: str = ""
+    #: Typed-model provenance: is this an audit report, and which firm (#3732,
+    #: #3736). Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -128,6 +131,9 @@ class KnownIssueEntry:
     status: str = ""  # acknowledged | fixed | wontfix | mitigated
     source: str = ""  # file path or URL where the issue was documented
     note: str = ""
+    #: Typed-model provenance: the known-issue Noul (#3745), or the severity and
+    #: status Choices of a prior-report row (#3739). Empty when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

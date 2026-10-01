@@ -252,3 +252,236 @@ def test_scope_recon_keyed_is_byte_identical_across_runs(tmp_path, stub):
     one = json.dumps(run_scope_recon(repo, output_dir=out, skip_tools=True).to_dict())
     two = json.dumps(run_scope_recon(repo, output_dir=out, skip_tools=True).to_dict())
     assert one == two
+
+
+# ── 0.3 / 0.4 prior audits, 0.6 known issues ───────────────────────────────
+
+AUDIT_REPO = {
+    "audits/2024-01-spearbit.md": "# Spearbit Security Review\n\nFindings: H-01 ...\n",
+    "audits/Report.md": "# Security review of Vault\n\nPrepared by Zellic.\n",
+    "audits/threat-model.md": "# Threat model\n\nActors and trust assumptions.\n",
+    "security/notes.md": "# Audit by Cyfrin\n\nSummary of findings.\n",
+    "README.md": (
+        "# Proj\n\n## Audits\n\nThe report is [here](https://x.io/pashov-report.pdf).\n"
+        "See also [our blog](https://x.io/blog).\n\n"
+        "## Known Issues\n\n"
+        "- Admin can pause withdrawals at any time\n"
+        "- Rounding favours the vault\n"
+        "- [Docs](https://x.io)\n"
+    ),
+}
+
+
+def _audit_policy(state, name, q):
+    t = text_of(state)
+    if name == "isAuditReport":
+        if "threat-model" in t or "x.io/blog" in t:
+            return 0.05
+        return 0.95
+    if name == "firm":
+        if "Zellic" in t:
+            return ("Zellic", 0.9)
+        if "Cyfrin" in t:
+            return ("Cyfrin", 0.9)
+        return ("unknown", 0.9)
+    if name == "knownIssue":
+        return 0.02 if state["bullet"].startswith("[Docs]") else 0.9
+    return None
+
+
+def test_prior_audits_keyless_unchanged(tmp_path, keyless):
+    from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+    repo = write(tmp_path / "r", AUDIT_REPO)
+    d = run_scope_recon(repo, output_dir=tmp_path / "o" / "p0_scoping",
+                        skip_tools=True).to_dict()
+    paths = [a["reportPath"] or a["url"] for a in d["previousAudits"]]
+    # The filename regex: a threat model under audits/ counts (strict dir),
+    # an audit under security/ whose name does not say so does not.
+    assert "audits/threat-model.md" in paths
+    assert "security/notes.md" not in paths
+    assert "https://x.io/pashov-report.pdf" in paths
+    assert not any("jev" in a for a in d["previousAudits"])
+    titles = [k["title"] for k in d["knownIssues"]]
+    assert "Rounding favours the vault" in titles
+    assert all("jev" not in k for k in d["knownIssues"])
+
+
+def test_prior_audits_keyed_screens_documents_and_fills_blank_firm(tmp_path, stub):
+    from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+    stub.policy = _audit_policy
+    repo = write(tmp_path / "r", AUDIT_REPO)
+    out = tmp_path / "o" / "p0_scoping"
+    d = run_scope_recon(repo, output_dir=out, skip_tools=True).to_dict()
+    by = {a["reportPath"] or a["url"]: a for a in d["previousAudits"]}
+    # #2702: the design doc is no longer a prior audit; the note says why.
+    assert "audits/threat-model.md" not in by
+    assert "not listed as prior audits" in d["notes"]
+    # A confident yes admits a file the filename filter rejected.
+    assert by["security/notes.md"]["jev"]["isAuditReport"]["heuristicValue"] == "not-a-report"
+    # The firm fills a blank auditor, and never replaces a filename match.
+    assert by["audits/Report.md"]["auditor"] == "Zellic"
+    assert by["audits/2024-01-spearbit.md"]["auditor"] == "Spearbit"
+    assert by["audits/2024-01-spearbit.md"]["jev"]["firm"]["heuristicValue"] == "Spearbit"
+    # 0.4: the linked report stays, with its regex verdict beside it.
+    assert by["https://x.io/pashov-report.pdf"]["jev"]["isAuditReport"]["heuristicValue"] \
+        == "audit-report"
+    assert "https://x.io/blog" not in by
+    assert_ids_resolve(out.parent)
+
+
+def test_unknown_firm_is_never_written(tmp_path, stub):
+    from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+    stub.policy = lambda s, n, q: 0.95 if n == "isAuditReport" else (
+        ("Zellic", 0.5) if n == "firm" else None)
+    repo = write(tmp_path / "r", {"audits/Report.md": "# Review\n"})
+    d = run_scope_recon(repo, output_dir=tmp_path / "o" / "p0_scoping",
+                        skip_tools=True).to_dict()
+    entry = d["previousAudits"][0]
+    assert entry["auditor"] == "" and entry["jev"]["firm"]["answer"] == "Zellic"
+
+
+def test_erc4626_file_is_not_attributed_to_c4(tmp_path, stub):
+    from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+    stub.policy = lambda s, n, q: 0.95 if n == "isAuditReport" else ("unknown", 0.9)
+    repo = write(tmp_path / "r", {"audits/erc4626-vault-review.md": "# Vault review\n"})
+    d = run_scope_recon(repo, output_dir=tmp_path / "o" / "p0_scoping",
+                        skip_tools=True).to_dict()
+    assert d["previousAudits"][0]["auditor"] == ""
+
+
+def test_linked_audit_unsure_rejected_link_is_noted_not_added(tmp_path, stub):
+    from audit_core.phases.p0_scoping.prior_audits import (
+        detect_linked_audits,
+        jev_screen_linked_audits,
+    )
+
+    stub.policy = lambda s, n, q: 0.5
+    repo = write(tmp_path / "r", {"README.md": AUDIT_REPO["README.md"]})
+    base = detect_linked_audits(repo)
+    out, limits = jev_screen_linked_audits(repo, base, tmp_path / "o")
+    assert [e.url for e in out] == [e.url for e in base]
+    assert any("x.io/blog" in m for m in limits)
+
+
+def test_known_issues_keyed_uses_the_noul_and_keeps_severity_blank(tmp_path, stub):
+    from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+    stub.policy = _audit_policy
+    repo = write(tmp_path / "r", AUDIT_REPO)
+    out = tmp_path / "o" / "p0_scoping"
+    d = run_scope_recon(repo, output_dir=out, skip_tools=True).to_dict()
+    ki = {k["title"]: k for k in d["knownIssues"]}
+    assert set(ki) == {"Admin can pause withdrawals at any time", "Rounding favours the vault"}
+    # #3008: no prose item gains a severity or a graded id.
+    assert all(k["severity"] == "" and k["id"].startswith("known-issues-")
+               for k in ki.values())
+    assert ki["Rounding favours the vault"]["jev"]["knownIssue"]["heuristicValue"] == "declared"
+    assert_ids_resolve(out.parent)
+
+
+def test_known_issue_short_bullet_admitted_only_on_confident_yes(tmp_path, stub):
+    from audit_core.phases.p0_scoping.scope_recon import _jev_known_issues_from_sections
+
+    text = "## Known Issues\n\n- No slippage\n- A long enough declaration here\n"
+    stub.policy = lambda s, n, q: 0.95
+    got = _jev_known_issues_from_sections(text, "README.md", tmp_path / "o")
+    assert [e.title for e in got] == ["No slippage", "A long enough declaration here"]
+    assert got[0].jev["knownIssue"]["heuristicValue"] == "not-declared"
+    stub.policy = lambda s, n, q: 0.5
+    jev.set_transport(stub)  # forget the in-process answer cache
+    got = _jev_known_issues_from_sections(text, "README2.md", tmp_path / "o2")
+    assert [e.title for e in got] == ["A long enough declaration here"]
+
+
+# ── 0.5 prior-report row severity and status ───────────────────────────────
+
+LAYOUT_A = """\
+Id        Title                                   Risk      Fixed
+TEM-1     Reentrancy in withdraw                  High      Fixed
+TEM-2     Missing event                           Low       Acknowledged
+"""
+
+LAYOUT_B = """\
+Summary of findings (severity and status are in the detail section)
+VLT-1   Oracle price can be stale
+VLT-2   Fee rounding favours the user
+"""
+
+LAYOUT_C = """\
+Finding QS-7 below was rated Medium and the team mitigated it in PR 12.
+QS-7    Unbounded loop in claim
+"""
+
+_LABELS = {"VLT-1": ("high", "fixed"), "VLT-2": ("medium", "acknowledged"),
+           "QS-7": ("medium", "mitigated"), "TEM-1": ("high", "fixed"),
+           "TEM-2": ("low", "acknowledged")}
+
+
+def _row_policy(state, name, q):
+    sev, status = _LABELS[state["id"]]
+    return (sev, 0.9) if name == "severity" else (status, 0.9)
+
+
+@pytest.mark.parametrize("layout", [LAYOUT_A, LAYOUT_B, LAYOUT_C])
+def test_report_rows_match_labels_on_three_layouts(tmp_path, stub, layout):
+    from audit_core.phases.p0_scoping.prior_audits import (
+        jev_fill_report_rows,
+        parse_report_findings,
+    )
+
+    stub.policy = _row_policy
+    rows = parse_report_findings(layout, "https://x/r.pdf")
+    assert rows
+    filled = jev_fill_report_rows(layout, rows, tmp_path / "o")
+    for r in filled:
+        assert (r.severity, r.status) == _LABELS[r.id]
+        assert r.jev["severity"]["decisionId"].startswith("JEV-")
+
+
+def test_report_rows_current_layout_values_are_never_overwritten(tmp_path, stub):
+    from audit_core.phases.p0_scoping.prior_audits import (
+        jev_fill_report_rows,
+        parse_report_findings,
+    )
+
+    before = [(r.severity, r.status) for r in parse_report_findings(LAYOUT_A, "u")]
+    stub.policy = lambda s, n, q: ("critical", 0.99) if n == "severity" else ("fixed", 0.99)
+    after = jev_fill_report_rows(LAYOUT_A, parse_report_findings(LAYOUT_A, "u"), tmp_path / "o")
+    assert [(r.severity, r.status) for r in after] == before
+    assert after[0].jev["severity"]["heuristicValue"] == "high"
+
+
+def test_report_rows_low_confidence_stays_blank(tmp_path, stub):
+    from audit_core.phases.p0_scoping.prior_audits import (
+        jev_fill_report_rows,
+        parse_report_findings,
+    )
+
+    stub.policy = lambda s, n, q: ("high", 0.4)
+    rows = jev_fill_report_rows(LAYOUT_B, parse_report_findings(LAYOUT_B, "u"), tmp_path / "o")
+    assert all(r.severity == "" and r.status == "" for r in rows)
+
+
+def test_report_rows_keyless_never_asks(tmp_path, keyless, monkeypatch):
+    import audit_core.phases.p0_scoping.prior_audits as pa
+    from audit_core.models import PreviousAuditEntry
+
+    text = LAYOUT_A
+    monkeypatch.setattr(pa.shutil, "which", lambda b: "/usr/bin/curl")
+
+    class _P:
+        returncode = 0
+
+    def fake_run(argv, **kw):
+        Path(argv[argv.index("-o") + 1]).write_text(text)
+        return _P()
+
+    monkeypatch.setattr(pa.subprocess, "run", fake_run)
+    issues, _ = pa.fetch_linked_issues([PreviousAuditEntry(url="https://x/r.md")],
+                                       fetch=True, output_dir=tmp_path)
+    assert [(i.severity, i.status) for i in issues] == [("high", "fixed"), ("low", "acknowledged")]
+    assert all(not i.jev for i in issues)
