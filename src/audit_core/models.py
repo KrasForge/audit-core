@@ -1197,6 +1197,10 @@ class Actor:
     timelocked: bool = False
     timelockDelay: str = ""
     type: str = ""
+    #: Typed-decision answers: ``powers`` (which actor holds each power) and
+    #: ``trustLevel``, each beside the heuristic value. Absent without
+    #: ``TYPESAFE_API_KEY``. (#3831, #3835)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1216,6 +1220,12 @@ class Actors(_Artefact):
     #: Why `missingAuthFunctions` is not a measurement, when it is not. Empty on
     #: a run where the pass genuinely executed. (#3561)
     coverageLimitation: str = ""
+    #: Typed-decision answers beside the listed functions:
+    #: ``missingAuthFunctions`` / ``unprotectedSetters`` map each listed
+    #: function to the probability an unprivileged caller reaches its state
+    #: write. A ranking signal: nothing is dropped from either list. Absent
+    #: without ``TYPESAFE_API_KEY``. (#3840)
+    jev: dict = field(default_factory=dict)
 
 
 # ── value-flow.json ─────────────────────────────────────────────────────────

@@ -1,0 +1,105 @@
+"""Phase 1 consumers of the typed-decision model (#3713): the control plane.
+
+Rows 1.6 (which actor holds a power), 1.7 (actor trust level) and 1.8 (is a
+listed function reachable by an unprivileged caller), all in
+``control_plane_scan``. Stub transport and fixtures: ``tests/jev_p1_stub.py``.
+"""
+
+from __future__ import annotations
+
+from tests.jev_p1_stub import (  # noqa: F401 - fixtures are used by name
+    _clean,
+    _decision_ids,
+    _has_jev,
+    _p1,
+    _write,
+    keyed,
+    keyless,
+)
+
+_VAULT = {
+    "src/V.sol": (
+        "pragma solidity ^0.8.0;\n"
+        "contract V {\n"
+        "  address owner; address guardian; uint fee; address feeTo;\n"
+        "  mapping(address => bool) public isMinter;\n"
+        "  modifier onlyOwner() { require(msg.sender == owner); _; }\n"
+        "  modifier onlyGuardian() { require(msg.sender == guardian); _; }\n"
+        "  function _requireOwner() internal view { if (msg.sender != owner) revert(); }\n"
+        "  constructor(address g) { owner = msg.sender; guardian = g; }\n"
+        "  function setFee(uint f) external onlyOwner { fee = f; }\n"
+        "  function transferOwnership(address o) external onlyOwner { owner = o; }\n"
+        "  function setGuardian(address g) external onlyOwner { guardian = g; }\n"
+        "  function emergencyWithdraw(address to) external onlyGuardian {"
+        " payable(to).transfer(address(this).balance); }\n"
+        "  function setFeeTo(address t) external { _requireOwner(); feeTo = t; }\n"
+        "  function setPauseFlag(bool b) external whenNotPaused { fee = b ? 1 : 0; }\n"
+        "  function addMinter(address m) external { isMinter[m] = true; }\n"
+        "}\n"),
+}
+
+
+def _actors(tmp_path, repo, scope=None):
+    from audit_core.phases.p1_fingerprinting.control_plane_scan import run_control_plane_scan
+
+    return run_control_plane_scan(repo, scope or {}, {}, {}, output_dir=_p1(tmp_path),
+                                  skip_tools=True).to_dict()
+
+
+def _by_name(actors: dict) -> dict:
+    return {a["name"]: a for a in actors["actors"]}
+
+
+def test_control_plane_keyless_is_unchanged(tmp_path, keyless):
+    out = _actors(tmp_path, _write(tmp_path / "repo", _VAULT))
+    assert not _has_jev(out)
+    actors = _by_name(out)
+    # Today's table: the rescue power goes to the first non-scope actor.
+    assert any(p.startswith("emergency fund movement") for p in actors["owner"]["powers"])
+    assert actors["owner"]["trustLevel"] == ""
+    assert "addMinter" in out["missingAuthFunctions"]
+    assert any("setFeeTo" in b for b in out["trustBoundaries"])
+
+
+# ── 1.6 which actor holds each power (#3831) ────────────────────────────────
+
+
+def _holder_rule(holders: dict[str, tuple[str, float]]):
+    def rule(name, q, state):
+        if name == "holder":
+            return holders.get(state.get("name"), ("unknown", 0.9))
+        return None
+    return rule
+
+
+def test_1_6_rescue_power_goes_to_the_actor_the_body_names(tmp_path, monkeypatch):
+    keyed(monkeypatch, _holder_rule({
+        "emergencyWithdraw": ("guardian", 0.92),
+        "setFee": ("owner", 0.9), "transferOwnership": ("owner", 0.9),
+        "setGuardian": ("owner", 0.9)}))
+    out = _actors(tmp_path, _write(tmp_path / "repo", _VAULT))
+    actors = _by_name(out)
+    rescue = [p for p in actors["guardian"]["powers"] if p.startswith("emergency fund movement")]
+    assert rescue, "the rescue power moved to the guardian"
+    assert not any(p.startswith("emergency fund movement") for p in actors["owner"]["powers"])
+    rec = actors["guardian"]["jev"]["powers"][rescue[0]]["emergencyWithdraw"]
+    assert rec["heuristicValue"] == "owner"
+    assert rec["decisionId"] in _decision_ids(tmp_path / "out")
+    # The vocabulary is closed: no actor name outside the discovered set.
+    assert set(actors) <= {"owner", "guardian", "_pauser"}
+
+
+def test_1_6_unsure_holder_keeps_the_table_and_is_noted(tmp_path, monkeypatch):
+    keyed(monkeypatch, _holder_rule({"setFee": ("guardian", 0.4)}))
+    out = _actors(tmp_path, _write(tmp_path / "repo", _VAULT))
+    actors = _by_name(out)
+    assert "setFee (src/V.sol)" in actors["owner"]["powers"]
+    assert "setFee (src/V.sol)" in out["coverageLimitation"]
+
+
+def test_1_6_scope_defined_actor_is_never_clobbered(tmp_path, monkeypatch):
+    stub = keyed(monkeypatch, _holder_rule({}))
+    scope = {"actors": [{"name": "Treasurer", "powers": ["sweep (src/V.sol)"]}]}
+    out = _actors(tmp_path, _write(tmp_path / "repo", _VAULT), scope)
+    assert _by_name(out)["treasurer"]["powers"] == ["sweep (src/V.sol)"]
+    assert all(c[0].get("name") != "sweep" for c in stub.calls)

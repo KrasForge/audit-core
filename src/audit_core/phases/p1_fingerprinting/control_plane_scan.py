@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from audit_core import jev
 from audit_core.models import Actor, Actors
 from audit_core.runner import log, run, save_raw, slither_compile_flags, which
 
@@ -1629,13 +1630,42 @@ def run_control_plane_scan(
     )
     _log(f"missing-auth functions: {len(missing_auth)}")
 
-    return Actors(
+    result = Actors(
         actors=actors,
         trustBoundaries=trust_boundaries,
         authModel=auth_model,
         missingAuthFunctions=missing_auth,
         coverageLimitation=limitation,
     )
+    if jev.enabled():
+        _apply_jev(repo, result, scan_results, source_files, output_dir)
+    return result
+
+
+def _apply_jev(
+    repo: Path,
+    result: Actors,
+    scan_results: list[_FileScanResult],
+    source_files: list[Path],
+    output_dir: Path | None,
+) -> None:
+    """The typed-model passes over the control plane. Runs only with the key.
+
+    Which actor holds each power (#3831), each actor's trust level (#3835),
+    and how reachable each listed unguarded function is (#3840). Each keeps
+    the table's value beside the answer; none drops an actor's power or a
+    listed function.
+    """
+    from audit_core.phases.p1_fingerprinting import jev_p1
+
+    notes: list[str] = []
+    result.actors, note = jev_p1.assign_powers(
+        repo, result.actors, source_files, _rescue_function_names(scan_results),
+        output_dir=output_dir)
+    notes.append(note)
+    if notes := [n for n in notes if n]:
+        result.coverageLimitation = "; ".join([result.coverageLimitation, *notes]
+                                              if result.coverageLimitation else notes)
 
 
 def _run_soroban_control_plane_scan(

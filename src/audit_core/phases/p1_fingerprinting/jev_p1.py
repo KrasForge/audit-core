@@ -28,7 +28,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from audit_core import jev, jev_questions
+from audit_core import jev, jev_questions, jev_state
 from audit_core.jev import Choice, Noul, Score
 
 PHASE = "p1"
@@ -441,3 +441,146 @@ def decide_composition(
         if state == "yes" or (state == "unknown" and m in h_mixins):
             chosen.append(m)
     return primary, chosen, recs
+
+
+# ── control plane helpers ───────────────────────────────────────────────────
+
+ACTORS = "p1_fingerprinting/actors.json"
+_POWER_RE = re.compile(r"^(\w+) \((.+)\)$")
+
+
+def _file_declaring(repo: Path, files: list[Path], fn: str) -> tuple[str, str]:
+    """``(file, declared name)`` of the first declaration of *fn*, or ``("", "")``.
+
+    Case-insensitive: the emergency-function list is lowercased at collection,
+    and the declaration keeps source case.
+    """
+    pat = re.compile(r"\bfunction\s+(" + re.escape(fn) + r")\s*\(", re.IGNORECASE)
+    for f in sorted(files):
+        try:
+            m = pat.search(f.read_text(errors="replace"))
+        except OSError:
+            continue
+        if m:
+            return _rel(repo, f), m.group(1)
+    return "", ""
+
+
+def _read(repo: Path, rel: str) -> str:
+    try:
+        return (repo / rel).read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+# ── 1.6 which discovered actor holds each power (#3831) ─────────────────────
+
+
+def assign_powers(
+    repo: Path, actors: list, files: list[Path], rescue_fns: list[str], *,
+    output_dir: Path | None,
+) -> tuple[list, str]:
+    """Move each per-function power to the actor the function body says holds it.
+
+    The modifier table attributed a rescue power to the first non-scope actor,
+    or invented a ``_rescuer`` (#2801, #3631). The Choice is over the actors
+    already discovered plus ``anyone`` and ``unknown``, a closed vocabulary, so
+    no new actor name can appear. A confident answer naming another discovered
+    actor moves the power there; ``anyone`` and an unsure answer leave it where
+    the table put it, the unsure ones named in the returned limitation. A
+    scope-defined (auditor-set) actor's powers are never re-asked. An invented
+    ``_rescuer`` left with no power after its rescue power moves is removed.
+
+    Returns ``(actors, limitation)``.
+    """
+    discovered = [a.name for a in actors if not a.name.startswith("_")]
+    if not discovered:
+        return actors, ""
+    by_name = {a.name: a for a in actors}
+    opts: dict[str, str | None] = {n: None for n in discovered}
+    opts["anyone"] = "any caller, no access control"
+    opts["unknown"] = "the code does not show who"
+    question = Choice.of(
+        "Which of these actors holds the power to call this function, judging "
+        "from its modifiers and the role or sender checks in its body?", opts)
+
+    # (holder, power, fn, rel) per question.
+    asks: list[tuple[Any, str, str, str]] = []
+    for a in actors:
+        if a.type == "scope-defined":
+            continue
+        for power in a.powers:
+            m = _POWER_RE.match(power)
+            if m and not power.startswith("upgrade implementation"):
+                asks.append((a, power, m.group(1), m.group(2)))
+    rescue_power = next(
+        ((a, p) for a in actors if a.type != "scope-defined"
+         for p in a.powers if p.startswith("emergency fund movement:")), None)
+    if rescue_power is not None:
+        holder, power = rescue_power
+        for fn in rescue_fns:
+            rel, declared = _file_declaring(repo, files, fn)
+            if rel:
+                asks.append((holder, power, declared, rel))
+
+    reqs = []
+    kept: list[tuple[Any, str, str, str]] = []
+    for holder, power, fn, rel in asks:
+        state = jev_state.function_state(repo, rel, fn, context={"actors": discovered})
+        if "skippedReason" in state:
+            continue
+        reqs.append((state, {"holder": question}, f"{ACTORS}#actors.powers[{power}]"))
+        kept.append((holder, power, fn, rel))
+    results = jev.ask_many(reqs, output_dir=output_dir, phase=PHASE)
+
+    unsure: list[str] = []
+    rescue_votes: dict[str, dict] = {}
+    rescue_unsure = False
+    for (holder, power, fn, rel), res in zip(kept, results, strict=True):
+        ans = res.get("holder") if res else None
+        if ans is None:
+            continue
+        label = jev.choice_label(ans)
+        rec = ans.record(heuristicValue=holder.name)
+        if rescue_power is not None and power == rescue_power[1]:
+            rescue_votes.setdefault(label, {})[fn] = rec
+            rescue_unsure = rescue_unsure or label == "unknown"
+            continue
+        target = by_name.get(label) if label in discovered else None
+        if label == "unknown":
+            unsure.append(power)
+        if target is not None and target is not holder and power in holder.powers:
+            holder.powers.remove(power)
+            if power not in target.powers:
+                target.powers.append(power)
+            if power in holder.enforcedBy:
+                target.enforcedBy[power] = holder.enforcedBy.pop(power)
+            target.jev.setdefault("powers", {})[power] = rec
+        else:
+            holder.jev.setdefault("powers", {})[power] = rec
+
+    if rescue_power is not None and rescue_votes:
+        holder, power = rescue_power
+        named = [lab for lab in rescue_votes if lab in discovered]
+        if len(named) == 1 and not rescue_unsure and set(rescue_votes) == set(named):
+            target = by_name[named[0]]
+            if target is not holder:
+                holder.powers.remove(power)
+                if power not in target.powers:
+                    target.powers.append(power)
+            target.jev.setdefault("powers", {})[power] = rescue_votes[named[0]]
+        else:
+            holder.jev.setdefault("powers", {})[power] = {
+                lab: recs for lab, recs in rescue_votes.items()}
+            if rescue_unsure or len(named) > 1:
+                unsure.append(power)
+    if "_rescuer" in by_name and not by_name["_rescuer"].powers:
+        actors = [a for a in actors if a.name != "_rescuer"]
+
+    limitation = ""
+    if unsure:
+        shown = ", ".join(unsure[:6]) + (" …" if len(unsure) > 6 else "")
+        limitation = (
+            f"the typed model could not say which actor holds {len(unsure)} "
+            f"power(s), so the modifier-table attribution stands for them: {shown}")
+    return actors, limitation

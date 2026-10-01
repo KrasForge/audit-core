@@ -74,6 +74,25 @@ SURFACE_DETECTED = "detected"
 SURFACE_NONE_FOUND = "none-found"
 SURFACE_UNKNOWN = "unknown"
 
+# ── 1.8 / 2.9 / 4.2: can an unprivileged caller reach the state write ──────
+
+#: Row 1.8 of docs/jev-integration.md, read by rows 2.9 (leaf feasibility) and
+#: 4.2 (guarded by what) through the decision id p1 records in actors.json.
+UNPRIVILEGED_REACH = Noul(
+    "Can an unprivileged caller reach the state write in this function body? "
+    "Count a guard wherever it is written: a modifier, an inline check on "
+    "msg.sender, a call to an internal guard helper, a role library, or a "
+    "record keyed on the caller. A pause check is not access control.",
+    true="any caller can reach the state write",
+    false="only a privileged or specific caller can reach the state write",
+)
+
+
+def unprivileged_reach_consumer(listing: str, function: str) -> str:
+    """The consumer row 1.8's answer is recorded under, per listed function."""
+    return f"p1_fingerprinting/actors.json#{listing}.{function}"
+
+
 # ── the shared per-file request ─────────────────────────────────────────────
 
 #: The consumer each shared answer is recorded under. It names every artifact
