@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from audit_core import jev
 from tests.jev_p1_stub import (  # noqa: F401 - fixtures are used by name
     _clean,
@@ -41,7 +43,8 @@ def _in_scope_rule(yes: set[str], unsure: set[str] = frozenset()):
     return rule
 
 
-def test_1_1_keyless_is_unchanged(tmp_path, keyless):
+@pytest.mark.usefixtures("keyless")
+def test_1_1_keyless_is_unchanged(tmp_path):
     from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
 
     repo = _write(tmp_path / "repo", _UNDER_TEST)
@@ -127,7 +130,8 @@ def _bucket_rule(probs: dict[str, float]):
     return rule
 
 
-def test_1_2_keyless_is_unchanged(tmp_path, keyless):
+@pytest.mark.usefixtures("keyless")
+def test_1_2_keyless_is_unchanged(tmp_path):
     from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
 
     repo = _write(tmp_path / "repo", _GOV_SHAPED_BRIDGE)
@@ -203,7 +207,8 @@ def _erc_rule(yes: dict[str, set[str]], unsure: dict[str, set[str]] | None = Non
     return rule
 
 
-def test_1_3_keyless_is_unchanged(tmp_path, keyless):
+@pytest.mark.usefixtures("keyless")
+def test_1_3_keyless_is_unchanged(tmp_path):
     from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
 
     repo = _write(tmp_path / "repo", _ERC_TARGET)
@@ -263,7 +268,8 @@ def _upgrade_rule(yes: set[str]):
     return rule
 
 
-def test_1_4_keyless_claim_holds_the_regex_value(tmp_path, keyless):
+@pytest.mark.usefixtures("keyless")
+def test_1_4_keyless_claim_holds_the_regex_value(tmp_path):
     from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
 
     fp = run_surface_scan(_write(tmp_path / "a", _BARE_INIT), {}, {},
@@ -328,7 +334,8 @@ _SIGNER = {
 }
 
 
-def test_1_5_keyless_is_unchanged(tmp_path, keyless):
+@pytest.mark.usefixtures("keyless")
+def test_1_5_keyless_is_unchanged(tmp_path):
     from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
 
     fp = run_surface_scan(_write(tmp_path / "repo", _SIGNER), {}, {},

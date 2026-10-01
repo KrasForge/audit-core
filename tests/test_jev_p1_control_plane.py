@@ -7,6 +7,8 @@ listed function reachable by an unprivileged caller), all in
 
 from __future__ import annotations
 
+import pytest
+
 from tests.jev_p1_stub import (  # noqa: F401 - fixtures are used by name
     _clean,
     _decision_ids,
@@ -50,7 +52,8 @@ def _by_name(actors: dict) -> dict:
     return {a["name"]: a for a in actors["actors"]}
 
 
-def test_control_plane_keyless_is_unchanged(tmp_path, keyless):
+@pytest.mark.usefixtures("keyless")
+def test_control_plane_keyless_is_unchanged(tmp_path):
     out = _actors(tmp_path, _write(tmp_path / "repo", _VAULT))
     assert not _has_jev(out)
     actors = _by_name(out)

@@ -412,7 +412,7 @@ def decide_composition(
     skeleton = target_skeleton(repo, files)
     if not skeleton:
         return None
-    opts = {p: None for p in primaries}
+    opts: dict[str, str | None] = dict.fromkeys(primaries)
     opts["none"] = "none of these describes the system"
     opts["unknown"] = "the code does not show which"
     qs: dict[str, Any] = {"primary": Choice.of(
@@ -497,7 +497,7 @@ def assign_powers(
     if not discovered:
         return actors, ""
     by_name = {a.name: a for a in actors}
-    opts: dict[str, str | None] = {n: None for n in discovered}
+    opts: dict[str, str | None] = dict.fromkeys(discovered)
     opts["anyone"] = "any caller, no access control"
     opts["unknown"] = "the code does not show who"
     question = Choice.of(
@@ -536,7 +536,7 @@ def assign_powers(
     unsure: list[str] = []
     rescue_votes: dict[str, dict] = {}
     rescue_unsure = False
-    for (holder, power, fn, rel), res in zip(kept, results, strict=True):
+    for (holder, power, fn, _rel_path), res in zip(kept, results, strict=True):
         ans = res.get("holder") if res else None
         if ans is None:
             continue
@@ -570,8 +570,7 @@ def assign_powers(
                     target.powers.append(power)
             target.jev.setdefault("powers", {})[power] = rescue_votes[named[0]]
         else:
-            holder.jev.setdefault("powers", {})[power] = {
-                lab: recs for lab, recs in rescue_votes.items()}
+            holder.jev.setdefault("powers", {})[power] = dict(rescue_votes)
             if rescue_unsure or len(named) > 1:
                 unsure.append(power)
     if "_rescuer" in by_name and not by_name["_rescuer"].powers:
@@ -773,7 +772,7 @@ def _helper_bodies(texts: dict[str, str], calls: Iterable[str]) -> dict[str, str
         name = call.rsplit(".", 1)[-1].strip("() ")
         if not name:
             continue
-        for rel, text in sorted(texts.items()):
+        for _path, text in sorted(texts.items()):
             span = function_body_span(text, name)
             if span is None:
                 continue

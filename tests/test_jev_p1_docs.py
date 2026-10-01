@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from tests.jev_p1_stub import (  # noqa: F401 - fixtures are used by name
     _clean,
     _decision_ids,
@@ -51,7 +53,8 @@ def _recon(tmp_path, repo):
     return run_doc_recon(repo, {}, {}, output_dir=_p1(tmp_path), skip_tools=True).to_dict()
 
 
-def test_1_12_keyless_leaves_spec_drift_empty(tmp_path, keyless):
+@pytest.mark.usefixtures("keyless")
+def test_1_12_keyless_leaves_spec_drift_empty(tmp_path):
     repo = _fee_repo(tmp_path, capped=False)
     _policies(tmp_path)
     recon = _recon(tmp_path, repo)
@@ -120,7 +123,8 @@ def _fork(tmp_path):
     return run_fork_delta(_fork_source(), output_dir=_p1(tmp_path))
 
 
-def test_1_13_keyless_is_unchanged(tmp_path, keyless):
+@pytest.mark.usefixtures("keyless")
+def test_1_13_keyless_is_unchanged(tmp_path):
     from audit_core.phases.p1_fingerprinting.fork_delta import run_fork_delta
 
     art = _fork(tmp_path)
@@ -129,7 +133,8 @@ def test_1_13_keyless_is_unchanged(tmp_path, keyless):
     assert "transfer" in art["forks"][0]["changedHunks"][0]["snippet"]
 
 
-def test_1_13_score_orders_the_queue_and_match_is_untouched(tmp_path, monkeypatch, keyless):
+@pytest.mark.usefixtures("keyless")
+def test_1_13_score_orders_the_queue_and_match_is_untouched(tmp_path, monkeypatch):
     base = _fork(tmp_path / "a")
     keyed(monkeypatch, _fork_rule)
     art = _fork(tmp_path / "b")
@@ -175,13 +180,15 @@ def _surface(tmp_path, repo):
     return run_fingerprinting_questions(repo, {}, {}, {}, {}, output_dir=_p1(tmp_path)).to_dict()
 
 
-def test_1_14_keyless_is_unchanged(tmp_path, keyless):
+@pytest.mark.usefixtures("keyless")
+def test_1_14_keyless_is_unchanged(tmp_path):
     out = _surface(tmp_path, _surface_repo(tmp_path))
     assert [e["target"] for e in out["attackSurface"][:2]] == ["src/Big.sol", "src/Small.sol"]
     assert not _has_jev(out)
 
 
-def test_1_14_score_orders_the_top_five_without_changing_the_set(tmp_path, monkeypatch, keyless):
+@pytest.mark.usefixtures("keyless")
+def test_1_14_score_orders_the_top_five_without_changing_the_set(tmp_path, monkeypatch):
     base = _surface(tmp_path / "a", _surface_repo(tmp_path / "a"))
     stub = keyed(monkeypatch, lambda name, q, state: (
         4 if state["file"] == "src/Small.sol" else 1) if name.startswith("fn.") else None)
@@ -218,7 +225,8 @@ def _completeness(tmp_path, repo):
                                        output_dir=_p1(tmp_path))
 
 
-def test_1_15_keyless_is_unchanged(tmp_path, keyless):
+@pytest.mark.usefixtures("keyless")
+def test_1_15_keyless_is_unchanged(tmp_path):
     out = _completeness(tmp_path, _write(tmp_path / "repo", _SINKS))
     assert {f["node"] for f in out["suppressed"]} == {"protocolFees", "burnedFees"}
     assert out["findings"] == []
@@ -270,7 +278,8 @@ def _suite(tmp_path, repo):
                                                  skip_tools=True)))
 
 
-def test_1_16_keyless_is_unchanged(tmp_path, keyless):
+@pytest.mark.usefixtures("keyless")
+def test_1_16_keyless_is_unchanged(tmp_path):
     ts = _suite(tmp_path, _write(tmp_path / "repo", _SUITE))
     assert ts["categoriesTested"] == ["access-control"]
     assert not _has_jev(ts)

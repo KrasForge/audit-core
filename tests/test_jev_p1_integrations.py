@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
+import pytest
+
 from tests.jev_p1_stub import (  # noqa: F401 - fixtures are used by name
     _clean,
     _decision_ids,
@@ -49,7 +51,8 @@ def _run(tmp_path, repo):
     return run_integration_packs_scan(repo, {}, output_dir=_p1(tmp_path))
 
 
-def test_1_11_keyless_is_unchanged(tmp_path, keyless):
+@pytest.mark.usefixtures("keyless")
+def test_1_11_keyless_is_unchanged(tmp_path):
     out = _run(tmp_path, _write(tmp_path / "repo", _POOLS))
     assert [h["file"] for h in out["integrationHazards"]] == ["src/A.sol", "src/B.sol"]
     assert not _has_jev(out)
@@ -92,7 +95,8 @@ def test_1_11_dependency_import_answer_is_recorded_never_dropped(tmp_path, monke
     assert uni["jev"]["isIntegration"]["src/A.sol"]["heuristicValue"] is True
 
 
-def test_1_11_dependency_keyless_has_no_jev(tmp_path, keyless):
+@pytest.mark.usefixtures("keyless")
+def test_1_11_dependency_keyless_has_no_jev(tmp_path):
     from audit_core.models import _strip_empty_jev
     from audit_core.phases.p1_fingerprinting.dependency_scan import run_dependency_scan
 

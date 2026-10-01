@@ -7,6 +7,8 @@ Rows 1.9 (the token-compatibility rows the pass left ``unknown``) and 1.10
 
 from __future__ import annotations
 
+import pytest
+
 from tests.jev_p1_stub import (  # noqa: F401 - fixtures are used by name
     _clean,
     _decision_ids,
@@ -54,7 +56,8 @@ def _row(vf: dict, fn: str) -> dict:
     return next(e for e in vf["tokenCompatibilityMatrix"] if e["function"] == fn)
 
 
-def test_value_flow_keyless_is_unchanged(tmp_path, keyless):
+@pytest.mark.usefixtures("keyless")
+def test_value_flow_keyless_is_unchanged(tmp_path):
     vf = _vf(tmp_path, _write(tmp_path / "repo", _HELPER_VAULT))
     assert not _has_jev(vf)
     row = _row(vf, "addLiquidity")
