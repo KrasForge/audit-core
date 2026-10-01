@@ -1428,3 +1428,68 @@ def confirm_intentional_sinks(
         recs[n] = a.record(heuristicValue="intentional", threshold=INTENTIONAL_SINK_TAU,
                            suppressed=suppressed)
     return keep, recs
+
+
+# ── 1.16 test categories from test bodies (#3878) ───────────────────────────
+
+TEST_CATEGORIES: dict[str, str] = {
+    "reentrancy": "a reentrant call back into the protocol",
+    "replay": "replaying a signature, message or transaction",
+    "rounding": "rounding, precision loss or dust",
+    "upgrade": "upgrading the implementation or its storage",
+    "access-control": "a caller without the right role or owner being refused",
+    "overflow": "arithmetic overflow or underflow",
+    "flash-loan": "a flash loan",
+    "frontrun": "front-running, sandwiching or other MEV ordering",
+}
+_TEST_FN_RE = re.compile(r"\bfunction\s+((?:test|invariant|statefulFuzz)\w*)\s*\(")
+_CALLED_RE = re.compile(r"\.(\w+)\s*\(")
+
+
+def decide_test_categories(
+    repo: Path, test_paths: list[str], heuristic: list[str], *,
+    output_dir: Path | None,
+) -> tuple[list[str], dict] | None:
+    """``(categoriesTested, record)`` with the body-decided categories added.
+
+    Categories were matched on test names only (#3169), so a category a test
+    exercises under an unrelated name read as untested. One request per test
+    file, a Noul per (test, category) over the test bodies and the target
+    functions they call. A category is added only on a confident yes, and the
+    addition carries its decision ids. Because "untested" is a claim about
+    absence, nothing here removes a category: the name-matched set stays, as
+    ``heuristicValue`` too. ``None`` when nothing was answered.
+    """
+    from audit_core.source_bodies import function_body_span
+
+    reqs, kept = [], []
+    for rel in test_paths:
+        text = _read(repo, rel)
+        tests: dict[str, str] = {}
+        for m in _TEST_FN_RE.finditer(text):
+            span = function_body_span(text, m.group(1))
+            if span is not None:
+                tests[m.group(1)] = text[span[0]:span[2] + 1]
+        if not tests:
+            continue
+        called = sorted({c for b in tests.values() for c in _CALLED_RE.findall(b)})
+        qs = {f"{t}.{c}": Noul(f"Does the test {t} exercise {what}?")
+              for t in tests for c, what in TEST_CATEGORIES.items()}
+        cons = {k: f"{FP}#testScan.categoriesTested.{k.split('.', 1)[1]}" for k in qs}
+        reqs.append(({"file": rel, "tests": tests, "calledFunctions": called}, qs, cons))
+        kept.append(rel)
+    if not reqs:
+        return None
+    added: dict[str, dict] = {}
+    answered = False
+    for rel, res in zip(kept, jev.ask_many(reqs, output_dir=output_dir, phase=PHASE),
+                        strict=True):
+        for name, a in (res.answers or {}).items() if res else ():
+            answered = True
+            test, cat = name.split(".", 1)
+            if jev.noul_state(a) == "yes":
+                added.setdefault(cat, {})[f"{rel}:{test}"] = a.record()
+    if not answered:
+        return None
+    cats = sorted(set(heuristic) | set(added))
+    return cats, {"heuristicValue": list(heuristic), "categoriesTested": added}

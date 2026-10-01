@@ -245,3 +245,54 @@ def test_1_15_suppression_needs_the_high_bar(tmp_path, monkeypatch):
     sent = next(c[0] for c in stub.calls if c[0].get("node") == "burnedFees")
     assert sent["policies"] == ["burnedFees are burned forever"]
     assert "src/F.sol:pay" in sent["functions"]
+
+
+# ── 1.16 test categories from bodies (#3878) ────────────────────────────────
+
+_SUITE = {
+    "src/Vault.sol": "pragma solidity ^0.8.0;\ncontract Vault { function withdraw() external {} }\n",
+    "test/Vault.t.sol": (
+        "pragma solidity ^0.8.0;\n"
+        "contract VaultTest {\n"
+        "  function testWithdrawTwice() public { attacker.attack(); vault.withdraw(); }\n"
+        "  function testOnlyOwnerCanPause() public { vault.pause(); }\n"
+        "}\n"),
+}
+
+
+def _suite(tmp_path, repo):
+    from dataclasses import asdict
+
+    from audit_core.models import _strip_empty_jev
+    from audit_core.phases.p1_fingerprinting.test_scan import run_test_scan
+
+    return _strip_empty_jev(asdict(run_test_scan(repo, {}, {}, {}, output_dir=_p1(tmp_path),
+                                                 skip_tools=True)))
+
+
+def test_1_16_keyless_is_unchanged(tmp_path, keyless):
+    ts = _suite(tmp_path, _write(tmp_path / "repo", _SUITE))
+    assert ts["categoriesTested"] == ["access-control"]
+    assert not _has_jev(ts)
+
+
+def test_1_16_body_decided_category_is_added_never_removed(tmp_path, monkeypatch):
+    def rule(name, q, state):
+        test, cat = name.split(".", 1)
+        if test == "testWithdrawTwice" and cat == "reentrancy":
+            return 0.92
+        if test == "testWithdrawTwice" and cat == "flash-loan":
+            return 0.5
+        return 0.05
+
+    stub = keyed(monkeypatch, rule)
+    ts = _suite(tmp_path, _write(tmp_path / "repo", _SUITE))
+    # #3169: the reentrancy test with an unrelated name is no longer untested;
+    # the name-matched category stays though the body answer was no; the
+    # unsure flash-loan answer adds nothing.
+    assert ts["categoriesTested"] == ["access-control", "reentrancy"]
+    rec = ts["jev"]["categoriesTested"]["reentrancy"]["test/Vault.t.sol:testWithdrawTwice"]
+    assert rec["decisionId"] in _decision_ids(tmp_path / "out")
+    assert ts["jev"]["heuristicValue"] == ["access-control"]
+    [call] = [c for c in stub.calls if c[0].get("file") == "test/Vault.t.sol"]
+    assert "attack" in call[0]["calledFunctions"]

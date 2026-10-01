@@ -1296,6 +1296,7 @@ async def test_scan(
     ctx: Context | None = None,
 ) -> dict:
     """Phase 1.2.5 — Existing test suite analysis, coverage baseline."""
+    from audit_core.models import _strip_empty_jev
     from audit_core.phases.p1_fingerprinting.test_scan import run_test_scan
 
     r, o = _resolve(repo, output_dir)
@@ -1305,7 +1306,7 @@ async def test_scan(
     env = _upstream(o, "p1_fingerprinting", "environment.json")
     result = run_test_scan(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    existing_fp["testScan"] = asdict(result)
+    existing_fp["testScan"] = _strip_empty_jev(asdict(result))
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 

@@ -1841,6 +1841,7 @@ def _cmd_dependency_scan(args: argparse.Namespace) -> None:
 def _cmd_test_scan(args: argparse.Namespace) -> None:
     from dataclasses import asdict
 
+    from audit_core.models import _strip_empty_jev
     from audit_core.phases.p1_fingerprinting.test_scan import run_test_scan
 
     repo = args.repo.resolve()
@@ -1890,7 +1891,7 @@ def _cmd_test_scan(args: argparse.Namespace) -> None:
             fp_data = json.loads(fp_path.read_text())
         except (json.JSONDecodeError, OSError):
             pass
-    fp_data["testScan"] = asdict(ts)
+    fp_data["testScan"] = _strip_empty_jev(asdict(ts))
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 

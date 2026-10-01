@@ -1056,6 +1056,11 @@ class SuiteScan:
     #: "no tests exist" and "tests exist and cannot run" are different findings
     #: with different remediation, and this used to be a log line. (#3563)
     coverageLimitation: str = ""
+    #: Typed-decision answers: the categories a test BODY exercises, added to
+    #: ``categoriesTested`` with their decision ids, and the name-matched set
+    #: as ``heuristicValue``. Never removes a category. Absent without
+    #: ``TYPESAFE_API_KEY``. (#3878)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
