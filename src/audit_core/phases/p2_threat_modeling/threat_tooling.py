@@ -1392,6 +1392,90 @@ def _detect_protocol_types(
     return sorted(types)
 
 
+# ── typed-decision model: template selection from the shared answer (#3762) ─
+#
+# The keyword pass above is the third protocol-type guess in the pipeline, and
+# it once instantiated a governance-takeover tree for a Cosmos bridge (#3313,
+# #3292). Rows 0.7 and 1.2 ask the model the protocol type (a Choice) and the
+# category buckets (a Noul each); the questions are defined once in
+# audit_core.jev_questions and their answers sit in jev-decisions.json. This
+# asks nothing: it reads those answers by question text and lets them
+# arbitrate the six template types they cover. At or above NOUL_YES a type is
+# instantiated; at or below NOUL_NO, from a category Noul or from a confident
+# Choice, it is not; in between, or with no upstream answer, the keyword
+# answer stands. Types the answers do not cover (upgradeable, the Soroban
+# trees) are never touched.
+
+_TREE_TYPE_EVIDENCE: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "vault": (frozenset({"vault", "yield-aggregator", "asset-management", "yield-tokenization"}),
+              frozenset({"vault-erc4626"})),
+    "bridge": (frozenset({"bridge"}), frozenset({"bridge-messaging"})),
+    "lending": (frozenset({"lending", "stablecoin"}), frozenset({"lending-cdp"})),
+    "dex": (frozenset({"amm", "orderbook-dex", "aggregator-router"}), frozenset({"amm-dex"})),
+    "governance": (frozenset({"governance", "dao-treasury"}), frozenset({"governance-timelock"})),
+    "zk": (frozenset({"zk"}), frozenset()),
+}
+
+
+def _upstream_type_evidence(output_dir: Path | None) -> dict[str, dict]:
+    """``tree type -> {probability, decisionId, source, decisive}`` from p0/p1."""
+    from audit_core import jev
+    from audit_core.jev_questions import PROTOCOL_CATEGORY, PROTOCOL_TYPE
+
+    if output_dir is None or not jev.enabled():
+        return {}
+    category_q = {q.instructions: bucket for bucket, q in PROTOCOL_CATEGORY.items()}
+    best: dict[str, dict] = {}
+
+    def offer(ttype: str, p: float, did: str, source: str, decisive: bool) -> None:
+        cur = best.get(ttype)
+        if cur is None or p > cur["probability"]:
+            best[ttype] = {"probability": round(p, 4), "decisionId": did,
+                           "source": source, "decisive": decisive or bool(cur and cur["decisive"])}
+        elif decisive:
+            cur["decisive"] = True
+
+    for r in jev.load_decisions(output_dir).get("decisions") or []:
+        if not isinstance(r, dict):
+            continue
+        q = str(r.get("question") or "")
+        did = str(r.get("id") or "")
+        if q == PROTOCOL_TYPE.instructions and r.get("primitive") == "choice":
+            probs = r.get("probabilities") or {}
+            confident = float(r.get("confidence") or 0) >= jev.CHOICE_MIN_CONFIDENCE
+            for ttype, (labels, _b) in _TREE_TYPE_EVIDENCE.items():
+                p = max((float(probs.get(lab) or 0.0) for lab in labels), default=0.0)
+                offer(ttype, p, did, "protocolType", confident)
+        elif q in category_q and r.get("primitive") == "noul":
+            bucket = category_q[q]
+            for ttype, (_l, buckets) in _TREE_TYPE_EVIDENCE.items():
+                if bucket in buckets:
+                    offer(ttype, float(r.get("probability") or 0.0), did, "category", True)
+    return best
+
+
+def _arbitrate_protocol_types(
+    heuristic: list[str], evidence: dict[str, dict],
+) -> tuple[list[str], dict[str, dict]]:
+    """The template types to build, and the record for each the model decided."""
+    from audit_core import jev
+
+    chosen = set(heuristic)
+    records: dict[str, dict] = {}
+    for ttype, ev in evidence.items():
+        p = ev["probability"]
+        kw = ttype in heuristic
+        if p >= jev.NOUL_YES:
+            chosen.add(ttype)
+        elif p <= jev.NOUL_NO and ev["decisive"]:
+            chosen.discard(ttype)
+        else:
+            continue
+        records[ttype] = {"decisionId": ev["decisionId"], "probability": p,
+                          "source": ev["source"], "heuristicValue": kw}
+    return sorted(chosen), records
+
+
 # A boundary's validation only counts as a defense when it reads as an actual
 # check/control, not a bare description of what crosses the boundary.
 _DEFENSE_INDICATORS = (
@@ -1475,12 +1559,18 @@ def _build_boundary_tree(trust_boundaries: list[dict]) -> AttackTree | None:
 def build_attack_trees(
     fingerprint: dict,
     existing_tm: dict,
+    *,
+    output_dir: Path | None = None,
 ) -> list[AttackTree]:
     """Build protocol-type-aware attack trees from fingerprint and threat model."""
     trust_boundaries = existing_tm.get("trustBoundaries", [])
     risk_clusters = existing_tm.get("riskClusters", [])
 
     proto_types = _detect_protocol_types(fingerprint, trust_boundaries, risk_clusters)
+    type_records: dict[str, dict] = {}
+    evidence = _upstream_type_evidence(output_dir)
+    if evidence:
+        proto_types, type_records = _arbitrate_protocol_types(proto_types, evidence)
     _log(f"detected protocol types for attack trees: {proto_types or ['(none)']}")
 
     trees: list[AttackTree] = []
@@ -1495,6 +1585,8 @@ def build_attack_trees(
                 id=tree_id,
                 protocolType=proto_type,
                 root=root,
+                jev={"protocolType": type_records[proto_type]}
+                if proto_type in type_records else {},
             ))
 
     # Add boundary-derived tree
@@ -1902,7 +1994,7 @@ def run_threat_tooling(
         result.topBugClasses = merged_bcs
 
     # Attack trees — build from fingerprint + accumulated threat model
-    attack_trees = build_attack_trees(fp, result.to_dict())
+    attack_trees = build_attack_trees(fp, result.to_dict(), output_dir=output_dir)
     if attack_trees:
         result.attackTrees = attack_trees
 

@@ -2390,6 +2390,9 @@ class AttackTree:
     id: str = ""
     protocolType: str = ""
     root: AttackTreeNode = field(default_factory=AttackTreeNode)
+    #: The upstream typed-model decision that selected this template, beside
+    #: the keyword selection. Empty with the model off. (#3762)
+    jev: dict = field(default_factory=dict)
 
 
 # ── attack-scenarios.json (ASP cut-set enumeration, #2013) ───────────────

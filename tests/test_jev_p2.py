@@ -652,3 +652,62 @@ def test_2_7_model_cells_carry_ids_through_threat_tooling(keyed, repo, out):
     spoof = [c for c in tm["riskClusters"] if c["name"].endswith("spoofing")]
     assert spoof and spoof[0]["jev"]["stride"]["heuristicValue"] is False
     assert set(_jev_ids(tm)) <= _recorded(out)
+
+
+# ── 2.8 shared protocol-type answer selects the tree templates (#3762) ─────
+
+# The #3313 shape: the keyword pass reads the fingerprint category as
+# governance, the target is a bridge.
+GOV_FP = {"category": "governance", "ercsDetected": []}
+
+
+def _record_protocol_type(keyed, out, probs: dict, conf: float = 0.9):
+    from audit_core.jev_questions import PROTOCOL_TYPE
+
+    top = max(probs, key=probs.get)
+    keyed(lambda s, n, q: {"type": "choice", "choice": top, "confidence": conf,
+                           "probabilities": probs} if n == "protocolType" else None)
+    jev.ask({"code": "contract Bridge {}"}, {"protocolType": PROTOCOL_TYPE},
+            output_dir=out.parent, phase="p0",
+            consumer="p0_scoping/target-profile.json#protocolType")
+
+
+def test_2_8_keyless_selection_unchanged(keyless, out):
+    from audit_core.phases.p2_threat_modeling.threat_tooling import build_attack_trees
+
+    plain = build_attack_trees(GOV_FP, {})
+    with_dir = build_attack_trees(GOV_FP, {}, output_dir=out)
+    assert [t.id for t in plain] == [t.id for t in with_dir]
+    assert any(t.protocolType == "governance" for t in plain)
+    assert all(not t.jev for t in with_dir)
+
+
+def test_2_8_no_upstream_answer_is_unchanged(keyed, out):
+    from audit_core.phases.p2_threat_modeling.threat_tooling import build_attack_trees
+
+    fake = keyed()
+    trees = build_attack_trees(GOV_FP, {}, output_dir=out)
+    assert any(t.protocolType == "governance" for t in trees)
+    assert fake.calls == []  # 2.8 reads; it never asks
+
+
+def test_2_8_upstream_choice_drops_the_governance_tree(keyed, out):
+    from audit_core.phases.p2_threat_modeling.threat_tooling import build_attack_trees
+
+    probs = {"bridge": 0.92, "governance": 0.02, "vault": 0.01}
+    _record_protocol_type(keyed, out, probs)
+    trees = build_attack_trees(GOV_FP, {}, output_dir=out)
+    types = {t.protocolType for t in trees}
+    assert "governance" not in types
+    assert "bridge" in types
+    bridge = next(t for t in trees if t.protocolType == "bridge")
+    assert bridge.jev["protocolType"]["heuristicValue"] is False
+    assert bridge.jev["protocolType"]["decisionId"] in _recorded(out)
+
+
+def test_2_8_unconfident_choice_does_not_drop(keyed, out):
+    from audit_core.phases.p2_threat_modeling.threat_tooling import build_attack_trees
+
+    _record_protocol_type(keyed, out, {"lending": 0.4, "governance": 0.2}, conf=0.4)
+    trees = build_attack_trees(GOV_FP, {}, output_dir=out)
+    assert any(t.protocolType == "governance" for t in trees)
