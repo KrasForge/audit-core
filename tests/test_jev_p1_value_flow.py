@@ -95,3 +95,55 @@ def test_1_9_only_unknown_rows_are_asked_and_four_states_hold(tmp_path, monkeypa
         if base_row[d]["status"] != "unknown":
             assert row[d] == base_row[d]
         assert row[d]["status"] in {"safe", "unsafe", "notApplicable", "unknown"}
+
+
+# ── 1.10 custody, rounding, MEV, accounting (#3852) ─────────────────────────
+
+
+def _roles_rule(sandwich: dict[str, float], frontrun: dict[str, float],
+                acct: tuple[str, float] = ("balance-tracking", 0.9)):
+    def rule(name, q, state):
+        fn = state.get("name") if isinstance(state, dict) else None
+        if name == "custodyRole":
+            return ("direct", 0.9)
+        if name == "rounding":
+            return ("down", 0.9)
+        if name == "mev.sandwich":
+            return sandwich.get(fn, 0.05)
+        if name == "mev.frontrun":
+            return frontrun.get(fn, 0.05)
+        if name.startswith("mev."):
+            return 0.05
+        if name == "accountingModel":
+            return acct
+        return 0.5 if name in _DIMS else None
+    return rule
+
+
+def test_1_10_answers_land_beside_the_heuristic(tmp_path, monkeypatch):
+    keyed(monkeypatch, _roles_rule({"swap": 0.9, "addLiquidity": 0.1}, {"swap": 0.9}))
+    vf = _vf(tmp_path, _write(tmp_path / "repo", _HELPER_VAULT))
+    fns = vf["jev"]["functions"]
+    ids = _decision_ids(tmp_path / "out")
+    for key in ("src/Pool.sol:addLiquidity", "src/Pool.sol:swap"):
+        assert fns[key]["custodyRole"]["answer"] == "direct"
+        assert fns[key]["custodyRole"]["decisionId"] in ids
+        assert "heuristicValue" in fns[key]["custodyRole"]
+    # A confident vector flags the function; nothing is removed from a list.
+    assert "swap (src/Pool.sol)" in vf["mevExposure"]["frontrunTargets"]
+    assert "addLiquidity (src/Pool.sol)" in vf["mevExposure"]["sandwichTargets"]
+    # Every sandwich target has an answered vector, so the placeholder goes.
+    assert "NOT DETECTED" not in vf["mevExposure"]["slippageProtection"]
+    assert vf["jev"]["slippageProtection"]["heuristicValue"] == "NOT DETECTED: review needed"
+    # A filled rounding direction is not clobbered.
+    assert vf["roundingStrategy"]["direction"] == "default (Solidity truncation)"
+    assert vf["accountingModel"] == "balance-tracking"
+    assert vf["jev"]["accountingModel"]["heuristicValue"] == "share-based"
+
+
+def test_1_10_unsure_answers_flag_nothing(tmp_path, monkeypatch):
+    keyed(monkeypatch, _roles_rule({"swap": 0.5}, {"swap": 0.5}, ("debt-tracking", 0.4)))
+    vf = _vf(tmp_path, _write(tmp_path / "repo", _HELPER_VAULT))
+    assert vf["mevExposure"]["frontrunTargets"] == []
+    assert vf["mevExposure"]["slippageProtection"] == "NOT DETECTED: review needed"
+    assert vf["accountingModel"] == "share-based"

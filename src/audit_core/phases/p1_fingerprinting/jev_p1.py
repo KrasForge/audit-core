@@ -861,3 +861,160 @@ def answer_token_compat_unknowns(
                 check.status, check.safe = "unsafe", False
             check.jev = a.record(heuristicValue="unknown")
     return len(kept)
+
+
+# ── 1.10 custody role, rounding, MEV per function; accounting model (#3852) ─
+
+CUSTODY_ROLES: dict[str, str] = {
+    "direct": "the contract holds the value at its own address",
+    "external": "the function routes the value into an external protocol",
+    "accountingOnly": "the function records value it does not hold",
+    "none": "the function moves no value the protocol custodies",
+    "unknown": "the code does not show which",
+}
+ROUNDING: dict[str, str] = {
+    "up": "results round up (ceil), in the protocol's favour on a payout",
+    "down": "results round down (floor / truncation)",
+    "mixed": "some paths round up and others down",
+    "none": "the function does no rounding division",
+    "unknown": "the code does not show which",
+}
+MEV_VECTORS: dict[str, str] = {
+    "sandwich": "a sandwich attack (price moved before and after the call)",
+    "frontrun": "front-running (an observer acting first on the pending call)",
+    "backrun": "back-running (an observer profiting right after the call)",
+    "jit": "just-in-time liquidity around the call",
+}
+_MEV_LIST = {"sandwich": "sandwichTargets", "frontrun": "frontrunTargets",
+             "backrun": "backrunTargets"}
+ACCOUNTING_MODELS: tuple[str, ...] = (
+    "ERC-4626 vault", "share-based", "debt-tracking", "reward-index",
+    "balance-tracking", "none detected", "unknown")
+_ARITH_CALL_RE = re.compile(r"\b(\w*(?:[Mm]ul|[Dd]iv|[Rr]ound|[Cc]eil|[Ff]loor)\w*)\s*\(")
+_ROUNDING_TEXT = {"up": "up (ceil)", "down": "down (floor)", "mixed": "mixed (up and down)"}
+
+
+def _custody_heuristic(custody: Any, rel: str) -> str:
+    for role, entries in (("direct", custody.direct), ("external", custody.external),
+                          ("accountingOnly", custody.accountingOnly)):
+        if any(e == rel or e.startswith(f"{rel} ") or e.startswith(f"{rel}:") for e in entries):
+            return role
+    return ""
+
+
+def decide_value_flow_roles(
+    repo: Path, vf: Any, files: list[Path], ercs: list[str], *,
+    output_dir: Path | None,
+) -> None:
+    """Typed answers for custody role, rounding direction and MEV exposure.
+
+    Helper-name heuristics guessed each of these: the custody role is "a
+    category guess" (#3323), and the MEV summary emitted "NOT DETECTED: review
+    needed" whenever nothing matched. One request per value-moving function (the
+    token-compatibility matrix's functions), over its body, its arithmetic
+    helpers and the ERC set. Every answer lands under ``vf.jev`` beside the
+    heuristic value. A confident MEV yes adds the function to that vector's
+    target list (a flag, never a removal); an unsure one leaves it unflagged.
+    The rounding direction fills only a blank, and only when the confident
+    answers agree. The accounting model is a target-level Choice fed by the
+    per-function custody answers; a confident one replaces the keyword label,
+    which stays as ``heuristicValue``.
+    """
+    from audit_core.source_bodies import function_body
+
+    texts = _texts(repo, files)
+    q_custody = Choice.of("Which custody role does this function play for the value it moves?",
+                          CUSTODY_ROLES)
+    q_round = Choice.of("Which way do this function's divisions round?", ROUNDING)
+    seen: set[str] = set()
+    reqs, kept = [], []
+    for entry in vf.tokenCompatibilityMatrix:
+        key = f"{entry.file}:{entry.function}"
+        if key in seen:
+            continue
+        seen.add(key)
+        body = function_body(texts.get(entry.file, ""), entry.function) or ""
+        helpers = _helper_bodies(texts, _ARITH_CALL_RE.findall(body))
+        state = jev_state.function_state(
+            repo, entry.file, entry.function,
+            context={"arithmeticHelpers": helpers, "tokens": list(ercs)})
+        if "skippedReason" in state:
+            continue
+        qs: dict[str, Any] = {"custodyRole": q_custody, "rounding": q_round}
+        for v, what in MEV_VECTORS.items():
+            qs[f"mev.{v}"] = Noul(f"Is this function exposed to {what}?")
+        cons = {k: f"{VF}#jev.functions[{key}].{k}" for k in qs}
+        reqs.append((state, qs, cons))
+        kept.append((entry, key))
+    if not reqs:
+        return
+    results = jev.ask_many(reqs, output_dir=output_dir, phase=PHASE)
+
+    functions: dict[str, dict] = {}
+    custody_labels: dict[str, str] = {}
+    directions: set[str] = set()
+    sandwich_answered: dict[str, dict] = {}
+    for (entry, key), res in zip(kept, results, strict=True):
+        if not res:
+            continue
+        loc = f"{entry.function} ({entry.file})"
+        out: dict[str, Any] = {}
+        a = res.get("custodyRole")
+        if a is not None:
+            out["custodyRole"] = a.record(heuristicValue=_custody_heuristic(vf.valueCustody, entry.file))
+            custody_labels[key] = jev.choice_label(a)
+        a = res.get("rounding")
+        if a is not None:
+            out["rounding"] = a.record(heuristicValue=vf.roundingStrategy.direction)
+            label = jev.choice_label(a)
+            if label in _ROUNDING_TEXT:
+                directions.add(label)
+        for v in MEV_VECTORS:
+            a = res.get(f"mev.{v}")
+            if a is None:
+                continue
+            listed = _MEV_LIST.get(v)
+            targets = getattr(vf.mevExposure, listed) if listed else None
+            out.setdefault("mev", {})[v] = a.record(
+                heuristicValue=bool(targets is not None and loc in targets))
+            state = jev.noul_state(a)
+            if state == "yes" and targets is not None and loc not in targets:
+                targets.append(loc)
+            if v == "sandwich" and state != "unknown":
+                sandwich_answered[loc] = out["mev"][v]
+        if out:
+            functions[key] = out
+    if not functions:
+        return
+    vf.jev["functions"] = functions
+
+    if not vf.roundingStrategy.direction and directions:
+        if directions == {"up"} or directions == {"down"}:
+            vf.roundingStrategy.direction = _ROUNDING_TEXT[next(iter(directions))]
+        else:
+            vf.roundingStrategy.direction = _ROUNDING_TEXT["mixed"]
+        vf.jev["roundingDirection"] = {"heuristicValue": "",
+                                       "from": sorted(directions)}
+
+    old = vf.mevExposure.slippageProtection
+    targets = list(vf.mevExposure.sandwichTargets)
+    if old == "NOT DETECTED: review needed" and targets and all(
+            t in sandwich_answered for t in targets):
+        exposed = [t for t in targets if sandwich_answered[t]["probability"] >= jev.NOUL_YES]
+        vf.mevExposure.slippageProtection = (
+            f"model-assessed: {len(exposed)} of {len(targets)} sandwich target(s) "
+            f"exposed with no slippage parameter detected")
+        vf.jev["slippageProtection"] = {
+            "heuristicValue": old, "answers": {t: sandwich_answered[t] for t in targets}}
+
+    q_acct = Choice.of("Which accounting model does this system use?", ACCOUNTING_MODELS)
+    involved = [f for f in files if _rel(repo, f) in {k.split(":", 1)[0] for k in functions}]
+    r = jev.ask({"custody": custody_labels, "skeleton": target_skeleton(repo, involved)},
+                {"accountingModel": q_acct}, output_dir=output_dir, phase=PHASE,
+                consumer={"accountingModel": f"{VF}#accountingModel"})
+    a = r.get("accountingModel") if r else None
+    if a is not None:
+        vf.jev["accountingModel"] = a.record(heuristicValue=vf.accountingModel)
+        label = jev.choice_label(a)
+        if label != "unknown":
+            vf.accountingModel = label

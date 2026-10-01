@@ -1461,6 +1461,11 @@ class ValueFlow(_Artefact):
     approvalExposure: list[ApprovalExposureEntry] = field(default_factory=list)
     permit2Usage: list[Permit2Entry] = field(default_factory=list)
     signatureSemantics: SignatureSemantics = field(default_factory=SignatureSemantics)
+    #: Typed-decision answers per value-moving function (``functions``: custody
+    #: role, rounding direction, MEV vectors) and for the target-level
+    #: ``accountingModel``, each beside the helper-name value it sits next to.
+    #: Absent without ``TYPESAFE_API_KEY``. (#3852)
+    jev: dict = field(default_factory=dict)
 
 
 # ── value-flow-completeness.json ────────────────────────────────────────────
