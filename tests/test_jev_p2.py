@@ -993,3 +993,92 @@ def test_2_13_collusion_plausibility_follows_joint_custody(keyed, out):
     assert len(h["jev"]["plausibility"]["preconditions"]) == 3
     assert set(_jev_ids(joint)) <= _recorded(out)
     assert h["score"] == round(h["estProfit"] * h["plausibility"], 4)
+
+
+# ── 2.14 / 2.15 one priority Score per entry point (#3792, #3798) ──────────
+
+
+def _surface():
+    return {"attackSurface": [{"target": t, "rationale": "", "priority": ""}
+                              for t in ("previewDeposit", "deposit", "setFee", "rescue")]}
+
+
+SELECTOR_FP = {"structuralFingerprints": [
+    {"functionBoundaries": [{"name": "", "selector": "1feeab12"}]}]}
+
+
+def _plan(repo, out, fp=None):
+    from audit_core.phases.p2_threat_modeling.review_planning import run_review_planning
+
+    return run_review_planning(repo, fp or {}, {}, _surface(), {}, output_dir=out,
+                               skip_tools=True).to_dict()["reviewQueue"]
+
+
+def _by_body(state, name, q):
+    body = state["function"]
+    if " view " in body:
+        return score(0, 4)
+    if "onlyOwner" in body:
+        return score(1, 4)
+    return score(3, 4)
+
+
+def test_2_14_keyless_queue_unchanged(keyless, repo, out):
+    from audit_core.phases.p2_threat_modeling.review_planning import (
+        _build_review_queue,
+        _extract_entry_points,
+    )
+
+    q = _plan(repo, out)
+    expected = _build_review_queue(_extract_entry_points(_surface(), {}), [], [])
+    assert [(e["priority"], e["entryPoint"]) for e in q] == [
+        (e.priority, e.entryPoint) for e in expected]
+    assert _no_jev_anywhere(q)
+
+
+def test_2_14_preview_is_not_critical_and_queue_orders_by_score(keyed, repo, out):
+    keyed(_by_body)
+    q = _plan(repo, out)
+    by = {e["entryPoint"]: e for e in q}
+    assert by["previewDeposit"]["priority"] != 1
+    assert by["deposit"]["priority"] == 1
+    assert by["setFee"]["priority"] == 3  # keyword "fee" made it critical
+    assert by["setFee"]["jev"]["priority"]["heuristicValue"] == 1
+    assert q[0]["entryPoint"] == "deposit"
+    assert set(_jev_ids(q)) <= _recorded(out)
+
+
+def test_2_14_selector_only_entry_is_not_tiered(keyed, repo, out):
+    keyed(lambda s, n, q: score(3, 4))
+    q = _plan(repo, out, SELECTOR_FP)
+    sel = next(e for e in q if e["entryPoint"].startswith("0x"))
+    assert sel["priority"] == 3 and not sel.get("jev")
+
+
+def test_2_15_drivers_ride_in_the_same_request(keyed, repo, out):
+    from audit_core.phases.p2_threat_modeling.review_planning import run_review_planning
+
+    fake = keyed(lambda s, n, q: score(2, 4))
+    surface = {**_surface(), "testCoverage": {"untestedCriticalPaths": ["deposit"]}}
+    run_review_planning(repo, {}, {}, surface, {}, output_dir=out, skip_tools=True)
+    states = {s["entryPoint"]: s for s, _q in fake.calls}
+    assert states["deposit"]["drivers"]["untested"] is True
+    assert states["setFee"]["drivers"]["untested"] is False
+    # one Score per entry, never a second request for the drivers
+    assert len(fake.calls) == len(states)
+
+
+def test_2_15_low_confidence_keeps_the_heuristic_order(keyed, repo, out):
+    from audit_core.phases.p2_threat_modeling.review_planning import (
+        _build_review_queue,
+        _extract_entry_points,
+    )
+
+    # Every answer below the bar and all of equal value: the tiers stay the
+    # keyword tiers and the order within a tier stays the heuristic order.
+    keyed(lambda s, n, q: score(3, 4, conf=0.3))
+    q = _plan(repo, out)
+    expected = _build_review_queue(_extract_entry_points(_surface(), {}), [], [])
+    assert [(e["priority"], e["entryPoint"]) for e in q] == [
+        (e.priority, e.entryPoint) for e in expected]
+    assert all(e["jev"]["priority"]["heuristicValue"] == e["priority"] for e in q if e.get("jev"))

@@ -2312,6 +2312,9 @@ class ReviewQueueEntry:
     externalCalls: list[str] = field(default_factory=list)
     accessControl: str = ""
     crossFunctionDeps: list[str] = field(default_factory=list)
+    #: The typed-model priority Score beside the keyword tier + boost stack
+    #: (``heuristicValue``). Empty with the model off. (#3792, #3798)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
