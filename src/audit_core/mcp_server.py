@@ -6749,6 +6749,7 @@ async def exploit_chains(
     repo: str,
     output_dir: str | None = None,
     framework: str = "foundry",
+    skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 6.7 — Chained / multi-step exploit construction.
@@ -6786,6 +6787,7 @@ async def exploit_chains(
         # The target tree is what makes an edge falsifiable: without it every
         # atom is a word out of auditor prose. (#3693)
         repo=r, scope=_upstream(o, "p0_scoping", "scope.json"),
+        skip_tools=skip_tools,
     )
     return await _write_and_return(p6 / "exploit-chains.json", result, ctx)
 
@@ -6795,6 +6797,7 @@ async def optimal_exploit_chains(
     repo: str,
     output_dir: str | None = None,
     max_steps: int = 6,
+    skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 6.7 — Impact-optimal exploit-chain composition via clingo ASP.
@@ -6818,7 +6821,10 @@ async def optimal_exploit_chains(
     result = run_optimal_exploit_chains(
         validated or None, candidates=candidates or None, max_steps=max_steps,
         # Typed atoms come from the target's own identifiers (#3694, #3697).
-        repo=r, scope=_upstream(o, "p0_scoping", "scope.json"))
+        repo=r, scope=_upstream(o, "p0_scoping", "scope.json"),
+        # Passed so this lane can reuse p3's slither capture and resolve the
+        # PoCs it executes; it was left out, unlike the heuristic lane. (#3696)
+        output_dir=o, skip_tools=skip_tools)
     return await _write_and_return(
         p6 / "optimal-exploit-chains.json", result.to_dict(), ctx)
 
