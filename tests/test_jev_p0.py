@@ -862,3 +862,198 @@ def test_dependency_reconciliation_unsure_keeps_review(tmp_path, stub):
     repo = write(tmp_path / "r", DEP_REPO)
     deps = _deps(repo, tmp_path / "o" / "p0_scoping")
     assert any(d["recommendation"] == "review" for d in deps.values())
+
+
+# ── 0.13 readiness documents, 0.14 questionnaire pre-fill ──────────────────
+
+INTAKE_REPO = {
+    "README.md": "# Proj\n\n![logo](assets/logo.png)\n\n![arch](docs/flow.svg)\n",
+    "assets/logo.png": "\x89PNG\r\n\x1a\n" + "\0" * 16,
+    "docs/flow.svg": "<svg></svg>",
+    "docs/design.md": "# Design\n\nThe vault holds deposits and mints shares 1:1.\n",
+    "SECURITY.md": "Report bugs to sec@example.com. We have a threat model internally.\n",
+    "src/Token.sol": "contract Token { function transfer(address to, uint a) public {} }\n",
+    "src/Vault.sol": "contract Vault { function deposit() public {} }\n",
+}
+INTAKE_SCOPE = {"inScope": ["src/Token.sol", "src/Vault.sol"]}
+
+
+def _intake_policy(state, name, q):
+    path = state.get("path", "")
+    if name == "spec":
+        return 0.9 if path == "docs/design.md" else 0.05
+    if name == "diagram":
+        return 0.9 if path == "docs/flow.svg" else 0.05
+    if name == "threatModel":
+        return 0.05
+    if name == "nonStandardToken":
+        return 0.9 if "Token" in state.get("file", "") else 0.05
+    return None
+
+
+def _items(d):
+    return {i["item"]: i for i in d["documentationReadiness"]["items"]}
+
+
+def test_intake_keyless_unchanged(tmp_path, keyless):
+    from audit_core.phases.p0_scoping.intake_readiness import run_intake
+
+    repo = write(tmp_path / "r", INTAKE_REPO)
+    d = run_intake(repo, INTAKE_SCOPE, None, output_dir=tmp_path / "o" / "p0_scoping").to_dict()
+    assert "jev" not in d["questionnaire"]
+    assert all("jev" not in i for i in d["documentationReadiness"]["items"])
+    assert d["questionnaire"]["specAvailable"] == "" and d["questionnaire"]["protocolTypes"] == []
+
+
+def test_intake_keyed_reads_documents(tmp_path, stub):
+    from audit_core.phases.p0_scoping.intake_readiness import run_intake
+
+    stub.policy = _intake_policy
+    repo = write(tmp_path / "r", INTAKE_REPO)
+    out = tmp_path / "o" / "p0_scoping"
+    d = run_intake(repo, INTAKE_SCOPE, None, output_dir=out).to_dict()
+    items = _items(d)
+    assert items["spec/whitepaper"]["passed"] is True
+    assert items["architecture diagram"]["passed"] is True
+    assert "assets/logo.png" in items["architecture diagram"]["jev"]["documents"]
+    assert items["architecture diagram"]["jev"]["documents"]["assets/logo.png"]["state"] == "no"
+    # A SECURITY.md that only mentions a threat model no longer passes (#2632).
+    assert items["threat model"]["passed"] is False
+    assert items["threat model"]["jev"]["heuristicValue"] is True
+    assert_ids_resolve(out.parent)
+
+
+def test_intake_logo_alone_is_not_a_diagram(tmp_path, stub):
+    """#2862, and the class-36 row 36.2 fires on the fixture that lacks one."""
+    from audit_core.phases.p0_scoping.intake_readiness import run_intake
+    from audit_core.phases.p3_automated_triage.process_defect_scan import readiness_findings
+
+    stub.policy = lambda s, n, q: 0.05
+    repo = write(tmp_path / "r", {"docs/logo-flow.png": "\x89PNG\r\n\x1a\n" + "\0" * 16,
+                                  "README.md": "# P\n"})
+    d = run_intake(repo, {}, None, output_dir=tmp_path / "o" / "p0_scoping").to_dict()
+    assert _items(d)["architecture diagram"]["passed"] is False
+    fired = " ".join(str(f) for f in readiness_findings(d["documentationReadiness"]))
+    assert "36.2" in fired and "36.3" in fired
+
+
+def test_intake_unsure_documents_stay_unpassed_and_say_so(tmp_path, stub):
+    from audit_core.phases.p0_scoping.intake_readiness import run_intake
+
+    stub.policy = lambda s, n, q: 0.5
+    repo = write(tmp_path / "r", INTAKE_REPO)
+    d = run_intake(repo, INTAKE_SCOPE, None, output_dir=tmp_path / "o" / "p0_scoping").to_dict()
+    spec = _items(d)["spec/whitepaper"]
+    assert spec["passed"] is False and "unsure" in spec["detail"]
+
+
+def test_questionnaire_prefill_marks_and_client_answers_win(tmp_path, stub):
+    from audit_core.phases.p0_scoping.intake_readiness import (
+        apply_client_answers,
+        run_intake,
+    )
+    from audit_core.phases.p0_scoping.target_profile import run_target_profile
+
+    repo = write(tmp_path / "r", INTAKE_REPO)
+    out = tmp_path / "o" / "p0_scoping"
+    stub.policy = lambda s, n, q: ("vault", 0.9) if n == "protocolType" else (
+        _intake_policy(s, n, q) if n != "zkOrMathHeavy" else 0.05)
+    prof = run_target_profile(repo, INTAKE_SCOPE, output_dir=out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "target-profile.json").write_text(json.dumps(prof.to_dict()))
+    stub.policy = _intake_policy
+    d = run_intake(repo, INTAKE_SCOPE, None, output_dir=out).to_dict()
+    q = d["questionnaire"]
+    assert q["protocolTypes"] == ["vault"]
+    assert q["specAvailable"] == "partial"
+    assert q["nonStandardTokens"] == "src/Token.sol"
+    for field_name in ("protocolTypes", "specAvailable", "nonStandardTokens"):
+        assert q["jev"][field_name]["prefilled"] is True
+    assert all_jev_ids(q)
+    (out / "intake.json").write_text(json.dumps(d))
+    assert_ids_resolve(out.parent)
+    applied = apply_client_answers(q, {"specAvailable": "full", "protocolTypes": [],
+                                       "nonStandardTokens": "fee-on-transfer USDT"})
+    assert applied["specAvailable"] == "full"
+    assert applied["nonStandardTokens"] == "fee-on-transfer USDT"
+    assert applied["protocolTypes"] == ["vault"]          # a blank never erases
+    assert set(applied["jev"]) == {"protocolTypes"}
+
+
+def test_questionnaire_unsure_token_answer_leaves_blank(tmp_path, stub):
+    from audit_core.phases.p0_scoping.intake_readiness import run_intake
+
+    stub.policy = lambda s, n, q: 0.5 if n == "nonStandardToken" else _intake_policy(s, n, q)
+    repo = write(tmp_path / "r", INTAKE_REPO)
+    d = run_intake(repo, INTAKE_SCOPE, None, output_dir=tmp_path / "o" / "p0_scoping").to_dict()
+    assert d["questionnaire"]["nonStandardTokens"] == ""
+    assert "nonStandardTokens" not in d["questionnaire"].get("jev", {})
+
+
+def test_intake_render_marks_prefill_and_hides_provenance():
+    from audit_core.render import render
+
+    md = render("intake.json", {"questionnaire": {
+        "specAvailable": "partial",
+        "jev": {"specAvailable": {"prefilled": True, "documents": {}}}}})
+    assert "pre-filled by the typed model" in md
+    assert "**jev:**" not in md
+
+
+# ── 0.15 actor trust from the p1 answer ────────────────────────────────────
+
+
+def _p1_actor_answers(root: Path, levels: dict[str, tuple[str, float]], stub) -> None:
+    """Simulate p1 row 1.7: ask the shared trust question, write actors.json."""
+    from audit_core.jev_questions import ACTOR_TRUST
+
+    stub.policy = lambda s, n, q: levels[s["actor"]]
+    actors = []
+    for name, _ in levels.items():
+        r = jev.ask({"actor": name}, {"trustLevel": ACTOR_TRUST},
+                    output_dir=root / "p1_fingerprinting", phase="p1",
+                    consumer=f"p1_fingerprinting/actors.json#actors[{name}].jev")
+        a = r.get("trustLevel")
+        actors.append({"name": name, "powers": [f"{name.lower()}Power"],
+                       "trustLevel": jev.choice_label(a, unknown=""),
+                       "jev": {"trustLevel": a.record()}})
+    (root / "p1_fingerprinting").mkdir(parents=True, exist_ok=True)
+    (root / "p1_fingerprinting" / "actors.json").write_text(json.dumps({"actors": actors}))
+
+
+def test_actor_trust_keyless_unchanged(tmp_path, keyless):
+    from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+    root = tmp_path / "o"
+    (root / "p1_fingerprinting").mkdir(parents=True)
+    (root / "p1_fingerprinting" / "actors.json").write_text(json.dumps({"actors": [
+        {"name": "Owner", "jev": {"trustLevel": {"decisionId": "JEV-x", "answer": "trusted",
+                                                "confidence": 0.9}}}]}))
+    repo = write(tmp_path / "r", {"src/A.sol": "contract A {}\n"})
+    d = run_scope_recon(repo, output_dir=root / "p0_scoping", skip_tools=True).to_dict()
+    assert d["actors"] == [] and d["assumptions"] == [] and "jev" not in d
+
+
+def test_actor_trust_seeded_from_p1_and_intake_values_kept(tmp_path, stub):
+    from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+    root = tmp_path / "o"
+    _p1_actor_answers(root, {"Owner": ("trusted", 0.9), "Keeper": ("trusted", 0.9),
+                             "Relayer": ("untrusted", 0.5)}, stub)
+    (root / "p0_scoping").mkdir(parents=True)
+    (root / "p0_scoping" / "scope.json").write_text(json.dumps({
+        "actors": [{"name": "Keeper", "trustLevel": "semi-trusted", "powers": ["poke"]}],
+        "assumptions": ["Oracles are honest"]}))
+    stub.policy = lambda s, n, q: 0.9  # in-scope / upgrade questions of the re-run
+    repo = write(tmp_path / "r", {"src/A.sol": "contract A {}\n"})
+    d = run_scope_recon(repo, output_dir=root / "p0_scoping", skip_tools=True).to_dict()
+    actors = {a["name"]: a for a in d["actors"]}
+    assert actors["Owner"]["trustLevel"] == "trusted"
+    assert actors["Owner"]["jev"]["trustLevel"]["decisionId"].startswith("JEV-")
+    assert actors["Keeper"]["trustLevel"] == "semi-trusted" and "jev" not in actors["Keeper"]
+    assert "Relayer" not in actors  # unsure: nothing is filled
+    assert "Oracles are honest" in d["assumptions"]
+    assert "Owner is trusted to ownerPower" in d["assumptions"]
+    assert d["jev"]["assumptions"][0]["text"] == "Owner is trusted to ownerPower"
+    (root / "p0_scoping" / "scope.json").write_text(json.dumps(d))
+    assert_ids_resolve(root)

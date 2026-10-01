@@ -21,6 +21,7 @@ from audit_core.models import (
     EngagementSource,
     KnownIssueEntry,
     PreviousAuditEntry,
+    ScopeActor,
     ScopeArtefact,
     ScopeDependency,
     TargetRepo,
@@ -1305,6 +1306,11 @@ def run_scope_recon(
     # step (the bounty competition + resolved repo link) would be clobbered.
     _merge_prior_source(scope, output_dir)
 
+    # A re-run after p1 back-fills actor trust from p1's answer. No new
+    # question is asked. Off: unchanged. (#3795)
+    if jev.enabled() and output_dir is not None:
+        seed_actor_trust(scope, output_dir)
+
     _log("done")
     return scope
 
@@ -1769,3 +1775,106 @@ def _jev_screen_audit_files(
             f"not listed as prior audits on a confident typed-model answer: "
             f"{', '.join(dropped[:3])}")
     return out, limits
+
+
+# ── 0.15: actor trust from p1's answer (#3795) ─────────────────────────────
+
+
+def _prior_scope(output_dir: Path) -> dict:
+    try:
+        data = json.loads((output_dir / "scope.json").read_text(
+            encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _p1_actors(output_dir: Path) -> list[dict]:
+    path = output_dir.parent / "p1_fingerprinting" / "actors.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return []
+    actors = data.get("actors") if isinstance(data, dict) else None
+    return [a for a in actors or [] if isinstance(a, dict)]
+
+
+def trust_assumption(name: str, powers: list[str]) -> str:
+    """The one templated assumption a trusted actor carries."""
+    what = ", ".join(str(p) for p in powers[:5]) or "exercise its role"
+    return f"{name} is trusted to {what}"
+
+
+def merge_actor_trust(
+    actors: list[ScopeActor], assumptions: list[str], p1_actors: list[dict],
+) -> tuple[list[ScopeActor], list[str], list[dict]]:
+    """``(actors, assumptions, assumption records)`` with p1's trust answers.
+
+    Pure. An actor already in scope keeps a ``trustLevel`` the auditor set; a
+    blank one is filled from a confident p1 answer, and an actor p1 found that
+    scope does not list is added. Each trusted actor seeded here adds one
+    templated assumption, never a duplicate of one already present. An unsure
+    answer fills nothing. The decision id is p1's: no question is re-asked.
+    """
+    from audit_core.jev_questions import actor_trust_record, recorded_label
+
+    out = [ScopeActor(name=a.name, trustLevel=a.trustLevel, powers=list(a.powers),
+                      jev=dict(a.jev)) for a in actors]
+    by_name = {a.name: a for a in out}
+    new_assumptions = list(assumptions)
+    records: list[dict] = []
+    for p1 in p1_actors:
+        name = p1.get("name")
+        rec = actor_trust_record(p1)
+        label = recorded_label(rec)
+        if not isinstance(name, str) or not name or not rec or not label:
+            continue
+        actor = by_name.get(name)
+        if actor is None:
+            powers = [str(x) for x in p1.get("powers") or [] if isinstance(x, str)]
+            actor = ScopeActor(name=name, powers=powers)
+            out.append(actor)
+            by_name[name] = actor
+        if actor.trustLevel and not actor.jev.get("trustLevel"):
+            continue  # set in intake or by the auditor: never clobbered
+        actor.trustLevel = label
+        actor.jev["trustLevel"] = {**rec, "seededFrom": "p1_fingerprinting/actors.json"}
+        if label == "trusted":
+            text = trust_assumption(name, actor.powers)
+            if text not in new_assumptions:
+                new_assumptions.append(text)
+                records.append({"text": text, "decisionId": rec["decisionId"],
+                                "seededFrom": "p1_fingerprinting/actors.json"})
+    return out, new_assumptions, records
+
+
+def seed_actor_trust(scope: ScopeArtefact, output_dir: Path) -> None:
+    """Back-fill ``scope.actors[].trustLevel`` and ``scope.assumptions``. (#3795)
+
+    Runs only when p1's ``actors.json`` carries trust answers. The recon
+    rebuilds scope.json from the repo, so the actors and assumptions an
+    earlier intake wrote are read from the scope.json being replaced and kept
+    as they are.
+    """
+    p1 = [a for a in _p1_actors(output_dir) if (a.get("jev") or {}).get("trustLevel")]
+    if not p1:
+        return
+    prior = _prior_scope(output_dir)
+    prior_actors = [
+        ScopeActor(name=str(a.get("name") or ""), trustLevel=str(a.get("trustLevel") or ""),
+                   powers=[str(x) for x in a.get("powers") or [] if isinstance(x, str)],
+                   jev=dict(a.get("jev") or {}))
+        for a in prior.get("actors") or [] if isinstance(a, dict) and a.get("name")
+    ]
+    if not scope.actors:
+        scope.actors = prior_actors
+    if not scope.assumptions:
+        scope.assumptions = [str(x) for x in prior.get("assumptions") or []
+                             if isinstance(x, str)]
+    scope.actors, scope.assumptions, records = merge_actor_trust(
+        scope.actors, scope.assumptions, p1)
+    prior_records = [r for r in (prior.get("jev") or {}).get("assumptions") or []
+                     if isinstance(r, dict) and r.get("text") in scope.assumptions]
+    merged = {r["text"]: r for r in [*prior_records, *records]}
+    if merged:
+        scope.jev["assumptions"] = list(merged.values())
