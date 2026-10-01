@@ -150,3 +150,49 @@ def test_1_13_score_orders_the_queue_and_match_is_untouched(tmp_path, monkeypatc
     assert hunks[0] is cosmetic
     start = cosmetic["startLine"]
     assert art["reviewOrder"][0].startswith(f"src/Token.sol:{start}-")
+
+
+# ── 1.14 attack-surface order (#3870) ───────────────────────────────────────
+
+
+def _surface_repo(tmp_path):
+    filler = "".join(f"  uint public v{i};\n" for i in range(60))
+    return _write(tmp_path / "repo", {
+        "src/Big.sol": ("pragma solidity ^0.8.0;\ninterface I { function f() external; }\n"
+                        "contract Big {\n" + filler +
+                        "  function poke(I a, I b, I c) external { a.f(); b.f(); c.f(); }\n}\n"),
+        "src/Small.sol": ("pragma solidity ^0.8.0;\ncontract Small {\n"
+                          "  function drain(address payable to) external {"
+                          " to.transfer(address(this).balance); }\n}\n"),
+    })
+
+
+def _surface(tmp_path, repo):
+    from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+        run_fingerprinting_questions,
+    )
+
+    return run_fingerprinting_questions(repo, {}, {}, {}, {}, output_dir=_p1(tmp_path)).to_dict()
+
+
+def test_1_14_keyless_is_unchanged(tmp_path, keyless):
+    out = _surface(tmp_path, _surface_repo(tmp_path))
+    assert [e["target"] for e in out["attackSurface"][:2]] == ["src/Big.sol", "src/Small.sol"]
+    assert not _has_jev(out)
+
+
+def test_1_14_score_orders_the_top_five_without_changing_the_set(tmp_path, monkeypatch, keyless):
+    base = _surface(tmp_path / "a", _surface_repo(tmp_path / "a"))
+    stub = keyed(monkeypatch, lambda name, q, state: (
+        4 if state["file"] == "src/Small.sol" else 1) if name.startswith("fn.") else None)
+    out = _surface(tmp_path / "b", _surface_repo(tmp_path / "b"))
+    targets = [e["target"] for e in out["attackSurface"]]
+    assert targets[:2] == ["src/Small.sol", "src/Big.sol"]
+    assert sorted(targets) == sorted(e["target"] for e in base["attackSurface"])
+    small = out["attackSurface"][0]
+    assert small["jev"]["heuristicValue"] > 0
+    assert small["jev"]["entrypoints"]["drain()"]["decisionId"] in _decision_ids(tmp_path / "b" / "out")
+    assert small["entryFunctions"] == ["drain()"]
+    # The entrypoint's body is in the state the Score is asked about.
+    sent = next(c[0] for c in stub.calls if c[0].get("file") == "src/Small.sol")
+    assert "drain" in sent["entrypoints"]

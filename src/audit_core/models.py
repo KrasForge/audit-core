@@ -1599,6 +1599,10 @@ class AttackSurfaceEntry:
     #: only a path the Phase-2 flow-spec matcher had nothing to bind to and
     #: produced empty call chains. Function names, never paths (#1766). (#3311)
     entryFunctions: list[str] = field(default_factory=list)
+    #: Typed-decision answers: a risk Score per entry function, the file's
+    #: ordering ``score`` and the size proxy as ``heuristicValue``. Ordering
+    #: only. Absent without ``TYPESAFE_API_KEY``. (#3870)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

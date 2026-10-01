@@ -1301,3 +1301,82 @@ def order_by_score(scored: list, recs: dict) -> list:
         return sorted(scored, key=lambda s: (s.noise, -float(recs[s]["risk"]["answer"]),
                                              -s.score, s.hunk.file, s.hunk.start_line))
     return sorted(scored, key=lambda s: (s.noise, -s.score, s.hunk.file, s.hunk.start_line))
+
+
+# ── 1.14 attack-surface top-5 order (#3870) ─────────────────────────────────
+
+ENTRYPOINT_RISK_LEVELS: tuple[str, ...] = (
+    "negligible", "low", "moderate", "high", "critical")
+
+
+def rank_attack_surface(
+    repo: Path, entries: list, scans: list, actors: dict, value_flow: dict, *,
+    output_dir: Path | None,
+) -> list:
+    """Re-order the size-ranked top-5 files by a Score per entrypoint.
+
+    The top-5 was ordered by ``lines + 50 * externalCalls``, a size proxy that
+    ignores what a function does. One request per file, a Score per external
+    entrypoint over its body, the file skeleton, and the row 1.8 reachability
+    and row 1.10 custody answers when the run has them. A file's key is its
+    highest expected level. Ordering only: the same entries in the same slots
+    of the summary, the top-5 block re-ordered among itself, and the size
+    proxy kept beside each as ``heuristicValue`` (and as the order when a file
+    got no Score).
+    """
+    from audit_core.phases.p1_fingerprinting.skeleton import skeletonize_solidity
+    from audit_core.phases.p3_automated_triage._solparse import strip_noncode
+
+    by_path = {s.path: s for s in scans}
+    top = [i for i, e in enumerate(entries)
+           if e.target in by_path and e.rationale.endswith("external calls")]
+    if len(top) < 2:
+        return entries
+    reach = ((actors or {}).get("jev") or {}).get("missingAuthFunctions") or {}
+    custody = ((value_flow or {}).get("jev") or {}).get("functions") or {}
+    reqs, kept = [], []
+    for i in top:
+        e = entries[i]
+        code = strip_noncode(_read(repo, e.target))
+        fns = list(dict.fromkeys(e.entryFunctions))
+        if not code or not fns:
+            continue
+        names = {f: f.split("(", 1)[0] for f in fns}
+        upstream = {
+            "reachability": {f: reach[n].get("probability")
+                             for f, n in names.items() if n in reach},
+            "custodyRole": {f: custody[f"{e.target}:{n}"]["custodyRole"].get("answer")
+                            for f, n in names.items()
+                            if "custodyRole" in custody.get(f"{e.target}:{n}", {})},
+        }
+        qs = {f"fn.{f}": Score(f"How attractive a target is the entrypoint {f} for an "
+                               f"attacker of this protocol?", ENTRYPOINT_RISK_LEVELS)
+              for f in fns}
+        cons = {k: f"p1_fingerprinting/attack-surface.json#attackSurface[{e.target}]"
+                   f".entryFunctions.{k[3:]}" for k in qs}
+        # `entryFunctions` carries `name(...)`; the body is found by the name.
+        state = {"file": e.target, "skeleton": skeletonize_solidity(code).strip(),
+                 "entrypoints": _bodies(code, [f.split("(", 1)[0] for f in fns]),
+                 "upstream": upstream}
+        reqs.append((state, qs, cons))
+        kept.append(i)
+    keys: dict[int, float] = {}
+    for i, res in zip(kept, jev.ask_many(reqs, output_dir=output_dir, phase=PHASE),
+                      strict=True):
+        if not res:
+            continue
+        e = entries[i]
+        s = by_path[e.target]
+        recs = {k[3:]: a.record() for k, a in (res.answers or {}).items()}
+        if not recs:
+            continue
+        keys[i] = max(float(r["answer"]) for r in recs.values())
+        e.jev = {"score": keys[i], "entrypoints": recs,
+                 "heuristicValue": s.line_count + 50 * s.external_calls}
+    if len(keys) != len(top):
+        return entries  # a file without a Score: the size order stands
+    ordered = sorted(top, key=lambda i: (-keys[i], top.index(i)))
+    out = list(entries)
+    for slot, i in zip(top, ordered, strict=True):
+        out[slot] = entries[i]
+    return out
