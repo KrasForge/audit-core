@@ -289,3 +289,128 @@ def build_checklist(fingerprint: dict, sources: list[tuple[str, str]]) -> dict:
             "sites": [s.to_dict() for s in m.sites],
         })
     return {"items": items, "counts": counts}
+
+
+# -- typed-model relevance and preconditions (#3836) -------------------------
+#
+# `_is_relevant` gates a pattern on category / ERC substrings, and every
+# pattern carries `preconditions[]` that nothing ever evaluated, so a pattern
+# that passed the gate matched every site of the right shape. With the model
+# on, this asks per pattern "is it relevant to this target?" over the
+# fingerprint, and per site "does precondition P hold here?" over the code
+# around the site. The answers rank the checklist; nothing is deleted.
+
+
+def _precondition_key(i: int, j: int) -> str:
+    return f"pre_{i}_{j}"
+
+
+def jev_rank_checklist(
+    data: dict,
+    fingerprint: dict | None,
+    repo: Path | None,
+    output_dir: Path | None = None,
+) -> dict:
+    """*data* (a ``checklist.json`` payload) ranked by typed answers.
+
+    Returns *data* unchanged with the model off. With it on: each item carries
+    ``jev.relevant`` (the gate result as ``heuristicValue``) and, per site, the
+    precondition answers; an item's rank is the best site's weakest
+    precondition probability. An item whose every answered site says a
+    confident no to a precondition, or that is confidently irrelevant with no
+    site answer, moves to ``lowProbability`` with its probabilities, where a
+    reviewer can still read it.
+    """
+    from audit_core import jev
+    from audit_core.jev import Noul
+    from audit_core.jev_questions import signatures
+    from audit_core.jev_state import window_state
+
+    items = [i for i in data.get("items") or [] if isinstance(i, dict)]
+    if not jev.enabled() or not items:
+        return data
+    fp = fingerprint or {}
+    rel = jev.ask(
+        {"fingerprint": {k: fp.get(k) for k in ("category", "categories", "ercsDetected",
+                                                 "protocolType", "unusualPatterns")
+                         if fp.get(k)},
+         "functions": signatures(repo, limit=200)},
+        {f"rel_{n}": Noul(
+            f"Is the historical bug pattern {it.get('title')!r} (category "
+            f"{it.get('category')!r}) relevant to this target?")
+         for n, it in enumerate(items)},
+        output_dir=output_dir, phase="p2",
+        consumer={f"rel_{n}": f"p2_threat_modeling/checklist.json#items[{it.get('id')}].jev.relevant"
+                  for n, it in enumerate(items)},
+    )
+
+    # One request per site, every applicable (pattern, precondition) in it.
+    site_qs: dict[tuple[str, int], dict] = {}
+    for n, it in enumerate(items):
+        pres = [str(p) for p in it.get("preconditions") or [] if str(p).strip()]
+        if not pres or repo is None:
+            continue
+        for site in it.get("sites") or []:
+            key = (str(site.get("file") or ""), int(site.get("line") or 0))
+            if not key[0]:
+                continue
+            qs = site_qs.setdefault(key, {})
+            for j, pre in enumerate(pres):
+                qs[_precondition_key(n, j)] = Noul(
+                    f"At this site, does this precondition of the pattern "
+                    f"{it.get('title')!r} hold: {pre}")
+    keys = list(site_qs)
+    reqs = []
+    for f, line in keys:
+        state = window_state(repo, f, line, context={"site": f"{f}:{line}"})
+        reqs.append((state, site_qs[(f, line)],
+                     f"p2_threat_modeling/checklist.json#sites[{f}:{line}]"))
+    live = [(k, r) for k, r in zip(keys, reqs) if "skippedReason" not in r[0]]
+    answers = dict(zip([k for k, _ in live],
+                       jev.ask_many([r for _, r in live], output_dir=output_dir, phase="p2")))
+
+    kept: list[dict] = []
+    low: list[dict] = []
+    for n, it in enumerate(items):
+        it = dict(it)
+        rec: dict = {}
+        a = rel.get(f"rel_{n}") if rel else None
+        if a is not None:
+            rec["relevant"] = a.record(state=jev.noul_state(a), heuristicValue=it.get("reason"))
+        pres = [str(p) for p in it.get("preconditions") or [] if str(p).strip()]
+        best: float | None = None
+        sites = []
+        for site in it.get("sites") or []:
+            site = dict(site)
+            r = answers.get((str(site.get("file") or ""), int(site.get("line") or 0)))
+            got = [r.get(_precondition_key(n, j)) for j in range(len(pres))] if r else []
+            got = [g for g in got if g is not None]
+            if got:
+                weakest = min(g.probability for g in got)
+                site["jev"] = {"preconditions": [
+                    g.record(state=jev.noul_state(g), precondition=pres[j])
+                    for j, g in enumerate(got)], "probability": round(weakest, 4)}
+                best = weakest if best is None else max(best, weakest)
+            sites.append(site)
+        it["sites"] = sites
+        if best is not None:
+            rec["rank"] = round(best, 4)
+        elif a is not None:
+            rec["rank"] = round(a.probability, 4)
+        if rec:
+            it["jev"] = rec
+        refuted = (best is not None and best <= jev.NOUL_NO) or (
+            best is None and a is not None and jev.noul_state(a) == "no")
+        (low if refuted else kept).append(it)
+
+    kept.sort(key=lambda i: (_SEV_ORDER.get(i.get("severity"), 4),
+                             -float((i.get("jev") or {}).get("rank", 0.5)), i.get("id")))
+    counts = {"high": 0, "medium": 0, "low": 0, "info": 0}
+    for i in kept:
+        counts[i.get("severity")] = counts.get(i.get("severity"), 0) + 1
+    out = dict(data)
+    out["items"] = kept
+    out["counts"] = counts
+    if low:
+        out["lowProbability"] = low
+    return out

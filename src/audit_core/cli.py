@@ -3183,7 +3183,10 @@ def _cmd_threat_tooling(args: argparse.Namespace) -> None:
 
 def _cmd_checklist(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.phases.p2_threat_modeling.findings_corpus import build_checklist
+    from audit_core.phases.p2_threat_modeling.findings_corpus import (
+        build_checklist,
+        jev_rank_checklist,
+    )
 
     repo: Path = args.repo.resolve()
     if not repo.is_dir():
@@ -3198,6 +3201,7 @@ def _cmd_checklist(args: argparse.Namespace) -> None:
         "fingerprint.json",
     )
     data = build_checklist(fingerprint, gather_sources(repo))
+    data = jev_rank_checklist(data, fingerprint, repo, output_dir)
     out_path = output_dir / "p2_threat_modeling" / "checklist.json"
     _emit(out_path, data, markdown=getattr(args, "markdown", False))
 

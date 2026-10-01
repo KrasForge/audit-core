@@ -2347,11 +2347,14 @@ async def checklist(
     to inspect so nothing well-known is missed.
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.phases.p2_threat_modeling.findings_corpus import build_checklist
+    from audit_core.phases.p2_threat_modeling.findings_corpus import (
+        build_checklist,
+        jev_rank_checklist,
+    )
 
     r, o = _resolve(repo, output_dir)
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    data = build_checklist(fp, gather_sources(r))
+    data = jev_rank_checklist(build_checklist(fp, gather_sources(r)), fp, r, o)
     return await _write_and_return(
         o / "p2_threat_modeling" / "checklist.json", data, ctx)
 
