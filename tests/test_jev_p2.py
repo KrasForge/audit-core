@@ -296,3 +296,66 @@ def test_2_2_model_no_filters_and_records(keyed, oz_repo, out):
     assert rows["@openzeppelin/contracts"]["heuristicValue"] is True
     assert rows["@openzeppelin/contracts"]["probability"] == 0.05
     assert tm["jev"]["other"] == 1  # another producer's record is kept
+
+
+# ── 2.3 boundary to risk cluster with defence polarity (#3743) ─────────────
+
+GUARDED_SOL = """\
+pragma solidity ^0.8.20;
+contract Hook {
+    modifier nonReentrant() { _; }
+    function onTokenCallback(address from, uint256 amount) external nonReentrant {
+        balances[from] += amount;
+    }
+}
+"""
+
+
+def _callback_boundary():
+    return {"name": "Protocol to ERC-777 token callback",
+            "crossingData": "token callback crosses trust boundary",
+            "validation": "", "assumptions": [], "riskLevel": "high"}
+
+
+def _run_ba(repo, out):
+    from audit_core.phases.p2_threat_modeling.boundary_analysis import run_boundary_analysis
+
+    tm = {"trustBoundaries": [_callback_boundary()]}
+    return run_boundary_analysis(repo, tm, {}, {}, {}, {}, output_dir=out).to_dict()
+
+
+def test_2_3_keyless_unchanged(keyless, repo, out):
+    tm = _run_ba(repo, out)
+    names = [c["name"] for c in tm["riskClusters"]]
+    assert "Protocol to ERC-777 token callback: Reentrancy via token callback" in names
+    assert _no_jev_anywhere(tm)
+
+
+def test_2_3_present_guard_does_not_fire_its_absence(keyed, tmp_path, out):
+    r = tmp_path / "g"
+    (r / "src").mkdir(parents=True)
+    (r / "src" / "Hook.sol").write_text(GUARDED_SOL)
+
+    def answer(state, name, q):
+        guarded = any("nonReentrant" in f["function"] for f in state.get("functions", []))
+        if "reentrancy-via-token-callback" in name:
+            return noul(0.05 if guarded else 0.95)
+        return None
+
+    keyed(answer)
+    tm = _run_ba(r, out)
+    names = [c["name"] for c in tm["riskClusters"]]
+    assert not any(n.endswith("Reentrancy via token callback") for n in names)
+    # every model-kept cluster carries its id, and the keyword match beside it
+    for c in tm["riskClusters"]:
+        if c.get("jev"):
+            assert c["jev"]["absence"]["decisionId"] in _recorded(out)
+            assert "heuristicValue" in c["jev"]["absence"]
+
+
+def test_2_3_absent_guard_keeps_the_cluster_with_its_id(keyed, repo, out):
+    keyed(lambda s, n, q: noul(0.95) if "reentrancy-via-token-callback" in n else None)
+    tm = _run_ba(repo, out)
+    c = next(c for c in tm["riskClusters"] if c["name"].endswith("Reentrancy via token callback"))
+    assert c["jev"]["absence"]["heuristicValue"] is True
+    assert set(_jev_ids(tm)) <= _recorded(out)

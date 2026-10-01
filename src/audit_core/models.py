@@ -2286,6 +2286,9 @@ class RiskCluster:
     description: str = ""
     risks: list[str] = field(default_factory=list)
     relatedBoundaries: list[str] = field(default_factory=list)
+    #: The typed-model answer that matched (or kept) this cluster, beside the
+    #: keyword match as ``heuristicValue``. Empty with the model off. (#3743)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

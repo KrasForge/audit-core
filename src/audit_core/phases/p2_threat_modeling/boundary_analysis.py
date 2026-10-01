@@ -543,6 +543,84 @@ def _match_boundary_to_patterns(
     return matches
 
 
+# ── typed-decision model: defence polarity per pattern (#3743) ─────────────
+#
+# The keyword match reads the boundary's words, so a boundary that names a
+# guard as present could still fire the cluster for its absence; masking the
+# defence phrases (#2532) fixed the phrases it knows. The model reads the code
+# that crosses the boundary instead, one request per boundary with one Noul per
+# pattern, each phrased as an ABSENCE ("this boundary lacks defence D"). A "yes"
+# matches the cluster, a "no" drops a keyword match, an unsure answer leaves the
+# keyword match standing, and the probability orders the clusters it keeps.
+
+
+def _pattern_key(i: int, cluster_name: str) -> str:
+    slug = "".join(c if c.isalnum() else "-" for c in cluster_name.lower()).strip("-")
+    return f"p{i:02d}-{slug}"
+
+
+def _pattern_questions() -> dict:
+    from audit_core.jev import Noul
+
+    return {
+        _pattern_key(i, name): Noul(
+            f"Does this trust boundary LACK an effective defence against "
+            f"'{name}' ({desc})? Answer from the code shown: a guard present "
+            f"in the code means the defence is there, whatever the boundary "
+            f"text says, and a boundary the risk cannot reach is not lacking it.")
+        for i, (_kw, name, desc, _bc) in enumerate(_BOUNDARY_RISK_PATTERNS)
+    }
+
+
+def _ask_pattern_answers(
+    repo: Path, boundaries: list, output_dir: Path | None,
+) -> dict[int, object]:
+    """One request per boundary. Empty with the model off: nothing is asked."""
+    from audit_core import jev
+
+    if not jev.enabled():
+        return {}
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    questions = _pattern_questions()
+    requests = []
+    index: list[int] = []
+    for idx, b in enumerate(boundaries):
+        if not isinstance(b, dict) or not b.get("name"):
+            continue
+        terms = jev_p2.terms_of(b.get("name"), b.get("validation"), b.get("crossingData"))
+        refs = jev_p2.candidate_functions(repo, terms)
+        state = jev_p2.code_state(repo, refs, context={"boundary": {
+            k: b.get(k) for k in ("name", "crossingData", "validation", "assumptions", "riskLevel")}})
+        requests.append((state, questions,
+                         f"{jev_p2.THREAT_MODEL}#riskClusters[boundary={b.get('name')}]"))
+        index.append(idx)
+    results = jev_p2.session(output_dir).ask_many(requests)
+    return {idx: r for idx, r in zip(index, results, strict=True) if r}
+
+
+def _apply_pattern_answers(
+    heuristic: list[tuple[str, str, str]], result,
+) -> list[tuple[str, str, str, dict]]:
+    """The clusters one boundary keeps, model-ordered, each with its record."""
+    from audit_core import jev
+
+    hit = {name for name, _d, _b in heuristic}
+    kept: list[tuple[float, int, tuple[str, str, str, dict]]] = []
+    for i, (_kw, name, desc, bug_class) in enumerate(_BOUNDARY_RISK_PATTERNS):
+        a = result.get(_pattern_key(i, name))
+        if a is None:
+            if name in hit:
+                kept.append((-1.0, i, (name, desc, bug_class, {})))
+            continue
+        state = jev.noul_state(a)
+        if state == "yes" or (state == "unknown" and name in hit):
+            kept.append((a.probability, i, (name, desc, bug_class, {
+                "absence": a.record(heuristicValue=name in hit)})))
+    kept.sort(key=lambda r: (-r[0], r[1]))
+    return [r[2] for r in kept]
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_boundary_analysis(
@@ -573,11 +651,15 @@ def run_boundary_analysis(
     # (mirrors threat_tooling.run_stride_matrix, which uses a set). (#1828)
     bug_class_boundaries: dict[str, set[str]] = {}
 
+    answers = _ask_pattern_answers(repo, boundaries, output_dir)
+
     # Analyse each boundary
-    for boundary in boundaries:
+    for b_idx, boundary in enumerate(boundaries):
         b_name = boundary.get("name", "") if isinstance(boundary, dict) else str(boundary)
-        matches = _match_boundary_to_patterns(boundary)
-        for cluster_name, desc, bug_class in matches:
+        heuristic = _match_boundary_to_patterns(boundary)
+        matches = (_apply_pattern_answers(heuristic, answers[b_idx]) if b_idx in answers
+                   else [(n, d, bc, {}) for n, d, bc in heuristic])
+        for cluster_name, desc, bug_class, record in matches:
             # SWC classification
             swc = _classify_swc(bug_class)
             swc_note = f" [{swc[0]}: {swc[1]}]" if swc else ""
@@ -587,6 +669,7 @@ def run_boundary_analysis(
                 description=f"{desc}{swc_note}",
                 risks=[cluster_name],
                 relatedBoundaries=[b_name],
+                jev=record,
             ))
             bug_class_boundaries.setdefault(bug_class, set()).add(b_name)
 
