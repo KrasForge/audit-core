@@ -485,3 +485,131 @@ def test_merge_hints_keyless_is_untouched(keyless, tmp_path):
     doc = dedupe_dynamic_results(_dyn_doc())
     before = copy.deepcopy(doc)
     assert same_observation_hints(doc, output_dir=tmp_path) == before
+
+
+# ── 5.1 / 5.2 invariant triage: test-worthiness, paraphrase, lane (#3725, #3728)
+
+TEST_PREP = {"discoveredInvariants": [
+    {"property": "totalSupply equals the sum of balances", "category": "accounting"},
+    {"property": "TotalSupply equals the sum of balances", "category": "accounting"},
+    {"property": "the sum of every balance is the total supply", "category": "accounting"},
+    {"property": "only the owner can pause", "category": "authorization"},
+]}
+
+
+def _triage(output_dir=None):
+    from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
+        triage_invariants,
+    )
+
+    return triage_invariants(copy.deepcopy(TEST_PREP), {}, {}, output_dir=output_dir)
+
+
+def _ws(rows):
+    from audit_core.models import SuiteWorkspace
+
+    return SuiteWorkspace(triagedInvariants=rows).to_dict()["triagedInvariants"]
+
+
+def test_invariant_triage_keyless_is_untouched(keyless, tmp_path):
+    rows = _ws(_triage(tmp_path))
+    assert "jev" not in _walk_keys(rows)
+    assert [r["verdict"] for r in rows] == ["test-worthy", "duplicate", "test-worthy",
+                                            "test-worthy"]
+    assert [r["assignedTo"] for r in rows] == ["5C.3", "", "5C.3", "5C.8"]
+
+
+def _paraphrase(state, q):
+    if "sum of every balance" in state["invariant"]:
+        return "T0"
+    return "none"
+
+
+def test_paraphrase_is_a_proposal_and_exact_duplicate_is_not_asked(stub, tmp_path):
+    stub.answers.update({"testWorthy": 0.92, "duplicateOf": _paraphrase,
+                         "lane": ("5C.7", 0.95)})
+    rows = _triage(tmp_path)
+    off_verdicts = ["test-worthy", "duplicate", "test-worthy", "test-worthy"]
+    assert [r.verdict for r in rows] == off_verdicts  # the verdict is never changed
+    assert len(rows) == 4  # a paraphrase keeps both rows
+    assert len(stub.calls) == 3  # the exact duplicate folded without a call
+    assert rows[1].jev == {}
+    para = rows[2].jev["duplicateOf"]
+    assert para["answer"] == "T0" and para["proposedProperty"] == rows[0].property
+    recs = _decisions(tmp_path)
+    for i in (0, 2, 3):
+        tw = rows[i].jev["testWorthy"]
+        assert tw["heuristicValue"] == "test-worthy" and tw["state"] == "yes"
+        assert recs[tw["decisionId"]]["consumer"] == (
+            f"p5_dynamic_analysis/test-workspace.json#triagedInvariants[{i}].testWorthy")
+
+
+def test_confident_lane_fills_and_keeps_the_lookup_beside_it(stub, tmp_path):
+    stub.answers["lane"] = ("5C.7", 0.95)
+    rows = _triage(tmp_path)
+    assert rows[3].assignedTo == "5C.7"
+    assert rows[3].jev["lane"]["heuristicValue"] == "5C.8"
+    assert rows[1].assignedTo == ""  # the duplicate row is not given a lane
+
+
+def test_low_confidence_lane_leaves_the_lookup(stub, tmp_path):
+    stub.answers["lane"] = ("5C.7", 0.5)
+    rows = _triage(tmp_path)
+    assert [r.assignedTo for r in rows] == ["5C.3", "", "5C.3", "5C.8"]
+    assert rows[0].jev["lane"]["answer"] == "5C.7"  # recorded, not applied
+
+
+# ── 5.11 invariant to run matching (#3779) ─────────────────────────────────
+
+def _agg(tmp_path):
+    from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
+        aggregate_results,
+    )
+
+    out = tmp_path / "audit" / "p5_dynamic_analysis"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "campaign-results.json").write_text(json.dumps({
+        "testRuns": [
+            {"method": "invariant-fuzz", "tool": "forge",
+             "property": "invariant_TotalSupply", "result": "pass"},
+            {"method": "invariant-fuzz", "tool": "forge",
+             "property": "invariant_backingCoversShares", "result": "pass"},
+        ],
+        "violations": [], "provenProperties": [],
+    }))
+    prep = {"discoveredInvariants": [
+        {"property": "Total supply"},                       # exact key match
+        {"property": "reserves always cover outstanding shares"},  # reworded
+        {"property": "fees never exceed 10%"},              # untested
+    ]}
+    return aggregate_results(out, prep)
+
+
+def _pick_run(state, q):
+    return "invariant_backingCoversShares" if "reserves" in state["invariant"] else "none"
+
+
+def test_run_matching_keyless_is_untouched(keyless, tmp_path):
+    agg = _agg(tmp_path)
+    assert agg["untestedInvariants"] == 2
+    assert "jev" not in agg
+
+
+def test_reworded_invariant_leaves_untested_with_a_decision(stub, tmp_path):
+    stub.answers["run"] = _pick_run
+    agg = _agg(tmp_path)
+    assert agg["untestedInvariants"] == 1
+    matches = agg["jev"]["invariantRunMatches"]
+    asked = {m["invariant"] for m in matches}
+    assert "Total supply" not in asked  # an exact-key match is never asked
+    hit = next(m for m in matches if m["matched"])
+    assert hit["run"] == "invariant_backingCoversShares"
+    assert hit["decisionId"] in _decisions(tmp_path / "audit")
+    miss = next(m for m in matches if not m["matched"])
+    assert miss["invariant"] == "fees never exceed 10%" and miss["run"] == ""
+
+
+def test_low_confidence_run_match_stays_untested(stub, tmp_path):
+    stub.answers["run"] = ("invariant_backingCoversShares", 0.5)
+    agg = _agg(tmp_path)
+    assert agg["untestedInvariants"] == 2

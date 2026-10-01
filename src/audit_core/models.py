@@ -3988,6 +3988,11 @@ class TriagedInvariant:
     source: str = ""
     verdict: str = "test-worthy"
     assignedTo: str = ""
+    #: Typed-model answers beside the heuristic verdict and lane: the
+    #: test-worthiness probability and a paraphrase ``duplicateOf`` proposal
+    #: (#3725), the lane Choice with its ``heuristicValue`` (#3728). Empty, and
+    #: absent from the artifact, when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
