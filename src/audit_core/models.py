@@ -2806,6 +2806,12 @@ class InvariantEntry:
     # every downstream consumer can now tell reconstructed intent from
     # boilerplate. (#3410)
     origin: str = ""
+    #: Typed-model answers about this entry: whether its template applies to
+    #: this target (#3815), whether its actor is corroborated and its power is
+    #: a member and how risky (#3821), whether its expression states its
+    #: description (#3828). Each carries a decision id; empty, and so absent,
+    #: when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2819,6 +2825,10 @@ class Invariants(_Artefact):
     #: complete set; mythril's target cap already records its own limit this
     #: way. (#3313)
     coverageLimitation: str = ""
+    #: The typed-model template gate (#3815): every template block's answer,
+    #: the blocks it rejected (restorable by hand), and the powers the 25-cap
+    #: cut with their risk Score (#3821). Absent when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 # ── invariants-consolidated.json ────────────────────────────────────────────

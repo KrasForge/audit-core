@@ -145,6 +145,33 @@ def encodability_question() -> Choice:
         "check?", ENCODABILITY_LABELS)
 
 
+def expression_question(description: str, expression: str) -> Noul:
+    """Does an invariant expression state its description? (2.20)
+
+    Asked by spec reconstruction over its own expressions and by
+    ``apply_invariant_expressions`` over an agent's proposal. A validator
+    only: nothing that asks it writes an expression.
+    """
+    return Noul(
+        f"Does the expression `{expression}` state the property described as "
+        f"{description!r}, with the same variables in the same relation?")
+
+
+def run_skeleton(output_dir: Path | str | None, *, max_chars: int = 60_000) -> str:
+    """The run's p1 ``skeleton.md`` when it exists and fits, else ``""``."""
+    from audit_core.jev import audit_root
+
+    root = audit_root(output_dir)
+    if root is None:
+        return ""
+    path = root / "p1_fingerprinting" / "skeleton.md"
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return text if len(text) <= max_chars else ""
+
+
 # ── locating code from a name ──────────────────────────────────────────────
 #
 # From p2 onward a producer holds a name (``Vault.withdraw``, ``withdraw()``),

@@ -503,6 +503,7 @@ def apply_invariant_expressions(
         row["expressionLang"] = str(fields.get("expressionLang") or "solidity")
         applied.append({"invariantId": inv_id, "expression": expr})
 
+    _jev_validate_applied(applied, invariants, output_dir)
     notes = (
         f"applied {len(applied)} invariant expression(s)"
         + (f" ({len(inserted)} newly recorded)" if inserted else "")
@@ -564,6 +565,55 @@ def apply_invariant_expressions(
                 and inv_out.parent.is_dir():
             atomic_write_text(inv_out, json.dumps(invariants, indent=2) + "\n")
     return result.to_dict()
+
+
+def _jev_validate_applied(applied: list[dict], invariants: object,
+                          output_dir: Path | None) -> None:
+    """Ask whether each applied expression states its description. (#3828)
+
+    Validator only, and never a rejection: a confident no adds a
+    ``validationWarning`` to the receipt entry, and the expression stays
+    applied, because the never-clobber rule and the author's accountability
+    are the apply step's contract and a model answer does not outrank either.
+    Nothing runs with the model off.
+    """
+    from audit_core import jev
+    from audit_core.jev_questions import expression_question, run_skeleton
+
+    if not applied or not jev.enabled():
+        return
+    rows = {str(r.get("id") or ""): r for r in _rows(invariants)}
+    pairs = [(e, rows[e["invariantId"]]) for e in applied
+             if str(e.get("expression") or "").strip() and e.get("invariantId") in rows]
+    if not pairs:
+        return
+    skeleton = run_skeleton(output_dir)
+    reqs = []
+    chunks = [pairs[i:i + 40] for i in range(0, len(pairs), 40)]
+    for chunk in chunks:
+        state = {"pairs": [{"id": e["invariantId"],
+                            "description": str(row.get("description") or ""),
+                            "expression": e["expression"]} for e, row in chunk]}
+        if skeleton:
+            state["declarations"] = skeleton
+        qs = {f"expr_{i}": expression_question(str(row.get("description") or ""),
+                                               e["expression"])
+              for i, (e, row) in enumerate(chunk)}
+        reqs.append((state, qs, {
+            f"expr_{i}": f"p2_threat_modeling/invariant-expression-apply.json#applied[{e['invariantId']}]"
+            for i, (e, _row) in enumerate(chunk)}))
+    for chunk, r in zip(chunks, jev.ask_many(reqs, output_dir=output_dir, phase="p2")):
+        for i, (e, _row) in enumerate(chunk):
+            a = r.get(f"expr_{i}")
+            if a is None:
+                continue
+            state = jev.noul_state(a)
+            e["jev"] = {"expressionMatches": a.record(state=state)}
+            if state == "no":
+                e["validationWarning"] = (
+                    "the typed model reads this expression as not stating the "
+                    "invariant's description. It was applied; review it before "
+                    "a passing check is read as evidence for the description")
 
 
 def _read_json(path: Path) -> dict:
