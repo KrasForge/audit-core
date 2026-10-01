@@ -792,3 +792,73 @@ def test_deployment_keyed_preclassifies_and_keeps_the_rpc_lead(tmp_path, stub):
     assert "confirm via RPC" in leads
     assert f"{_ADDR_F} (PoolFactory): classify" in leads
     assert_ids_resolve(out.parent)
+
+
+# ── 0.12 dependency reconciliation ─────────────────────────────────────────
+
+DEP_REPO = {
+    "src/Vault.sol": ('import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";\n'
+                      'import {Fork} from "lib/forked/Fork.sol";\ncontract Vault {}\n'),
+    "lib/forked/Fork.sol": "contract Fork {}\n",
+}
+DEP_SCOPE = {
+    "inScope": ["src/Vault.sol"],
+    "outOfScope": ["lib/"],
+    "dependencies": [
+        {"name": "openzeppelin", "type": "npm", "path": "node_modules/@openzeppelin"},
+        {"name": "forked", "type": "git-submodule"},
+        {"name": "solady", "type": "git-submodule"},
+    ],
+}
+
+
+def _deps(repo, out):
+    from audit_core.phases.p0_scoping.semi_automated_scoping import (
+        run_semi_automated_scoping,
+    )
+
+    return {d["name"]: d for d in
+            run_semi_automated_scoping(repo, DEP_SCOPE, output_dir=out).to_dict()[
+                "dependencyReconciliation"]}
+
+
+def test_dependency_reconciliation_keyless_unchanged(tmp_path, keyless):
+    repo = write(tmp_path / "r", DEP_REPO)
+    deps = _deps(repo, tmp_path / "o" / "p0_scoping")
+    assert all("jev" not in d for d in deps.values())
+
+
+def test_dependency_reconciliation_keyed_settles_only_review_rows(tmp_path, keyless):
+    repo = write(tmp_path / "r", DEP_REPO)
+    base = _deps(repo, tmp_path / "k" / "p0_scoping")
+    import os
+
+    os.environ[jev.API_KEY_ENV] = "test-key"
+    stub = Stub()
+    stub.policy = lambda s, n, q: ("exclude", 0.9) if n == "recommendation" else (
+        "well-known-library", 0.9)
+    jev.set_transport(stub)
+    try:
+        out = tmp_path / "o" / "p0_scoping"
+        deps = _deps(repo, out)
+    finally:
+        os.environ.pop(jev.API_KEY_ENV, None)
+        jev.set_transport(None)
+    for name, b in base.items():
+        d = deps[name]
+        assert d["jev"]["recommendation"]["heuristicValue"] == b["recommendation"]
+        assert d["jev"]["reason"]["answer"] == "well-known-library"
+        if b["recommendation"] == "review":
+            assert d["recommendation"] == "exclude"
+        else:
+            # A dependency the substring test resolves resolves the same way.
+            assert (d["recommendation"], d["reason"]) == (b["recommendation"], b["reason"])
+    assert any(b["recommendation"] == "review" for b in base.values())
+    assert_ids_resolve(out.parent)
+
+
+def test_dependency_reconciliation_unsure_keeps_review(tmp_path, stub):
+    stub.policy = lambda s, n, q: ("include", 0.4) if n == "recommendation" else ("unknown", 0.9)
+    repo = write(tmp_path / "r", DEP_REPO)
+    deps = _deps(repo, tmp_path / "o" / "p0_scoping")
+    assert any(d["recommendation"] == "review" for d in deps.values())

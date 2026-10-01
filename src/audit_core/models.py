@@ -296,6 +296,9 @@ class DependencyScopeReconciliation:
     currentScope: str = ""  # in-scope | out-of-scope | unlisted
     recommendation: str = ""  # include | exclude | review
     reason: str = ""
+    #: Typed-model provenance: the include / exclude / review Choice and its
+    #: reason label (#3781). Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

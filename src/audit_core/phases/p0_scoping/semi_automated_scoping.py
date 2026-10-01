@@ -563,6 +563,14 @@ def run_semi_automated_scoping(
     dep_recon = reconcile_dependencies(
         repo, scope, in_scope, remaps=remaps, cache=cache,
     )
+    # The substring test resolves what it can and falls back to `review`; the
+    # model may settle a `review` row, never a resolved one. Off: unchanged.
+    # (#3781)
+    if output_dir is not None:
+        from audit_core import jev
+
+        if jev.enabled():
+            jev_reconcile_dependencies(dep_recon, repo, in_scope, output_dir, cache)
 
     result = ScopeConflicts(
         outOfScopeReferenced=out_of_scope,
@@ -694,3 +702,86 @@ def render_scope_conflicts(data: dict) -> str:
     if notes:
         parts.append(f"\n---\n**Notes:** {notes}\n")
     return "\n".join(parts)
+
+
+# ── typed-model consumer (Jev): 0.12 ───────────────────────────────────────
+
+DEPENDENCY_RECOMMENDATIONS = ("include", "exclude", "review")
+DEPENDENCY_REASONS = ("well-known-library", "fork-modified", "in-scope-import",
+                      "unused", "unknown")
+
+
+def _dependency_questions():
+    from audit_core.jev import Choice
+
+    return {
+        "recommendation": Choice.of(
+            "Should this dependency be included in the audit scope, excluded "
+            "from it, or does a human need to review the call?",
+            DEPENDENCY_RECOMMENDATIONS),
+        "reason": Choice.of(
+            "What is the main reason for that recommendation?", DEPENDENCY_REASONS),
+    }
+
+
+def _vendored_status(output_dir: Path, dep_path: str) -> dict:
+    """Row 0.10's provenance answer for *dep_path*, when provenance.json has it."""
+    import json
+
+    try:
+        prov = json.loads((output_dir / "provenance.json").read_text(errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    for v in prov.get("vendoredDeps", []) if isinstance(prov, dict) else []:
+        if isinstance(v, dict) and v.get("path") == dep_path.rstrip("/"):
+            out = {"locallyModified": bool(v.get("locallyModified"))}
+            rel = ((v.get("jev") or {}).get("securityRelevant") or {})
+            if isinstance(rel, dict) and rel.get("state"):
+                out["securityRelevant"] = rel["state"]
+            return out
+    return {}
+
+
+def jev_reconcile_dependencies(
+    entries: list[DependencyScopeReconciliation], repo: Path, in_scope: list[str],
+    output_dir: Path, cache: ImportCache,
+) -> None:
+    """Two Choices per dependency: the recommendation and its reason label.
+
+    Every entry gets the answers on record beside its substring result. Only an
+    entry the substring test left at the ``review`` fallback is changed, and
+    only to a confident ``include`` or ``exclude``: a dependency the test
+    resolves today resolves the same way, and an unsure answer keeps
+    ``review``. (#3781)
+    """
+    from audit_core import jev
+
+    importers: dict[str, list[str]] = {}
+    for rel in _scan_seeds(repo, in_scope):
+        for imp in _imports_of(repo, rel, cache):
+            importers.setdefault(imp, []).append(rel)
+    questions = _dependency_questions()
+    reqs = []
+    for e in entries:
+        key = re.sub(r"\W", "", e.name).lower()
+        by = sorted({r for imp, rels in importers.items()
+                     if key and key in re.sub(r"\W", "", imp).lower() for r in rels})
+        reqs.append(({"name": e.name, "path": e.path, "type": e.type,
+                      "currentScope": e.currentScope, "importedBy": by,
+                      "vendored": _vendored_status(output_dir, e.path)},
+                     questions,
+                     f"p0_scoping/scope-conflicts.json#dependencyReconciliation[{e.name}].jev"))
+    for e, r in zip(entries, jev.Session(output_dir, "p0").ask_many(reqs)):
+        rec, why = r.get("recommendation"), r.get("reason")
+        if rec is None:
+            continue
+        heuristic = {"recommendation": e.recommendation, "reason": e.reason}
+        e.jev["recommendation"] = rec.record(heuristicValue=heuristic["recommendation"])
+        if why is not None:
+            e.jev["reason"] = why.record(heuristicValue=heuristic["reason"])
+        label = jev.choice_label(rec)
+        if e.recommendation == "review" and label in ("include", "exclude"):
+            e.recommendation = label
+            reason_label = jev.choice_label(why)
+            e.reason = (f"typed-model answer ({reason_label}); the import test "
+                        f"left this to review")
