@@ -944,13 +944,21 @@ def _build_chain_rpcs(
 
 
 def _classification_leads(instances: list[ContractInstance]) -> list[str]:
-    """Offline leads: every unclassified address still needs an RPC lookup."""
-    return [
-        f"{inst.address}"
-        + (f" ({inst.label})" if inst.label else "")
-        + ": classify (proxy/factory/singleton) via RPC"
-        for inst in instances if inst.kind == "unknown"
-    ]
+    """Offline leads: every unclassified address still needs an RPC lookup.
+
+    An address the typed model pre-classified keeps its lead, reworded to
+    confirm rather than classify: the pre-classification is read from the
+    deploy script, not measured, and a bytecode lookup outranks it. (#3776)
+    """
+    out = []
+    for inst in instances:
+        name = f"{inst.address}" + (f" ({inst.label})" if inst.label else "")
+        if inst.kind == "unknown":
+            out.append(name + ": classify (proxy/factory/singleton) via RPC")
+        elif inst.jev.get("kind"):
+            out.append(name + f": pre-classified as {inst.kind} from the deploy "
+                       "script by the typed model; confirm via RPC")
+    return out
 
 
 def run_deployment_set(
@@ -1111,6 +1119,7 @@ def run_deployment_set(
                       if probe.stats.failed else "cast unavailable")
             notes.append(
                 f"on-chain probe unusable ({detail}), treated as offline")
+            _maybe_preclassify(instances, repo, scope, output_dir)
             dset.unresolved.extend(_classification_leads(instances))
         # A factory found in source but never joined to a deployed address
         # cannot be enumerated (childCount stays -1) — record the gap instead of
@@ -1124,6 +1133,7 @@ def run_deployment_set(
     else:
         # Offline: flag every discovered address as needing classification,
         # and record proxy shapes seen in source as review leads.
+        _maybe_preclassify(instances, repo, scope, output_dir)
         dset.unresolved.extend(_classification_leads(instances))
 
     # Group instances by chain for the output. Resolve each chain's numeric id
@@ -1201,3 +1211,106 @@ def run_deployment_set(
         f"onchain={dset.onchainProbed}"
     )
     return dset
+
+
+# ── typed-model consumer (Jev): 0.11 ───────────────────────────────────────
+
+ADDRESS_KINDS = ("proxy", "factory", "singleton", "unknown")
+
+_DEPLOY_DIRS = ("script", "scripts", "deploy")
+_DEPLOY_SUFFIXES = (".sol", ".ts", ".js")
+#: Lines either side of the deploy call sent as its context.
+_DEPLOY_CONTEXT_LINES = 8
+
+
+def _deploy_context(repo: Path, label: str) -> str:
+    """The deploy-script lines around the first mention of *label*."""
+    pat = re.compile(rf"\b{re.escape(label)}\b")
+    for d in _DEPLOY_DIRS:
+        base = repo / d
+        if not base.is_dir():
+            continue
+        for f in sorted(base.rglob("*")):
+            if not (f.is_file() and f.suffix in _DEPLOY_SUFFIXES):
+                continue
+            try:
+                lines = f.read_text(errors="replace").splitlines()
+            except OSError:
+                continue
+            for i, line in enumerate(lines):
+                if pat.search(line):
+                    lo = max(0, i - _DEPLOY_CONTEXT_LINES)
+                    rel = f.relative_to(repo).as_posix()
+                    return f"// {rel}\n" + "\n".join(
+                        lines[lo:i + _DEPLOY_CONTEXT_LINES + 1])
+    return ""
+
+
+def _contract_skeleton(repo: Path, scope: dict, label: str) -> str:
+    from audit_core.jev_questions import source_view
+
+    pat = re.compile(rf"\b(?:abstract\s+)?contract\s+{re.escape(label)}\b")
+    for p in _resolve_scope_files(repo, scope):
+        try:
+            text = p.read_text(errors="replace")
+        except OSError:
+            continue
+        if pat.search(text):
+            try:
+                rel = p.resolve().relative_to(repo.resolve()).as_posix()
+            except (ValueError, OSError):
+                continue
+            return source_view(repo, rel, skeleton_only=True).get("skeleton", "")
+    return ""
+
+
+def _maybe_preclassify(instances: list[ContractInstance], repo: Path,
+                       scope: dict, output_dir: Path | None) -> None:
+    if output_dir is None:
+        return
+    from audit_core import jev
+
+    if jev.enabled():
+        jev_preclassify(instances, repo, scope, output_dir)
+
+
+def jev_preclassify(instances: list[ContractInstance], repo: Path, scope: dict,
+                    output_dir: Path) -> None:
+    """Offline ``kind`` pre-classification from the deploy context. (#3776)
+
+    Asked only for an address whose ``kind`` is still ``unknown`` and that has
+    a contract name to find its deploy call by, and only on the paths where no
+    on-chain probe measured it: a bytecode lookup always wins. A confident
+    answer fills ``kind`` with the decision id beside it; an unsure one leaves
+    ``unknown``. A kind set by intake or the probe is never asked about.
+    """
+    from audit_core import jev
+
+    question = {"kind": jev.Choice.of(
+        "From this deploy call and the deployed contract's declarations, is the "
+        "address a proxy (delegates to an implementation), a factory (deploys "
+        "other contracts), or a singleton (a plain contract)?",
+        ADDRESS_KINDS)}
+    reqs, targets = [], []
+    for inst in instances:
+        if inst.kind != "unknown" or not inst.label:
+            continue
+        ctx = _deploy_context(repo, inst.label)
+        skel = _contract_skeleton(repo, scope, inst.label)
+        if not (ctx or skel):
+            continue
+        reqs.append(({"address": inst.address, "label": inst.label,
+                      "source": inst.source, "chain": inst.chain,
+                      "deployContext": ctx, "contractSkeleton": skel},
+                     question,
+                     f"p0_scoping/deployment-set.json#chains[{inst.chain}]"
+                     f".instances[{inst.address}].jev"))
+        targets.append(inst)
+    for inst, r in zip(targets, jev.Session(output_dir, "p0").ask_many(reqs)):
+        a = r.get("kind")
+        if a is None:
+            continue
+        label = jev.choice_label(a)
+        if label != "unknown":
+            inst.kind = label
+        inst.jev["kind"] = a.record(heuristicValue="unknown", preClassification=True)

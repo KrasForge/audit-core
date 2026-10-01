@@ -484,6 +484,10 @@ class ContractInstance:
     # shared state. The cross-instance invariants (#1977) reason over this: a
     # conservation invariant sums an independent-storage field across instances.
     storageIndependent: bool = True
+    #: Typed-model provenance of an offline ``kind`` pre-classification
+    #: (#3776). Only ever written where no on-chain probe measured the address,
+    #: and the RPC lead stays. Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

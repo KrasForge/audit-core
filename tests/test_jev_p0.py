@@ -724,3 +724,71 @@ def test_vendored_relevance_keyless_never_asks(tmp_path, keyless):
     prov = run_provenance_check(repo, {}, output_dir=tmp_path / "o" / "p0_scoping",
                                 skip_tools=True).to_dict()
     assert all("jev" not in d for d in prov["vendoredDeps"])
+
+
+# ── 0.11 address kind pre-classification ───────────────────────────────────
+
+_ADDR_P = "0x" + "1" * 40
+_ADDR_F = "0x" + "2" * 40
+_ADDR_N = "0x" + "3" * 40
+
+DEPLOY_REPO = {
+    "src/VaultProxy.sol": "contract VaultProxy { fallback() external { } }\n",
+    "src/PoolFactory.sol": "contract PoolFactory { function create() external {} }\n",
+    "script/Deploy.s.sol": (
+        "contract Deploy {\n  function run() external {\n"
+        "    VaultProxy p = new VaultProxy();\n"
+        "    PoolFactory f = new PoolFactory();\n  }\n}\n"),
+    "broadcast/Deploy.s.sol/1/run-latest.json": json.dumps({"chain": 1, "transactions": [
+        {"contractAddress": _ADDR_P, "contractName": "VaultProxy"},
+        {"contractAddress": _ADDR_F, "contractName": "PoolFactory"},
+        {"contractAddress": _ADDR_N, "contractName": "Mystery"},
+    ]}),
+}
+
+
+def _kind_policy(state, name, q):
+    if state["label"] == "VaultProxy":
+        return ("proxy", 0.9)
+    if state["label"] == "PoolFactory":
+        return ("factory", 0.5)  # unsure
+    return ("singleton", 0.9)
+
+
+def _dset(repo, out):
+    from audit_core.phases.p0_scoping.deployment_enumeration import run_deployment_set
+
+    return run_deployment_set(repo, {"inScope": ["src/VaultProxy.sol", "src/PoolFactory.sol"]},
+                              None, output_dir=out).to_dict()
+
+
+def _instances(d):
+    return {i["address"]: i for ch in d["chains"] for i in ch["instances"]}
+
+
+def test_deployment_keyless_unchanged(tmp_path, keyless):
+    repo = write(tmp_path / "r", DEPLOY_REPO)
+    d = _dset(repo, tmp_path / "o" / "p0_scoping")
+    inst = _instances(d)
+    assert {i["kind"] for i in inst.values()} == {"unknown"}
+    assert all("jev" not in i for i in inst.values())
+    assert sum("classify (proxy/factory/singleton) via RPC" in u for u in d["unresolved"]) == 3
+
+
+def test_deployment_keyed_preclassifies_and_keeps_the_rpc_lead(tmp_path, stub):
+    stub.policy = _kind_policy
+    repo = write(tmp_path / "r", DEPLOY_REPO)
+    out = tmp_path / "o" / "p0_scoping"
+    d = _dset(repo, out)
+    inst = _instances(d)
+    assert inst[_ADDR_P]["kind"] == "proxy"
+    assert inst[_ADDR_P]["jev"]["kind"]["decisionId"].startswith("JEV-")
+    assert inst[_ADDR_P]["jev"]["kind"]["preClassification"] is True
+    # Unsure stays unknown; no deploy call or contract to read is never asked.
+    assert inst[_ADDR_F]["kind"] == "unknown" and "jev" in inst[_ADDR_F]
+    assert inst[_ADDR_N]["kind"] == "unknown" and "jev" not in inst[_ADDR_N]
+    leads = " | ".join(d["unresolved"])
+    assert f"{_ADDR_P} (VaultProxy): pre-classified as proxy" in leads
+    assert "confirm via RPC" in leads
+    assert f"{_ADDR_F} (PoolFactory): classify" in leads
+    assert_ids_resolve(out.parent)
