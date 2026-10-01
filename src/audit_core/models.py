@@ -103,6 +103,9 @@ class ScopeActor:
     name: str = ""
     trustLevel: str = ""
     powers: list[str] = field(default_factory=list)
+    #: The p1 actor trust answer this ``trustLevel`` was seeded from (#3795).
+    #: Empty, and so absent, when the model is off or the auditor set it.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -716,6 +719,10 @@ class ReadinessItem:
     passed: bool = False
     blocking: bool = False
     detail: str = ""
+    #: Typed-model provenance for the three document checks (#3786): the
+    #: per-document answers and the name/regex verdict as heuristicValue.
+    #: Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
