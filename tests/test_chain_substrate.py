@@ -1280,6 +1280,23 @@ def test_the_prose_baseline_is_left_exactly_as_it_was(tmp_path):
     assert model.initial == required - provided
 
 
+def test_a_grounded_zero_is_undetermined_not_a_negative_verdict(tmp_path):
+    """Even on typed atoms, 0 admissible transitions is "no chain was
+    EXPRESSIBLE", never "no chain exists". Two findings disjoint on typed atoms
+    (one writes `paused` that nobody reads, one reads `globalLockedAmount` that
+    nobody here writes) must degrade, not return a confident empty. The repair
+    does not turn an honest undetermined into a fabricated verdict. (#3697)"""
+    res = run_optimal_exploit_chains(
+        {"findings": [_UNRELATED, _EXTRACTOR]}, repo=_target(tmp_path))
+    if res.status == "skipped":
+        return  # clingo absent
+    assert res.status == "degraded"
+    assert res.capabilityModel["atomsGrounded"] is True
+    assert res.capabilityModel["admissibleTransitions"] == 0
+    assert "undetermined, not negative" in res.skippedReason
+    assert res.chains == []
+
+
 # ── #3698: the scorecard, and distinct roles for the two lanes ───────────────
 
 
