@@ -438,7 +438,7 @@ policies are ordered first.
 |---|---|---|
 | `status` | `str` | Run status |
 | `policyCount` / `valueAffectingCount` | `int` | Totals, the second is the p4-priority subset |
-| `policies` | `list[ExpectedPolicy]` | `id`, `source` (`natspec`/`doc`/`comment-todo`), `locus`, `function`, `statement`, `category`, `valueAffecting`, `checkHint` |
+| `policies` | `list[ExpectedPolicy]` | `id`, `source` (`natspec`/`doc`/`comment-todo`), `locus`, `function`, `candidateFunctions` (a `doc` policy's name-overlap candidates, best first; `function` is the first), `statement`, `category`, `valueAffecting`, `checkHint` |
 
 ### `checklist.json`
 Protocol-specific historical-findings checklist (produced by `checklist`, with no

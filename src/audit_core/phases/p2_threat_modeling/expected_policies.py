@@ -283,8 +283,103 @@ def _formula_policy(sentence: str) -> tuple[str, bool] | None:
     return cat, True
 
 
-def _extract_doc_policies(doc_text: str) -> list[ExpectedPolicy]:
-    """Project-level policy sentences from README / spec prose."""
+# ── doc policy → implementing function (#3911) ───────────────────────────────
+#
+# A doc policy used to land with ``locus=""`` and ``function=""``, and
+# ``review_allocation.policy_targets`` collects only those fields, so a policy
+# written in the README (the usual home of a published formula or a reward
+# rule) contributed nothing to the spec-conformance lane: the lane was routed
+# by NatSpec alone. The candidate pass below is deterministic identifier
+# overlap between the sentence and the declared function names, scoped to the
+# contract the sentence names when it names one. Row 2.21 of
+# ``docs/jev-integration.md`` (a model-assisted Choice over functions) lands on
+# top of the same field.
+
+_CONTRACT_RE = re.compile(
+    r"\b(?:abstract\s+contract|contract|library|interface)\s+([A-Za-z_]\w*)")
+_CAMEL_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+_WORD_RE = re.compile(r"[A-Za-z]+")
+# Name fragments too generic to tie a sentence to a function on their own.
+_GENERIC_NAME_TOKENS = frozenset({
+    "get", "set", "is", "has", "the", "for", "and", "to", "of", "on", "in",
+    "by", "from", "with", "do", "can", "all", "max", "min", "total", "amount",
+    "internal", "external", "public", "view", "update", "calc", "compute",
+})
+_MAX_CANDIDATES = 5
+
+
+def _declared_functions(sources) -> list[tuple[str, str]]:
+    """``(contract, function)`` for every function declaration, in order."""
+    out: list[tuple[str, str]] = []
+    for _path, raw in sources or ():
+        if not isinstance(raw, str):
+            continue
+        contract = ""
+        for line in raw.splitlines():
+            cm = _CONTRACT_RE.search(line)
+            if cm:
+                contract = cm.group(1)
+            fm = _FUNC_RE.search(line)
+            if fm:
+                out.append((contract, fm.group(1)))
+    return out
+
+
+def _name_tokens(name: str) -> list[str]:
+    return [
+        t.lower() for t in _CAMEL_RE.findall(name.replace("_", " "))
+        if len(t) >= 3 and t.lower() not in _GENERIC_NAME_TOKENS
+    ]
+
+
+def _token_matches(name_tok: str, words: set[str]) -> bool:
+    """A name token matches a sentence word exactly or as a shared stem
+    (``distribute`` ~ ``distributed``, ``stake`` ~ ``staked``)."""
+    if name_tok in words:
+        return True
+    if len(name_tok) < 4:
+        return False
+    return any(
+        len(w) >= 4 and (w.startswith(name_tok) or name_tok.startswith(w))
+        and abs(len(w) - len(name_tok)) <= 3
+        for w in words
+    )
+
+
+def _function_candidates(
+    sentence: str, functions: list[tuple[str, str]],
+) -> list[str]:
+    """Functions the sentence plausibly speaks about, best first."""
+    words = {w.lower() for w in _WORD_RE.findall(sentence)}
+    named = {c for c, _ in functions if c and c.lower() in words}
+    pool = [(c, f) for c, f in functions if not named or c in named]
+    scored: list[tuple[int, float, str]] = []
+    seen: set[str] = set()
+    for _contract, fn in pool:
+        if fn in seen:
+            continue
+        seen.add(fn)
+        toks = _name_tokens(fn)
+        if not toks:
+            continue
+        hit = sum(1 for t in toks if _token_matches(t, words))
+        if hit:
+            scored.append((hit, hit / len(toks), fn))
+    scored.sort(key=lambda r: (-r[0], -r[1], r[2]))
+    return [fn for _h, _c, fn in scored[:_MAX_CANDIDATES]]
+
+
+def _extract_doc_policies(
+    doc_text: str, sources=None,
+) -> list[ExpectedPolicy]:
+    """Project-level policy sentences from README / spec prose.
+
+    With *sources*, each policy is resolved to its best implementing function
+    (``function``) with the ranked ``candidateFunctions`` kept beside it; the
+    function stays blank only when no declared name overlaps the sentence.
+    (#3911)
+    """
+    functions = _declared_functions(sources)
     out: list[ExpectedPolicy] = []
     seen: set[str] = set()
     for sent in _split_sentences(doc_text):
@@ -305,9 +400,12 @@ def _extract_doc_policies(doc_text: str) -> list[ExpectedPolicy]:
         if key in seen:
             continue
         seen.add(key)
+        candidates = _function_candidates(sent, functions)
         out.append(ExpectedPolicy(
             source="doc",
             locus="",
+            function=candidates[0] if candidates else "",
+            candidateFunctions=candidates,
             statement=sent,
             category=cat,
             valueAffecting=True,
@@ -351,7 +449,7 @@ def run_expected_policies(
     except OSError:
         doc_text = ""
     if doc_text:
-        policies.extend(_extract_doc_policies(doc_text))
+        policies.extend(_extract_doc_policies(doc_text, sources))
 
     # Deduplicate on (source, locus, statement); then rank value-affecting first,
     # preserving discovery order within each rank so the catalog is stable.

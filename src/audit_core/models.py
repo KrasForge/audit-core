@@ -3114,6 +3114,11 @@ class ExpectedPolicy:
     # file:line, or a bare function name when the source is project-level prose.
     locus: str = ""
     function: str = ""       # the function the policy governs, when identifiable
+    #: For a ``doc`` policy, the declared functions whose names overlap the
+    #: sentence, best first; ``function`` is the first. A doc policy used to
+    #: carry no function at all, so ``policy_targets`` could never route it to
+    #: the spec-conformance lane. (#3911)
+    candidateFunctions: list[str] = field(default_factory=list)
     statement: str = ""      # the intended behaviour, in the authors' own words
     # reward-basis | loss-allocation | fee-routing | access-intent | behavioral —
     # the first three (and any statement naming value) are value-affecting, where a

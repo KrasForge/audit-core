@@ -273,3 +273,49 @@ class TestFormulaLines:
         )
         assert _formula_policy("**Block Height** = (parent height + 1)") is None
         assert _formula_policy("Rewards are distributed pro-rata to lockers") is None
+
+
+_STAKING_SOL = """pragma solidity ^0.8.0;
+
+contract Staking {
+    function stake(uint256 amount) external {}
+    function distributeRewards() external {}
+    function pause() external {}
+}
+"""
+
+_STAKING_README = """# Staking
+Rewards are distributed pro rata to staked balance.
+The treasury fee must be routed to the multisig on every epoch rollover.
+"""
+
+
+class TestDocPolicyResolvesItsFunction:
+    """A doc policy had `locus=""` and `function=""`, so `policy_targets` could
+    never route it to the spec-conformance lane. (#3911)"""
+
+    def _run(self, tmp_path):
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "Staking.sol").write_text(_STAKING_SOL)
+        (tmp_path / "README.md").write_text(_STAKING_README)
+        return run_expected_policies(tmp_path)
+
+    def _doc(self, r, prefix):
+        [p] = [p for p in r["policies"]
+               if p["source"] == "doc" and p["statement"].startswith(prefix)]
+        return p
+
+    def test_doc_policy_names_its_implementing_function(self, tmp_path):
+        from audit_core.phases.p2_threat_modeling.review_allocation import (
+            policy_targets,
+        )
+        r = self._run(tmp_path)
+        p = self._doc(r, "Rewards are distributed")
+        assert p["function"] == "distributeRewards"
+        assert p["candidateFunctions"][0] == "distributeRewards"
+        assert "distributeRewards" in policy_targets(r)
+
+    def test_doc_policy_with_no_candidate_keeps_function_blank(self, tmp_path):
+        p = self._doc(self._run(tmp_path), "The treasury fee")
+        assert p["function"] == ""
+        assert p["candidateFunctions"] == []
