@@ -219,7 +219,7 @@ def parse_sarif(text: str, repo: Path) -> tuple[list[StaticAnalysisFinding], lis
                 diagnostics.append(f"{rule_id}: {message}" if rule_id else message)
                 continue
             locations = res.get("locations") or []
-            physical = {}
+            physical: dict = {}
             if locations and isinstance(locations[0], dict):
                 physical = locations[0].get("physicalLocation") or {}
             uri = str((physical.get("artifactLocation") or {}).get("uri") or "")
