@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 427 subcommands (265 core +
+The complete `audit-core` command surface: 428 subcommands (266 core +
 162 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -418,7 +418,7 @@ run hygiene. These are where a run usually starts and ends.
 
 ## Source-level detectors (`*-scan`)
 
-The 73 source-level detectors are the `*-scan` producers that fold
+The 74 source-level detectors are the `*-scan` producers that fold
 their findings into `p3_automated_triage/static-analysis.json`. **`scan-all` runs
 63 of them** in one zero-false-positive sweep; run an individual one only for a
 targeted re-run. Nine standalone passes (`code-hygiene-scan`,
@@ -473,7 +473,7 @@ reconciled against the live registry; never infer a sub-group from this section.
 
 **Cross-chain, ZK & precompiles:**
 `bridge-scan`, `l2-scan`, `intent-scan`, `hook-scan`, `restaking-scan`,
-`precompile-crypto-scan`, `fiat-shamir-scan`
+`precompile-crypto-scan`, `fiat-shamir-scan`, `circom-scan` (reads `*.circom`, not Solidity)
 
 **Inter-procedural taint:**
 `taint-scan`

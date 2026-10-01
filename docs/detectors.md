@@ -1,6 +1,6 @@
 # Detectors
 
-Phase 3 ships **73 source-level detectors**. A detector is a `*_scan.py` module
+Phase 3 ships **74 source-level detectors**. A detector is a `*_scan.py` module
 that reads the target's source with regex and light structural parsing, needs
 **no compiler**, and emits `StaticAnalysisFinding`s that fold into
 `p3_automated_triage/static-analysis.json`. Each one is exposed as a CLI
@@ -529,6 +529,25 @@ prover commitment/round message not absorbed before its challenge is squeezed; w
 cannot be reconstructed (opaque transcript object/library), emits a lower-confidence
 `review-checklist` (absorbed-vs-expected) rather than a silent pass.
 
+**`circom_scan`**: tag `zk-circuit`. Under-constrained Circom circuits, read from the
+circuit itself rather than the verifier, with no toolchain installed.
+`circom-unconstrained-assignment` (H/M), `circom-assert-not-constraint` (H/M),
+`circom-missing-range-check` (H/M), `circom-unconstrained-division` (H/M),
+`circom-public-signal-unconstrained` (H/M).
+Reads the target's own `*.circom` (vendored / test / mock circuits excluded, the
+`zk_provenance` filter), never Solidity. Flags a `<--` target that no `===` / `<==` in its
+template mentions; an `assert()` over a *signal* (it binds the witness generator, not the
+proof; an assert over a template parameter is an instantiation guard and stays quiet); an
+entry-template input wired into a `LessThan`-family comparator with no `Num2Bits` /
+range bound, or a literal `Num2Bits(>=254)` with no `AliasCheck`; a constrained quotient
+whose divisor no constraint proves non-zero (an `in != 0 ? 1/in : 0` branch, an inverse
+`d * dinv === 1`, or an `IsZero` on the divisor all count); and a `component main` public
+signal no constraint mentions. The shapes are the Circom pack's checks (`circom-detect`
+runs the same five). The circomlib primitives (`Num2Bits`, `Num2Bits_strict`, `IsZero`,
+`IsEqual`, `LessThan` and siblings) produce no finding. A target with no circuit records a
+`skipped` run, not a clean one. `circomspect_analysis` is the dataflow-precise companion
+where its binary is installed.
+
 ## Governance
 
 **`governance_scan`**: tag `governance`. Two cheap high-impact governance bugs.
@@ -756,7 +775,7 @@ vulnerabilities).
   `audit-output/p3_automated_triage/static-analysis.json` and prints the run.
 - **One detector, MCP:** `mcp__audit-core__<name>_scan` (e.g. `oracle_scan`).
 - **All curated at once:** `audit-core scan-all <repo>` / `mcp__audit-core__scan_all`,
-  the 63 curated modules (64 passes) as the zero-false-positive sweep
+  the 64 curated modules (65 passes) as the zero-false-positive sweep
   (`tests/test_evm_precision.py`). The **6 standalone** passes are *not* included;
   run them explicitly: `audit-core vyper-scan <repo>`,
   `audit-core code-hygiene-scan <repo>`, `audit-core process-defect-scan <repo>`,
@@ -766,7 +785,7 @@ vulnerabilities).
   (or the matching MCP tools). Note `taint-scan` needs sources/sinks to decide
   anything. An empty result from it is UNDECIDED, not clean.
 - **Phase gating (keep the surface small):** `set_phase("p3")` narrows the visible
-  MCP surface to the p3 triage tools and collapses the 73 individual scanners into
+  MCP surface to the p3 triage tools and collapses the 74 individual scanners into
   opt-in sub-groups **`p3-scan:{core, erc, aa, crypto}`** for targeted re-runs;
   `scan_all` stays visible. `list_tool_groups` shows the groups. Start pre-gated with
   `--phase p3` / `AUDIT_CORE_MCP_PHASES=p3`.

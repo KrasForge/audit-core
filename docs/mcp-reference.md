@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **266 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **267 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -36,7 +36,7 @@ whole surface and are documented in full in the [tool surface](tool-surface.md).
 
 Every tool is tagged into a group by the `Phase N` marker in its docstring:
 one group per phase (`p0`..`p10`), an always-on `core` group of cross-phase
-utilities, and (because Phase 3 alone owns 73 source-level scanners) four
+utilities, and (because Phase 3 alone owns 74 source-level scanners) four
 **`p3-scan:*` sub-groups** that bucket those scanners by vulnerability domain so
 `p3` itself stays a small orchestration set.
 
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 73 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 266-tool surface |
+| `set_phase("all")` | Restore the full 267-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -221,18 +221,18 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `cross_instance_invariants` | 2: Cross-instance invariant schemas for a multi-instance (cross-chain) target |
 | `economic_attack_paths` | 2.15: Economic attack-path search (sized multi-step paths). Hypothesis generation, so it runs before the PoC set is chosen |
 
-### `p3`: Automated triage (20 + 73 scanners)
+### `p3`: Automated triage (20 + 74 scanners)
 
 `p3_automated_triage/`: run the analyzers, fold their findings into
 `static-analysis.json`, and triage true positives from noise. This subsection
-lists the orchestration tools; the 73 source-level scanner tools are gated into
+lists the orchestration tools; the 74 source-level scanner tools are gated into
 the four `p3-scan:*` sub-groups below.
 
 | Tool | What it does |
 |---|---|
 | `standard_static_analyzers` | 3.1: Standard analyzers + custom patterns + bytecode + visualization |
 | `mythril_analysis` | 3.1: Mythril symbolic execution as its own opt-in pass -- it dominates p3 wall-clock, so it is split out of `standard_static_analyzers` rather than pushing that tool past the MCP timeout |
-| `circomspect_analysis` | 3.1.74: circomspect over the target's Circom circuits -- the only pass that reads circuit *constraints*; the ZK detectors either side of it read the Solidity verifier |
+| `circomspect_analysis` | 3.1.74: circomspect over the target's Circom circuits -- with `circom_scan` (its toolchain-free floor, in `p3-scan:crypto`) one of the two passes that read circuit *constraints*; the other ZK detectors read the Solidity verifier |
 | `custom_pattern_matching` | 3.1.2: Custom pattern matching (Semgrep categories, CodeQL, custom Slither) |
 | `bytecode_evm_analysis` | 3.1.3: Bytecode / EVM analysis (Heimdall, Mythril bytecode) |
 | `viz_arch_extraction` | 3.1.4: Visualization & architecture extraction, writes `visualizations.json` |
@@ -251,10 +251,10 @@ the four `p3-scan:*` sub-groups below.
 | `negative_space` | 3.2.6: The missing-mechanism family derived by negation-as-failure (stuck value, permanent lock, dead write, uninitialized read, unguarded sink, missing staleness check, unpausable mutation), writes `negative-space.json` and folds into `static-analysis.json` |
 | `detector_benchmark` | 3.4: Precision / recall of every source-level detector over the built-in labeled corpus |
 
-#### The `p3-scan:*` scanner sub-groups (73)
+#### The `p3-scan:*` scanner sub-groups (74)
 
 Each scanner is a `*_scan` producer that folds into `static-analysis.json`;
-`scan_all` runs 64 of them at once. They are bucketed by domain so you can opt into
+`scan_all` runs 65 of them at once. They are bucketed by domain so you can opt into
 a targeted re-run (`set_phase("p3-scan:aa")`) without the other 59 in the
 prompt. The emitted shapes, severities, and per-detector logic live in
 [detectors](detectors.md). The names below are the handles.
@@ -282,9 +282,9 @@ prompt. The emitted shapes, severities, and per-detector logic live in
 `aa_ext_scan`, `aa_scan`, `account_compat_scan`, `account_sig_scan`,
 `eip7702_scan`, `modular_account_scan`, `safe_module_scan`.
 
-**`p3-scan:crypto`** (12) covers precompiles / ZK / hooks / cross-chain / restaking
+**`p3-scan:crypto`** (13) covers precompiles / ZK / hooks / cross-chain / restaking
 plus the EVM-opcode-semantics passes:
-`attested_settlement_scan`, `blob_scan`, `checkpoint_scan`, `code_hygiene_scan`,
+`attested_settlement_scan`, `blob_scan`, `checkpoint_scan`, `circom_scan`, `code_hygiene_scan`,
 `fiat_shamir_scan`, `hook_scan`, `intent_scan`, `precompile_crypto_scan`,
 `process_defect_scan`, `restaking_scan`, `transient_scan`, `vyper_scan`.
 
@@ -447,7 +447,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`266 MCP tools` / `265 CLI subcommands` headline numbers. See the
+`267 MCP tools` / `266 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.
