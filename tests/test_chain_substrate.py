@@ -526,6 +526,223 @@ def test_the_derivation_invents_no_writes(tmp_path):
         assert writes <= vocab.stateVars
 
 
+#: Ten functions, hand-labelled. Covers a plain assignment, compound
+#: assignments, a mapping write, an internal-helper write, `++`, a storage
+#: pointer write, a view, an event whose name case-folds onto a state variable,
+#: a pure overwrite and a `delete`.
+_LEDGER = """
+pragma solidity ^0.8.0;
+contract Ledger {
+    uint256 public totalSupply;
+    uint256 public reserve;
+    uint256 public nonce;
+    address public owner;
+    bool public paused;
+    mapping(address => uint256) public balanceOf;
+    struct Pos { uint256 amount; uint256 since; }
+    mapping(address => Pos) public positions;
+    event Paused(address who);
+
+    function setOwner(address o) external {
+        require(msg.sender == owner, "only owner");
+        owner = o;
+    }
+    function mint(address to, uint256 amt) external {
+        require(!paused, "paused");
+        balanceOf[to] += amt;
+        totalSupply += amt;
+    }
+    function burn(uint256 amt) external { _burn(msg.sender, amt); }
+    function _burn(address from, uint256 amt) internal {
+        balanceOf[from] -= amt;
+        totalSupply -= amt;
+    }
+    function bump() external { nonce++; }
+    function open(uint256 amt) external {
+        Pos storage p = positions[msg.sender];
+        p.amount = amt;
+        p.since = block.timestamp;
+    }
+    function quote(uint256 amt) external view returns (uint256) {
+        return amt * reserve / totalSupply;
+    }
+    function pause() external {
+        paused = true;
+        emit Paused(msg.sender);
+    }
+    function sync() external { reserve = address(this).balance; }
+    function rescue(address to) external {
+        require(msg.sender == owner, "owner = only");
+        delete balanceOf[to];
+    }
+}
+"""
+
+#: The hand-verified truth, from Solidity semantics including effects through
+#: internal calls and storage pointers: function -> (reads, writes).
+_LEDGER_TRUTH = {
+    "setowner": ({"owner"}, {"owner"}),
+    "mint": ({"paused", "balanceof", "totalsupply"}, {"balanceof", "totalsupply"}),
+    "burn": ({"balanceof", "totalsupply"}, {"balanceof", "totalsupply"}),
+    "_burn": ({"balanceof", "totalsupply"}, {"balanceof", "totalsupply"}),
+    "bump": ({"nonce"}, {"nonce"}),
+    "open": ({"positions"}, {"positions"}),
+    "quote": ({"reserve", "totalsupply"}, set()),
+    "pause": (set(), {"paused"}),
+    "sync": (set(), {"reserve"}),
+    "rescue": ({"owner"}, {"balanceof"}),
+}
+
+#: What the SOURCE PARSE is allowed to miss, and nothing else. Both need
+#: dataflow: `burn` acts through `_burn`, `open` writes through `Pos storage p`.
+#: A miss removes an edge, which is the safe direction.
+_LEDGER_PARSE_MISSES = {
+    "burn": ({"balanceof", "totalsupply"}, {"balanceof", "totalsupply"}),
+    "open": (set(), {"positions"}),
+}
+
+
+def _vars_and_auth(rows: dict[str, set[str]], contract: str = "Ledger") -> dict:
+    """A slither `vars-and-auth` JSON payload, in the shape the printer emits:
+    one pretty_table per contract, cells rendered as `str(sorted(list))`."""
+    return {"results": {"printers": [{"elements": [{
+        "type": "pretty_table",
+        "name": {"name": contract, "content": {
+            "fields_names": ["Function", "State variables written",
+                             "Conditions on msg.sender"],
+            "rows": [[fn, str(sorted(w)), "[]"] for fn, w in rows.items()],
+        }},
+    }]}]}}
+
+
+#: What slither's `all_state_variables_written()` reports for the ledger.
+_LEDGER_SLITHER = _vars_and_auth({
+    "setOwner": {"owner"}, "mint": {"balanceOf", "totalSupply"},
+    "burn": {"balanceOf", "totalSupply"},
+    "_burn": {"balanceOf", "totalSupply"}, "bump": {"nonce"},
+    "open": {"positions"}, "quote": set(), "pause": {"paused"},
+    "sync": {"reserve"}, "rescue": {"balanceOf"},
+    "slitherConstructorVariables": {"totalSupply"},
+})
+
+
+def _ledger(tmp_path: Path) -> Path:
+    repo = tmp_path / "ledger"
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    (repo / "src" / "Ledger.sol").write_text(_LEDGER)
+    return repo
+
+
+def test_ten_functions_hand_verified_against_the_derivation(tmp_path):
+    """STAGE 2 MECHANICAL ACCEPTANCE: derived read/write sets hand-verified
+    against ten functions of target source. The parse must claim NO read and NO
+    write the truth lacks, and may miss only the two enumerated dataflow cases.
+    Three false reads were found this way and fixed: the target of a plain
+    assignment (`pause`, `sync`) or a `delete` (`rescue`) counted as read, and
+    `emit Paused(...)` case-folded onto the state variable `paused`. An edge is
+    `writes(A) & reads(B)`, so an invented read manufactures an edge exactly as
+    an invented write does. (#3694)"""
+    vocab = parse_target_vocabulary(_ledger(tmp_path))
+    assert set(_LEDGER_TRUTH) <= vocab.functions
+    for fn, (t_reads, t_writes) in _LEDGER_TRUTH.items():
+        reads, writes = vocab.effects(fn)
+        assert reads <= t_reads, f"{fn}: invented read(s) {set(reads) - t_reads}"
+        assert writes <= t_writes, f"{fn}: invented write(s) {set(writes) - t_writes}"
+        miss_r, miss_w = _LEDGER_PARSE_MISSES.get(fn, (set(), set()))
+        assert t_reads - reads == miss_r, f"{fn}: unexpected read miss"
+        assert t_writes - writes == miss_w, f"{fn}: unexpected write miss"
+
+
+def test_slither_write_sets_close_exactly_the_dataflow_misses(tmp_path):
+    """With slither's `vars-and-auth` table merged, every write in the truth
+    table is found and still nothing is invented. Reads stay the parse's: no
+    slither printer exposes a per-function read set in JSON. (#3694)"""
+    from audit_core.phases.p6_exploit_development.chain_substrate import (
+        merge_slither_effects,
+    )
+    vocab = merge_slither_effects(
+        parse_target_vocabulary(_ledger(tmp_path)), _LEDGER_SLITHER)
+    assert vocab.source.endswith("+slither")
+    assert vocab.slitherEffects.startswith("merged (3 write(s)")  # burn: 2, open: 1
+    for fn, (_t_reads, t_writes) in _LEDGER_TRUTH.items():
+        assert vocab.effects(fn)[1] == t_writes, fn
+    # A slither-synthesised constructor is a declaration, not a function.
+    assert "slitherconstructorvariables" not in vocab.functions
+
+
+def test_the_slither_merge_only_adds_and_only_in_scope(tmp_path):
+    """A refinement, never a second opinion: it cannot delete a parsed write,
+    and a function or variable only slither knows (a dependency the scope
+    excluded) does not enter the vocabulary. Sibling contracts that disagree on
+    a name contribute only what they agree on. (#3694)"""
+    from audit_core.phases.p6_exploit_development.chain_substrate import (
+        merge_slither_effects,
+    )
+    base = parse_target_vocabulary(_ledger(tmp_path))
+    payload = _vars_and_auth({"mint": set(), "externalOnly": {"_balances"},
+                              "bump": {"nonce", "_vendorSlot"}})
+    payload["results"]["printers"][0]["elements"].append(
+        _vars_and_auth({"bump": {"reserve"}}, contract="Sibling")
+        ["results"]["printers"][0]["elements"][0])
+    merged = merge_slither_effects(base, payload)
+    assert merged.effects("mint")[1] == base.effects("mint")[1]
+    assert "externalonly" not in merged.functions
+    assert "_vendorslot" not in merged.stateVars
+    # Ledger.bump says {nonce}, Sibling.bump says {reserve}: they agree on
+    # nothing, so slither adds nothing to `bump`.
+    assert merged.effects("bump")[1] == base.effects("bump")[1]
+
+
+def test_slither_write_effects_reads_the_printer_not_an_imagined_shape():
+    """The old merge looked for `variables_written` keys that no slither
+    printer emits, so it found nothing on every input. (#3694)"""
+    from audit_core.phases.p6_exploit_development.chain_substrate import (
+        slither_write_effects,
+    )
+    assert slither_write_effects(_LEDGER_SLITHER)[("ledger", "burn")] == {
+        "balanceof", "totalsupply"}
+    imagined = {"results": {"functions": [
+        {"name": "burn", "variables_written": ["totalSupply"]}]}}
+    assert slither_write_effects(imagined) == {}
+    assert slither_write_effects(None) == {}
+
+
+def test_the_write_refinement_degrades_and_says_why(tmp_path, monkeypatch):
+    """Graceful degradation: no slither, `--skip-tools`, or no p3 capture each
+    leave the parse in place and record the reason on the scorecard. A p3
+    capture is reused rather than paying for a second ~300 s slither run.
+    (#3694)"""
+    import json
+
+    import audit_core.runner as runner
+    from audit_core.phases.p6_exploit_development.chain_substrate import (
+        _VOCAB_CACHE,
+        ground_vocabulary,
+    )
+    repo = _ledger(tmp_path)
+    out = tmp_path / "out"
+    monkeypatch.setattr(runner, "which", lambda name: False)
+    _VOCAB_CACHE.clear()
+    vocab = ground_vocabulary(repo, output_dir=out)
+    assert vocab.slitherEffects == "not merged: slither not installed"
+    assert ground_vocabulary(repo, output_dir=out, skip_tools=True) \
+        .slitherEffects == "not merged: skipped (--skip-tools)"
+
+    def _boom(*_a, **_k):
+        raise AssertionError("slither must not run when a p3 capture exists")
+    monkeypatch.setattr(runner, "which", lambda name: True)
+    monkeypatch.setattr(runner, "run_slither_json", _boom)
+    (out / "raw").mkdir(parents=True)
+    (out / "raw" / "slither-vars-and-auth.txt").write_text(
+        "stdout\n--- stderr ---\n\n--- json ---\n" + json.dumps(_LEDGER_SLITHER))
+    vocab = ground_vocabulary(repo, output_dir=out)
+    assert vocab.slitherEffects.endswith("reused p3 capture")
+    assert vocab.effects("burn")[1] == {"balanceof", "totalsupply"}
+    res = run_chained_exploit({"findings": [_ENABLER, _EXTRACTOR]},
+                              repo=repo, output_dir=out)
+    assert "reused p3 capture" in res["scorecard"]["writeEffects"]
+
+
 def test_an_edge_forms_only_when_a_write_meets_a_read(tmp_path):
     """THE GOVERNING PROPERTY, as a test. `unlock` writes `globalLockedAmount`
     and `mintToAddress` reads it, so that hop composes. `setPaused` writes

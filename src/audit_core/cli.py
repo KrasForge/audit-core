@@ -6123,6 +6123,7 @@ def _cmd_exploit_chains(args: argparse.Namespace) -> None:
         # atom is a word out of auditor prose. (#3693)
         repo=repo,
         scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"),
+        skip_tools=getattr(args, "skip_tools", False),
     )
 
     out_path = p6_dir / "exploit-chains.json"
@@ -6150,7 +6151,14 @@ def _cmd_optimal_exploit_chains(args: argparse.Namespace) -> None:
     result = run_optimal_exploit_chains(
         validated or None, candidates=candidates or None, max_steps=args.max_steps,
         # Typed atoms come from the target's own identifiers (#3694, #3697).
-        repo=repo, scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"))
+        repo=repo, scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"),
+        # The output dir used to be left out here, so this lane could neither
+        # reuse p3's slither capture nor resolve a PoC that lives under it --
+        # every hop it tried to execute was blocked on "no readable PoC" while
+        # the heuristic lane, given the same tree, could read them. (#3694,
+        # #3696)
+        output_dir=output_dir,
+        skip_tools=getattr(args, "skip_tools", False))
     _emit(p6_dir / "optimal-exploit-chains.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
@@ -11754,6 +11762,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
+    p_xc.add_argument(
+        "--skip-tools", action="store_true", dest="skip_tools",
+        help="Do not run slither or forge: no write-set refinement, and every "
+             "transition is recorded as not attempted",
+    )
     p_xc.set_defaults(func=_cmd_exploit_chains)
 
     # ── 6.7 optimal-exploit-chains (clingo ASP, #2011) ───────────────────
@@ -11775,6 +11788,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_oxc.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_oxc.add_argument(
+        "--skip-tools", action="store_true", dest="skip_tools",
+        help="Do not run slither or forge: no write-set refinement, and every "
+             "transition is recorded as not attempted",
     )
     p_oxc.set_defaults(func=_cmd_optimal_exploit_chains)
 
