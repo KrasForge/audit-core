@@ -324,6 +324,135 @@ def _extract_doc_policies(doc_text: str) -> list[ExpectedPolicy]:
     return out
 
 
+# ── typed-model doc pass (#3832) ───────────────────────────────────────────
+#
+# The doc gate is a stem regex (it once rejected every reward sentence,
+# #2503), the category is a keyword ladder, and a doc policy has no function,
+# so `review_allocation.policy_targets` could never route it and the p4
+# spec-conformance lane started empty. With the model on, each candidate doc
+# sentence gets one request with four questions. The answers are ranking
+# inputs: a sentence the regex admitted is never dropped by a model "no", a
+# sentence it rejected is admitted only on a confident policy AND
+# value-affecting yes, and the function Choice fills `function` / `locus` only
+# when they are blank.
+
+POLICY_CATEGORIES: dict[str, str] = {
+    "reward-basis": "how rewards, emissions or yield are computed or distributed",
+    "loss-allocation": "who bears a loss, a liquidation, bad debt or a slash",
+    "fee-routing": "where fees go and how much is charged",
+    "access-intent": "who may call or change something",
+    "behavioral": "any other rule the code must honour",
+}
+
+_NO_FUNCTION = "none"
+
+
+def _paragraph(doc_text: str, sentence: str, cap: int = 1500) -> str:
+    for block in re.split(r"\n\s*\n", doc_text):
+        if sentence in block:
+            return block.strip()[:cap]
+    return sentence
+
+
+def _doc_questions(functions: list[str]) -> dict:
+    from audit_core.jev import Choice, Noul
+
+    qs: dict = {
+        "isPolicy": Noul(
+            "Does this sentence state a policy the code must honour: a rule, "
+            "a formula or a guarantee, rather than a description?"),
+        "category": Choice.of("Which kind of policy is it?", POLICY_CATEGORIES),
+        "valueAffecting": Noul(
+            "If the code diverged from this sentence, would value move to the "
+            "wrong party or be lost?"),
+    }
+    if functions:
+        qs["function"] = Choice.of(
+            "Which in-scope function implements this policy?",
+            [*functions[:254], _NO_FUNCTION])
+    return qs
+
+
+def jev_doc_pass(
+    policies: list[ExpectedPolicy],
+    doc_text: str,
+    repo: Path,
+    output_dir: Path | None,
+) -> list[ExpectedPolicy]:
+    """*policies* with the doc sentences re-judged by the typed model. (#3832)
+
+    Returns *policies* unchanged with the model off.
+    """
+    from audit_core import jev
+    from audit_core.jev_questions import locate, signatures
+
+    if not jev.enabled() or not doc_text:
+        return policies
+    functions = signatures(repo, limit=254)
+    by_statement = {p.statement.lower(): p for p in policies if p.source == "doc"}
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for sent in _split_sentences(doc_text):
+        if len(sent) < 20 or len(sent) > 300 or sent.lower() in seen:
+            continue
+        seen.add(sent.lower())
+        candidates.append(sent)
+    if not candidates:
+        return policies
+    qs = _doc_questions(functions)
+    reqs = [({"sentence": s, "paragraph": _paragraph(doc_text, s), "functions": functions},
+             qs, f"p2_threat_modeling/expected-policies.json#docSentence[{i}]")
+            for i, s in enumerate(candidates)]
+    out = list(policies)
+    for sent, r in zip(candidates, jev.ask_many(reqs, output_dir=output_dir, phase="p2")):
+        if not r:
+            continue
+        policy = by_statement.get(sent.lower())
+        gate = r.get("isPolicy")
+        value = r.get("valueAffecting")
+        rec: dict = {}
+        if policy is None:
+            if jev.noul_state(gate) != "yes" or jev.noul_state(value) != "yes":
+                continue
+            policy = ExpectedPolicy(
+                source="doc", locus="", statement=sent,
+                category=_categorise(sent)[0], valueAffecting=True,
+                checkHint=(
+                    "locate the code path that implements this documented rule "
+                    "and confirm it matches. Docs can be aspirational, so verify."),
+            )
+            out.append(policy)
+            rec["isPolicy"] = gate.record(state="yes", heuristicValue=False)
+            rec["valueAffecting"] = value.record(state="yes", heuristicValue=False)
+        else:
+            if gate is not None:
+                rec["isPolicy"] = gate.record(state=jev.noul_state(gate), heuristicValue=True)
+            if value is not None:
+                state = jev.noul_state(value)
+                rec["valueAffecting"] = value.record(
+                    state=state, heuristicValue=policy.valueAffecting)
+                if state != "unknown":
+                    policy.valueAffecting = state == "yes"
+        cat = r.get("category")
+        if cat is not None:
+            label = jev.choice_label(cat)
+            rec["category"] = cat.record(heuristicValue=policy.category)
+            if label in POLICY_CATEGORIES:
+                policy.category = label
+        fn = r.get("function")
+        if fn is not None:
+            label = jev.choice_label(fn)
+            rec["function"] = fn.record(heuristicValue=policy.function)
+            if label not in ("unknown", _NO_FUNCTION) and not policy.function:
+                policy.function = label.rsplit(".", 1)[-1]
+                if not policy.locus:
+                    loc = locate(repo, label)
+                    if loc is not None:
+                        policy.locus = f"{loc[0]}:{loc[1]}"
+        policy.jev = rec
+    return out
+
+
 def run_expected_policies(
     repo: Path,
     *,
@@ -352,6 +481,7 @@ def run_expected_policies(
         doc_text = ""
     if doc_text:
         policies.extend(_extract_doc_policies(doc_text))
+        policies = jev_doc_pass(policies, doc_text, Path(repo), output_dir)
 
     # Deduplicate on (source, locus, statement); then rank value-affecting first,
     # preserving discovery order within each rank so the catalog is stable.

@@ -3150,6 +3150,11 @@ class ExpectedPolicy:
     category: str = "behavioral"
     valueAffecting: bool = False
     checkHint: str = ""      # what the reviewer should verify against the code
+    #: Typed-model answers about a doc sentence: is it a policy, its category,
+    #: whether it is value-affecting, and which function implements it, each
+    #: with its decision id and the heuristic value beside it. Absent when the
+    #: model is off. (#3832)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
