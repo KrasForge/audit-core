@@ -2873,10 +2873,6 @@ class ConsolidatedInvariants(_Artefact):
     #: artefact exists to expose.
     excluded: list[dict] = field(default_factory=list)
     notes: str = ""
-    #: ``mergeProposals``: same-property pairs the typed model proposed, each
-    #: naming both entries and every source id behind them (#3731). Proposals
-    #: only; no entry is merged by them. Absent when the model did not run.
-    jev: dict = field(default_factory=dict)
 
 
 # ── reference-differential.json ─────────────────────────────────────────────

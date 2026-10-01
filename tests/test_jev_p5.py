@@ -701,14 +701,17 @@ def test_same_property_two_ways_yields_one_merge_proposal(stub, tmp_path):
 
     jev.set_transport(call)
     result = _consolidate(tmp_path).to_dict()
-    proposals = result["jev"]["mergeProposals"]
+    assert "jev" not in result  # the artifact's top level is the model's shape
+    marked = [e for e in result["invariants"] if e.get("jev", {}).get("sameProperty")]
+    assert len(marked) == 2  # the one proposal sits on both rows
+    proposals = {r["decisionId"]: r for e in marked for r in e["jev"]["sameProperty"]}
     assert len(proposals) == 1
-    assert set(proposals[0]["sourceIds"]) == {"INV-A", "UI-001"}
+    (proposal,) = proposals.values()
+    assert set(proposal["sourceIds"]) == {"INV-A", "UI-001"}
+    assert set(proposal["ids"]) == {e["id"] for e in marked}
     # proposals only: nothing was merged
     assert len(result["invariants"]) == 4
-    marked = [e for e in result["invariants"] if e.get("jev", {}).get("sameProperty")]
-    assert len(marked) == 2
-    assert proposals[0]["decisionId"] in _decisions(tmp_path / "audit")
+    assert proposal["decisionId"] in _decisions(tmp_path / "audit")
 
 
 # ── 5.4 derived-invariant fuzz priority (#3734) ────────────────────────────

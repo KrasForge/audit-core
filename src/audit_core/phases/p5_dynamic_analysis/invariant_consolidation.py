@@ -787,7 +787,6 @@ def rank_and_pair(
     groups: dict[str, list[ConsolidatedInvariant]] = {}
     for e in entries:
         groups.setdefault(_contract_key(e), []).append(e)
-    proposals: list[dict] = []
     by_id = {e.id: e for e in entries}
     requests, pair_lists = [], []
     for key, members in groups.items():
@@ -808,7 +807,7 @@ def rank_and_pair(
         qs = {f"same_{a}_{b}": Noul(_SAME_PROPERTY.format(a=a, b=b),
                                    true="the same property", false="different properties")
               for a, b in pairs}
-        requests.append((state, qs, f"{_ARTEFACT}#jev.mergeProposals"))
+        requests.append((state, qs, f"{_ARTEFACT}#invariants(contract={key or '-'}).jev.sameProperty"))
         pair_lists.append(pairs)
     for pairs, res in zip(pair_lists, jev_p5.ask_rows(requests, output_dir=output_dir),
                           strict=True):
@@ -821,14 +820,15 @@ def rank_and_pair(
             source_ids = [
                 str(s.get("id") or "") for x in (a_id, b_id)
                 for s in by_id[x].sources if isinstance(s, dict) and s.get("id")]
-            rec = ans.record(ids=[a_id, b_id], sourceIds=source_ids)
-            proposals.append(rec)
-            for here, other in ((a_id, b_id), (b_id, a_id)):
+            # One proposal per pair, written on both rows: the same decision,
+            # naming both entries and every source id behind them. The
+            # artifact's top level stays the model's shape, which the golden
+            # template pins exactly.
+            for here in (a_id, b_id):
                 row = by_id[here]
                 row.jev = {**row.jev, "sameProperty": [
-                    *row.jev.get("sameProperty", []), ans.record(withId=other)]}
-    if proposals:
-        result.jev = {**result.jev, "mergeProposals": proposals}
+                    *row.jev.get("sameProperty", []),
+                    ans.record(ids=[a_id, b_id], sourceIds=source_ids)]}
 
     # Reorder inside each tier only. The ids were assigned by the
     # deterministic sort and are kept, so a reference to INV-007 from another
