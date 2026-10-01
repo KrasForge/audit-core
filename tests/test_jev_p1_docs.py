@@ -196,3 +196,52 @@ def test_1_14_score_orders_the_top_five_without_changing_the_set(tmp_path, monke
     # The entrypoint's body is in the state the Score is asked about.
     sent = next(c[0] for c in stub.calls if c[0].get("file") == "src/Small.sol")
     assert "drain" in sent["entrypoints"]
+
+
+# ── 1.15 intentional sink (#3875) ───────────────────────────────────────────
+
+_SINKS = {
+    "src/F.sol": ("pragma solidity ^0.8.0;\ncontract F {\n"
+                  "  uint256 public protocolFees;\n  uint256 public burnedFees;\n"
+                  "  function pay(uint a) external { protocolFees += a; burnedFees += a; }\n}\n"),
+}
+_SINK_POLICIES = {"policies": [{"statement": "protocolFees are burned forever"},
+                               {"statement": "burnedFees are burned forever"}]}
+
+
+def _completeness(tmp_path, repo):
+    from audit_core.phases.p1_fingerprinting.value_flow_completeness import (
+        run_value_flow_completeness,
+    )
+
+    return run_value_flow_completeness(repo, expected_policies=_SINK_POLICIES,
+                                       output_dir=_p1(tmp_path))
+
+
+def test_1_15_keyless_is_unchanged(tmp_path, keyless):
+    out = _completeness(tmp_path, _write(tmp_path / "repo", _SINKS))
+    assert {f["node"] for f in out["suppressed"]} == {"protocolFees", "burnedFees"}
+    assert out["findings"] == []
+    assert not _has_jev(out)
+
+
+def test_1_15_suppression_needs_the_high_bar(tmp_path, monkeypatch):
+    from audit_core import jev
+    from audit_core.phases.p1_fingerprinting.jev_p1 import INTENTIONAL_SINK_TAU
+
+    probs = {"protocolFees": 0.8, "burnedFees": 0.97}
+    stub = keyed(monkeypatch, lambda name, q, state: probs[state["node"]]
+                 if name == "intentional" else None)
+    out = _completeness(tmp_path, _write(tmp_path / "repo", _SINKS))
+    assert 0.8 >= jev.NOUL_YES and 0.8 < INTENTIONAL_SINK_TAU
+    # The #1979 shape: a keyword match alone no longer hides the lock.
+    assert [f["node"] for f in out["findings"]] == ["protocolFees"]
+    assert out["findings"][0]["jev"]["suppressed"] is False
+    # An explicit burn policy the model confirms stays suppressed.
+    [supp] = out["suppressed"]
+    assert supp["node"] == "burnedFees"
+    assert supp["jev"]["heuristicValue"] == "intentional"
+    assert supp["jev"]["decisionId"] in _decision_ids(tmp_path / "out")
+    sent = next(c[0] for c in stub.calls if c[0].get("node") == "burnedFees")
+    assert sent["policies"] == ["burnedFees are burned forever"]
+    assert "src/F.sol:pay" in sent["functions"]

@@ -1380,3 +1380,51 @@ def rank_attack_surface(
     for slot, i in zip(top, ordered, strict=True):
         out[slot] = entries[i]
     return out
+
+
+# ── 1.15 intentional sink (#3875) ───────────────────────────────────────────
+
+#: A sink is suppressed as intentional only above this bar. Asymmetric on
+#: purpose: a positive answer hides a stuck-value finding, so it has to clear
+#: far more than :data:`audit_core.jev.NOUL_YES` until the bench sets it.
+INTENTIONAL_SINK_TAU = 0.9
+
+INTENTIONAL_SINK = Noul(
+    "Is this value sink intended to be non-recoverable (a burn, a permanent "
+    "donation, protocol-owned value), so that no function draining it is "
+    "a bug?",
+    true="the protocol means this value never to leave",
+    false="the value is meant to be recoverable, so a missing drain is a lock",
+)
+
+
+def confirm_intentional_sinks(
+    states: dict[str, dict], *, output_dir: Path | None,
+) -> tuple[set[str], dict[str, dict]]:
+    """``(still suppressed, records)`` for the keyword-marked sink nodes.
+
+    A keyword match over policy statements marked a sink intentional and
+    suppressed its stuck-value finding (#1979). Each keyword-marked node is
+    asked once; it stays suppressed only above :data:`INTENTIONAL_SINK_TAU`,
+    and below it the node is a candidate again and is reported. A node the
+    model did not answer keeps the keyword verdict. Every node asked carries
+    the record, the bar and the keyword verdict, suppressed or not.
+    """
+    names = sorted(states)
+    reqs = [(states[n], {"intentional": INTENTIONAL_SINK},
+             f"p1_fingerprinting/value-flow-completeness.json#suppressed[{n}]")
+            for n in names]
+    keep: set[str] = set()
+    recs: dict[str, dict] = {}
+    for n, res in zip(names, jev.ask_many(reqs, output_dir=output_dir, phase=PHASE),
+                      strict=True):
+        a = res.get("intentional") if res else None
+        if a is None:
+            keep.add(n)
+            continue
+        suppressed = a.probability >= INTENTIONAL_SINK_TAU
+        if suppressed:
+            keep.add(n)
+        recs[n] = a.record(heuristicValue="intentional", threshold=INTENTIONAL_SINK_TAU,
+                           suppressed=suppressed)
+    return keep, recs

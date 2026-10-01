@@ -1505,6 +1505,10 @@ class NegativeSpaceFinding:
     confidence: str = "low"
     intentSuppressed: bool = False   # a policy marks this an intentional sink
     rationale: str = ""
+    #: The typed answer to "is this sink intended to be non-recoverable?", the
+    #: bar it had to clear, and the keyword verdict as ``heuristicValue``.
+    #: Absent without ``TYPESAFE_API_KEY``. (#3875)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
