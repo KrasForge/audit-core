@@ -382,6 +382,74 @@ def _review_ref(lens: str, hid: str, est_profit: float) -> str:
     return ref
 
 
+# ── typed-decision model: plausibility from the preconditions (#3787) ────────
+#
+# Each lens computes plausibility from a hardcoded formula over marker
+# substrings, and is "never empty", so every target gets the same hypotheses
+# at nearly the same numbers. Every hypothesis already states its three
+# preconditions. With the model on, each is asked as a Noul over the actors
+# (powers, trust levels), the value-flow custody facts and the hypothesis
+# itself, all three in one request; plausibility becomes their product (all
+# three must hold), and the formula value stays beside it. estProfit stays the
+# framework's number, and the prose stays templated.
+
+
+def _plausibility_state(h: AdversaryHypothesis, actors: list[dict],
+                        value_flow: dict | None) -> dict:
+    custody = (value_flow or {}).get("valueCustody") or {}
+    return {
+        "hypothesis": {"lens": h.lens, "actors": h.actors, "strategy": h.strategy,
+                       "preconditions": h.preconditions},
+        "actors": [{k: a.get(k) for k in ("name", "type", "trustLevel", "powers",
+                                          "enforcedBy", "instant", "timelocked")
+                    if a.get(k) not in (None, "", [], {})} for a in actors],
+        "custody": {k: custody.get(k) for k in ("direct", "external", "accountingOnly")
+                    if isinstance(custody, dict) and custody.get(k)},
+    }
+
+
+def _jev_plausibility(
+    hypotheses: list[AdversaryHypothesis], actors: list[dict],
+    value_flow: dict | None, output_dir: Path | None,
+) -> None:
+    """Replace each formula plausibility with the precondition product. In place."""
+    from audit_core import jev
+    from audit_core.jev import Noul
+
+    if not hypotheses or not jev.enabled():
+        return
+    requests = []
+    asked: list[AdversaryHypothesis] = []
+    for h in hypotheses:
+        if not h.preconditions:
+            continue
+        questions = {
+            f"pre{i}": Noul(f"For the {h.lens} hypothesis about "
+                            f"{', '.join(h.actors)}: does this precondition hold "
+                            f"for this protocol? {p}")
+            for i, p in enumerate(h.preconditions)
+        }
+        requests.append((_plausibility_state(h, actors, value_flow), questions,
+                         f"p2_threat_modeling/adversary-hypotheses.json#hypotheses[{h.id}].plausibility"))
+        asked.append(h)
+    results = jev.Session(output_dir=output_dir, phase="p2").ask_many(requests)
+    for h, r in zip(asked, results, strict=True):
+        if not r:
+            continue
+        answers = [r.get(f"pre{i}") for i in range(len(h.preconditions))]
+        if any(a is None for a in answers):
+            continue
+        plaus = 1.0
+        for a in answers:
+            plaus *= a.probability  # type: ignore[union-attr]
+        h.jev = {"plausibility": {
+            "heuristicValue": h.plausibility,
+            "preconditions": [a.record() for a in answers],  # type: ignore[union-attr]
+        }}
+        h.plausibility = _clamp(plaus)
+        h.score = _clamp(h.estProfit * h.plausibility)
+
+
 # ── orchestrator ─────────────────────────────────────────────────────────────
 
 def _rank_topk(
@@ -443,6 +511,7 @@ def run_adversary_hypotheses(
     hypotheses += _principal_agent_hypotheses(actor_list, signals)
     applicable = {h.lens for h in hypotheses}
 
+    _jev_plausibility(hypotheses, actor_list, value_flow, output_dir)
     hypotheses = _rank_topk(hypotheses, top_k, applicable)
 
     status = "run" if actors is not None else "planned"

@@ -2760,6 +2760,9 @@ class AdversaryHypothesis:
     rationale: str = ""
     confidence: str = "candidate"
     source: str = ""                     # "" deterministic | "llm"
+    #: The typed-model answers per precondition that set ``plausibility``,
+    #: beside the formula value. Empty with the model off. (#3787)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

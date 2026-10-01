@@ -941,3 +941,55 @@ def test_2_12_unsure_keeps_the_token_join(keyed, repo, tmp_path):
     plain, _ = remediation_priority(cut, findings=findings)
     with_model, _ = remediation_priority(cut, findings=findings, repo=repo, output_dir=p9)
     assert [r["findingIds"] for r in with_model] == [r["findingIds"] for r in plain]
+
+
+# ── 2.13 adversary plausibility per lens precondition (#3787) ──────────────
+
+
+def _adv(actors, value_flow, out):
+    from audit_core.phases.p2_threat_modeling.adversary_hypotheses import (
+        run_adversary_hypotheses,
+    )
+
+    return run_adversary_hypotheses(Path("."), actors={"actors": actors},
+                                    value_flow=value_flow, output_dir=out)
+
+
+JOINT = [{"name": "operator", "trustLevel": "trusted", "powers": ["withdrawTo"]},
+         {"name": "guardian", "trustLevel": "trusted", "powers": ["approveWithdraw"]}]
+APART = [{"name": "operator", "trustLevel": "trusted", "powers": ["setFee"]},
+         {"name": "guardian", "trustLevel": "trusted", "powers": ["pause"]}]
+
+
+def _custody_answer(state, name, q):
+    # stub: the "shared value surface" precondition holds only when the two
+    # actors' powers together reach custody
+    powers = {p for a in state["actors"] for p in a.get("powers", [])}
+    joint = {"withdrawTo", "approveWithdraw"} <= powers
+    if state["hypothesis"]["lens"] == "collusion" and name == "pre1":
+        return noul(0.9 if joint else 0.1)
+    return noul(0.8)
+
+
+def test_2_13_keyless_unchanged(keyless, out):
+    res = _adv(JOINT, {}, out)
+    assert _no_jev_anywhere(res)
+    collusion = [h for h in res["hypotheses"] if h["lens"] == "collusion"]
+    assert collusion and all(h["plausibility"] == 0.67 for h in collusion)
+
+
+def test_2_13_collusion_plausibility_follows_joint_custody(keyed, out):
+    keyed(_custody_answer)
+    joint = _adv(JOINT, {}, out)
+    apart = _adv(APART, {}, out)
+
+    def plaus(res):
+        return {h["plausibility"] for h in res["hypotheses"] if h["lens"] == "collusion"}
+
+    assert plaus(joint) != plaus(apart)
+    assert max(plaus(joint)) > max(plaus(apart))
+    h = next(h for h in joint["hypotheses"] if h["lens"] == "collusion")
+    assert h["jev"]["plausibility"]["heuristicValue"] == 0.67
+    assert len(h["jev"]["plausibility"]["preconditions"]) == 3
+    assert set(_jev_ids(joint)) <= _recorded(out)
+    assert h["score"] == round(h["estProfit"] * h["plausibility"], 4)
