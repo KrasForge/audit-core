@@ -1,0 +1,246 @@
+"""Phase 2 consumers of the typed-decision model (#3714, rows 2.1 to 2.15).
+
+Every test stubs the transport. Two shapes recur:
+
+* **keyless**: ``TYPESAFE_API_KEY`` unset and a transport that fails the test
+  if it is called; the producer's output must equal what it was before the
+  model existed (the existing per-module tests pin those bytes; here we check
+  that nothing is asked and nothing new is written);
+* **keyed**: a fake that answers each question by name from a table, so a test
+  states exactly which answer it is checking the effect of.
+
+No test validates a stage by an expected finding appearing.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+from audit_core import jev, jev_state
+from audit_core.phases.p2_threat_modeling import jev_p2
+
+# ── the fake model ─────────────────────────────────────────────────────────
+
+
+def noul(p: float) -> dict:
+    return {"type": "noul", "noul": p}
+
+
+def choice(label: str, conf: float = 0.9) -> dict:
+    return {"type": "choice", "choice": label, "confidence": conf,
+            "probabilities": {label: conf}}
+
+
+def score(level: int, n: int, conf: float = 0.9) -> dict:
+    probs = {str(i): ((1 - conf) / max(1, n - 1)) for i in range(n)}
+    probs[str(level)] = conf
+    return {"type": "score", "score": float(level), "confidence": conf,
+            "probabilities": probs}
+
+
+def _default(q: dict) -> dict:
+    if q["type"] == "noul":
+        return noul(0.5)
+    if q["type"] == "choice":
+        return choice(next(iter(q["criteria"])), 0.1)
+    return score(0, len(q["criteria"]), 0.1)
+
+
+Answerer = Callable[[object, str, dict], dict | None]
+
+
+class Fake:
+    """Answers each question with ``answerer(state, name, wire)``.
+
+    ``None`` from the answerer means "no opinion": a low-confidence default
+    that every consumer must treat as unknown.
+    """
+
+    def __init__(self, answerer: Answerer | None = None) -> None:
+        self.answerer = answerer or (lambda s, n, q: None)
+        self.calls: list[tuple] = []
+
+    def __call__(self, state, questions, model):
+        self.calls.append((state, questions))
+        out = {}
+        for name, q in questions.items():
+            a = self.answerer(state, name, q)
+            out[name] = a if a is not None else _default(q)
+        return {"model": "jev-test-p2", "answers": out}
+
+
+@pytest.fixture(autouse=True)
+def _clean():
+    jev_state.reset_memo()
+    jev_p2.reset()
+    yield
+    jev.set_transport(None)
+    jev_state.reset_memo()
+    jev_p2.reset()
+
+
+@pytest.fixture
+def keyless(monkeypatch):
+    monkeypatch.delenv(jev.API_KEY_ENV, raising=False)
+
+    def boom(*a, **k):
+        raise AssertionError("the model must not be asked without a key")
+
+    jev.set_transport(boom)
+
+
+@pytest.fixture
+def keyed(monkeypatch):
+    monkeypatch.setenv(jev.API_KEY_ENV, "test-key")
+
+    def install(answerer: Answerer | None = None) -> Fake:
+        fake = Fake(answerer)
+        jev.set_transport(fake)
+        return fake
+
+    return install
+
+
+def _jev_ids(obj) -> list[str]:
+    return [d for _p, d in jev.decision_ids_in(obj)]
+
+
+def _recorded(out_dir: Path) -> set[str]:
+    return {r["id"] for r in jev.load_decisions(out_dir)["decisions"]}
+
+
+def _no_jev_anywhere(obj) -> bool:
+    return "jev" not in json.dumps(obj)
+
+
+VAULT_SOL = """\
+pragma solidity ^0.8.20;
+contract Vault {
+    address public owner;
+    mapping(address => uint256) public nonces;
+    modifier onlyOwner() { require(msg.sender == owner); _; }
+    function deposit(uint256 amount) external { shares[msg.sender] += amount; }
+    function withdraw(uint256 s) external { shares[msg.sender] -= s; }
+    function setFee(uint256 f) external onlyOwner { fee = f; }
+    function rescue(address t) external onlyOwner { t.call(""); }
+    function permit(address o, uint8 v, bytes32 r, bytes32 s) external {
+        address signer = ecrecover(keccak256(abi.encode(o)), v, r, s);
+        require(signer == o);
+    }
+    function previewDeposit(uint256 a) external view returns (uint256) { return a; }
+}
+"""
+
+
+@pytest.fixture
+def repo(tmp_path) -> Path:
+    r = tmp_path / "repo"
+    (r / "src").mkdir(parents=True)
+    (r / "src" / "Vault.sol").write_text(VAULT_SOL)
+    return r
+
+
+@pytest.fixture
+def out(tmp_path) -> Path:
+    o = tmp_path / "audit-output" / "p2_threat_modeling"
+    o.mkdir(parents=True)
+    return o
+
+
+# ── shared helper ──────────────────────────────────────────────────────────
+
+
+def test_question_vocabularies_match_their_producers():
+    from audit_core import jev_questions
+    from audit_core.phases.p0_scoping.target_profile import _OBJECTIVE_MAP
+    from audit_core.phases.p1_fingerprinting.surface_scan import BUCKET_SIGNALS
+
+    assert set(jev_questions.PROTOCOL_TYPES) == set(_OBJECTIVE_MAP)
+    assert set(jev_questions.PROTOCOL_CATEGORIES) == set(BUCKET_SIGNALS)
+    assert set(jev_questions.PROTOCOL_CATEGORY) == set(BUCKET_SIGNALS)
+
+
+def test_candidate_functions_rank_header_hits_first(repo):
+    refs = jev_p2.candidate_functions(repo, ["owner"])
+    assert refs and refs[0].name in {"setFee", "rescue"}
+    assert all(r.file == "src/Vault.sol" for r in refs)
+
+
+def test_code_state_carries_bodies_and_one_skeleton(repo):
+    refs = jev_p2.candidate_functions(repo, ["owner"])
+    state = jev_p2.code_state(repo, refs, context={"k": 1})
+    assert state["k"] == 1
+    assert {f["name"] for f in state["functions"]} == {r.name for r in refs}
+    assert list(state["contracts"]) == ["Vault"]
+
+
+# ── 2.1 boundary template and risk per actor (#3741) ───────────────────────
+
+
+def _actors(*names, **extra):
+    return {"actors": [{"name": n, **extra} for n in names], "authModel": ""}
+
+
+def test_2_1_keyless_unchanged(keyless, repo, out):
+    from audit_core.phases.p2_threat_modeling.trust_boundaries import run_trust_boundaries
+
+    actors = _actors("ProxyAdmin", "none detected")
+    tm = run_trust_boundaries(repo, actors, {}, {}, {}, output_dir=out).to_dict()
+    assert _no_jev_anywhere(tm)
+    assert [b["name"] for b in tm["trustBoundaries"]] == ["Proxy to implementation"]
+    assert not (out.parent / jev.DECISIONS_FILE).exists()
+
+
+def test_2_1_keyed_template_and_risk_carry_ids_and_heuristic(keyed, repo, out):
+    from audit_core.phases.p2_threat_modeling.trust_boundaries import run_trust_boundaries
+
+    def answer(state, name, q):
+        who = state["actor"]["name"]
+        if name == "realActor":
+            return noul(0.95 if who == "owner" else 0.05)
+        if name == "template" and who == "owner":
+            return choice("pauser")
+        if name == "riskLevel" and who == "owner":
+            return score(3, 4)
+        return None
+
+    keyed(answer)
+    actors = _actors("owner", "none detected")
+    tm = run_trust_boundaries(repo, actors, {}, {}, {}, output_dir=out).to_dict()
+    names = [b["name"] for b in tm["trustBoundaries"]]
+    # The model relabelled owner; "none detected" was answered not real, so the
+    # model added nothing for it (#3511).
+    assert names == ["Emergency role to protocol state"]
+    b = tm["trustBoundaries"][0]
+    assert b["riskLevel"] == "critical"
+    rec = b["jev"]["actors"]["owner"]
+    assert rec["template"]["heuristicValue"] == "owner"
+    assert rec["riskLevel"]["heuristicValue"] == "medium"
+    assert set(_jev_ids(tm)) <= _recorded(out)
+
+
+def test_2_1_low_confidence_keeps_the_substring_answer(keyed, repo, out):
+    from audit_core.phases.p2_threat_modeling.trust_boundaries import run_trust_boundaries
+
+    keyed()  # every answer low-confidence
+    tm = run_trust_boundaries(repo, _actors("ProxyAdmin"), {}, {}, {}, output_dir=out).to_dict()
+    b = tm["trustBoundaries"][0]
+    assert b["name"] == "Proxy to implementation"
+    assert b["riskLevel"] == "medium"
+    assert b["jev"]["actors"]["ProxyAdmin"]["template"]["heuristicValue"] == "proxy_admin"
+
+
+def test_2_1_validate_passes_on_mixed_boundaries(keyed, repo, out, monkeypatch):
+    from audit_core.phases.p2_threat_modeling.trust_boundaries import run_trust_boundaries
+    from audit_core.validate import _check_jev_decisions
+
+    keyed(lambda s, n, q: choice("oracle") if n == "template" else None)
+    actors = {"actors": [{"name": "owner"}], "trustBoundaries": ["Manual boundary"]}
+    tm = run_trust_boundaries(repo, actors, {}, {}, {}, output_dir=out).to_dict()
+    (out / "threat-model.json").write_text(json.dumps(tm))
+    errors = [i for i in _check_jev_decisions(out.parent) if i.severity == "error"]
+    assert errors == []

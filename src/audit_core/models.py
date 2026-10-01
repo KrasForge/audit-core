@@ -2266,6 +2266,10 @@ class TrustBoundary:
     validation: str = ""
     assumptions: list[str] = field(default_factory=list)
     riskLevel: str = ""
+    #: Typed-model answers beside the template / risk they fed, keyed by the
+    #: actor that implied the boundary. Empty (and dropped) with the model off.
+    #: (#3741)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
