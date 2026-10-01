@@ -171,8 +171,16 @@ def privilege_matrix_gap(actors: dict, entries: list) -> str:
     )
 
 
-def _build_privilege_matrix(actors: dict) -> list[PrivilegeMatrixEntry]:
-    """Build a privilege matrix from actors.json data."""
+def _build_privilege_matrix(
+    actors: dict, jev_answers: dict | None = None,
+) -> list[PrivilegeMatrixEntry]:
+    """Build a privilege matrix from actors.json data.
+
+    *jev_answers* maps ``(actor, power)`` to the typed danger-flag answers
+    (:func:`ask_power_flags`). A confident answer sets the flag, an unsure one
+    keeps the keyword flag, and the keyword flag is recorded beside it either
+    way. Absent, the matrix is the keyword one. (#3844)
+    """
     entries: list[PrivilegeMatrixEntry] = []
 
     for actor in actors.get("actors", []):
@@ -202,17 +210,152 @@ def _build_privilege_matrix(actors: dict) -> list[PrivilegeMatrixEntry]:
                     can_freeze = can_freeze or freeze
                     can_brick = can_brick or brick
 
+            flags = {"canSteal": can_steal, "canFreeze": can_freeze, "canBrick": can_brick}
+            record: dict = {}
+            answer = (jev_answers or {}).get((name, power))
+            if answer:
+                flags, record = _jev_flags(answer, flags)
             entries.append(PrivilegeMatrixEntry(
                 actor=name,
                 function=power,
                 instant=instant,
                 timelocked=timelocked,
-                canSteal=can_steal,
-                canFreeze=can_freeze,
-                canBrick=can_brick,
+                canSteal=flags["canSteal"],
+                canFreeze=flags["canFreeze"],
+                canBrick=flags["canBrick"],
+                jev=record,
             ))
 
     return entries
+
+
+# ── typed-model decisions (#3844, #3848, #3853) ───────────────────────────
+
+
+def _jev_flags(answer: object, heuristic: dict[str, bool]) -> tuple[dict[str, bool], dict]:
+    """The three danger flags from typed answers. Pure. (#3844)"""
+    from audit_core import jev
+
+    flags = dict(heuristic)
+    record: dict = {}
+    for flag, value in heuristic.items():
+        a = answer.get(flag)  # type: ignore[attr-defined]
+        if a is None:
+            continue
+        state = jev.noul_state(a)
+        record[flag] = a.record(state=state, heuristicValue=value)
+        if state != "unknown":
+            flags[flag] = state == "yes"
+    return flags, record
+
+
+def ask_power_flags(repo: Path | None, actors: dict, value_flow: dict | None,
+                    output_dir: Path | None) -> dict:
+    """``{(actor, power): JevResult}``, one request per power. ``{}`` with the model off.
+
+    State: the power's function body and contract (``jev_state``), the actor
+    that holds it, and the value-flow facts for custody, oracles and pause.
+    """
+    from audit_core import jev
+    from audit_core.jev_questions import code_state, danger_flag_questions
+
+    if not jev.enabled() or repo is None:
+        return {}
+    vf = value_flow or {}
+    facts = {k: vf.get(k) for k in ("valueCustody", "oracleDependencies",
+                                     "pauseMechanisms", "feeExtractionPoints") if vf.get(k)}
+    keys: list[tuple[str, str]] = []
+    reqs: list[tuple] = []
+    for actor in actors.get("actors") or []:
+        if not isinstance(actor, dict):
+            continue
+        name = str(actor.get("name") or "")
+        for power in actor.get("powers") or []:
+            if not isinstance(power, str) or (name, power) in keys:
+                continue
+            state = code_state(repo, _power_function(power), context={
+                "actor": {k: actor.get(k) for k in ("name", "enforcedBy", "instant",
+                                                     "timelocked") if k in actor},
+                "valueFlow": facts})
+            if "skippedReason" in state:
+                continue
+            keys.append((name, power))
+            reqs.append((state, danger_flag_questions(),
+                         f"p2_threat_modeling/threat-model.json#privilegeMatrix[{name}.{power}]"))
+    results = jev.ask_many(reqs, output_dir=output_dir, phase="p2")
+    return {k: r for k, r in zip(keys, results) if r}
+
+
+_HYPO_CHUNK = 40
+_CALLED_RE = re.compile(r"\b([A-Za-z_]\w*)\(\)")
+
+
+def _hypo_field(h: object, key: str) -> str:
+    return str(h.get(key, "") if isinstance(h, dict) else getattr(h, key, ""))
+
+
+def jev_order_hypotheses(hypotheses: list, repo: Path | None,
+                         output_dir: Path | None) -> list:
+    """*hypotheses* with an applicability Noul and a strategy Choice each. (#3848)
+
+    One request per chunk of hypotheses. The applicability probability lands
+    in the hypothesis's ``jev`` and orders the list (most applicable first,
+    unscored ones in the middle); the strategy Choice ranges over the
+    strategies the templates already use and overrides the template value
+    only when confident. No hypothesis is removed and no text is written.
+    Returns *hypotheses* unchanged with the model off.
+    """
+    from audit_core import jev
+    from audit_core.jev import Choice, Noul
+    from audit_core.jev_questions import bodies
+
+    if not jev.enabled() or not hypotheses:
+        return hypotheses
+    strategies = sorted({_hypo_field(h, "testStrategy") for h in hypotheses} - {""})[:255]
+    chunks = [hypotheses[i:i + _HYPO_CHUNK] for i in range(0, len(hypotheses), _HYPO_CHUNK)]
+    reqs = []
+    for chunk in chunks:
+        names = sorted({m for h in chunk for m in _CALLED_RE.findall(_hypo_field(h, "hypothesis"))})
+        qs: dict = {}
+        for i, h in enumerate(chunk):
+            text = _hypo_field(h, "hypothesis")
+            qs[f"app_{i}"] = Noul(f"Does this hypothesis apply to this target's code: {text}")
+            if len(strategies) > 1:
+                qs[f"strat_{i}"] = Choice.of(
+                    f"Which test strategy best checks: {text}", strategies)
+        state = {"hypotheses": [{"hypothesis": _hypo_field(h, "hypothesis"),
+                                 "riskCluster": _hypo_field(h, "riskCluster")} for h in chunk],
+                 "functions": bodies(repo, names)}
+        reqs.append((state, qs, {
+            k: f"p2_threat_modeling/threat-model.json#hypotheses[{_hypo_field(chunk[int(k.split('_')[1])], 'hypothesis')[:80]}]"
+            for k in qs}))
+    scored: list[tuple[float, int, object]] = []
+    n = 0
+    for chunk, r in zip(chunks, jev.ask_many(reqs, output_dir=output_dir, phase="p2")):
+        for i, h in enumerate(chunk):
+            rec: dict = {}
+            a = r.get(f"app_{i}") if r else None
+            if a is not None:
+                rec["applicability"] = a.record(state=jev.noul_state(a))
+            s = r.get(f"strat_{i}") if r else None
+            template = _hypo_field(h, "testStrategy")
+            if s is not None:
+                rec["testStrategy"] = s.record(heuristicValue=template)
+                label = jev.choice_label(s)
+                if label in strategies:
+                    if isinstance(h, dict):
+                        h["testStrategy"] = label
+                    else:
+                        h.testStrategy = label
+            if rec:
+                if isinstance(h, dict):
+                    h["jev"] = rec
+                else:
+                    h.jev = rec
+            scored.append((a.probability if a is not None else 0.5, n, h))
+            n += 1
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    return [h for _, _, h in scored]
 
 
 # ── hypothesis generation ──────────────────────────────────────────────────
@@ -440,7 +583,8 @@ def run_threat_outputs(
     """
     _log("starting threat modeling output aggregation")
 
-    privilege_matrix = _build_privilege_matrix(actors)
+    privilege_matrix = _build_privilege_matrix(
+        actors, ask_power_flags(repo, actors, value_flow, output_dir))
     _log(f"privilege matrix: {len(privilege_matrix)} entries")
 
     risk_clusters = existing_tm.get("riskClusters") or []
@@ -513,6 +657,8 @@ def run_threat_outputs(
                     seen.add(text)
                     merged.append(h)
             result.hypotheses = merged
+
+    result.hypotheses = jev_order_hypotheses(result.hypotheses, repo, output_dir)
 
     # Computed AFTER the merge, so it counts the final artefact rather than the
     # freshly-generated slice of it. (#3313)
@@ -707,9 +853,53 @@ def _assumption_match_tokens(assumption: dict) -> tuple[set[str], set[str]]:
     return strong, weak
 
 
+def ask_assumption_violations(threat_model: dict, triage: dict,
+                              repo: Path | None, output_dir: Path | None) -> dict:
+    """``{(assumption index, lead index): Answer}`` from one request per lead. (#3853)
+
+    Every code-unenforced assumption is a candidate for every confirmed lead;
+    the state is the lead (detector, reason, the code at its ``file:line``)
+    and the assumption texts. ``{}`` with the model off.
+    """
+    from audit_core import jev
+    from audit_core.jev import Noul
+    from audit_core.jev_state import window_state
+
+    if not jev.enabled() or repo is None:
+        return {}
+    assumptions = [(i, a) for i, a in enumerate(threat_model.get("environmentAssumptions") or [])
+                   if isinstance(a, dict) and not a.get("enforcedInCode", True)]
+    leads = [(j, ld) for j, ld in enumerate(triage.get("confirmedLeads") or [])
+             if isinstance(ld, dict) and ld.get("file")]
+    if not assumptions or not leads:
+        return {}
+    keys: list[int] = []
+    reqs: list[tuple] = []
+    for j, lead in leads:
+        state = window_state(repo, str(lead["file"]), int(lead.get("line") or 0), context={
+            "lead": {k: lead.get(k) for k in ("detector", "reason", "file", "line")},
+            "assumptions": {f"a_{i}": a.get("assumption", "") for i, a in assumptions}})
+        if "skippedReason" in state:
+            continue
+        qs = {f"a_{i}": Noul(
+            f"Does this lead evidence a violation of the assumption: "
+            f"{a.get('assumption', '')}") for i, a in assumptions}
+        keys.append(j)
+        reqs.append((state, qs, f"p2_threat_modeling/violated-assumptions#leads[{j}]"))
+    out: dict = {}
+    for j, r in zip(keys, jev.ask_many(reqs, output_dir=output_dir, phase="p2")):
+        for i, _a in assumptions:
+            ans = r.get(f"a_{i}") if r else None
+            if ans is not None:
+                out[(i, j)] = ans
+    return out
+
+
 def find_violated_environment_assumptions(
     threat_model: dict,
     triage: dict,
+    *,
+    pair_answers: dict | None = None,
 ) -> list[dict]:
     """Surface environment assumptions broken by confirmed triage evidence.
 
@@ -737,6 +927,13 @@ def find_violated_environment_assumptions(
     A violated, code-unenforced assumption is a design-level bug proven by
     static analysis.
 
+    *pair_answers* (:func:`ask_assumption_violations`) adds a typed answer per
+    (assumption, lead) pair: a confident yes joins a pair the token grade
+    missed, the grade is kept beside it as ``heuristicValue``, and the
+    probability orders the list. It never sets a lead's bucket or status;
+    a token-graded pair is never dropped by a model no. Absent, the join is
+    the token one. (#3853)
+
     Returns a list sorted by breakage severity (keywords: drain/steal/loss
     sorts before others)::
 
@@ -755,18 +952,44 @@ def find_violated_environment_assumptions(
         "drain", "steal", "loss", "theft", "arbitrary", "unauthorized",
     })
 
+    from audit_core import jev
+
+    answers = pair_answers or {}
     results: list[dict] = []
-    for assumption in env_assumptions:
+    for ai, assumption in enumerate(env_assumptions):
         if assumption.get("enforcedInCode", True):
             continue  # has code enforcement — skip
 
         strong, weak = _assumption_match_tokens(assumption)
-        if not strong and not weak:
+        modelled = any(k[0] == ai for k in answers)
+        if not strong and not weak and not modelled:
             continue  # nothing to route on — withhold rather than guess
 
         matched_on: set[str] = set()
         matching: list[dict] = []
-        for lead in confirmed:
+        best = -1.0
+        for li, lead in enumerate(confirmed):
+            answer = answers.get((ai, li))
+            if answer is not None:
+                lead_text = " ".join([
+                    lead.get("file") or "", lead.get("reason") or "",
+                    lead.get("detector") or ""])
+                lead_tokens = _text_tokens(lead_text, frozenset())
+                hit_strong = strong & lead_tokens
+                hit_weak = weak & lead_tokens
+                graded = bool(hit_strong) or len(hit_weak) >= 2
+                state = jev.noul_state(answer)
+                if not graded and state != "yes":
+                    continue
+                matched_on |= hit_strong | hit_weak if graded else set()
+                best = max(best, answer.probability)
+                matching.append({
+                    "detector": lead.get("detector", ""),
+                    "file": lead.get("file", ""),
+                    "line": lead.get("line", 0),
+                    "jev": {"violation": answer.record(state=state, heuristicValue=graded)},
+                })
+                continue
             lead_text = " ".join([
                 lead.get("file") or "",
                 lead.get("reason") or "",
@@ -795,8 +1018,10 @@ def find_violated_environment_assumptions(
                 "matchedOn": sorted(matched_on),
                 "matchingFindings": matching,
                 "_severity": any(kw in consequence for kw in _HIGH_CONSEQUENCE),
+                "_p": best,
             })
 
-    # Sort: high-consequence first
-    results.sort(key=lambda e: not e.pop("_severity"))
+    # Sort: high-consequence first; within that, the typed probability when
+    # there is one (it is -1 for every row without, so keyless order holds).
+    results.sort(key=lambda e: (not e.pop("_severity"), -e.pop("_p")))
     return results

@@ -2341,6 +2341,10 @@ class PrivilegeMatrixEntry:
     canSteal: bool = False
     canFreeze: bool = False
     canBrick: bool = False
+    #: The typed answers behind the three flags, each with its decision id and
+    #: the keyword flag as ``heuristicValue``. Absent when the model is off.
+    #: (#3844)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2357,6 +2361,10 @@ class Hypothesis:
     weakestActor: str = ""
     profitability: str = ""
     feasibility: str = ""
+    #: ``applicability`` (does this hypothesis apply to this target, a Noul
+    #: that orders the list) and the test-strategy Choice, with decision ids.
+    #: Absent, not zero, when the model is off. (#3848)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
