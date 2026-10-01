@@ -1311,6 +1311,124 @@ def _detect_enforcement(
                 break
 
 
+# ── typed-decision model: is the assumption enforced, and where? (#3744) ────
+#
+# The five probes above cover five assumptions, and everything else defaulted
+# to ``enforcedInCode=False``, which reads as "unenforced" when it means
+# "unmeasured" (#978); a bare ``nonces`` mapping once flipped one to enforced
+# (#2491). With the model on, each assumption gets a deterministic candidate
+# list (the probe's anchor when a probe covers it, else the functions its words
+# point at) and one request: a Noul per candidate ("does this body enforce
+# it?") and a Choice of the enforcement site. A "yes" anywhere sets enforced
+# with that site, "no" on every candidate clears a regex "enforced", and
+# anything else leaves the regex answer standing with the model's state
+# recorded as ``unknown``. The model never invents a candidate.
+
+_SITE_NONE = "none of these"
+
+
+def _enforcement_candidates(a: EnvironmentAssumption, repo: Path, scope: dict) -> list:
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    subject = a.assumption.lower()
+    index = jev_p2.source_index(repo, scope)
+    for triggers, anchor_re, _guard in _ENFORCEMENT_PROBES:
+        if any(t in subject for t in triggers):
+            pat = re.compile(anchor_re.pattern, re.IGNORECASE)
+            hits = [r for r in index if pat.search(r.text)]
+            if hits:
+                return hits[:jev_p2.MAX_FUNCTIONS]
+    return jev_p2.candidate_functions(repo, jev_p2.terms_of(a.assumption), scope=scope)
+
+
+def _site_label(ref) -> str:
+    return f"{ref.file}:{ref.line} {ref.name}"
+
+
+def _jev_enforcement(
+    assumptions: list[EnvironmentAssumption],
+    repo: Path,
+    scope: dict,
+    output_dir: Path | None,
+    *,
+    is_soroban: bool,
+) -> None:
+    """Ask, per assumption, which candidate body enforces it. In place."""
+    from audit_core import jev
+    from audit_core.jev import Choice, Noul
+
+    if is_soroban or not assumptions or not jev.enabled():
+        return
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    requests = []
+    asked: list[tuple[EnvironmentAssumption, list]] = []
+    for a in assumptions:
+        cands = _enforcement_candidates(a, repo, scope)
+        if not cands:
+            continue
+        questions: dict = {
+            f"enforces{i}": Noul(
+                f"Does the body of {c.name} enforce this assumption in code: "
+                f"'{a.assumption}'? A guard that only mentions it, or a "
+                f"variable declared but never checked or updated, does not "
+                f"enforce it.")
+            for i, c in enumerate(cands)
+        }
+        questions["site"] = Choice.of(
+            f"Which function is where the code enforces '{a.assumption}'?",
+            [*(_site_label(c) for c in cands), _SITE_NONE])
+        state = jev_p2.code_state(repo, cands, context={
+            "assumption": a.assumption, "breakageConsequence": a.breakageConsequence})
+        requests.append((state, questions,
+                         f"{jev_p2.THREAT_MODEL}#environmentAssumptions[{a.assumption}]"))
+        asked.append((a, cands))
+    results = jev_p2.session(output_dir).ask_many(requests)
+    for (a, cands), r in zip(asked, results, strict=True):
+        if r:
+            _apply_enforcement(a, cands, r)
+
+
+def _apply_enforcement(a: EnvironmentAssumption, cands: list, result) -> None:
+    from audit_core import jev
+
+    per: dict[str, dict] = {}
+    yes: list[tuple[float, object]] = []
+    states: list[str] = []
+    for i, c in enumerate(cands):
+        ans = result.get(f"enforces{i}")
+        if ans is None:
+            states.append("unknown")
+            continue
+        st = jev.noul_state(ans)
+        states.append(st)
+        per[_site_label(c)] = ans.record()
+        if st == "yes":
+            yes.append((ans.probability, c))
+    h_enforced, h_loc = a.enforcedInCode, a.enforcementLocation
+    site = result.get("site")
+    if yes:
+        state = "yes"
+        best = max(yes, key=lambda t: t[0])[1]
+        picked = jev.choice_label(site) if site is not None else "unknown"
+        by_label = {_site_label(c): c for _p, c in yes}
+        chosen = by_label.get(picked, best)
+        a.enforcedInCode = True
+        a.enforcementLocation = f"{chosen.file}:{chosen.line}"
+    elif states and all(s == "no" for s in states):
+        state = "no"
+        a.enforcedInCode = False
+        a.enforcementLocation = ""
+    else:
+        state = "unknown"
+    a.jev = {**a.jev, "enforcedInCode": {
+        "state": state, "heuristicValue": h_enforced,
+        "heuristicLocation": h_loc, "perSite": per,
+    }}
+    if site is not None:
+        a.jev["enforcementSite"] = site.record(heuristicValue=h_loc)
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_environment_audit(
@@ -1373,6 +1491,7 @@ def run_environment_audit(
 
     # Resolve each assumption to enforced/unenforced with a location (2.1.3).
     _detect_enforcement(assumptions, repo, scope, is_soroban=is_soroban)
+    _jev_enforcement(assumptions, repo, scope, output_dir, is_soroban=is_soroban)
     enforced_count = sum(1 for a in assumptions if a.enforcedInCode)
 
     _log(

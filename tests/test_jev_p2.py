@@ -359,3 +359,102 @@ def test_2_3_absent_guard_keeps_the_cluster_with_its_id(keyed, repo, out):
     c = next(c for c in tm["riskClusters"] if c["name"].endswith("Reentrancy via token callback"))
     assert c["jev"]["absence"]["heuristicValue"] is True
     assert set(_jev_ids(tm)) <= _recorded(out)
+
+
+# ── 2.4 assumption enforced in code, and where (#3744) ─────────────────────
+
+SIG = "Signatures include domain separator, deadline, and nonce to prevent replay"
+
+NONCE_SOL = """\
+pragma solidity ^0.8.0;
+contract P {
+    mapping(address => uint256) public nonces;
+    function permit(address o, uint8 v, bytes32 r, bytes32 s) external {
+        address signer = ecrecover(keccak256(abi.encode(o, nonces[o]++)), v, r, s);
+        require(signer == o);
+    }
+    function other() external {}
+}
+"""
+
+
+def _assumption(text=SIG):
+    from audit_core.models import EnvironmentAssumption
+
+    return EnvironmentAssumption(assumption=text, breakageConsequence="replay")
+
+
+@pytest.fixture
+def nonce_repo(tmp_path):
+    r = tmp_path / "n"
+    (r / "src").mkdir(parents=True)
+    (r / "src" / "P.sol").write_text(NONCE_SOL)
+    return r
+
+
+def test_2_4_keyless_unchanged(keyless, nonce_repo, out):
+    from audit_core.phases.p2_threat_modeling.environment_audit import (
+        _detect_enforcement,
+        _jev_enforcement,
+    )
+
+    a = _assumption()
+    _detect_enforcement([a], nonce_repo, {}, is_soroban=False)
+    before = (a.enforcedInCode, a.enforcementLocation)
+    _jev_enforcement([a], nonce_repo, {}, out, is_soroban=False)
+    assert (a.enforcedInCode, a.enforcementLocation) == before == (True, "src/P.sol:4")
+    assert a.jev == {}
+
+
+def test_2_4_model_no_clears_a_regex_enforced(keyed, nonce_repo, out):
+    from audit_core.phases.p2_threat_modeling.environment_audit import (
+        _detect_enforcement,
+        _jev_enforcement,
+    )
+
+    keyed(lambda s, n, q: noul(0.05) if n.startswith("enforces") else None)
+    a = _assumption()
+    _detect_enforcement([a], nonce_repo, {}, is_soroban=False)
+    _jev_enforcement([a], nonce_repo, {}, out, is_soroban=False)
+    assert a.enforcedInCode is False and a.enforcementLocation == ""
+    rec = a.jev["enforcedInCode"]
+    assert rec["state"] == "no" and rec["heuristicValue"] is True
+    assert rec["heuristicLocation"] == "src/P.sol:4"
+    assert set(_jev_ids(a.jev)) <= _recorded(out)
+
+
+def test_2_4_model_yes_sets_the_chosen_site(keyed, nonce_repo, out):
+    from audit_core.phases.p2_threat_modeling.environment_audit import _jev_enforcement
+
+    def answer(state, name, q):
+        if name.startswith("enforces"):
+            return noul(0.95)
+        if name == "site":
+            return choice(next(k for k in q["criteria"] if "permit" in k))
+        return None
+
+    keyed(answer)
+    a = _assumption()
+    _jev_enforcement([a], nonce_repo, {}, out, is_soroban=False)
+    assert a.enforcedInCode is True
+    assert a.enforcementLocation == "src/P.sol:4"
+    assert a.jev["enforcementSite"]["decisionId"] in _recorded(out)
+
+
+def test_2_4_unsure_is_unknown_not_false(keyed, nonce_repo, out):
+    from audit_core.phases.p2_threat_modeling.environment_audit import _jev_enforcement
+
+    keyed()  # every Noul at 0.5
+    a = _assumption("Privileged actor 'owner' acts honestly and does not abuse powers: permit")
+    _jev_enforcement([a], nonce_repo, {}, out, is_soroban=False)
+    assert a.jev["enforcedInCode"]["state"] == "unknown"
+    assert a.enforcedInCode is False  # the regex value, untouched
+
+
+def test_2_4_assumption_with_no_candidate_is_not_asked(keyed, nonce_repo, out):
+    from audit_core.phases.p2_threat_modeling.environment_audit import _jev_enforcement
+
+    fake = keyed()
+    a = _assumption("Zzzz qqqq xxxx")
+    _jev_enforcement([a], nonce_repo, {}, out, is_soroban=False)
+    assert fake.calls == [] and a.jev == {}

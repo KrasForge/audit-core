@@ -2278,6 +2278,12 @@ class EnvironmentAssumption:
     enforcedInCode: bool = False
     enforcementLocation: str = ""
     breakageConsequence: str = ""
+    #: Typed-model answers about this assumption. ``enforcedInCode`` stays a
+    #: bool because every consumer reads it as one (a truthy ``"unknown"``
+    #: would read as enforced); the model's three-state answer, ``yes`` /
+    #: ``no`` / ``unknown``, rides here as ``jev.enforcedInCode.state`` beside
+    #: the regex answer. Empty with the model off. (#3744, #3749)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
