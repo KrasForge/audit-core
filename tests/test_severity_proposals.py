@@ -333,3 +333,64 @@ def test_a_task_with_signals_keeps_the_normal_instructions():
     )
     task = next(t for t in res["tasks"] if t["findingId"] == "F-002")
     assert "No 7A prep" not in task["instructions"]
+
+
+def test_a_ledger_only_task_carries_the_finding_text():
+    """The no-signals instruction said to grade "from the finding text itself"
+    and the task carried only a title. (#3915)"""
+    from audit_core.phases.p7_severity_triage.severity_proposals import (
+        prepare_severity_decision_tasks,
+    )
+
+    res = prepare_severity_decision_tasks(
+        severity_prep={"findings": []},
+        severity_calibration={"findings": []},
+        triaged_findings={"findings": [{
+            "id": "F-001", "title": "no gap reserve",
+            "description": "withdraw skips the gap reserve check",
+            "rootCause": "missing reserve guard", "impact": "pool insolvency",
+        }]},
+    )
+    task = next(t for t in res["tasks"] if t["findingId"] == "F-001")
+    finding = task["context"]["finding"]
+    assert finding["description"] == "withdraw skips the gap reserve check"
+    assert finding["rootCause"] == "missing reserve guard"
+    assert finding["impact"] == "pool insolvency"
+    assert "context.finding" in task["instructions"]
+
+
+def test_a_task_with_signals_carries_the_finding_text_too():
+    from audit_core.phases.p7_severity_triage.severity_proposals import (
+        prepare_severity_decision_tasks,
+    )
+
+    res = prepare_severity_decision_tasks(
+        severity_prep={"findings": [
+            {"findingId": "F-002", "title": "t", "typicalSeverity": "High"}]},
+        severity_calibration={"findings": [
+            {"findingId": "F-002", "severitySuggestion": "Medium"}]},
+        triaged_findings={"findings": [
+            {"id": "F-002", "title": "t", "description": "the text"}]},
+    )
+    task = next(t for t in res["tasks"] if t["findingId"] == "F-002")
+    assert task["context"]["finding"]["description"] == "the text"
+    assert task["context"]["prep"]["typicalSeverity"] == "High"
+    assert task["context"]["calibration"]["severitySuggestion"] == "Medium"
+
+
+def test_the_finding_block_is_redacted():
+    from audit_core.phases.p7_severity_triage.severity_proposals import (
+        prepare_severity_decision_tasks,
+    )
+
+    key = "0x" + "ab" * 32
+    res = prepare_severity_decision_tasks(
+        severity_prep={"findings": []},
+        severity_calibration={"findings": []},
+        triaged_findings={"findings": [{
+            "id": "F-003", "title": "leak",
+            "description": f"the deployer key is private_key={key}",
+        }]},
+    )
+    task = next(t for t in res["tasks"] if t["findingId"] == "F-003")
+    assert key not in json.dumps(task["context"]["finding"])
