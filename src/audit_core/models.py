@@ -8147,6 +8147,10 @@ class MessageEdge:
     peerAuthenticated: bool = False  # trusted-remote / peer check present
     failable: bool = True           # message can fail / be retried
     notes: str = ""
+    #: The typed per-edge answers behind the four delivery flags and the
+    #: handler pairing, each with its decision id and the protocol-wide flag
+    #: as ``heuristicValue``. Absent when the model is off. (#3858)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8187,6 +8191,10 @@ class CrossInstanceInvariant:
     coversExamples: list[str] = field(default_factory=list)
     confidence: str = ""     # "" = deterministic template
     tested: bool = False     # is there a harness that checks it?
+    #: The typed ledger / backing binding, with decision ids and the
+    #: positional pick as ``heuristicValue``. Absent when the model is off.
+    #: (#3862)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
