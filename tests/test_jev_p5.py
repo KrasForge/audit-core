@@ -769,3 +769,58 @@ def test_fuzz_priority_reorders_but_keeps_the_set(keyless, tmp_path, monkeypatch
     strip = [{k: v for k, v in i.items() if k != "jev"} for i in on["candidateInvariants"]]
     assert sorted(strip, key=lambda i: i["id"]) == sorted(
         off["candidateInvariants"], key=lambda i: i["id"])
+
+
+# ── 5.5 contingent discharge pool order (#3737) ────────────────────────────
+
+DISCHARGE = {"status": "run", "solver": "z3", "verdicts": [
+    {"id": "taut", "expression": "target.balanceOf(a) <= target.totalSupply()",
+     "verdict": "tautology", "degenerate": True},
+    {"id": "c1", "expression": "target.totalAssets() >= target.totalSupply()",
+     "verdict": "contingent", "degenerate": False},
+    {"id": "never", "expression": "target.a() < target.a()",
+     "verdict": "contradiction", "degenerate": True},
+    {"id": "c2", "expression": "target.fees() <= target.totalAssets()",
+     "verdict": "contingent", "degenerate": False},
+    {"id": "kept", "expression": "target.x() == 1", "verdict": "unparsed",
+     "degenerate": False},
+]}
+GATE_CANDIDATES = [(v["id"], v["expression"], f"desc {v['id']}") for v in DISCHARGE["verdicts"]]
+
+
+def _gate(priorities=None):
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import gate_on_discharge
+
+    return gate_on_discharge([(c, e) for c, e, _d in GATE_CANDIDATES], DISCHARGE,
+                             priorities=priorities)
+
+
+def test_contingent_scoring_keyless_is_untouched(keyless, tmp_path):
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import score_contingent
+
+    assert score_contingent(GATE_CANDIDATES, DISCHARGE, output_dir=tmp_path,
+                            consumer="x") == {}
+    assert _gate().to_dict() == _gate({}).to_dict()
+    assert _gate().order() == (1, 3, 4)
+
+
+def test_score_orders_only_the_contingent_pool(stub, tmp_path):
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import score_contingent
+
+    stub.answers["priority"] = lambda s, q: 4.0 if s["id"] == "c2" else 1.0
+    prios = score_contingent(
+        GATE_CANDIDATES, DISCHARGE, output_dir=tmp_path,
+        consumer="p5_dynamic_analysis/invariant-suite.json#dischargeGate.decisions")
+    # only the contingent candidates were ever in a request
+    assert set(prios) == {"c1", "c2"}
+    assert {c[0]["id"] for c in stub.calls} == {"c1", "c2"}
+    off, on = _gate(), _gate(prios)
+    by = lambda g, kind: sorted(d.id for d in g.decisions if d.verdict == kind)  # noqa: E731
+    for kind in ("tautology", "contradiction"):
+        assert by(on, kind) == by(off, kind)
+    assert [d.to_dict() for d in on.dropped] == [d.to_dict() for d in off.dropped]
+    assert off.order() == (1, 3, 4)
+    assert on.order() == (3, 1, 4)  # c2 before c1; the non-contingent tail unchanged
+    for rec in _decisions(tmp_path).values():
+        assert rec["consumer"].startswith(
+            "p5_dynamic_analysis/invariant-suite.json#dischargeGate.decisions[c")

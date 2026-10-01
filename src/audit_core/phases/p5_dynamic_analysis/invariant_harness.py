@@ -728,12 +728,19 @@ class DischargeDecision:
     verdict: str = ""       # tautology | contradiction | contingent | unparsed
     decision: str = "keep"  # keep | drop | prioritise
     reason: str = ""
+    #: The typed-model priority Score of a ``prioritise`` decision (#3737): it
+    #: orders the contingent pool and nothing else. ``None`` without the model.
+    priority: float | None = None
+    jev: Mapping = field(default_factory=dict, hash=False)
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "id": self.id, "verdictId": self.verdictId, "verdict": self.verdict,
             "decision": self.decision, "reason": self.reason,
         }
+        if self.jev:
+            out["jev"] = dict(self.jev)
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -759,11 +766,19 @@ class DischargeGate:
         return tuple(d for d in self.decisions if d.decision == "prioritise")
 
     def order(self) -> tuple[int, ...]:
-        """Surviving candidate indexes, contingent ones first, otherwise stable."""
+        """Surviving candidate indexes, contingent ones first, otherwise stable.
+
+        Inside the contingent pool a typed-model priority, when there is one,
+        orders the pool highest first (#3737); without it every priority is
+        ``None`` and the key reduces to the insertion order it always was.
+        """
         kept = [d for d in self.decisions if d.decision != "drop"]
         return tuple(
             d.index for d in sorted(
-                kept, key=lambda d: (0 if d.decision == "prioritise" else 1, d.index))
+                kept, key=lambda d: (
+                    0 if d.decision == "prioritise" else 1,
+                    -(d.priority or 0.0) if d.decision == "prioritise" else 0.0,
+                    d.index))
         )
 
     def to_dict(self) -> dict:
@@ -794,6 +809,8 @@ _GATE_NOT_RUN = (
 def gate_on_discharge(
     candidates: Sequence[tuple[str, str]],
     discharge: Mapping | None,
+    *,
+    priorities: Mapping[str, tuple[float, Mapping]] | None = None,
 ) -> DischargeGate:
     """Apply ``invariant-discharge.json`` verdicts to ``(id, expression)`` pairs.
 
@@ -856,11 +873,16 @@ def gate_on_discharge(
                 reason=f"discharge classified this {kind}, so it decides nothing: "
                        f"fuzzing it burns campaign budget and reports a false green"))
         elif kind == CONTINGENT:
+            # *priorities* reach ONLY this branch: a tautology or contradiction
+            # is proved, not judged, and no answer is read or written for it.
+            # (#3737, docs/jev-integration.md §2.5)
+            prio, rec = (priorities or {}).get(cid, (None, {}))
             decisions.append(DischargeDecision(
                 index=i, id=cid, verdictId=vid, verdict=kind,
                 decision="prioritise",
                 reason="discharge classified this contingent: a genuine property "
-                       "whose truth depends on the transition semantics"))
+                       "whose truth depends on the transition semantics",
+                priority=prio, jev=dict(rec)))
         else:
             note = str(verdict.get("note") or "")
             decisions.append(DischargeDecision(
@@ -872,11 +894,71 @@ def gate_on_discharge(
 
 def apply_discharge_gate(
     invariants: Sequence[Invariant], discharge: Mapping | None,
+    *,
+    priorities: Mapping[str, tuple[float, Mapping]] | None = None,
 ) -> tuple[list[Invariant], DischargeGate]:
     """The harness pool with the degenerate candidates removed, plus the gate."""
     gate = gate_on_discharge(
-        [(inv.id, inv.expression) for inv in invariants], discharge)
+        [(inv.id, inv.expression) for inv in invariants], discharge,
+        priorities=priorities)
     return [invariants[i] for i in gate.order()], gate
+
+
+_CONTINGENT_PRIORITY_LEVELS = (
+    "last: unlikely to be falsified by any reachable call sequence",
+    "low",
+    "medium",
+    "high",
+    "first: a short call sequence through the functions it constrains could "
+    "plausibly falsify it",
+)
+
+_CONTINGENT_PRIORITY = (
+    "This invariant is satisfiable and falsifiable over the abstract model, so "
+    "a fuzz campaign can decide it. Given the expression and the functions it "
+    "constrains, how early in the campaign should it be fuzzed?")
+
+_MEMBER_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+
+
+def score_contingent(
+    candidates: Sequence[tuple[str, str, str]],
+    discharge: Mapping | None,
+    *,
+    output_dir: Path | None,
+    consumer: str,
+) -> dict[str, tuple[float, Mapping]]:
+    """A priority Score per ``contingent`` candidate, keyed by candidate id. (#3737)
+
+    *candidates* are ``(id, expression, description)``. The pure gate runs
+    first so only the candidates it already PRIORITISES are asked about; a
+    tautology, a contradiction, a kept or an unclassified candidate is never in
+    a request. The result feeds ``gate_on_discharge(priorities=...)``, which
+    reads it for the contingent pool's order and nothing else. Off: ``{}``.
+    """
+    from audit_core import jev
+    from audit_core.jev import Score
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    if not jev.enabled() or not candidates:
+        return {}
+    gate = gate_on_discharge([(c[0], c[1]) for c in candidates], discharge)
+    pool = [candidates[d.index] for d in gate.prioritised]
+    if not pool:
+        return {}
+    q = {"priority": Score(_CONTINGENT_PRIORITY, _CONTINGENT_PRIORITY_LEVELS)}
+    results = jev_p5.ask_rows(
+        [({"id": cid, "expression": expr, "description": desc,
+           "constrains": sorted(set(_MEMBER_RE.findall(expr)))},
+          q, f"{consumer}[{cid}]")
+         for cid, expr, desc in pool],
+        output_dir=output_dir)
+    out: dict[str, tuple[float, Mapping]] = {}
+    for (cid, _e, _d), res in zip(pool, results, strict=True):
+        a = res.get("priority") if res else None
+        if a is not None:
+            out[str(cid)] = (float(a.value), {"priority": a.record()})
+    return out
 
 def ghost_invariants(
     entry_points: list[EntryPoint],
