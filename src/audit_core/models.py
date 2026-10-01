@@ -2370,6 +2370,10 @@ class Hypothesis:
     weakestActor: str = ""
     profitability: str = ""
     feasibility: str = ""
+    #: Typed-model answers for the test strategy, weakest actor, profitability
+    #: and flash-loanability, beside the keyword ladders. Empty with the model
+    #: off. (#3778)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2382,6 +2386,10 @@ class AttackTreeNode:
     mitigated: bool = False
     mitigatedBy: str = ""  # name of the trust-boundary defense that mitigates this leaf
     children: list[AttackTreeNode] = field(default_factory=list)
+    #: Typed-model answers for a leaf's feasibility and mitigation, beside the
+    #: template prior / word-overlap answer. Empty with the model off.
+    #: (#3770, #3775)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

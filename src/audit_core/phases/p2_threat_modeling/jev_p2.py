@@ -184,7 +184,10 @@ def candidate_functions(
     because ``onlyOwner`` on the signature says more about who crosses a
     boundary than ``owner`` read somewhere inside it.
     """
-    low_terms = [t.lower() for t in terms if t]
+    # A crude stem, so a goal's "depositor" finds `deposit` and "rounding"
+    # finds `roundUp`: prose and identifiers inflect the same word differently.
+    low_terms = list(dict.fromkeys(
+        t.lower()[:max(4, len(t) - 3)] for t in terms if t))
     if not low_terms:
         return []
     scored: list[tuple[int, str, int, FnRef]] = []

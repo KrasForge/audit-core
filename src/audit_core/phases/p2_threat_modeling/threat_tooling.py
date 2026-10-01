@@ -1561,8 +1561,20 @@ def build_attack_trees(
     existing_tm: dict,
     *,
     output_dir: Path | None = None,
+    repo: Path | None = None,
 ) -> list[AttackTree]:
     """Build protocol-type-aware attack trees from fingerprint and threat model."""
+    return _build_attack_trees(fingerprint, existing_tm, output_dir=output_dir, repo=repo)[0]
+
+
+def _build_attack_trees(
+    fingerprint: dict,
+    existing_tm: dict,
+    *,
+    output_dir: Path | None = None,
+    repo: Path | None = None,
+) -> tuple[list[AttackTree], dict[str, object]]:
+    """The trees, and the per-leaf model answers (by goal) the hypotheses read."""
     trust_boundaries = existing_tm.get("trustBoundaries", [])
     risk_clusters = existing_tm.get("riskClusters", [])
 
@@ -1594,8 +1606,169 @@ def build_attack_trees(
     if boundary_tree:
         trees.append(boundary_tree)
 
+    leaf_answers = _ask_leaf_answers(trees, trust_boundaries, fingerprint, repo, output_dir)
+    if leaf_answers:
+        _apply_leaf_answers(trees, trust_boundaries, leaf_answers)
+
     _log(f"built {len(trees)} attack trees")
-    return trees
+    return trees, leaf_answers
+
+
+# ── typed-decision model: one request per attack-tree leaf (#3770, #3775, #3778)
+#
+# Every leaf carried a feasibility fixed in its template (a prior about the
+# protocol class, so two vaults with and without a virtual-shares guard rank
+# the inflation leaf the same), was marked mitigated by word overlap with a
+# boundary's text (which never reads code), and was tagged with a test
+# strategy, weakest actor and profitability by keyword ladders (the #999
+# flash-loan case was patched with a "twap" keyword). All of these are
+# questions about one state: the leaf goal and the code its words point at.
+# So each leaf is asked once, with every question, and the answers feed:
+#
+# * feasibility (Score) -> the leaf's ``feasibility`` above the bar; the
+#   min/max rollup then runs unchanged over the scored leaves (#3770);
+# * mitigated (Noul) + mitigatedBy (Choice) -> a template leaf's mitigation on
+#   a clear yes or no; the ASP enumeration stays deterministic over the
+#   annotated tree (#3775);
+# * testStrategy / weakestActor / profitability (Choice) + flashLoanable
+#   (Noul) -> the hypothesis derived from an unmitigated leaf (#3778).
+#
+# Each value the model set carries its record beside the template or keyword
+# value; an answer below the bar changes nothing.
+
+_FEASIBILITY_LEVELS: tuple[str, ...] = _FEASIBILITY_ORDER
+_STRATEGIES: dict[str, str] = {
+    "invariant-test": "a property over state that a fuzzer can assert",
+    "symbolic": "circuit, constraint or proof soundness, checked symbolically",
+    "fuzz": "a numeric or ordering edge that random inputs reach",
+    "manual-review": "an authorisation or design question a person must read",
+}
+_ACTOR_CLASSES: dict[str, str] = {
+    "anonymous-eoa": "any permissionless account",
+    "mev-searcher": "controls transaction ordering around a victim",
+    "malicious-lp": "holds a liquidity position and times entry or exit",
+    "governance-proposer": "can create or vote on proposals",
+    "malicious-dependency": "controls an oracle, bridge endpoint or other dependency",
+    "colluding-sequencer/validator": "controls block production or ordering",
+    "privileged-insider": "holds an admin, owner or keeper role",
+}
+_PROFITABILITY: dict[str, str] = {
+    "profitable": "extracts value at about fee or gas cost",
+    "capital-gated": "extracts value but needs capital held across blocks",
+    "griefing": "moves no value to the attacker",
+    "unknown": "no clear value or griefing outcome",
+}
+_NO_DEFENSE = "none"
+
+
+def _leaf_questions(boundaries: list[dict]) -> dict:
+    from audit_core.jev import Choice, Noul, Score
+
+    qs: dict = {
+        "feasibility": Score(
+            "How feasible is this attack step against the code shown? Judge "
+            "this code, not the protocol class: a guard present here makes it "
+            "less feasible.", _FEASIBILITY_LEVELS),
+        "mitigated": Noul(
+            "Does the code shown mitigate this attack step (a guard that "
+            "actually stops it is present), whatever the boundary text claims?"),
+        "testStrategy": Choice.of(
+            "Which Phase-5 technique would best confirm or refute this step?",
+            _STRATEGIES),
+        "weakestActor": Choice.of(
+            "Which is the weakest actor class that can carry out this step?",
+            _ACTOR_CLASSES),
+        "profitability": Choice.of(
+            "What does a rational attacker gain from this step?", _PROFITABILITY),
+        "flashLoanable": Noul(
+            "Can this step be executed within one flash-loan transaction, so "
+            "any capital it needs can be borrowed and repaid atomically?"),
+    }
+    names = [str(b.get("name") or "") for b in boundaries if isinstance(b, dict) and b.get("name")]
+    if names:
+        opts = {n: str(next((b.get("validation") or "" for b in boundaries
+                             if isinstance(b, dict) and b.get("name") == n), "")) or None
+                for n in dict.fromkeys(names[:254])}
+        opts[_NO_DEFENSE] = "no boundary's defence mitigates this step"
+        qs["mitigatedBy"] = Choice.of(
+            "Which trust boundary's defence mitigates this attack step?", opts)
+    return qs
+
+
+def _ask_leaf_answers(
+    trees: list[AttackTree], boundaries: list, fingerprint: dict,
+    repo: Path | None, output_dir: Path | None,
+) -> dict[str, object]:
+    """``goal -> JevResult`` for every distinct leaf goal. Empty with the model off."""
+    from audit_core import jev
+
+    if repo is None or not trees or not jev.enabled():
+        return {}
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    bounds = [b for b in boundaries if isinstance(b, dict)]
+    questions = _leaf_questions(bounds)
+    facts = {k: fingerprint.get(k) for k in ("category", "ercsDetected", "upgradeModel",
+                                              "compositionModel") if fingerprint.get(k)}
+    boundary_view = [{k: b.get(k) for k in ("name", "validation")} for b in bounds[:40]]
+    requests = []
+    goals: list[str] = []
+    for tree in trees:
+        for leaf in _iter_leaves(tree.root):
+            if leaf.goal in goals:
+                continue
+            refs = jev_p2.candidate_functions(repo, jev_p2.terms_of(leaf.goal))
+            state = jev_p2.code_state(repo, refs, context={
+                "leaf": leaf.goal, "protocolType": tree.protocolType,
+                "facts": facts, "boundaries": boundary_view})
+            requests.append((state, questions,
+                             f"{jev_p2.THREAT_MODEL}#attackTrees.leaf[{leaf.goal}]"))
+            goals.append(leaf.goal)
+    results = jev_p2.session(output_dir).ask_many(requests)
+    return {g: r for g, r in zip(goals, results, strict=True) if r}
+
+
+def _apply_leaf_answers(
+    trees: list[AttackTree], boundaries: list, answers: dict[str, object],
+) -> None:
+    """Feasibility on every leaf, mitigation on template leaves; then re-roll."""
+    from audit_core import jev
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    names = {str(b.get("name")) for b in boundaries if isinstance(b, dict) and b.get("name")}
+    for tree in trees:
+        changed = False
+        for leaf in _iter_leaves(tree.root):
+            r = answers.get(leaf.goal)
+            if r is None:
+                continue
+            rec: dict = {}
+            a = r.get("feasibility")
+            if a is not None:
+                rec["feasibility"] = a.record(heuristicValue=leaf.feasibility)
+                label = jev_p2.score_label(a, _FEASIBILITY_LEVELS)
+                if label and label != leaf.feasibility:
+                    leaf.feasibility = label
+                    changed = True
+            if tree.id != "boundary-derived":
+                m = r.get("mitigated")
+                if m is not None:
+                    st = jev.noul_state(m)
+                    rec["mitigated"] = m.record(heuristicValue=leaf.mitigated,
+                                                heuristicMitigatedBy=leaf.mitigatedBy, state=st)
+                    by = r.get("mitigatedBy")
+                    if st == "yes":
+                        leaf.mitigated = True
+                        label = jev.choice_label(by) if by is not None else "unknown"
+                        if label in names:
+                            leaf.mitigatedBy = label
+                            rec["mitigatedBy"] = by.record(heuristicValue=rec["mitigated"]["heuristicMitigatedBy"])
+                    elif st == "no":
+                        leaf.mitigated = False
+                        leaf.mitigatedBy = ""
+            leaf.jev = {**leaf.jev, **rec}
+        if changed:
+            _rollup_feasibility(tree.root)
 
 
 # ── leaf → hypothesis / shared-defense → invariant derivation ────────────────
@@ -1765,17 +1938,24 @@ def _leaf_profitability(
     return "unknown"
 
 
-def _tag_leaf_hypothesis(leaf: AttackTreeNode) -> tuple[str, str, str]:
+def _tag_leaf_hypothesis(
+    leaf: AttackTreeNode, *, flash_loanable_answer: bool | None = None,
+) -> tuple[str, str, str]:
     """Tag a leaf with (weakestActor, profitability, feasibility).
 
     Feasibility starts from the leaf's authored/rolled-up score and is re-scored
     upward when a capital-as-barrier leaf's capital is flash-loanable — the
     failure mode in #999: a low-feasibility leaf that assumed capital was the
     barrier is re-flagged when that capital can be flash-borrowed atomically.
+    *flash_loanable_answer*, when the model answered it clearly, replaces the
+    snapshot/twap keyword ladder that otherwise decides it. (#3778)
     """
     goal_low = leaf.goal.lower()
     capital_barrier = any(k in goal_low for k in _CAPITAL_BARRIER_KEYWORDS)
-    flash_loanable = capital_barrier and _capital_is_flash_loanable(goal_low)
+    if flash_loanable_answer is None:
+        flash_loanable = capital_barrier and _capital_is_flash_loanable(goal_low)
+    else:
+        flash_loanable = capital_barrier and flash_loanable_answer
 
     feasibility = leaf.feasibility
     if flash_loanable and feasibility in _FEASIBILITY_RANK and feasibility != "high":
@@ -1801,7 +1981,52 @@ def _iter_leaves(node: AttackTreeNode):
         yield from _iter_leaves(child)
 
 
-def derive_threat_hypotheses(trees: list[AttackTree]) -> list[Hypothesis]:
+def _answered_hypothesis(leaf: AttackTreeNode, cluster: str, result) -> Hypothesis:
+    """The hypothesis for *leaf* with the model's answers folded in. (#3778)
+
+    Each Choice replaces its keyword ladder only above the bar, and the
+    flash-loan Noul replaces the snapshot/twap ladder only on a clear yes or
+    no. The ladder values ride beside the answers as heuristicValue.
+    """
+    from audit_core import jev
+
+    h_actor, h_profit, h_feas = _tag_leaf_hypothesis(leaf)
+    h_strategy = _leaf_test_strategy(leaf.goal)
+    rec: dict = {}
+    flash = result.get("flashLoanable")
+    flash_answer: bool | None = None
+    if flash is not None:
+        st = jev.noul_state(flash)
+        if st != "unknown":
+            flash_answer = st == "yes"
+        goal_low = leaf.goal.lower()
+        rec["flashLoanable"] = flash.record(
+            state=st, heuristicValue=_capital_is_flash_loanable(goal_low))
+    actor, profit, feas = (_tag_leaf_hypothesis(leaf, flash_loanable_answer=flash_answer)
+                           if flash_answer is not None else (h_actor, h_profit, h_feas))
+    strategy = h_strategy
+    for name, vocab, current in (("testStrategy", _STRATEGIES, h_strategy),
+                                 ("weakestActor", _ACTOR_CLASSES, h_actor),
+                                 ("profitability", _PROFITABILITY, h_profit)):
+        a = result.get(name)
+        if a is None:
+            continue
+        rec[name] = a.record(heuristicValue=current)
+        label = jev.choice_label(a)
+        if label in vocab:
+            if name == "testStrategy":
+                strategy = label
+            elif name == "weakestActor":
+                actor = label
+            else:
+                profit = label
+    return Hypothesis(hypothesis=leaf.goal, riskCluster=cluster, testStrategy=strategy,
+                      weakestActor=actor, profitability=profit, feasibility=feas, jev=rec)
+
+
+def derive_threat_hypotheses(
+    trees: list[AttackTree], leaf_answers: dict[str, object] | None = None,
+) -> list[Hypothesis]:
     """Turn attack-tree structure into Phase-5-ready hypotheses.
 
     Implements the derivation documented in *2.1.6 attack-tree construction*:
@@ -1831,15 +2056,19 @@ def derive_threat_hypotheses(trees: list[AttackTree]) -> list[Hypothesis]:
             if key in seen:
                 continue
             seen.add(key)
-            weakest_actor, profitability, feasibility = _tag_leaf_hypothesis(leaf)
-            hypotheses.append(Hypothesis(
-                hypothesis=leaf.goal,
-                riskCluster=cluster,
-                testStrategy=_leaf_test_strategy(leaf.goal),
-                weakestActor=weakest_actor,
-                profitability=profitability,
-                feasibility=feasibility,
-            ))
+            answer = (leaf_answers or {}).get(leaf.goal)
+            if answer is None:
+                weakest_actor, profitability, feasibility = _tag_leaf_hypothesis(leaf)
+                hypotheses.append(Hypothesis(
+                    hypothesis=leaf.goal,
+                    riskCluster=cluster,
+                    testStrategy=_leaf_test_strategy(leaf.goal),
+                    weakestActor=weakest_actor,
+                    profitability=profitability,
+                    feasibility=feasibility,
+                ))
+                continue
+            hypotheses.append(_answered_hypothesis(leaf, cluster, answer))
 
     # Shared defense → invariant. Sorted for determinism. Dedup goals *before*
     # the >= 2 threshold so a single unique path mitigated twice (e.g. the same
@@ -1994,14 +2223,15 @@ def run_threat_tooling(
         result.topBugClasses = merged_bcs
 
     # Attack trees — build from fingerprint + accumulated threat model
-    attack_trees = build_attack_trees(fp, result.to_dict(), output_dir=output_dir)
+    attack_trees, leaf_answers = _build_attack_trees(
+        fp, result.to_dict(), output_dir=output_dir, repo=repo)
     if attack_trees:
         result.attackTrees = attack_trees
 
     # Derive Phase-5 hypotheses from tree structure (unmitigated leaves) and
     # promote shared defenses to invariants — deterministic, no LLM required.
     derived_count = 0
-    derived_hypotheses = derive_threat_hypotheses(attack_trees)
+    derived_hypotheses = derive_threat_hypotheses(attack_trees, leaf_answers)
     if derived_hypotheses:
         existing_h = result.hypotheses if isinstance(result.hypotheses, list) else []
         seen_texts = {_hypothesis_text(h) for h in existing_h}

@@ -711,3 +711,172 @@ def test_2_8_unconfident_choice_does_not_drop(keyed, out):
     _record_protocol_type(keyed, out, {"lending": 0.4, "governance": 0.2}, conf=0.4)
     trees = build_attack_trees(GOV_FP, {}, output_dir=out)
     assert any(t.protocolType == "governance" for t in trees)
+
+
+# ── 2.9 / 2.10 / 2.11 one request per attack-tree leaf (#3770 #3775 #3778) ─
+
+VAULT_FP = {"category": "vault", "ercsDetected": ["ERC-4626"]}
+
+PLAIN_VAULT = """\
+pragma solidity ^0.8.0;
+contract V {
+    function deposit(uint256 assets) external returns (uint256 shares) {
+        shares = totalSupply == 0 ? assets : assets * totalSupply / totalAssets();
+    }
+}
+"""
+
+GUARDED_VAULT = """\
+pragma solidity ^0.8.0;
+contract V {
+    function _decimalsOffset() internal pure returns (uint8) { return 6; }
+    function deposit(uint256 assets) external returns (uint256 shares) {
+        shares = assets * (totalSupply + 10 ** _decimalsOffset()) / (totalAssets() + 1);
+    }
+}
+"""
+
+INFLATION = "First depositor inflation attack"
+
+
+def _vault_repo(tmp_path, name, src):
+    r = tmp_path / name
+    (r / "src").mkdir(parents=True)
+    (r / "src" / "V.sol").write_text(src)
+    return r
+
+
+def _leaf(trees, goal):
+    from audit_core.phases.p2_threat_modeling.threat_tooling import _iter_leaves
+
+    for t in trees:
+        for leaf in _iter_leaves(t.root):
+            if leaf.goal == goal:
+                return t, leaf
+    raise AssertionError(goal)
+
+
+def _feasibility_by_guard(state, name, q):
+    if name == "feasibility":
+        guarded = any("_decimalsOffset" in f["function"] for f in state.get("functions", []))
+        return score(0 if guarded else 2, 3)
+    return None
+
+
+def test_2_9_keyless_trees_unchanged(keyless, tmp_path, out):
+    from audit_core.phases.p2_threat_modeling.threat_tooling import build_attack_trees
+
+    r = _vault_repo(tmp_path, "p", PLAIN_VAULT)
+    plain = build_attack_trees(VAULT_FP, {})
+    with_repo = build_attack_trees(VAULT_FP, {}, output_dir=out, repo=r)
+    assert plain == with_repo
+    assert _leaf(plain, INFLATION)[1].feasibility == "high"
+
+
+def test_2_9_guarded_vault_scores_the_inflation_leaf_lower(keyed, tmp_path, out):
+    from audit_core.phases.p2_threat_modeling.threat_tooling import build_attack_trees
+
+    keyed(_feasibility_by_guard)
+    plain = build_attack_trees(VAULT_FP, {}, output_dir=out,
+                               repo=_vault_repo(tmp_path, "p", PLAIN_VAULT))
+    jev_state.reset_memo()
+    guarded = build_attack_trees(VAULT_FP, {}, output_dir=out,
+                                 repo=_vault_repo(tmp_path, "g", GUARDED_VAULT))
+    rank = {"low": 0, "medium": 1, "high": 2}
+    _t, p_leaf = _leaf(plain, INFLATION)
+    g_tree, g_leaf = _leaf(guarded, INFLATION)
+    assert rank[g_leaf.feasibility] < rank[p_leaf.feasibility]
+    assert g_leaf.jev["feasibility"]["heuristicValue"] == "high"
+    assert g_leaf.jev["feasibility"]["decisionId"] in _recorded(out)
+    # the rollup is the unchanged min/max over the scored leaves
+    from audit_core.phases.p2_threat_modeling.threat_tooling import _rollup_feasibility
+    import copy
+    root = copy.deepcopy(g_tree.root)
+    assert _rollup_feasibility(root) == g_tree.root.feasibility
+
+
+def test_2_10_boundary_text_naming_a_missing_guard_does_not_mitigate(keyed, tmp_path, out):
+    from audit_core.phases.p2_threat_modeling.threat_tooling import build_attack_trees
+
+    tm = {"trustBoundaries": [{
+        "name": "Vault share accounting",
+        "validation": "first depositor inflation attack prevented by virtual shares check",
+    }]}
+    r = _vault_repo(tmp_path, "p", PLAIN_VAULT)
+    # the word-overlap heuristic marks the leaf mitigated
+    from audit_core.phases.p2_threat_modeling.threat_tooling import _annotate_defenses  # noqa: F401
+    keyed(lambda s, n, q: noul(0.05) if n == "mitigated" else None)
+    trees = build_attack_trees(VAULT_FP, tm, output_dir=out, repo=r)
+    _t, leaf = _leaf(trees, INFLATION)
+    assert leaf.mitigated is False and leaf.mitigatedBy == ""
+    assert leaf.jev["mitigated"]["heuristicValue"] is True
+    assert leaf.jev["mitigated"]["heuristicMitigatedBy"] == "Vault share accounting"
+
+
+def test_2_10_model_yes_sets_mitigated_by_with_id(keyed, tmp_path, out):
+    from audit_core.phases.p2_threat_modeling.threat_tooling import build_attack_trees
+
+    tm = {"trustBoundaries": [{"name": "Vault share accounting", "validation": "x"}]}
+
+    def answer(s, n, q):
+        if n == "mitigated":
+            return noul(0.95)
+        if n == "mitigatedBy":
+            return choice("Vault share accounting")
+        return None
+
+    keyed(answer)
+    trees = build_attack_trees(VAULT_FP, tm, output_dir=out,
+                               repo=_vault_repo(tmp_path, "g", GUARDED_VAULT))
+    _t, leaf = _leaf(trees, INFLATION)
+    assert leaf.mitigated and leaf.mitigatedBy == "Vault share accounting"
+    assert leaf.jev["mitigatedBy"]["decisionId"] in _recorded(out)
+
+
+FLASH_GOAL = "Acquire majority voting power to pass a malicious proposal"
+
+
+def test_2_11_keyless_hypotheses_unchanged(keyless):
+    from audit_core.models import AttackTree, AttackTreeNode
+    from audit_core.phases.p2_threat_modeling.threat_tooling import derive_threat_hypotheses
+
+    tree = AttackTree(id="t", protocolType="governance", root=AttackTreeNode(
+        goal="root", children=[AttackTreeNode(goal=FLASH_GOAL, type="LEAF", feasibility="low")]))
+    assert derive_threat_hypotheses([tree]) == derive_threat_hypotheses([tree], {})
+
+
+def test_2_11_flash_loanable_is_decided_by_the_model_with_an_id(keyed, tmp_path, out):
+    from audit_core.phases.p2_threat_modeling.threat_tooling import run_threat_tooling
+
+    def answer(s, n, q):
+        return {"flashLoanable": noul(0.95), "weakestActor": choice("anonymous-eoa"),
+                "testStrategy": choice("fuzz"), "profitability": choice("profitable")}.get(n)
+
+    keyed(answer)
+    fp = {"category": "governance"}
+    tm = run_threat_tooling(_vault_repo(tmp_path, "p", PLAIN_VAULT), {}, {}, output_dir=out,
+                            skip_tools=True, fingerprint=fp).to_dict()
+    hyps = [h for h in tm["hypotheses"] if isinstance(h, dict) and h.get("jev")]
+    assert hyps
+    for h in hyps:
+        assert h["jev"]["flashLoanable"]["decisionId"] in _recorded(out)
+        assert h["weakestActor"] == "anonymous-eoa" and h["testStrategy"] == "fuzz"
+        assert "heuristicValue" in h["jev"]["weakestActor"]
+
+
+def test_2_11_low_confidence_keeps_the_ladders(keyed, out):
+    from audit_core.models import AttackTree, AttackTreeNode
+    from audit_core.phases.p2_threat_modeling.threat_tooling import (
+        _ask_leaf_answers,
+        derive_threat_hypotheses,
+    )
+
+    keyed()
+    tree = AttackTree(id="t", protocolType="governance", root=AttackTreeNode(
+        goal="root", children=[AttackTreeNode(goal=FLASH_GOAL, type="LEAF", feasibility="low")]))
+    answers = _ask_leaf_answers([tree], [], {}, out.parent, out)
+    assert answers
+    with_model = derive_threat_hypotheses([tree], answers)[0]
+    plain = derive_threat_hypotheses([tree])[0]
+    for f in ("testStrategy", "weakestActor", "profitability", "feasibility"):
+        assert getattr(with_model, f) == getattr(plain, f)
