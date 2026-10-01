@@ -63,6 +63,15 @@
         "incompleteFixLocations": [],
         "fixInducedHits": [],
         "diffScopedFindings": [],
+        "fixInducedFindings": [
+          {
+            "detector": "",
+            "file": "",
+            "line": 0,
+            "source": "",
+            "description": ""
+          }
+        ],
         "classification": "",
         "notes": ""
       }
