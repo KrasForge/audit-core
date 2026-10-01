@@ -1860,3 +1860,26 @@ def test_the_confidence_fallback_no_longer_reads_a_disclaimer_as_a_verdict():
 
     score, assessed = _economic_score({"economics": asdict(tf.economics)})
     assert assessed is False
+
+
+# ── #3897: a blank accessLevel stays unknown, never permissionless ──────────
+
+class TestBlankAccessLevelStaysUnknown:
+    def test_no_prep_row_is_unknown_not_permissionless(self):
+        vf = {"findings": [{"id": "X-01", "title": "Orphan"}]}
+        triaged = assign_severity({"findings": []}, {"findings": []}, vf)
+        assert triaged[0].access == "unknown"
+        assert "access level unknown" in triaged[0].conditions
+
+    def test_blank_prep_access_is_unknown(self):
+        prep = {"findings": [{"findingId": "X-01", "accessLevel": ""}]}
+        vf = {"findings": [{"id": "X-01", "title": "Thin"}]}
+        triaged = assign_severity(prep, {"findings": []}, vf)
+        assert triaged[0].access == "unknown"
+
+    def test_privileged_prep_unchanged(self):
+        prep = {"findings": [{"findingId": "X-01", "accessLevel": "privileged"}]}
+        vf = {"findings": [{"id": "X-01", "title": "Admin"}]}
+        triaged = assign_severity(prep, {"findings": []}, vf)
+        assert triaged[0].access == "privileged"
+        assert triaged[0].conditions == ""
