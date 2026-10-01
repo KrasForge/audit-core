@@ -779,6 +779,30 @@ def build_chained_exploits(exploit_chains: dict | None) -> list[dict]:
     return surfaced
 
 
+def chain_publication_limit(exploit_chains: dict | None) -> str:
+    """A coverage-limitation line when the chain scorecard is not publishable.
+
+    This is the scorecard GATE realised in the deliverable, the way the
+    escalation floor is realised through `escalated`. The scorecard computes
+    `publishable` every run (no transition executed, one finding carrying too
+    many chains as enabler, stopword-linked edges, ungrounded atoms), and
+    `build_chained_exploits` already drops ungraded chains -- but a reader of
+    the report had no way to learn that the chain lane itself did not clear its
+    own bar. An empty Chained-Exploits section and a section held back by the
+    gate look identical without this. Returns "" when the scorecard is absent
+    or the run is publishable. (#3698)
+    """
+    card = (exploit_chains or {}).get("scorecard") or {}
+    if not card or card.get("publishable"):
+        return ""
+    why = str(card.get("notPublishableBecause") or "").strip()
+    base = (
+        "Exploit chains are not published as severity-bearing: the chain-quality "
+        "gate did not pass"
+    )
+    return f"{base} ({why})." if why else f"{base}."
+
+
 # ── 8C.8  Token & Signature Compatibility ────────────────────────────────
 
 # value-flow.json fields that carry p1's weird-ERC20 / token-compatibility
@@ -1398,6 +1422,12 @@ def run_manual_report_writing(
     # 8C.7
     _log("── 8C.7 Chained Exploits ──")
     chained_exploits = build_chained_exploits(exploit_chains)
+    # The scorecard gate, surfaced to the reader. A chain set that did not clear
+    # its own quality bar is a coverage fact about the audit, so it belongs
+    # beside the other limitations rather than only in exploit-chains.json. (#3698)
+    chain_limit = chain_publication_limit(exploit_chains)
+    if chain_limit and chain_limit not in meta.coverageLimitations:
+        meta.coverageLimitations.append(chain_limit)
 
     # 8C.8
     _log("── 8C.8 Token & Signature Compatibility ──")
