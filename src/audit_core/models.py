@@ -8435,6 +8435,11 @@ class StateMachineRisk:
     fromState: str = ""
     toState: str = ""
     description: str = ""
+    #: ``modelSignal``: the typed answer to the signal this risk cannot
+    #: decide on its own (is a backward transition intended, is a transition
+    #: access-controlled), with its decision id. It orders the risks and never
+    #: removes one. Absent when the model is off. (#3868)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8459,6 +8464,11 @@ class StateMachine:
     #: Detecting a lifecycle and not emitting it as a machine is equivalent to
     #: not detecting it. (#3411)
     shape: str = ""
+    #: ``terminal``: per dead-end state, the typed answer to "is this a
+    #: terminal state by design?" (the signal #2549 withholds), with its
+    #: decision id. Read by the p4 lifecycle review. Absent when the model is
+    #: off. (#3868)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
