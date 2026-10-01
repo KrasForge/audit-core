@@ -581,3 +581,78 @@ def test_zk_math_flag_matches_regex_where_regex_is_right(tmp_path, stub):
     d = _profile(repo, tmp_path / "o" / "p0_scoping")
     assert d["selection"]["zkOrMathHeavy"] is True
     assert d["jev"]["zkOrMathHeavy"]["heuristicValue"] is True
+
+
+# ── 0.9 segment complexity tier ────────────────────────────────────────────
+
+EFFORT_REPO = {
+    "src/core/Pool.sol": "pragma solidity ^0.8.0;\n"
+                         "contract Pool {\n  mapping(address => address) public pairing;\n"
+                         "  function match_(uint a) external {}\n}\n",
+    "src/periphery/Router.sol": "pragma solidity ^0.8.0;\n"
+                                "contract Router { function go() external {} }\n",
+}
+
+
+def _effort(repo, out, profile=None):
+    from audit_core.phases.p0_scoping.effort_estimation import run_effort_estimate
+
+    return run_effort_estimate(repo, {}, None, target_profile=profile,
+                               output_dir=out).to_dict()
+
+
+def test_effort_keyless_unchanged(tmp_path, keyless):
+    repo = write(tmp_path / "r", EFFORT_REPO)
+    d = _effort(repo, tmp_path / "o" / "p0_scoping")
+    segs = {s["name"]: s for s in d["segments"]}
+    assert all("jev" not in s for s in d["segments"])
+    assert segs["periphery"]["multiplier"] == 1.0
+
+
+def test_effort_keyed_score_regrades_a_prose_match(tmp_path, keyless):
+    """#2819: an English "pairing" comment tripled a segment's review-days."""
+    repo = write(tmp_path / "r", EFFORT_REPO)
+    base = {s["name"]: s for s in _effort(repo, tmp_path / "k" / "p0_scoping")["segments"]}
+    import os
+
+    os.environ[jev.API_KEY_ENV] = "test-key"
+    stub = Stub()
+    stub.policy = lambda s, n, q: (1, 0.9)  # "standard"
+    jev.set_transport(stub)
+    try:
+        out = tmp_path / "o" / "p0_scoping"
+        d = _effort(repo, out)
+    finally:
+        os.environ.pop(jev.API_KEY_ENV, None)
+        jev.set_transport(None)
+    segs = {s["name"]: s for s in d["segments"]}
+    # A `pairing` mapping reads as pairing crypto: today ×3.0, now the
+    # standard multiplier, with the keyword grade kept beside it.
+    assert base["core"]["multiplier"] == 3.0
+    assert segs["core"]["multiplier"] == 1.0
+    assert segs["core"]["jev"]["complexity"]["heuristicValue"]["multiplier"] == 3.0
+    # A segment with no arithmetic or crypto code is unchanged.
+    for k in ("multiplier", "complexityTier", "auditorDays", "factors"):
+        assert segs["periphery"][k] == base["periphery"][k]
+    assert all(s["jev"]["complexity"]["decisionId"] for s in d["segments"])
+    assert_ids_resolve(out.parent)
+
+
+def test_effort_low_confidence_keeps_keyword_tier(tmp_path, stub):
+    stub.policy = lambda s, n, q: (3, 0.3)
+    repo = write(tmp_path / "r", EFFORT_REPO)
+    d = _effort(repo, tmp_path / "o" / "p0_scoping")
+    assert all(s["jev"]["complexity"]["tier"] == "unknown" for s in d["segments"])
+    assert "could not grade" in d["notes"]
+    assert {s["name"]: s["multiplier"] for s in d["segments"]}["periphery"] == 1.0
+
+
+def test_apply_segment_tier_keeps_global_factors():
+    from audit_core.models import EffortSegment
+    from audit_core.phases.p0_scoping.effort_estimation import apply_segment_tier
+
+    seg = EffortSegment(name="x", nsloc=500, complexityTier="standard", multiplier=0.8,
+                        auditorDays=0.8, factors=["well-documented-prior-audits"])
+    apply_segment_tier(seg, "complex", [(0.8, "well-documented-prior-audits")])
+    assert seg.multiplier == 1.6 and seg.auditorDays == 1.6
+    assert seg.factors == ["typed-model:complex", "well-documented-prior-audits"]

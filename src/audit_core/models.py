@@ -436,6 +436,9 @@ class EffortSegment:
     auditorDays: float = 0.0
     # signals that drove the multiplier (e.g. "inline-assembly", "cross-chain")
     factors: list[str] = field(default_factory=list)
+    #: Typed-model provenance: the complexity Score (#3768) beside the keyword
+    #: tier and multiplier. Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
