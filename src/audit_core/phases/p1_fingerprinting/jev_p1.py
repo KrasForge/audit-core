@@ -1210,3 +1210,94 @@ def spec_drift(repo: Path, output_dir: Path | None) -> list:
             actual=jev.choice_label(a), location=f"{rel}:{fn}",
             jev=a.record(policyId=str(p.get("id") or ""))))
     return out
+
+
+# ── 1.13 fork-delta hunk class and risk (#3867) ─────────────────────────────
+
+#: The replacement classes ``fork_delta._classify_replace`` chooses between.
+#: ``added``/``removed`` come from the diff opcodes and are not judged.
+HUNK_CLASSES: dict[str, str] = {
+    "modified-logic": "the change alters what the code does",
+    "modified-constant": "only a numeric constant changed",
+    "rename": "a consistent identifier rename, behaviour unchanged",
+    "migration": "a mechanical compiler/library migration, behaviour unchanged",
+    "cosmetic-string": "only a string literal (a message, a path) changed",
+    "unknown": "the hunk does not show which",
+}
+HUNK_RISK_LEVELS: tuple[str, ...] = (
+    "no security relevance", "low", "medium", "high", "critical")
+
+
+def _signature_at(text: str, line: int) -> str:
+    from audit_core.source_bodies import function_at_line
+
+    loc = function_at_line(text, line)
+    return text[loc[1]:loc[2]].strip() if loc else ""
+
+
+def judge_fork_hunks(
+    path: str, text: str, base: str, scored: list, *, output_dir: Path | None,
+) -> tuple[list, dict]:
+    """A Choice for each replacement hunk's class and a Score for every hunk's risk.
+
+    The base match is measured and is not touched. The hunk class and the risk
+    weights are heuristics (#2682), so ``reviewOrder`` was ranked by fixed
+    weights rather than by what the hunk does. One request per contract. A
+    confident class replaces the heuristic class (kept as ``heuristicValue``);
+    an unsure one leaves it. The Score becomes the ordering key, with the
+    weight score kept beside it as the fallback.
+
+    Returns ``(scored, {ScoredHunk: record})`` with replaced hunks re-built.
+    """
+    from dataclasses import replace
+
+    from audit_core.phases.p1_fingerprinting.fork_delta import ScoredHunk
+
+    if not scored:
+        return scored, {}
+    hunks, qs, cons = [], {}, {}
+    q_class = Choice.of("Which kind of change is hunk {i}?", HUNK_CLASSES)
+    for i, s in enumerate(scored):
+        h = s.hunk
+        hunks.append({"id": i, "kind": h.kind, "lines": f"{h.start_line}-{h.end_line}",
+                      "text": h.snippet, "function": _signature_at(text, h.start_line)})
+        locus = f"p1_fingerprinting/fork-delta.json#forks[{path}].changedHunks[{h.start_line}]"
+        if h.kind in HUNK_CLASSES:
+            qs[f"h{i}.class"] = Choice(q_class.instructions.format(i=i), q_class.options)
+            cons[f"h{i}.class"] = f"{locus}.kind"
+        qs[f"h{i}.risk"] = Score(
+            f"How much security risk does hunk {i} add to the fork?", HUNK_RISK_LEVELS)
+        cons[f"h{i}.risk"] = f"{locus}.score"
+    r = jev.ask({"file": path, "base": base, "hunks": hunks}, qs,
+                output_dir=output_dir, phase=PHASE, consumer=cons)
+    if not r:
+        return scored, {}
+    out: list = []
+    recs: dict = {}
+    for i, s in enumerate(scored):
+        rec: dict[str, Any] = {}
+        a = r.get(f"h{i}.class")
+        if a is not None:
+            rec["class"] = a.record(heuristicValue=s.hunk.kind)
+            label = jev.choice_label(a)
+            if label != "unknown" and label != s.hunk.kind:
+                s = ScoredHunk(replace(s.hunk, kind=label), s.score, s.risk_tags)
+        a = r.get(f"h{i}.risk")
+        if a is not None:
+            rec["risk"] = a.record(heuristicValue=s.score, level=a.level)
+        out.append(s)
+        if rec:
+            recs[s] = rec
+    return out, recs
+
+
+def order_by_score(scored: list, recs: dict) -> list:
+    """Sort by the Score when every hunk has one, by the weights when not.
+
+    Noise kinds still sort strictly below every semantic hunk: a model answer
+    is a ranking signal within that rule, not a way around it.
+    """
+    if scored and all("risk" in recs.get(s, {}) for s in scored):
+        return sorted(scored, key=lambda s: (s.noise, -float(recs[s]["risk"]["answer"]),
+                                             -s.score, s.hunk.file, s.hunk.start_line))
+    return sorted(scored, key=lambda s: (s.noise, -s.score, s.hunk.file, s.hunk.start_line))

@@ -1211,6 +1211,7 @@ async def fork_delta(
         gather_sources(r), boost_files_from_artefacts(o),
         engagement_date=_engagement_date(scope),
         docs=gather_provenance_docs(r),
+        output_dir=p1,
     )
     return await _write_and_return(p1 / "fork-delta.json", artefact, ctx)
 

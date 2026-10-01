@@ -84,3 +84,69 @@ def test_1_12_unsure_is_unknown_never_honoured(tmp_path, monkeypatch):
     repo = _fee_repo(tmp_path, capped=True)
     _policies(tmp_path)
     assert _recon(tmp_path, repo)["specDrift"][0]["actual"] == "unknown"
+
+
+# ── 1.13 fork-delta hunk class and risk (#3867) ─────────────────────────────
+
+
+def _fork_source():
+    from audit_core.phases.p1_fingerprinting.fork_delta import base_source
+
+    base = base_source("uniswap-v2-core", "1.0.0", "UniswapV2ERC20")
+    forked = base.replace(
+        "    function _mint(address to, uint value) internal {",
+        "    function sweep(address to) external {\n"
+        "        payable(to).transfer(address(this).balance);\n"
+        "    }\n\n"
+        "    function _mint(address to, uint value) internal {",
+    ).replace("'Uniswap V2'", "'Fork V2'")
+    assert forked.count("Fork V2") == 1
+    return [("src/Token.sol", forked)]
+
+
+def _fork_rule(name, q, state):
+    if not name.startswith("h"):
+        return None
+    i = int(name[1:].split(".", 1)[0])
+    hunk = state["hunks"][i]
+    if name.endswith(".class"):
+        return ("modified-logic", 0.9)
+    return 4 if "Fork V2" in hunk["text"] else 1
+
+
+def _fork(tmp_path):
+    from audit_core.phases.p1_fingerprinting.fork_delta import run_fork_delta
+
+    return run_fork_delta(_fork_source(), output_dir=_p1(tmp_path))
+
+
+def test_1_13_keyless_is_unchanged(tmp_path, keyless):
+    from audit_core.phases.p1_fingerprinting.fork_delta import run_fork_delta
+
+    art = _fork(tmp_path)
+    assert not _has_jev(art)
+    assert art == run_fork_delta(_fork_source())
+    assert "transfer" in art["forks"][0]["changedHunks"][0]["snippet"]
+
+
+def test_1_13_score_orders_the_queue_and_match_is_untouched(tmp_path, monkeypatch, keyless):
+    base = _fork(tmp_path / "a")
+    keyed(monkeypatch, _fork_rule)
+    art = _fork(tmp_path / "b")
+    strip = ("changedHunks",)
+    assert {k: v for k, v in art["forks"][0].items() if k not in strip} == \
+        {k: v for k, v in base["forks"][0].items() if k not in strip}
+    hunks = art["forks"][0]["changedHunks"]
+    ids = _decision_ids(tmp_path / "b" / "out")
+    for h in hunks:
+        assert h["jev"]["risk"]["decisionId"] in ids
+        assert h["jev"]["risk"]["heuristicValue"] == h["score"]
+    cosmetic = next(h for h in hunks if "Fork V2" in h["snippet"])
+    assert cosmetic["kind"] == "modified-logic"
+    assert cosmetic["jev"]["class"]["heuristicValue"] == "cosmetic-string"
+    # The Score is the ordering key: the hunk the model ranks highest leads,
+    # where the weights put the injected sweep first.
+    assert base["forks"][0]["changedHunks"][0]["kind"] == "added"
+    assert hunks[0] is cosmetic
+    start = cosmetic["startLine"]
+    assert art["reviewOrder"][0].startswith(f"src/Token.sol:{start}-")

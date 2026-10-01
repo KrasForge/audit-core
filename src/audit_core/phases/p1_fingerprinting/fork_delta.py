@@ -1118,6 +1118,7 @@ def gather_provenance_docs(repo: Path) -> list[tuple[str, str]]:
 def run_fork_delta(
     sources: list[tuple[str, str]], boost_files: frozenset[str] = frozenset(),
     *, engagement_date: str = "", docs: list[tuple[str, str]] | None = None,
+    output_dir: Path | None = None,
 ) -> dict:
     """Assemble the ``fork-delta.json`` artefact for a set of source files.
 
@@ -1134,7 +1135,16 @@ def run_fork_delta(
     engagement is visible rather than assumed: diffing a September-2021 contest
     against OpenZeppelin 4.9 attributes two years of unrelated upstream
     evolution to the fork author. (#3503)
+
+    *output_dir* is where the typed-decision record goes when
+    ``TYPESAFE_API_KEY`` is set: then each hunk also gets a typed class and a
+    risk Score that orders ``reviewOrder``. Without the key it is unused and
+    the artefact is unchanged. (#3867)
     """
+    from audit_core import jev
+
+    use_jev = jev.enabled()
+    hunk_recs: dict = {}
     forks: list[dict] = []
     scored_all: list[ScoredHunk] = []
     #: Files that got as far as being compared against the registry. A file with
@@ -1158,6 +1168,14 @@ def run_fork_delta(
         base_text = base_source(match.fork_base, match.version, match.base_contract)
         hunks = diff_sources(base_text, text, path) if base_text else []
         scored = rank_hunks(hunks, boost_files)
+        if use_jev and scored:
+            from audit_core.phases.p1_fingerprinting import jev_p1
+
+            scored, recs = jev_p1.judge_fork_hunks(
+                path, text, f"{match.fork_base}@{match.version}/{match.base_contract}",
+                scored, output_dir=output_dir)
+            hunk_recs.update(recs)
+            scored = jev_p1.order_by_score(scored, recs)
         scored_all.extend(scored)
 
         entry = match.to_dict()
@@ -1181,11 +1199,18 @@ def run_fork_delta(
             )
             undiffed.append(path)
         else:
-            entry["changedHunks"] = [s.to_dict() for s in scored]
+            entry["changedHunks"] = [
+                {**s.to_dict(), **({"jev": hunk_recs[s]} if s in hunk_recs else {})}
+                for s in scored]
         entry.update(_version_caveat(match, engagement_date))
         forks.append(entry)
 
-    scored_all.sort(key=lambda s: (s.noise, -s.score, s.hunk.file, s.hunk.start_line))
+    if use_jev and hunk_recs:
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        scored_all = jev_p1.order_by_score(scored_all, hunk_recs)
+    else:
+        scored_all.sort(key=lambda s: (s.noise, -s.score, s.hunk.file, s.hunk.start_line))
     # "0 forks" is two different statements and the artefact used to make only
     # one of them. Matching is against a CURATED registry, so a codebase forked
     # from something not in it — or written from scratch — both come back empty,
