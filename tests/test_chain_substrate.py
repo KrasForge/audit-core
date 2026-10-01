@@ -1015,6 +1015,212 @@ def test_consecutive_pairs_are_the_hops_of_a_chain():
         ({"id": "A"}, {"id": "B"}), ({"id": "B"}, {"id": "C"})]
 
 
+# ── Stage 4: the composed-PoC runner (subprocess mocked) ─────────────────────
+
+#: A separable PoC, so `transition_blocker` is cleared and the runner reached.
+def _separable_poc(contract: str) -> str:
+    return (
+        "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.0;\n"
+        'import "forge-std/Test.sol";\n'
+        "contract Helper {}\n"                       # a non-test contract first
+        f"contract {contract} is Test {{\n"
+        f"    function {SEPARABLE_SETUP}() public {{}}\n"
+        f"    function {SEPARABLE_ATTACK}() public {{}}\n"
+        f"    function {SEPARABLE_ASSERT}() public {{}}\n"
+        "}\n"
+    )
+
+
+def _poc_project(tmp_path: Path) -> tuple[dict, dict]:
+    """A Foundry project with two separable PoCs. Returns the two finding dicts."""
+    proj = tmp_path / "poc"
+    (proj / "test").mkdir(parents=True)
+    (proj / "foundry.toml").write_text("[profile.default]\n")
+    (proj / "test" / "A.t.sol").write_text(_separable_poc("ExploitA"))
+    (proj / "test" / "B.t.sol").write_text(_separable_poc("ExploitB"))
+    a = {"id": "F-A", "poc": {"verified": True},
+         "pocPath": str(proj / "test" / "A.t.sol")}
+    b = {"id": "F-B", "poc": {"verified": True},
+         "pocPath": str(proj / "test" / "B.t.sol")}
+    return a, b
+
+
+class _FakeProc:
+    def __init__(self, stdout: str, returncode: int = 0):
+        self.stdout, self.stderr, self.returncode = stdout, "", returncode
+
+
+def _fake_run(stdout: str, returncode: int = 0):
+    """A subprocess runner that records its call and returns fixed output."""
+    calls: list = []
+
+    def run(cmd, cwd=None, timeout=None, **kw):
+        calls.append({"cmd": cmd, "cwd": cwd})
+        return _FakeProc(stdout, returncode)
+
+    run.calls = calls
+    return run
+
+
+def test_poc_test_contract_picks_the_contract_carrying_the_attack():
+    """A PoC file declares helper contracts too; the test contract is the one
+    whose body holds the attack phase, not the first `contract` line. (#3696)"""
+    from audit_core.phases.p6_exploit_development.chain_execution import (
+        poc_test_contract,
+    )
+    assert poc_test_contract(_separable_poc("ExploitA")) == "ExploitA"
+    assert poc_test_contract("contract OnlyHelper {}") == ""
+
+
+def test_forge_verdicts_are_read_per_test_not_per_exit_code():
+    """The control and the composition are separate tests precisely so one exit
+    code does not have to answer for both. (#3696)"""
+    from audit_core.phases.p6_exploit_development.chain_execution import (
+        parse_forge_verdicts,
+    )
+    out = ("[PASS] test_control_B_alone() (gas: 1)\n"
+           "[FAIL. Reason: assertion failed] test_composition_A_then_B() (gas: 2)")
+    assert parse_forge_verdicts(out) == {
+        "test_control_B_alone": "PASS",
+        "test_composition_A_then_B": "FAIL"}
+
+
+def test_a_held_composition_is_verified_by_execution(tmp_path):
+    """control PASS + composition PASS = verified. The one path on which a hop
+    earns the `verified` label by being RUN, not inferred. (#3696)"""
+    from audit_core.phases.p6_exploit_development import chain_execution as ce
+    a, b = _poc_project(tmp_path)
+    run = _fake_run("[PASS] test_control_B_alone() (gas: 1)\n"
+                    "[PASS] test_composition_A_then_B() (gas: 2)\n"
+                    "Suite result: ok. 2 passed; 0 failed", 0)
+    orig = ce.which
+    ce.which = lambda name: True   # forge "present" so the blocker is cleared
+    try:
+        rep = execute_transitions([(a, b)], run=run)
+    finally:
+        ce.which = orig
+    hop = rep.transitions[0]
+    assert hop.status == "verified"
+    assert hop.executed
+    assert run.calls and run.calls[0]["cmd"][0] == "forge"
+    # The composed test is cleaned up, never left in the project tree.
+    assert not list((tmp_path / "poc" / "test").glob("ChainTransition_*"))
+
+
+def test_a_broken_composition_is_refuted_only_when_the_control_holds(tmp_path):
+    """control PASS + composition FAIL = refuted. A real result. (#3696)"""
+    from audit_core.phases.p6_exploit_development import chain_execution as ce
+    a, b = _poc_project(tmp_path)
+    run = _fake_run("[PASS] test_control_B_alone() (gas: 1)\n"
+                    "[FAIL. Reason: assert] test_composition_A_then_B() (gas: 2)", 1)
+    orig = ce.which
+    ce.which = lambda name: True
+    try:
+        hop = execute_transitions([(a, b)], run=run).transitions[0]
+    finally:
+        ce.which = orig
+    assert hop.status == "refuted"
+    assert "does not enable" in hop.reason
+
+
+def test_a_failing_control_is_undecided_never_refuted(tmp_path):
+    """control FAIL = the PoC is simply broken, so the composition measured
+    nothing. The distinction the two separate tests exist to make. (#3696)"""
+    from audit_core.phases.p6_exploit_development import chain_execution as ce
+    a, b = _poc_project(tmp_path)
+    run = _fake_run("[FAIL. Reason: setup] test_control_B_alone() (gas: 1)\n"
+                    "[FAIL. Reason: setup] test_composition_A_then_B() (gas: 2)", 1)
+    orig = ce.which
+    ce.which = lambda name: True
+    try:
+        hop = execute_transitions([(a, b)], run=run).transitions[0]
+    finally:
+        ce.which = orig
+    assert hop.status == "unconstrained"
+    assert not hop.executed
+    assert "on its own" in hop.reason
+
+
+def test_a_compile_failure_is_undecided_never_refuted(tmp_path):
+    """No verdict line for either test means the composed test did not compile,
+    so the hop was NOT measured -- distinct from a test that ran and failed.
+    (#3696)"""
+    from audit_core.phases.p6_exploit_development import chain_execution as ce
+    a, b = _poc_project(tmp_path)
+    run = _fake_run("Compiler run failed:\nError (1234): ...", 1)
+    orig = ce.which
+    ce.which = lambda name: True
+    try:
+        hop = execute_transitions([(a, b)], run=run).transitions[0]
+    finally:
+        ce.which = orig
+    assert hop.status == "unconstrained"
+    assert "did not compile" in hop.reason
+
+
+def test_two_pocs_in_different_projects_cannot_be_composed(tmp_path):
+    """B's attack can only be replayed against the deployment A acted on when
+    both PoCs live in ONE Foundry project. Different projects = undecided, and
+    the runner must not even shell out. (#3696)"""
+    from audit_core.phases.p6_exploit_development import chain_execution as ce
+    a, _b = _poc_project(tmp_path)
+    other = tmp_path / "other"
+    (other / "test").mkdir(parents=True)
+    (other / "foundry.toml").write_text("[profile.default]\n")
+    (other / "test" / "B.t.sol").write_text(_separable_poc("ExploitB"))
+    b = {"id": "F-B", "poc": {"verified": True},
+         "pocPath": str(other / "test" / "B.t.sol")}
+    run = _fake_run("should not be called")
+    orig = ce.which
+    ce.which = lambda name: True
+    try:
+        hop = execute_transitions([(a, b)], run=run).transitions[0]
+    finally:
+        ce.which = orig
+    assert hop.status == "unconstrained"
+    assert "share one Foundry project" in hop.reason
+    assert run.calls == []
+
+
+def test_the_runner_degrades_when_forge_is_absent(tmp_path):
+    """The whole execution lane no-ops to `unconstrained` when forge is not
+    installed, and never shells out. (#3696)"""
+    from audit_core.phases.p6_exploit_development import chain_execution as ce
+    a, b = _poc_project(tmp_path)
+    run = _fake_run("unused")
+    orig = ce.which
+    ce.which = lambda name: False
+    try:
+        hop = execute_transitions([(a, b)], run=run).transitions[0]
+    finally:
+        ce.which = orig
+    assert hop.status == "unconstrained"
+    assert "forge is not installed" in hop.reason
+    assert run.calls == []
+
+
+def test_a_nonseparable_later_poc_blocks_before_the_runner(tmp_path):
+    """A PoC that stands up its own protocol in `setUp` is not replayable, so
+    the hop is blocked with that reason before any forge run. (#3696)"""
+    from audit_core.phases.p6_exploit_development import chain_execution as ce
+    a, _b = _poc_project(tmp_path)
+    proj = tmp_path / "poc"
+    (proj / "test" / "B.t.sol").write_text(
+        "pragma solidity ^0.8.0;\ncontract ExploitB { function setUp() public {} }")
+    b = {"id": "F-B", "poc": {"verified": True},
+         "pocPath": str(proj / "test" / "B.t.sol")}
+    run = _fake_run("unused")
+    orig = ce.which
+    ce.which = lambda name: True
+    try:
+        hop = execute_transitions([(a, b)], run=run).transitions[0]
+    finally:
+        ce.which = orig
+    assert hop.status == "unconstrained"
+    assert SEPARABLE_ATTACK in hop.reason
+    assert run.calls == []
+
+
 # ── Stage 5 (#3697): the ASP lane on typed atoms ─────────────────────────────
 
 
