@@ -8292,6 +8292,10 @@ class AssumptionLedgerRow:
     status: str = "unverified"  # verified | unverified | contradicted
     source: str = ""
     notes: str = ""
+    #: The typed Choice behind each ledger column, with its decision id and
+    #: the keyword-ladder value as ``heuristicValue``. Absent when the model
+    #: is off. (#3871)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
