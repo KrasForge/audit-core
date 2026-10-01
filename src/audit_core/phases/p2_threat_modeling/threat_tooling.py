@@ -620,8 +620,60 @@ def _boundary_stride_text(boundary: dict | str) -> str:
     return " ".join(parts).lower()
 
 
+# ── typed-decision model: the six STRIDE cells from the code (#3755) ────────
+#
+# Tampering fires on "state", "value", "data" or "token", which is nearly
+# every boundary, so the keyword matrix says little per target. With the
+# model on, one request per boundary asks six Nouls over the boundary record
+# and the functions that cross it. A "yes" fills the cell, a "no" empties a
+# keyword cell, an unsure answer leaves the keyword cell as it was; each cell
+# the model decided carries its record beside the keyword hit.
+
+
+def _stride_questions() -> dict:
+    from audit_core.jev import Noul
+
+    return {
+        label: Noul(
+            f"STRIDE {label}: is this boundary exposed to it in the code "
+            f"shown? {framing}. Answer yes only when the code crossing the "
+            f"boundary lets it happen; a read-only or fully guarded crossing is "
+            f"not exposed.")
+        for label, _category, _bug_class, framing, _kw in _STRIDE_MATRIX
+    }
+
+
+def _ask_stride_answers(
+    trust_boundaries: list, repo: Path | None, output_dir: Path | None,
+) -> dict[int, object]:
+    from audit_core import jev
+
+    if repo is None or not jev.enabled():
+        return {}
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    questions = _stride_questions()
+    requests = []
+    index: list[int] = []
+    for idx, b in enumerate(trust_boundaries):
+        if not isinstance(b, dict) or not b.get("name"):
+            continue
+        refs = jev_p2.candidate_functions(repo, jev_p2.terms_of(
+            b.get("name"), b.get("validation"), b.get("crossingData")))
+        state = jev_p2.code_state(repo, refs, context={"boundary": {
+            k: b.get(k) for k in ("name", "crossingData", "validation", "assumptions", "riskLevel")}})
+        requests.append((state, questions,
+                         f"{jev_p2.THREAT_MODEL}#riskClusters[stride={b.get('name')}]"))
+        index.append(idx)
+    results = jev_p2.session(output_dir).ask_many(requests)
+    return {idx: r for idx, r in zip(index, results, strict=True) if r}
+
+
 def run_stride_matrix(
     trust_boundaries: list[dict],
+    *,
+    repo: Path | None = None,
+    output_dir: Path | None = None,
 ) -> tuple[list[RiskCluster], list[BugClass]]:
     """Deterministic STRIDE-per-boundary enumeration (doc 2.1.5).
 
@@ -638,22 +690,35 @@ def run_stride_matrix(
     # bug class → (element label, set of boundary names it fired on).  A class
     # counts once per boundary even if several of its keywords hit.
     bug_class_hits: dict[str, tuple[str, set[str]]] = {}
+    answers = _ask_stride_answers(trust_boundaries, repo, output_dir)
 
-    for boundary in trust_boundaries:
+    for b_idx, boundary in enumerate(trust_boundaries):
         b_name = (
             boundary.get("name", "") if isinstance(boundary, dict) else str(boundary)
         )
         text = _boundary_stride_text(boundary)
         if not text.strip():
             continue
+        result = answers.get(b_idx)
         for label, category, bug_class, framing, keywords in _STRIDE_MATRIX:
-            if not any(kw in text for kw in keywords):
+            keyword_hit = any(kw in text for kw in keywords)
+            record: dict = {}
+            fires = keyword_hit
+            a = result.get(label) if result is not None else None
+            if a is not None:
+                from audit_core import jev
+
+                st = jev.noul_state(a)
+                fires = st == "yes" or (st == "unknown" and keyword_hit)
+                record = {"stride": a.record(heuristicValue=keyword_hit)}
+            if not fires:
                 continue  # empty cell — a defensible N/A for this boundary
             clusters.append(RiskCluster(
                 name=f"{b_name}: {label}",
                 description=f"{framing} [{category}]",
                 risks=[category],
                 relatedBoundaries=[b_name],
+                jev=record,
             ))
             bug_class_hits.setdefault(bug_class, (label, set()))[1].add(b_name)
 
@@ -1777,23 +1842,24 @@ def run_threat_tooling(
     stride_boundaries = existing_tm.get("trustBoundaries", []) if isinstance(existing_tm, dict) else []
     if not isinstance(stride_boundaries, list):
         stride_boundaries = []
-    stride_matrix_clusters, stride_top_bug_classes = run_stride_matrix(stride_boundaries)
+    stride_matrix_clusters, stride_top_bug_classes = run_stride_matrix(
+        stride_boundaries, repo=repo, output_dir=output_dir)
     new_clusters.extend(stride_matrix_clusters)
 
-    # Merge clusters into existing
+    # Merge clusters into existing. A cluster the model decided keeps its
+    # record; the key is absent otherwise, so keyless bytes are unchanged.
+    def _cluster_row(c: RiskCluster) -> dict:
+        row = {"name": c.name, "description": c.description,
+               "risks": c.risks, "relatedBoundaries": c.relatedBoundaries}
+        if c.jev:
+            row["jev"] = c.jev
+        return row
+
     existing_clusters = existing_tm.get("riskClusters", [])
     if isinstance(existing_clusters, list):
-        merged_clusters = existing_clusters + [
-            {"name": c.name, "description": c.description,
-             "risks": c.risks, "relatedBoundaries": c.relatedBoundaries}
-            for c in new_clusters
-        ]
+        merged_clusters = existing_clusters + [_cluster_row(c) for c in new_clusters]
     else:
-        merged_clusters = [
-            {"name": c.name, "description": c.description,
-             "risks": c.risks, "relatedBoundaries": c.relatedBoundaries}
-            for c in new_clusters
-        ]
+        merged_clusters = [_cluster_row(c) for c in new_clusters]
 
     result = ThreatModel(riskClusters=merged_clusters)
 

@@ -594,3 +594,61 @@ def test_2_6_suppressed_assumptions_are_recorded_not_lost(keyed, safe_repo, out)
     assert all(s["decisionId"] in _recorded(out) for s in sup)
     # the twelve questions went in one request
     assert sum(1 for _s, q in fake.calls if "fee-on-transfer" in q) == 1
+
+
+# ── 2.7 the six STRIDE cells per boundary (#3755) ──────────────────────────
+
+VIEW_SOL = """\
+pragma solidity ^0.8.0;
+contract Lens {
+    uint256 public totalValue;
+    function readValue() external view returns (uint256) { return totalValue; }
+}
+"""
+
+
+def _view_boundary():
+    return {"name": "Lens readValue view", "crossingData": "reads state value data",
+            "validation": "", "assumptions": [], "riskLevel": "low"}
+
+
+def test_2_7_keyless_unchanged(keyless, repo):
+    from audit_core.phases.p2_threat_modeling.threat_tooling import run_stride_matrix
+
+    plain, _ = run_stride_matrix([_view_boundary()])
+    with_repo, _ = run_stride_matrix([_view_boundary()], repo=repo, output_dir=None)
+    assert plain == with_repo
+    assert any(c.name.endswith("tampering") for c in plain)
+    assert all(not c.jev for c in plain)
+
+
+def test_2_7_read_only_boundary_is_not_tampering(keyed, tmp_path, out):
+    from audit_core.phases.p2_threat_modeling.threat_tooling import run_stride_matrix
+
+    r = tmp_path / "v"
+    (r / "src").mkdir(parents=True)
+    (r / "src" / "Lens.sol").write_text(VIEW_SOL)
+
+    def answer(state, name, q):
+        only_views = all(" view " in f["function"] for f in state.get("functions", []))
+        if name == "tampering":
+            return noul(0.05 if only_views and state.get("functions") else 0.9)
+        return None
+
+    keyed(answer)
+    clusters, _ = run_stride_matrix([_view_boundary()], repo=r, output_dir=out)
+    assert not any(c.name.endswith("tampering") for c in clusters)
+    for c in clusters:
+        if c.jev:
+            assert c.jev["stride"]["decisionId"] in _recorded(out)
+
+
+def test_2_7_model_cells_carry_ids_through_threat_tooling(keyed, repo, out):
+    from audit_core.phases.p2_threat_modeling.threat_tooling import run_threat_tooling
+
+    keyed(lambda s, n, q: noul(0.95) if n == "spoofing" else None)
+    tm = run_threat_tooling(repo, {}, {"trustBoundaries": [_view_boundary()]},
+                            output_dir=out, skip_tools=True).to_dict()
+    spoof = [c for c in tm["riskClusters"] if c["name"].endswith("spoofing")]
+    assert spoof and spoof[0]["jev"]["stride"]["heuristicValue"] is False
+    assert set(_jev_ids(tm)) <= _recorded(out)
