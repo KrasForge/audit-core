@@ -1275,7 +1275,7 @@ def ask_actor_questions(repo: Path | None, actors: dict,
         names.append(name)
         reqs.append((state, qs, f"p2_threat_modeling/invariants.json#authorization[{name}]"))
     results = jev.ask_many(reqs, output_dir=output_dir, phase="p2")
-    return {n: r for n, r in zip(names, results) if r}
+    return {n: r for n, r in zip(names, results, strict=True) if r}
 
 
 def _expression_pairs(invariants: Invariants) -> list[InvariantEntry]:
@@ -1309,23 +1309,23 @@ def validate_expressions(invariants: Invariants, repo: Path | None,
     chunks = [entries[i:i + _VALIDATE_CHUNK] for i in range(0, len(entries), _VALIDATE_CHUNK)]
     reqs = []
     for chunk in chunks:
-        state = {"pairs": [{"id": e.id, "description": e.description,
+        state: dict = {"pairs": [{"id": e.id, "description": e.description,
                             "expression": e.expression} for e in chunk],
                  "declarations": decls}
         qs = {f"expr_{i}": expression_question(e.description, e.expression)
               for i, e in enumerate(chunk)}
         reqs.append((state, qs, {f"expr_{i}": f"p2_threat_modeling/invariants.json#{e.id}.jev.expressionMatches"
                                  for i, e in enumerate(chunk)}))
-    for chunk, r in zip(chunks, jev.ask_many(reqs, output_dir=output_dir, phase="p2")):
+    for chunk, r in zip(chunks, jev.ask_many(reqs, output_dir=output_dir, phase="p2"), strict=True):
         for i, e in enumerate(chunk):
             a = r.get(f"expr_{i}")
             if a is None:
                 continue
-            state = jev.noul_state(a)
+            verdict = jev.noul_state(a)
             heuristic = ("consistent" if e.category == "lifecycle"
                          and not _lifecycle_expression_mismatch(e) else "not-checked")
-            rec = a.record(state=state, heuristicValue=heuristic)
-            if state == "no":
+            rec = a.record(state=verdict, heuristicValue=heuristic)
+            if verdict == "no":
                 rec["note"] = (
                     "the typed model reads this expression as not stating its "
                     "description. The expression is kept; check it before a "

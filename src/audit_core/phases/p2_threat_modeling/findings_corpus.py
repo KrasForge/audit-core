@@ -359,15 +359,16 @@ def jev_rank_checklist(
                 qs[_precondition_key(n, j)] = Noul(
                     f"At this site, does this precondition of the pattern "
                     f"{it.get('title')!r} hold: {pre}")
-    keys = list(site_qs)
+    keys = list(site_qs) if repo is not None else []
     reqs = []
     for f, line in keys:
+        assert repo is not None
         state = window_state(repo, f, line, context={"site": f"{f}:{line}"})
         reqs.append((state, site_qs[(f, line)],
                      f"p2_threat_modeling/checklist.json#sites[{f}:{line}]"))
-    live = [(k, r) for k, r in zip(keys, reqs) if "skippedReason" not in r[0]]
+    live = [(k, r) for k, r in zip(keys, reqs, strict=True) if "skippedReason" not in r[0]]
     answers = dict(zip([k for k, _ in live],
-                       jev.ask_many([r for _, r in live], output_dir=output_dir, phase="p2")))
+                       jev.ask_many([r for _, r in live], output_dir=output_dir, phase="p2"), strict=True))
 
     kept: list[dict] = []
     low: list[dict] = []
@@ -383,13 +384,13 @@ def jev_rank_checklist(
         for site in it.get("sites") or []:
             site = dict(site)
             r = answers.get((str(site.get("file") or ""), int(site.get("line") or 0)))
-            got = [r.get(_precondition_key(n, j)) for j in range(len(pres))] if r else []
-            got = [g for g in got if g is not None]
+            got = [(j, g) for j in range(len(pres))
+                   if r and (g := r.get(_precondition_key(n, j))) is not None]
             if got:
-                weakest = min(g.probability for g in got)
+                weakest = min(g.probability for _, g in got)
                 site["jev"] = {"preconditions": [
                     g.record(state=jev.noul_state(g), precondition=pres[j])
-                    for j, g in enumerate(got)], "probability": round(weakest, 4)}
+                    for j, g in got], "probability": round(weakest, 4)}
                 best = weakest if best is None else max(best, weakest)
             sites.append(site)
         it["sites"] = sites
@@ -403,11 +404,12 @@ def jev_rank_checklist(
             best is None and a is not None and jev.noul_state(a) == "no")
         (low if refuted else kept).append(it)
 
-    kept.sort(key=lambda i: (_SEV_ORDER.get(i.get("severity"), 4),
-                             -float((i.get("jev") or {}).get("rank", 0.5)), i.get("id")))
+    kept.sort(key=lambda i: (_SEV_ORDER.get(str(i.get("severity")), 4),
+                             -float((i.get("jev") or {}).get("rank", 0.5)), str(i.get("id"))))
     counts = {"high": 0, "medium": 0, "low": 0, "info": 0}
     for i in kept:
-        counts[i.get("severity")] = counts.get(i.get("severity"), 0) + 1
+        sev = str(i.get("severity"))
+        counts[sev] = counts.get(sev, 0) + 1
     out = dict(data)
     out["items"] = kept
     out["counts"] = counts

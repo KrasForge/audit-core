@@ -13,7 +13,13 @@ import json
 from pathlib import Path
 
 from audit_core import jev, jev_questions
-from tests.jev_p2_stub import _clean, _ids_resolve, _state_text, keyed, keyless  # noqa: F401
+from tests import jev_p2_stub as stub
+from tests.jev_p2_stub import _ids_resolve, _state_text
+
+# The shared fixtures, bound by assignment so each module collects them.
+_clean = stub._clean
+keyed = stub.keyed
+keyless = stub.keyless
 
 # ── 2.16 / 2.17 review allocation (#3802, #3810) ──────────────────────────
 

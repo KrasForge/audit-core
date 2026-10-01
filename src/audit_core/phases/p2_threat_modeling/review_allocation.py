@@ -503,7 +503,7 @@ def ask_locus_questions(
         reqs.append((state, questions,
                      f"p2_threat_modeling/review-allocation.json#allocations[{ep}]"))
     results = jev.ask_many(reqs, output_dir=output_dir, phase="p2")
-    return {ep: r for ep, r in zip(ids, results) if r}
+    return {ep: r for ep, r in zip(ids, results, strict=True) if r}
 
 
 def build_allocation(

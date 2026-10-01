@@ -9,7 +9,13 @@ from audit_core.models import AssumptionLivenessInput
 from audit_core.phases.p2_threat_modeling.assumption_liveness_analysis import (
     analyze_assumption_liveness,
 )
-from tests.jev_p2_stub import _clean, _ids_resolve, keyed, keyless  # noqa: F401
+from tests import jev_p2_stub as stub
+from tests.jev_p2_stub import _ids_resolve
+
+# The shared fixtures, bound by assignment so each module collects them.
+_clean = stub._clean
+keyed = stub.keyed
+keyless = stub.keyless
 
 # The statements behind #982, #1834, #2521 and #2522: each one a keyword
 # ladder misread at least once.
@@ -51,7 +57,7 @@ def test_ledger_columns_classified_without_a_new_keyword(keyed, tmp_path, monkey
     keyed(_rule)
     out = tmp_path / "p2_threat_modeling"
     rep = analyze_assumption_liveness(_inp(), output_dir=out).to_dict()
-    for row, before in zip(rep["ledger"], plain["ledger"]):
+    for row, before in zip(rep["ledger"], plain["ledger"], strict=True):
         assert row["impactClass"] == TRUTH[row["statement"]]
         assert row["jev"]["impactClass"]["heuristicValue"] == before["impactClass"]
         # An unsure column keeps its ladder value.

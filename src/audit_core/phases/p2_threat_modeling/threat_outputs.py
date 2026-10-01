@@ -283,7 +283,7 @@ def ask_power_flags(repo: Path | None, actors: dict, value_flow: dict | None,
             reqs.append((state, danger_flag_questions(),
                          f"p2_threat_modeling/threat-model.json#privilegeMatrix[{name}.{power}]"))
     results = jev.ask_many(reqs, output_dir=output_dir, phase="p2")
-    return {k: r for k, r in zip(keys, results) if r}
+    return {k: r for k, r in zip(keys, results, strict=True) if r}
 
 
 _HYPO_CHUNK = 40
@@ -331,7 +331,7 @@ def jev_order_hypotheses(hypotheses: list, repo: Path | None,
             for k in qs}))
     scored: list[tuple[float, int, object]] = []
     n = 0
-    for chunk, r in zip(chunks, jev.ask_many(reqs, output_dir=output_dir, phase="p2")):
+    for chunk, r in zip(chunks, jev.ask_many(reqs, output_dir=output_dir, phase="p2"), strict=True):
         for i, h in enumerate(chunk):
             rec: dict = {}
             a = r.get(f"app_{i}") if r else None
@@ -887,7 +887,7 @@ def ask_assumption_violations(threat_model: dict, triage: dict,
         keys.append(j)
         reqs.append((state, qs, f"p2_threat_modeling/violated-assumptions#leads[{j}]"))
     out: dict = {}
-    for j, r in zip(keys, jev.ask_many(reqs, output_dir=output_dir, phase="p2")):
+    for j, r in zip(keys, jev.ask_many(reqs, output_dir=output_dir, phase="p2"), strict=True):
         for i, _a in assumptions:
             ans = r.get(f"a_{i}") if r else None
             if ans is not None:

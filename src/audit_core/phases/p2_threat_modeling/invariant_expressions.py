@@ -302,7 +302,7 @@ def jev_triage_tasks(tasks: list[InvariantExpressionTask], repo: Path | None,
             "Which contract's state does this invariant concern?", [*contracts, "none"])
     reqs = []
     for t in tasks:
-        state = {"invariant": {"description": t.description, "category": t.category,
+        state: dict = {"invariant": {"description": t.description, "category": t.category,
                                "locus": t.locus,
                                "related": t.context.get("related") or []}}
         skel = contract_skeleton(repo, t.locus)
@@ -312,7 +312,7 @@ def jev_triage_tasks(tasks: list[InvariantExpressionTask], repo: Path | None,
                      f"p2_threat_modeling/invariant-expression-tasks.json#tasks[{t.invariantId}]"))
     first: list[InvariantExpressionTask] = []
     rest: list[InvariantExpressionTask] = []
-    for t, r in zip(tasks, jev.ask_many(reqs, output_dir=output_dir, phase="p2")):
+    for t, r in zip(tasks, jev.ask_many(reqs, output_dir=output_dir, phase="p2"), strict=True):
         enc = r.get("encodability") if r else None
         con = r.get("contract") if r else None
         if enc is not None:
@@ -647,7 +647,7 @@ def _jev_validate_applied(applied: list[dict], invariants: object,
     reqs = []
     chunks = [pairs[i:i + 40] for i in range(0, len(pairs), 40)]
     for chunk in chunks:
-        state = {"pairs": [{"id": e["invariantId"],
+        state: dict = {"pairs": [{"id": e["invariantId"],
                             "description": str(row.get("description") or ""),
                             "expression": e["expression"]} for e, row in chunk]}
         if skeleton:
@@ -658,14 +658,14 @@ def _jev_validate_applied(applied: list[dict], invariants: object,
         reqs.append((state, qs, {
             f"expr_{i}": f"p2_threat_modeling/invariant-expression-apply.json#applied[{e['invariantId']}]"
             for i, (e, _row) in enumerate(chunk)}))
-    for chunk, r in zip(chunks, jev.ask_many(reqs, output_dir=output_dir, phase="p2")):
+    for chunk, r in zip(chunks, jev.ask_many(reqs, output_dir=output_dir, phase="p2"), strict=True):
         for i, (e, _row) in enumerate(chunk):
             a = r.get(f"expr_{i}")
             if a is None:
                 continue
-            state = jev.noul_state(a)
-            e["jev"] = {"expressionMatches": a.record(state=state)}
-            if state == "no":
+            verdict = jev.noul_state(a)
+            e["jev"] = {"expressionMatches": a.record(state=verdict)}
+            if verdict == "no":
                 e["validationWarning"] = (
                     "the typed model reads this expression as not stating the "
                     "invariant's description. It was applied; review it before "

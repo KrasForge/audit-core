@@ -5,15 +5,14 @@ from __future__ import annotations
 
 import json
 
-from audit_core import jev
 from audit_core.phases.p2_threat_modeling import world_model as wm
-from tests.jev_p2_stub import (  # noqa: F401
-    _clean,
-    _ids_resolve,
-    keyed,
-    keyless,
-    write_repo,
-)
+from tests import jev_p2_stub as stub
+from tests.jev_p2_stub import _ids_resolve, write_repo
+
+# The shared fixtures, bound by assignment so each module collects them.
+_clean = stub._clean
+keyed = stub.keyed
+keyless = stub.keyless
 
 GUARDED = """\
 pragma solidity ^0.8.0;

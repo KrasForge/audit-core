@@ -323,7 +323,7 @@ def jev_classify_ledger(ledger: list[AssumptionLedgerRow], repo: Path | None,
             state["functions"] = named
         reqs.append((state, qs,
                      f"p2_threat_modeling/assumption-liveness.json#ledger[{row.id}]"))
-    for row, r in zip(ledger, jev.ask_many(reqs, output_dir=output_dir, phase="p2")):
+    for row, r in zip(ledger, jev.ask_many(reqs, output_dir=output_dir, phase="p2"), strict=True):
         if not r:
             continue
         for col, (_text, labels) in _LEDGER_COLUMNS.items():

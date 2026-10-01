@@ -1105,9 +1105,9 @@ def jev_state_machine_signals(
         fns = sorted({t.function for t in sm.transitions if t.function})
         qs: dict = {}
         plan: dict[str, object] = {}
-        for k, state in enumerate(sm.terminalStates):
-            qs[f"term_{k}"] = terminal_state_question(sm.enumName or sm.stateVariable, state)
-            plan[f"term_{k}"] = state
+        for k, dead_end in enumerate(sm.terminalStates):
+            qs[f"term_{k}"] = terminal_state_question(sm.enumName or sm.stateVariable, dead_end)
+            plan[f"term_{k}"] = dead_end
         for i, r in enumerate(risks):
             if r.contract != sm.contract or r.function not in fns:
                 continue
@@ -1125,7 +1125,7 @@ def jev_state_machine_signals(
                 plan[f"acl_{i}"] = r
         if not qs:
             continue
-        state = {
+        state: dict = {
             "machine": {"enum": sm.enumName, "members": sm.enumMembers,
                         "stateVariable": sm.stateVariable, "contract": sm.contract,
                         "terminalStates": sm.terminalStates},
@@ -1135,11 +1135,12 @@ def jev_state_machine_signals(
         reqs.append((state, qs, f"p2_threat_modeling/state-machine-analysis.json#machines[{m}]"))
         plans.append((sm, plan))
     benign: dict[int, float] = {}
-    for (sm, plan), r in zip(plans, jev.ask_many(reqs, output_dir=output_dir, phase="p2")):
-        if not r:
+    for (sm, plan), res in zip(plans, jev.ask_many(reqs, output_dir=output_dir, phase="p2"),
+                               strict=True):
+        if not res:
             continue
         for key, target in plan.items():
-            a = r.get(key)
+            a = res.get(key)
             if a is None:
                 continue
             st = jev.noul_state(a)
@@ -1147,7 +1148,8 @@ def jev_state_machine_signals(
                 sm.jev.setdefault("terminal", {})[str(target)] = a.record(state=st)
                 continue
             signal = "intendedReversal" if key.startswith("back_") else "accessControlled"
-            target.jev["modelSignal"] = a.record(state=st, signal=signal)  # type: ignore[union-attr]
+            assert isinstance(target, StateMachineRisk)
+            target.jev["modelSignal"] = a.record(state=st, signal=signal)
             benign[id(target)] = a.probability
     if not benign:
         return risks

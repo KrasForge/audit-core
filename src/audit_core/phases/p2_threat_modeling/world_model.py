@@ -143,20 +143,20 @@ def jev_edge_semantics(edges: list[MessageEdge], patterns: list,
                 "Which handler receives the message this send emits?", handlers)
         live.append(e)
         reqs.append((state, qs, f"p2_threat_modeling/message-catalog.json#edges[{e.id}]"))
-    for e, r in zip(live, jev.ask_many(reqs, output_dir=output_dir, phase="p2")):
+    for e, r in zip(live, jev.ask_many(reqs, output_dir=output_dir, phase="p2"), strict=True):
         if not r:
             continue
         for flag in _EDGE_FLAGS:
             a = r.get(flag)
             if a is None:
                 continue
-            state = jev.noul_state(a)
+            verdict = jev.noul_state(a)
             old = getattr(e, flag)
-            e.jev[flag] = a.record(state=state, heuristicValue=old)
-            if state == "unknown":
+            e.jev[flag] = a.record(state=verdict, heuristicValue=old)
+            if verdict == "unknown":
                 setattr(e, flag, flag not in _PROTECTIONS)
             else:
-                setattr(e, flag, state == "yes")
+                setattr(e, flag, verdict == "yes")
         h = r.get("handler")
         if h is not None:
             e.jev["handler"] = h.record(
@@ -409,11 +409,6 @@ def _value_holding_state(repo: Path) -> list[str]:
     nothing can be read, which leaves the templates explicitly un-instantiated
     rather than silently wrong. (#3306)
     """
-    from audit_core.phases.p3_automated_triage.stuck_value_scan import (
-        value_holding_names,
-    )
-    from audit_core.sol_scope import in_scope_sol_files
-
     names: list[str] = []
     for _rel, _text, found in _value_holding_by_file(repo):
         for n in found:

@@ -76,7 +76,7 @@ def lane_questions() -> dict[str, Question]:
     qs: dict[str, Question] = {lane_key(lane): Noul(text) for lane, text in LANE_QUESTIONS.items()}
     qs["primaryLane"] = Choice.of(
         "Which single review lane is most likely to find a bug in this function?",
-        {lane: text for lane, text in LANE_QUESTIONS.items()},
+        dict(LANE_QUESTIONS),
     )
     return qs
 

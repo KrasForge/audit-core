@@ -404,7 +404,7 @@ def jev_doc_pass(
              qs, f"p2_threat_modeling/expected-policies.json#docSentence[{i}]")
             for i, s in enumerate(candidates)]
     out = list(policies)
-    for sent, r in zip(candidates, jev.ask_many(reqs, output_dir=output_dir, phase="p2")):
+    for sent, r in zip(candidates, jev.ask_many(reqs, output_dir=output_dir, phase="p2"), strict=True):
         if not r:
             continue
         policy = by_statement.get(sent.lower())
@@ -412,7 +412,8 @@ def jev_doc_pass(
         value = r.get("valueAffecting")
         rec: dict = {}
         if policy is None:
-            if jev.noul_state(gate) != "yes" or jev.noul_state(value) != "yes":
+            if gate is None or value is None or jev.noul_state(gate) != "yes" \
+                    or jev.noul_state(value) != "yes":
                 continue
             policy = ExpectedPolicy(
                 source="doc", locus="", statement=sent,
