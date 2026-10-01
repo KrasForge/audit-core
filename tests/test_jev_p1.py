@@ -416,3 +416,60 @@ def test_1_4_unsure_is_unknown_not_none_found(tmp_path, monkeypatch):
                           output_dir=_p1(tmp_path), skip_tools=True).to_dict()
     assert fp["upgradeSurface"] == "unknown"
     assert fp["upgradeModel"] == "Initializable, initializer"
+
+
+# ── 1.5 composition model (#3827) ───────────────────────────────────────────
+
+_SIGNER = {
+    "src/Signer.sol": (
+        "pragma solidity ^0.8.0;\n"
+        "contract Signer {\n"
+        "  address constant P256Verifier = address(0x100);\n"
+        "  function verify(bytes32 h, bytes calldata sig) external view returns (bool) {"
+        " return sig.length == 65; }\n"
+        "}\n"),
+}
+
+
+def test_1_5_keyless_is_unchanged(tmp_path, keyless):
+    from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
+
+    fp = run_surface_scan(_write(tmp_path / "repo", _SIGNER), {}, {},
+                          output_dir=_p1(tmp_path), skip_tools=True).to_dict()
+    assert fp["compositionModel"] == "WebAuthn/passkey"
+    assert not _has_jev(fp)
+
+
+def test_1_5_mixin_needs_a_confident_yes_and_primary_a_confident_choice(tmp_path, monkeypatch):
+    from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
+
+    def rule(name, q, state):
+        if name.startswith("mixin."):
+            return 0.05
+        if name == "primary":
+            return ("ERC-4337 smart-account wallet", 0.9)
+        return None
+
+    keyed(monkeypatch, rule)
+    fp = run_surface_scan(_write(tmp_path / "repo", _SIGNER), {}, {},
+                          output_dir=_p1(tmp_path), skip_tools=True).to_dict()
+    # The #3193 shape: a constant that resembles a passkey verifier is not one.
+    assert fp["compositionModel"] == "ERC-4337 smart-account wallet"
+    rec = fp["jev"]["compositionModel"]
+    assert rec["heuristicValue"] == "WebAuthn/passkey"
+    assert rec["mixins"]["WebAuthn/passkey"]["heuristicValue"] is True
+    assert rec["primary"]["decisionId"] in _decision_ids(tmp_path / "out")
+
+
+def test_1_5_unsure_primary_is_never_the_most_probable(tmp_path, monkeypatch):
+    from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
+
+    def rule(name, q, state):
+        if name == "primary":
+            return ("Diamond (EIP-2535) proxy", 0.5)
+        return None  # mix-ins unsure: the keyword verdict stands
+
+    keyed(monkeypatch, rule)
+    fp = run_surface_scan(_write(tmp_path / "repo", _SIGNER), {}, {},
+                          output_dir=_p1(tmp_path), skip_tools=True).to_dict()
+    assert fp["compositionModel"] == "WebAuthn/passkey"

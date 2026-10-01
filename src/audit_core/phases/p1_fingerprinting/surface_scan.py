@@ -786,6 +786,11 @@ def _derive_system_class(seen_tokens: set[str]) -> str:
     40 MB tree) — after the caller's own single pass had already read every one of
     those files. (#3195)
     """
+    return _compose_system_class(*_system_class_parts(seen_tokens))
+
+
+def _system_class_parts(seen_tokens: set[str]) -> tuple[str, list[str]]:
+    """``(primary, mixins)`` the token rules select. Pure."""
     def _present(tokens: tuple[str, ...]) -> bool:
         return any(tok in seen_tokens for tok in tokens)
 
@@ -793,6 +798,11 @@ def _derive_system_class(seen_tokens: set[str]) -> str:
         (label for label, toks in _SYSTEM_CLASS_PRIMARY if _present(toks)), "",
     )
     mixins = [label for label, toks in _SYSTEM_CLASS_MIXINS if _present(toks)]
+    return primary, mixins
+
+
+def _compose_system_class(primary: str, mixins: list[str]) -> str:
+    """The ``compositionModel`` string for a primary class and its mix-ins. Pure."""
     if primary and mixins:
         return f"{primary} ({', '.join(mixins)})"
     return primary or ", ".join(mixins)
@@ -1320,6 +1330,29 @@ def run_surface_scan(
     if _disagreement:
         fp.categoryDisagreement = _disagreement
         _log(f"WARNING: {_disagreement}")
+
+    # Primary class as a Choice and a Noul per mix-in, with the bucket answers
+    # and the ERC set as upstream facts; the keyword label stays beside it.
+    # A SECP256K1 constant read as a passkey mix-in (#3193). (#3827)
+    if not is_soroban and jev.enabled():
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        h_primary, h_mixins = _system_class_parts(sys_tokens)
+        decided_class = jev_p1.decide_composition(
+            repo, source_files,
+            [label for label, _ in _SYSTEM_CLASS_PRIMARY],
+            [label for label, _ in _SYSTEM_CLASS_MIXINS],
+            h_primary, h_mixins,
+            {"category": fp.category, "ercsDetected": list(fp.ercsDetected),
+             **({"buckets": {b: r.get("probability") for b, r in
+                             fp.jev["category"]["buckets"].items()}}
+                if "category" in fp.jev else {})},
+            output_dir=output_dir)
+        if decided_class is not None:
+            primary, mixins, fp.jev["compositionModel"] = decided_class
+            fp.compositionModel = _compose_system_class(primary, mixins)
+            fp.jev["compositionModel"]["heuristicValue"] = _compose_system_class(
+                h_primary, h_mixins)
 
     _log(f"category: {fp.category or '(unclassified)'}")
     if not is_soroban:

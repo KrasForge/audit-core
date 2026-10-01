@@ -392,3 +392,52 @@ def decide_upgrade_model(
     if surface == jev_questions.SURFACE_NONE_FOUND:
         return "", surface, rec
     return heuristic, surface, rec
+
+
+# ── 1.5 composition model: a primary Choice and a Noul per mix-in (#3827) ───
+
+
+def decide_composition(
+    repo: Path, files: list[Path], primaries: list[str], mixins: list[str],
+    h_primary: str, h_mixins: list[str], upstream: dict, *, output_dir: Path | None,
+) -> tuple[str, list[str], dict] | None:
+    """``(primary, mixins, record)`` from typed answers, or ``None`` with none.
+
+    The primary is the Choice's label when it clears the bar, ``""`` when the
+    confident answer is ``none``, and the keyword primary when the Choice is
+    unsure: a low-confidence Choice never names the most probable class. A
+    mix-in is in on a confident yes, out on a confident no, and on its keyword
+    verdict otherwise.
+    """
+    skeleton = target_skeleton(repo, files)
+    if not skeleton:
+        return None
+    opts = {p: None for p in primaries}
+    opts["none"] = "none of these describes the system"
+    opts["unknown"] = "the code does not show which"
+    qs: dict[str, Any] = {"primary": Choice.of(
+        "Which of these is the system's primary class?", opts)}
+    for m in mixins:
+        qs[f"mixin.{m}"] = Noul(
+            f"Does the system implement the {m} capability itself (not merely "
+            f"use a constant, library or name that resembles it)?")
+    cons = {k: f"{FP}#compositionModel.{k}" for k in qs}
+    r = jev.ask({"skeleton": skeleton, "upstream": upstream}, qs,
+                output_dir=output_dir, phase=PHASE, consumer=cons)
+    if not r:
+        return None
+    a = r.get("primary")
+    label = jev.choice_label(a)
+    primary = h_primary if label == "unknown" else ("" if label == "none" else label)
+    recs: dict[str, Any] = {}
+    if a is not None:
+        recs["primary"] = a.record(heuristicValue=h_primary)
+    chosen: list[str] = []
+    for m in mixins:
+        am = r.get(f"mixin.{m}")
+        state = jev.noul_state(am)
+        if am is not None:
+            recs.setdefault("mixins", {})[m] = am.record(heuristicValue=m in h_mixins)
+        if state == "yes" or (state == "unknown" and m in h_mixins):
+            chosen.append(m)
+    return primary, chosen, recs
