@@ -515,5 +515,16 @@ def run_doc_recon(
                 ))
         _log(f"previous audits: {len(recon.previousAudits)}")
 
+    # specDrift was never written. With the key, each documented claim the p2
+    # policy extraction tied to a function is checked against that body. A
+    # lead, not a finding; nothing is written without the key. (#3863)
+    from audit_core import jev
+
+    if jev.enabled():
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        recon.specDrift = jev_p1.spec_drift(repo, output_dir)
+        _log(f"spec drift: {len(recon.specDrift)} claim(s) checked")
+
     _log("done")
     return recon

@@ -1133,3 +1133,80 @@ def check_dependency_integrations(
             a = res.get(f"dep.{d.name}") if res else None
             if a is not None:
                 d.jev.setdefault("isIntegration", {})[rel] = a.record(heuristicValue=True)
+
+
+# ── 1.12 spec drift per (claim, implementing function) (#3863) ──────────────
+
+SPEC_DRIFT_LABELS: dict[str, str] = {
+    "honoured": "the function does what the claim says",
+    "violated": "the function does something the claim rules out",
+    "n/a": "the function does not implement what the claim is about",
+    "unknown": "the body does not settle it",
+}
+_SKIP_DIRS = {"lib", "node_modules", "test", "tests", "script", "mocks", "mock"}
+
+
+def _policy_locus(repo: Path, policy: dict) -> tuple[str, str]:
+    """``(file, function)`` a policy is about, or ``("", "")`` when unresolvable."""
+    fn = str(policy.get("function") or "").strip()
+    if not fn or not re.fullmatch(r"\w+", fn):
+        return "", ""
+    locus = str(policy.get("locus") or "")
+    rel = locus.rsplit(":", 1)[0] if ":" in locus else locus
+    if rel.endswith(".sol") and (repo / rel).is_file():
+        return rel, fn
+    files = [p for p in sorted(repo.rglob("*.sol"))
+             if not _SKIP_DIRS & set(p.relative_to(repo).parts[:-1])]
+    rel, declared = _file_declaring(repo, files, fn)
+    return (rel, declared) if rel else ("", "")
+
+
+def spec_drift(repo: Path, output_dir: Path | None) -> list:
+    """``recon.specDrift`` entries, one per answered (claim, function) pair.
+
+    ``specDrift`` was never written: the docs went to ``raw/collected-docs.txt``
+    for the agent. The claims are the row 2.21 policy extraction's
+    (``expected-policies.json``); this row does not extract claims, because
+    that is the generative half. A policy with no resolvable implementing
+    function is not asked. Each entry is a lead for the spec-conformance lane,
+    not a finding: no status is set. An unsure answer is recorded as
+    ``unknown``, never as ``honoured``.
+    """
+    import json
+
+    from audit_core.models import SpecDriftItem
+
+    root = jev.audit_root(output_dir)
+    if root is None:
+        return []
+    path = root / "p2_threat_modeling" / "expected-policies.json"
+    try:
+        policies = json.loads(path.read_text(errors="replace")).get("policies") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    question = Choice.of("Does this function honour the documented claim?", SPEC_DRIFT_LABELS)
+    reqs, kept = [], []
+    for p in policies:
+        if not isinstance(p, dict) or not str(p.get("statement") or "").strip():
+            continue
+        rel, fn = _policy_locus(repo, p)
+        if not rel:
+            continue
+        state = jev_state.function_state(
+            repo, rel, fn, context={"claim": p["statement"], "claimSource": p.get("source", "")})
+        if "skippedReason" in state:
+            continue
+        reqs.append((state, {"specDrift": question},
+                     f"p1_fingerprinting/recon.json#specDrift[{p.get('id') or rel + ':' + fn}]"))
+        kept.append((p, rel, fn))
+    out = []
+    for (p, rel, fn), res in zip(kept, jev.ask_many(reqs, output_dir=output_dir, phase=PHASE),
+                                 strict=True):
+        a = res.get("specDrift") if res else None
+        if a is None:
+            continue
+        out.append(SpecDriftItem(
+            docSource=str(p.get("source") or ""), claim=str(p["statement"]),
+            actual=jev.choice_label(a), location=f"{rel}:{fn}",
+            jev=a.record(policyId=str(p.get("id") or ""))))
+    return out

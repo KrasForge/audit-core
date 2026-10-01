@@ -3663,6 +3663,10 @@ class SpecDriftItem:
     actual: str = ""
     severity: str = ""
     location: str = ""
+    #: The typed answer behind ``actual`` (honoured / violated / n/a /
+    #: unknown) when the typed model wrote this entry. A lead for the
+    #: spec-conformance lane, not a finding. (#3863)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
