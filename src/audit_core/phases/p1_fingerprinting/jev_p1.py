@@ -113,3 +113,123 @@ def reclassify_sol_files(
         records,
         limitation,
     )
+
+
+# ── shared state: the in-scope skeleton ─────────────────────────────────────
+
+
+def target_skeleton(repo: Path, files: Iterable[Path]) -> str:
+    """Every in-scope file's skeleton, comments and strings stripped first.
+
+    The protocol-class questions are about what the code IMPLEMENTS, and a
+    comment cannot evidence that: all four signals that put a Cosmos bridge in
+    ``governance-timelock`` were comment text (#3311). Bodies are elided, so
+    the whole control surface fits the state cap on a mid-size target; over
+    the cap the client refuses rather than truncates.
+    """
+    from audit_core.phases.p1_fingerprinting.skeleton import skeletonize_solidity
+    from audit_core.phases.p3_automated_triage._solparse import strip_noncode
+
+    parts: list[str] = []
+    for f in sorted(files):
+        try:
+            text = f.read_text(errors="replace")
+        except OSError:
+            continue
+        parts.append(f"// file: {_rel(repo, f)}\n"
+                     f"{skeletonize_solidity(strip_noncode(text)).strip()}")
+    return "\n\n".join(parts)
+
+
+# ── 1.2 protocol category, one Noul per bucket (#3806) ──────────────────────
+
+#: What each p1 bucket means, for the question text.
+BUCKET_MEANINGS: dict[str, str] = {
+    "vault-erc4626": "a tokenised vault that issues shares against deposited assets",
+    "lending-cdp": "a lending market or collateralised-debt protocol",
+    "amm-dex": "an automated market maker or exchange that swaps tokens",
+    "staking-rewards": "a staking protocol that accrues and pays rewards",
+    "bridge-messaging": "a cross-chain bridge or messaging protocol",
+    "governance-timelock": "on-chain governance (proposals, votes) or a timelock",
+    "oracle-adapter": "a price-oracle adapter or aggregator",
+    "account-abstraction": "an ERC-4337 smart account, paymaster or related module",
+    "hooks-plugins": "a hook or plugin that a host protocol calls back into",
+    "upgradeable-modular": "an upgradeable or modular contract system",
+}
+
+
+def _bucket_question(bucket: str) -> Noul:
+    meaning = BUCKET_MEANINGS.get(bucket, bucket)
+    return Noul(
+        f"Is this protocol a {bucket}, i.e. {meaning}? Judge from what the code "
+        f"implements and exposes, not from words it happens to use.")
+
+
+def ask_categories(
+    repo: Path, files: list[Path], buckets: list[str], profile: dict, *,
+    output_dir: Path | None,
+) -> jev.JevResult | None:
+    """Every bucket, one request per target. ``None`` when nothing was answered."""
+    skeleton = target_skeleton(repo, files)
+    if not skeleton:
+        return None
+    state: dict[str, Any] = {"skeleton": skeleton}
+    if profile.get("protocolType"):
+        # Row 0.7's answer is an upstream fact, not the answer: the question is
+        # still asked of the code. (#3806)
+        state["phase0"] = {"protocolType": profile.get("protocolType"),
+                           **({"jev": profile["jev"]} if profile.get("jev") else {})}
+    qs = {f"bucket.{b}": _bucket_question(b) for b in buckets}
+    r = jev.ask(state, qs, output_dir=output_dir, phase=PHASE,
+                consumer={k: f"{FP}#category.{k[len('bucket.'):]}" for k in qs})
+    return r if r else None
+
+
+def apply_categories(
+    buckets: list[str], heuristic: list[str], heuristic_value: str,
+    answers: jev.JevResult,
+) -> tuple[list[str], dict]:
+    """The bucket list: a confident answer decides, an unsure one keeps the keyword verdict."""
+    out: list[str] = []
+    recs: dict[str, dict] = {}
+    for b in buckets:
+        a = answers.get(f"bucket.{b}")
+        state = jev.noul_state(a)
+        if a is not None:
+            recs[b] = a.record()
+        if state == "yes" or (state == "unknown" and b in heuristic):
+            out.append(b)
+    return out, {"buckets": recs, "heuristicValue": heuristic_value}
+
+
+def resolve_disagreement(
+    current: str, heuristic: str, declared: str, expected: str, category: str,
+    answers: jev.JevResult,
+) -> tuple[str, dict]:
+    """Settle ``categoryDisagreement`` when the deciding bucket is answered with confidence.
+
+    Resolved toward p0 when p0's bucket is a confident yes, toward p1 when it is
+    a confident no and some other bucket is a confident yes. Anything less keeps
+    the disagreement with both values and the decision id beside it: a
+    low-confidence answer never picks the more probable side. Returns
+    ``(categoryDisagreement, record)``; the record is ``{}`` when there was no
+    disagreement to settle.
+    """
+    if not (current or heuristic) or not expected:
+        return current, {}
+    a = answers.get(f"bucket.{expected}")
+    state = jev.noul_state(a)
+    others_yes = [b for b, ans in (answers.answers or {}).items()
+                  if b != f"bucket.{expected}" and jev.noul_state(ans) == "yes"]
+    rec: dict[str, Any] = {"phase0": declared, "phase1": category,
+                           "heuristicValue": heuristic}
+    if a is not None:
+        rec.update(a.record())
+    if state == "yes":
+        rec["resolvedTo"] = "phase0"
+        return "", rec
+    if state == "no" and others_yes:
+        rec["resolvedTo"] = "phase1"
+        return "", rec
+    rec["resolvedTo"] = "unresolved"
+    return current, rec

@@ -181,7 +181,7 @@ def test_1_1_scope_json_entries_are_never_reclassified(tmp_path, monkeypatch):
     fp = run_surface_scan(repo, {"outOfScope": ["test/Core.sol"]}, {},
                           output_dir=_p1(tmp_path), skip_tools=True).to_dict()
     assert fp["scope"]["contracts"] == []
-    assert all(c[0]["file"] != "test/Core.sol" for c in stub.calls)
+    assert all(c[0].get("file") != "test/Core.sol" for c in stub.calls)
 
 
 def test_1_1_p0_and_p1_share_one_decision_id(tmp_path, monkeypatch):
@@ -198,4 +198,77 @@ def test_1_1_p0_and_p1_share_one_decision_id(tmp_path, monkeypatch):
     assert fp["jev"]["scope"]["test/Core.sol"]["decisionId"] == \
         p0["test/Core.sol"].get("inScope").decisionId
     # The second phase's question about the same file was served from the cache.
-    assert all(c[0]["file"] != "test/Core.sol" for c in stub.calls[n:])
+    assert all(c[0].get("file") != "test/Core.sol" for c in stub.calls[n:])
+
+
+# ── 1.2 protocol category (#3806) ───────────────────────────────────────────
+
+_GOV_SHAPED_BRIDGE = {
+    "src/Bridge.sol": (
+        "pragma solidity ^0.8.0;\n"
+        "// a quorum of validators must vote to execute a batch\n"
+        "contract Bridge {\n"
+        "  uint256 public quorum;\n"
+        "  function propose(bytes32 h) external {}\n"
+        "  function castVote(uint256 id) external {}\n"
+        "  function submitBatch(bytes calldata b) external {}\n"
+        "}\n"),
+}
+
+
+def _profile(tmp_path: Path, protocol_type: str) -> None:
+    p0 = tmp_path / "out" / "p0_scoping"
+    p0.mkdir(parents=True, exist_ok=True)
+    (p0 / "target-profile.json").write_text(json.dumps({"protocolType": protocol_type}))
+
+
+def _bucket_rule(probs: dict[str, float]):
+    def rule(name, q, state):
+        if name.startswith("bucket."):
+            return probs.get(name[len("bucket."):], 0.05)
+        return None
+    return rule
+
+
+def test_1_2_keyless_is_unchanged(tmp_path, keyless):
+    from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
+
+    repo = _write(tmp_path / "repo", _GOV_SHAPED_BRIDGE)
+    _profile(tmp_path, "bridge")
+    fp = run_surface_scan(repo, {}, {}, output_dir=_p1(tmp_path), skip_tools=True).to_dict()
+    assert fp["category"] == "governance-timelock"
+    assert "bridge" in fp["categoryDisagreement"]
+    assert not _has_jev(fp)
+
+
+def test_1_2_confident_bucket_resolves_the_disagreement(tmp_path, monkeypatch):
+    from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
+
+    repo = _write(tmp_path / "repo", _GOV_SHAPED_BRIDGE)
+    _profile(tmp_path, "bridge")
+    stub = keyed(monkeypatch, _bucket_rule({"bridge-messaging": 0.93}))
+    fp = run_surface_scan(repo, {}, {}, output_dir=_p1(tmp_path), skip_tools=True).to_dict()
+    assert fp["category"] == "bridge-messaging"
+    assert fp["categoryDisagreement"] == ""
+    rec = fp["jev"]["categoryDisagreement"]
+    assert rec["resolvedTo"] == "phase0" and rec["probability"] >= 0.7
+    assert rec["decisionId"] in _decision_ids(tmp_path / "out")
+    assert fp["jev"]["category"]["heuristicValue"] == "governance-timelock"
+    # The state the buckets are asked about carries no comment text. (#3311)
+    sent = [c[0] for c in stub.calls if any(k.startswith("bucket.") for k in c[1])]
+    assert sent and "quorum of validators" not in json.dumps(sent)
+
+
+def test_1_2_unsure_answer_keeps_both_values(tmp_path, monkeypatch):
+    from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
+
+    repo = _write(tmp_path / "repo", _GOV_SHAPED_BRIDGE)
+    _profile(tmp_path, "bridge")
+    keyed(monkeypatch, _bucket_rule({"bridge-messaging": 0.55, "governance-timelock": 0.5}))
+    fp = run_surface_scan(repo, {}, {}, output_dir=_p1(tmp_path), skip_tools=True).to_dict()
+    # Unsure on both: the keyword verdict stands and the disagreement is kept.
+    assert fp["category"] == "governance-timelock"
+    assert "bridge" in fp["categoryDisagreement"]
+    rec = fp["jev"]["categoryDisagreement"]
+    assert rec["resolvedTo"] == "unresolved"
+    assert rec["phase0"] == "bridge" and rec["phase1"] == "governance-timelock"

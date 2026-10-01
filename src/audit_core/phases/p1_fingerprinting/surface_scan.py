@@ -860,6 +860,19 @@ _PROFILE_TO_BUCKET: dict[str, str] = {
 }
 
 
+def _target_profile(repo: Path, output_dir: Path | None) -> dict:
+    """Phase 0's ``target-profile.json``, or ``{}`` when absent or unreadable."""
+    base = output_dir.parent if output_dir else repo / "audit-output"
+    profile_path = base / "p0_scoping" / "target-profile.json"
+    if not profile_path.is_file():
+        return {}
+    try:
+        profile = json.loads(profile_path.read_text(errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    return profile if isinstance(profile, dict) else {}
+
+
 def _category_disagreement(
     category: str, repo: Path, output_dir: Path | None,
 ) -> str:
@@ -873,15 +886,7 @@ def _category_disagreement(
     for three phases as ``governance-timelock``. Returns "" when they agree, when
     either side is absent, or when the profile type has no p1 equivalent. (#3311)
     """
-    base = output_dir.parent if output_dir else repo / "audit-output"
-    profile_path = base / "p0_scoping" / "target-profile.json"
-    if not profile_path.is_file():
-        return ""
-    try:
-        profile = json.loads(profile_path.read_text(errors="replace"))
-    except (OSError, ValueError):
-        return ""
-    declared = str(profile.get("protocolType") or "").strip().lower()
+    declared = str(_target_profile(repo, output_dir).get("protocolType") or "").strip().lower()
     expected = _PROFILE_TO_BUCKET.get(declared)
     if not expected:
         return ""
@@ -1256,7 +1261,35 @@ def run_surface_scan(
         # or a two-instance harness most usefully binds to. (#3574)
         fp.primaryContract = primary_name
 
+    # One Noul per bucket over the comment-stripped skeleton, with p0's
+    # protocol type as an upstream fact. A bucket the model answers with
+    # confidence replaces the keyword verdict; an unsure one keeps it. (#3806)
+    category_answers = None
+    heuristic_category = fp.category
+    if not is_soroban and jev.enabled():
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        profile = _target_profile(repo, output_dir)
+        category_answers = jev_p1.ask_categories(
+            repo, source_files, list(BUCKET_SIGNALS), profile, output_dir=output_dir)
+        if category_answers:
+            cats, rec = jev_p1.apply_categories(
+                list(BUCKET_SIGNALS), categories, fp.category, category_answers)
+            fp.category = ", ".join(cats)
+            fp.jev["category"] = rec
+
     _disagreement = _category_disagreement(fp.category, repo, output_dir)
+    if category_answers:
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        declared = str(_target_profile(repo, output_dir).get("protocolType") or "").strip().lower()
+        _disagreement, rec = jev_p1.resolve_disagreement(
+            _disagreement,
+            _category_disagreement(heuristic_category, repo, output_dir),
+            declared, _PROFILE_TO_BUCKET.get(declared, ""),
+            fp.category, category_answers)
+        if rec:
+            fp.jev["categoryDisagreement"] = rec
     if _disagreement:
         fp.categoryDisagreement = _disagreement
         _log(f"WARNING: {_disagreement}")
