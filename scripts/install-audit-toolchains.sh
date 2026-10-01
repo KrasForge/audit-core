@@ -266,6 +266,20 @@ if [ "$mode" != "analysis" ]; then
   fi
 fi
 
+# 3b. Typed-decision model SDK (pip / PyPI) -----------------------------------
+# Installing the SDK does not turn the model on: every call is also gated on
+# TYPESAFE_API_KEY, because it sends target source to TypeSafe. (#3887)
+if [ "$mode" != "analysis" ]; then
+  echo "[pip] typed-decision model SDK (typesafe-sdk)"
+  if python -c "import typesafe_sdk" 2>/dev/null; then
+    ok "typesafe-sdk already importable"
+  elif python -m pip install --quiet typesafe-sdk; then
+    ok "installed typesafe-sdk (pip install audit-core[jev]); set TYPESAFE_API_KEY to enable it"
+  else
+    warn "pip install typesafe-sdk failed (network policy?) — Jev stays off"
+  fi
+fi
+
 if [ "$mode" = "pip-only" ]; then write_record; echo "done (--pip-only)"; exit 0; fi
 
 # 4. Fuzzing — Foundry (forge / anvil / cast) ---------------------------------

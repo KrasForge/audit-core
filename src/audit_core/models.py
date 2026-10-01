@@ -9,7 +9,21 @@ class _Artefact:
     """Mixin: dataclasses inherit a standard asdict-based to_dict()."""
 
     def to_dict(self) -> dict:
-        return asdict(self)  # type: ignore[call-overload]
+        d = asdict(self)  # type: ignore[call-overload]
+        # A record carries a ``jev`` object only beside a typed-model answer
+        # (audit_core.jev). An empty one is dropped, so a run without
+        # TYPESAFE_API_KEY writes the same bytes it wrote before the model
+        # existed. (#3711)
+        return _strip_empty_jev(d)
+
+
+def _strip_empty_jev(obj):
+    if isinstance(obj, dict):
+        return {k: _strip_empty_jev(v) for k, v in obj.items() if not (k == "jev" and not v)}
+    if isinstance(obj, list):
+        return [_strip_empty_jev(v) for v in obj]
+    return obj
+
 
 # ── Degradation provenance (cross-phase) ───────────────────────────────────
 # "empty ≠ clean" made a first-class guarantee (#1290). Distinct from the
@@ -9099,3 +9113,50 @@ class Monitoring(_Artefact):
     # traced finding resolves to a live monitor. (#1286)
     findingTraceability: list[TraceLink] = field(default_factory=list)
     status: str = "monitoring-active"  # monitoring-active | incident-open | re-audit-triggered | decommissioned
+
+
+# ── Typed-decision model record (Jev) — jev-decisions.json ─────────────────
+# Every answer the typed-decision model gives is on the record, and the field it
+# fed carries the decision id under a ``jev`` key, so a model-filled value is
+# never indistinguishable from a heuristic one. ``validate`` checks every id
+# resolves. Written by :func:`audit_core.jev.record_decisions`. (#3855)
+
+
+@dataclass
+class JevDecision:
+    """One typed answer: the question, the answer, and what it fed."""
+
+    #: ``JEV-<16 hex>``, deterministic over (state, question, consumer), so a
+    #: re-run replaces its own record instead of duplicating it.
+    id: str = ""
+    phase: str = ""
+    #: The question as asked (its instructions) and its name in the request.
+    question: str = ""
+    name: str = ""
+    #: ``noul`` | ``choice`` | ``score``
+    primitive: str = ""
+    #: The Choice labels, or the Score rubric levels from the lowest.
+    options: list[str] = field(default_factory=list)
+    levels: list[str] = field(default_factory=list)
+    #: The Noul probability, the Choice label, or the Score's expected level.
+    answer: object = None
+    #: The Noul probability, the chosen label's probability, or the most likely
+    #: Score level's probability.
+    probability: float = 0.0
+    #: The full distribution: per label (Choice), per level (Score), or
+    #: ``true``/``false`` (Noul).
+    probabilities: dict = field(default_factory=dict)
+    confidence: float = 0.0
+    #: The model that served the answer, as the API reported it.
+    modelVersion: str = ""
+    #: sha256 over the redacted state that was sent.
+    stateDigest: str = ""
+    #: ``<artifact path>#<field path>`` the answer fed. Empty means nothing
+    #: consumed it, which ``validate`` reports.
+    consumer: str = ""
+
+
+@dataclass
+class JevDecisions(_Artefact):
+    decisions: list[JevDecision] = field(default_factory=list)
+    modelVersions: list[str] = field(default_factory=list)

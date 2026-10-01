@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses. This reference
-  covers the 138 top-level `_Artefact` classes. Open `models.py` for element schemas.
+  covers the 139 top-level `_Artefact` classes. Open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -1172,6 +1172,19 @@ travels through so a cross-phase consumer can join p4, p6, and p7 records.
 |---|---|---|
 | `sourcePhase` | `str` | Where the finding originated |
 | `p4Id` / `candidateId` / `assignedId` | `str` | Per-phase id spaces |
+
+### `jev-decisions.json`: `JevDecisions`
+Written at the audit-output root by `audit_core.jev` whenever the typed-decision model
+(Jev) answers a question, which happens only with `TYPESAFE_API_KEY` set. Every
+answer a consumer uses is recorded here first, and the consuming field carries the
+answer's `decisionId` under a `jev` key beside its value. `validate` reports an id
+with no record as an error. Raw responses are cached under `jev-cache/` (not an
+artifact). See [jev-integration.md](jev-integration.md).
+
+| Field | Type | Notes |
+|---|---|---|
+| `decisions` | `list[JevDecision]` | One per answer: `id`, `phase`, `question`, `name`, `primitive` (`noul` / `choice` / `score`), `options` / `levels`, `answer`, `probability`, `probabilities`, `confidence`, `modelVersion`, `stateDigest`, `consumer` |
+| `modelVersions` | `list[str]` | Every model that served an answer in the run |
 
 ---
 

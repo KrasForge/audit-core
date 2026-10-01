@@ -331,7 +331,10 @@ PHASE_LABELS: dict[str, str] = {
     "p4": "Phase 4 manual review",
     "p5": "Phase 5 dynamic analysis",
     "p6": "Phase 6 exploit development",
+    "p7": "Phase 7 severity",
+    "p8": "Phase 8 reporting",
     "p9": "Phase 9 remediation",
+    "p10": "Phase 10 monitoring",
 }
 
 
@@ -737,6 +740,16 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("cosmwasm-check", "cosmwasm-check", "Toolchain", ("p1",),
              install="cargo install cosmwasm-check",
              role="Validate CosmWasm Wasm artifacts"),
+    # The typed-decision model is a library and a hosted API, not a binary:
+    # availability is an import probe of the SDK, and every call is also gated
+    # on TYPESAFE_API_KEY (audit_core.jev), because it sends target source to a
+    # third party. It answers judgement points in every phase. (#3865)
+    ToolSpec("Jev", "typesafe", "Decision model",
+             ("p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10"),
+             install="pip install audit-core[jev]", module="typesafe_sdk",
+             liveness=(),
+             role=("Typed-decision model (Noul / Choice / Score) over function "
+                   "state; off until TYPESAFE_API_KEY is set")),
 ]
 
 

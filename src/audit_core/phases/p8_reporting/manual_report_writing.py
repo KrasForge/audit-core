@@ -1352,6 +1352,13 @@ def run_manual_report_writing(
     defect_note = _defect_note(Path(output_dir).parent if output_dir else None)
     if defect_note:
         ledger_notes = [*ledger_notes, defect_note]
+    # A run that sent target source to the typed-decision model says so, and
+    # says the answers were ranking signals. Usage only, never a verdict. (#3869)
+    from audit_core.jev import coverage_note as _jev_note
+
+    jev_note = _jev_note(Path(output_dir).parent if output_dir else None)
+    if jev_note:
+        ledger_notes = [*ledger_notes, jev_note]
     if ledger_tools and not meta.toolsUsed:
         meta.toolsUsed = ledger_tools
     for note in ledger_notes:

@@ -882,6 +882,58 @@ def _check_tool_defects(output_dir: Path) -> list[ValidationIssue]:
     ]
 
 
+def _check_jev_decisions(output_dir: Path) -> list[ValidationIssue]:
+    """Every field that claims a typed-model origin must have one on record. (#3874)
+
+    A consumer that writes a typed-model answer writes its decision id under a
+    ``jev`` key beside the value, and :mod:`audit_core.jev` writes the record
+    to ``jev-decisions.json`` before the consumer sees the answer. An id with no
+    record is a model-origin claim nothing backs, which makes the field
+    indistinguishable from a heuristic one: an **error**. A record nothing
+    consumed, or a key that was set while the model was never asked, is a
+    **warning**: either can be intended.
+    """
+    import json as _json
+    import os
+
+    from audit_core.jev import API_KEY_ENV, CACHE_DIR, DECISIONS_FILE, decision_ids_in, load_decisions
+
+    issues: list[ValidationIssue] = []
+    root = Path(output_dir)
+    data = load_decisions(root)
+    records = [r for r in data.get("decisions") or [] if isinstance(r, dict)]
+    known = {str(r.get("id")) for r in records}
+    for path in sorted(root.rglob("*.json")):
+        rel = path.relative_to(root).as_posix()
+        if rel == DECISIONS_FILE or rel.startswith(f"{CACHE_DIR}/"):
+            continue
+        try:
+            obj = _json.loads(path.read_text(errors="replace"))
+        except (OSError, ValueError):
+            continue
+        for field_path, did in decision_ids_in(obj):
+            if did not in known:
+                issues.append(ValidationIssue(
+                    severity="error", artefact=rel, path=field_path,
+                    message=(f"carries Jev decision id {did}, which has no record in "
+                             f"{DECISIONS_FILE}. The field claims a model origin that "
+                             f"nothing on record backs"),
+                ))
+    for r in records:
+        if not r.get("consumer"):
+            issues.append(ValidationIssue(
+                severity="warning", artefact=DECISIONS_FILE, path=str(r.get("id")),
+                message="records a Jev answer that no artifact field consumed",
+            ))
+    if os.environ.get(API_KEY_ENV) and not records:
+        issues.append(ValidationIssue(
+            severity="warning", artefact=DECISIONS_FILE, path="",
+            message=(f"{API_KEY_ENV} is set but this run recorded no Jev answers. "
+                     f"The model was available and not used"),
+        ))
+    return issues
+
+
 def _check_phase_fanout(output_dir: Path) -> list[ValidationIssue]:
     """A phase that ran but recorded no specialist participation. (#3697)
 
@@ -1109,6 +1161,7 @@ def validate_audit_output(output_dir: Path) -> dict:
         + _check_scaffold_poc_paths(output_dir)
         + _check_phase_fanout(output_dir)
         + _check_tool_defects(output_dir)
+        + _check_jev_decisions(output_dir)
         + _check_claim_contradictions(output_dir)
     )
     for pack_check in (

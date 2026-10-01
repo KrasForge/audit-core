@@ -5273,7 +5273,11 @@ def _cmd_bugbench(args: argparse.Namespace) -> None:
         wanted = {t.strip() for t in args.targets.split(",") if t.strip()}
         runs = {k: v for k, v in runs.items() if k in wanted}
     out_dir = args.output_dir.resolve() if args.output_dir else runs_root
-    result = run_bugbench(gt, runs)
+    thresholds = tuple(
+        float(t) for t in (args.thresholds or "0.3,0.5,0.7").split(",") if t.strip()
+    )
+    result = run_bugbench(gt, runs, probability_field=args.probability_field or None,
+                          thresholds=thresholds)
     _emit(out_dir / "bugbench.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -11335,6 +11339,17 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Comma-separated subset of target names to score (default: all "
              "runs present). Targets with no run are reported as NOT SCORED, "
              "never as 0%% recall.",
+    )
+    p_bb.add_argument(
+        "--probability-field", type=str, default="",
+        help="Dotted path of a per-finding probability (e.g. jev.probability). "
+             "When set, also score the findings a filter at each threshold "
+             "would keep (summary.thresholdSweep). Findings without the field "
+             "are reported unscored, never dropped.",
+    )
+    p_bb.add_argument(
+        "--thresholds", type=str, default="0.3,0.5,0.7",
+        help="Comma-separated thresholds for --probability-field (default 0.3,0.5,0.7)",
     )
     p_bb.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_bb.add_argument(

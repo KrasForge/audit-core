@@ -22,6 +22,7 @@ from pathlib import Path
 
 from audit_core.exploit_chaining import SEVERITY_RANK, severity_rank
 from audit_core.models import BusinessLogicReview, SpecConformanceItem
+from audit_core.source_bodies import function_body
 
 PHASE = "business-logic-review"
 
@@ -362,8 +363,6 @@ def _function_body(source: str, name: str) -> str | None:
     ``None`` when the function can't be located, so the caller falls back to the
     whole-source haystack. (#1920)
     """
-    if not name:
-        return None
     # Accept only a declaration that HAS a body. The first match used to win
     # even when it was a bodyless interface/abstract declaration
     # (`interface IVault { function deposit(uint256) external; }`), and brace
@@ -371,28 +370,9 @@ def _function_body(source: str, name: str) -> str | None:
     # body. That defeats the per-function locality guarantee (#1920) whenever an
     # interface declares the flow's function, so a completely unguarded,
     # eventless implementation was reported `enforced`/`informational`. (#2362)
-    brace = -1
-    for m in re.finditer(rf"\b(?:function|fn)\s+{re.escape(name)}\b", source):
-        candidate = source.find("{", m.end())
-        semi = source.find(";", m.end())
-        if candidate == -1:
-            continue
-        if semi != -1 and semi < candidate:
-            continue  # bodyless declaration — keep looking for the real one
-        brace = candidate
-        break
-    if brace == -1:
-        return None
-    depth = 0
-    for i in range(brace, len(source)):
-        c = source[i]
-        if c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                return source[brace + 1:i]
-    return source[brace + 1:]
+    # The extraction is shared with the other p4 readers and the Jev state
+    # helper. (#3859)
+    return function_body(source, name)
 
 
 def _item_found(spec_item: str, haystack: frozenset[str]) -> bool:

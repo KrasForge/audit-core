@@ -4600,6 +4600,8 @@ async def bugbench(
     runs: str,
     targets: str = "",
     output_dir: str | None = None,
+    probability_field: str = "",
+    thresholds: str = "0.3,0.5,0.7",
     ctx: Context | None = None,
 ) -> dict:
     """Score completed runs against a corpus of REAL labelled bugs.
@@ -4622,6 +4624,11 @@ async def bugbench(
 
     `ground_truth` is a directory of <target>.json files; `runs` is a directory
     holding one audit-output tree per target, named after the target.
+
+    `probability_field` (a dotted path such as `jev.probability`) adds a
+    threshold sweep: the same scores for the findings a filter at each of
+    `thresholds` would keep, so a probability is measured before it is
+    trusted. Findings without the field are unscored, never dropped.
     """
     from audit_core.bugbench import run_bugbench
 
@@ -4632,7 +4639,9 @@ async def bugbench(
         wanted = {t.strip() for t in targets.split(",") if t.strip()}
         run_map = {k: v for k, v in run_map.items() if k in wanted}
     out = Path(output_dir).expanduser().resolve() if output_dir else runs_root
-    result = run_bugbench(gt, run_map)
+    taus = tuple(float(t) for t in (thresholds or "").split(",") if t.strip())
+    result = run_bugbench(gt, run_map, probability_field=probability_field or None,
+                          thresholds=taus or (0.3, 0.5, 0.7))
     return await _write_and_return(out / "bugbench.json", result, ctx)
 
 
@@ -8162,6 +8171,19 @@ def read_artifact(artifact: str) -> str:
 
 # ── External MCP Servers ────────────────────────────────────────────────
 
+#: Keyed external APIs audit-core calls from its own code, not MCP servers, so
+#: they are not in ``list_external_servers`` (which lists servers to connect).
+#: ``check_external_server_env`` reads them so ``/doctor`` can say whether the
+#: key is set. The typed-decision model sends target source to TypeSafe and is
+#: off until its key is set. (#3865)
+_EXTERNAL_KEYED_APIS: list[dict] = [
+    {
+        "name": "jev",
+        "envVars": ["TYPESAFE_API_KEY"],
+        "description": "TypeSafe Jev typed-decision model (audit_core.jev).",
+    },
+]
+
 _EXTERNAL_SERVERS: list[dict] = [
     # Tier 1
     {
@@ -8969,17 +8991,19 @@ def check_external_server_env(name: str | None = None) -> dict:
     """Check which external MCP servers have their required env vars set.
 
     Returns readiness status for each server. Pass a server name to check
-    only that server, or omit to check all.
+    only that server, or omit to check all. Also covers the keyed external
+    APIs audit-core calls itself (``jev``), which are not MCP servers.
     """
     import os
 
     results: dict[str, dict] = {}
-    servers = _EXTERNAL_SERVERS
+    known = _EXTERNAL_SERVERS + _EXTERNAL_KEYED_APIS
+    servers = known
     if name:
-        servers = [s for s in _EXTERNAL_SERVERS if s["name"] == name]
+        servers = [s for s in known if s["name"] == name]
         if not servers:
             return {"error": f"unknown server: {name}",
-                    "available": [s["name"] for s in _EXTERNAL_SERVERS]}
+                    "available": [s["name"] for s in known]}
 
     for srv in servers:
         env_vars = srv["envVars"]

@@ -60,6 +60,13 @@ sim = ["nashpy>=0.0.35", "radcad>=0.8.0"]
 # invariants. Import-guarded — the adapters no-op with a skippedReason when
 # absent, so the base install stays dependency-light. (docs/adr-001)
 solvers = ["clingo>=5.6", "z3-solver>=4.12"]
+# Typed-decision model (TypeSafe Jev, #3710). Import-guarded in
+# `audit_core.jev`: without the SDK, and without TYPESAFE_API_KEY, every call
+# returns no answer with a skippedReason and the run is byte-identical to one
+# without it. The model receives target source, so it is opt-in twice: the
+# package and the key. The PyPI distribution is `typesafe-sdk`; it imports as
+# `typesafe_sdk`.
+jev = ["typesafe-sdk>=0.7"]
 
 [project.scripts]
 audit-core = "audit_core.cli:main"

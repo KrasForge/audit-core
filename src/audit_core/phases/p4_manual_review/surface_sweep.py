@@ -28,6 +28,7 @@ from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 from audit_core.phases.p3_automated_triage._solparse import line_of as _line_of
 from audit_core.phases.p3_automated_triage._solparse import strip_noncode
 from audit_core.runner import log
+from audit_core.source_bodies import match_brace
 
 PHASE = "4-surface-sweep"
 
@@ -197,15 +198,7 @@ def _func_bodies(text: str):
         semi = text.find(";", m.end() - 1)
         if brace == -1 or (semi != -1 and semi < brace):
             continue
-        depth, j = 0, brace
-        while j < len(text):
-            if text[j] == "{":
-                depth += 1
-            elif text[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            j += 1
+        j = match_brace(text, brace)
         yield _Func(
             name=m.group("special") if special else m.group("name"),
             params=m.group("sparams") if special else m.group("params"),
