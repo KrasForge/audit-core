@@ -970,3 +970,104 @@ def test_owner_grown_loop_is_not_ordered_above_a_user_grown_one(keyless, tmp_pat
     assert admin_row["jev"]["growable"]["state"] == "no"
     assert admin_row["jev"]["severity"]["heuristicValue"] == admin_row["severity"]
     assert admin_row["jev"]["recoverable"]["decisionId"] in _decisions(tmp_path / "audit")
+
+
+# ── 5.14 kill-rate vs discharge divergence, equivalent mutants (#3794) ─────
+
+KR_DISCHARGE = {"status": "run", "verdicts": [
+    {"id": "inv_taut", "expression": "x <= x", "verdict": "tautology", "degenerate": True},
+    {"id": "inv_cont", "expression": "a >= b", "verdict": "contingent", "degenerate": False},
+    {"id": "inv_ok", "expression": "c >= 0", "verdict": "contingent", "degenerate": False},
+]}
+KR_KILLS = {"inv_taut": 3, "inv_cont": 0, "inv_ok": 2}
+
+
+def _kill_rate():
+    from audit_core.models import InvariantKillRate, MutantKill
+    from audit_core.phases.p5_dynamic_analysis.invariant_kill_rate import (
+        cross_check_discharge,
+    )
+
+    return InvariantKillRate(
+        status="run",
+        dischargeCrossCheck=cross_check_discharge(KR_DISCHARGE, KR_KILLS, 10),
+        unkilled=[MutantKill(mutantId="M1", file="src/V.sol", line=4, operator="ROR",
+                             snippet="a > b", status="survived")])
+
+
+def _kr_view(d):
+    return [(r["invariantId"], r["verdict"], r["mutantsKilled"], r["divergence"], r["note"])
+            for r in d["dischargeCrossCheck"]]
+
+
+def test_divergence_explanation_keyless_is_untouched(keyless, tmp_path):
+    from audit_core.phases.p5_dynamic_analysis.invariant_kill_rate import explain_divergences
+
+    plain = _kill_rate().to_dict()
+    assert explain_divergences(_kill_rate(), KR_DISCHARGE, output_dir=tmp_path).to_dict() == plain
+    assert "jev" not in _walk_keys(plain)
+
+
+def test_each_divergence_carries_a_proposed_cause_and_nothing_else_moves(stub, tmp_path):
+    from audit_core.phases.p5_dynamic_analysis.invariant_kill_rate import explain_divergences
+
+    stub.answers["cause"] = "discharge-wrong"
+    plain = _kill_rate().to_dict()
+    on = explain_divergences(_kill_rate(), KR_DISCHARGE, output_dir=tmp_path).to_dict()
+    assert _kr_view(on) == _kr_view(plain)  # same divergences, same kill counts
+    for row in on["dischargeCrossCheck"]:
+        if row["divergence"]:
+            assert row["jev"]["cause"]["proposed"] == "discharge-wrong"
+            assert row["jev"]["cause"]["decisionId"] in _decisions(tmp_path)
+        else:
+            assert "jev" not in row  # a consistent row is never asked about
+    assert {c[0]["invariantId"] for c in stub.calls} == {"inv_taut", "inv_cont"}
+    assert stub.calls[0][0]["survivingMutants"][0]["snippet"] == "a > b"
+
+
+MUT_SRC = """pragma solidity ^0.8.20;
+contract V {
+    function f(uint256 a) external pure returns (uint256) {
+        uint256 tmp = a + 1;
+        return tmp;
+    }
+}
+"""
+
+
+def _survivor():
+    from audit_core.models import Mutant, MutationSurvivor
+
+    m = Mutant(id="M7", file="src/V.sol", line=4, operator="LVR",
+               original="uint256 tmp = a + 1;", mutated="uint256 tmp2 = a + 1;",
+               snippet="uint256 tmp = a + 1;", status="survived")
+    s = MutationSurvivor(id="M7", file=m.file, line=m.line, operator=m.operator,
+                         snippet=m.snippet,
+                         reason="mutant not caught by the suite (test-adequacy gap)")
+    return s, m
+
+
+def test_equivalent_mutant_flag_keyless_is_untouched(keyless, tmp_path):
+    from audit_core.models import MutationResults
+    from audit_core.phases.p5_dynamic_analysis.mutation_testing import flag_equivalent_mutants
+
+    s, m = _survivor()
+    flag_equivalent_mutants([s], [m], repo=tmp_path, output_dir=tmp_path)
+    assert "jev" not in MutationResults(survivors=[s]).to_dict()["survivors"][0]
+
+
+def test_renamed_local_reads_equivalent_and_stays_a_survivor(stub, tmp_path):
+    from audit_core.models import MutationResults
+    from audit_core.phases.p5_dynamic_analysis.mutation_testing import flag_equivalent_mutants
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "V.sol").write_text(MUT_SRC)
+    stub.answers["equivalent"] = lambda st, q: (
+        0.93 if st["mutation"]["original"].replace("tmp", "tmp2") == st["mutation"]["mutated"]
+        else 0.1)
+    s, m = _survivor()
+    flag_equivalent_mutants([s], [m], repo=tmp_path, output_dir=tmp_path)
+    row = MutationResults(survivors=[s], survived=1).to_dict()
+    assert row["survived"] == 1 and len(row["survivors"]) == 1
+    assert row["survivors"][0]["jev"]["equivalent"]["state"] == "yes"
+    assert "uint256 tmp = a + 1" in stub.calls[0][0]["function"]  # the enclosing body

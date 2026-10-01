@@ -4403,6 +4403,10 @@ class MutationSurvivor:
     operator: str = ""
     snippet: str = ""
     reason: str = ""
+    #: The typed model's ``equivalent`` Noul: is the mutant semantically the
+    #: original (#3794)? The row stays a survivor either way. Absent when the
+    #: model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4521,6 +4525,10 @@ class DischargeCrossCheck:
     mutantsKilled: int = 0
     divergence: bool = False
     note: str = ""
+    #: The typed model's proposed ``cause`` of a divergence (#3794): a proposal
+    #: for the human the flag is for, never a resolution of it. Absent when the
+    #: model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

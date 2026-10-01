@@ -5651,6 +5651,7 @@ async def invariant_kill_rate(
             o, "p5_dynamic_analysis", "invariant-discharge.json") or None,
         max_mutants=max_mutants,
         skip_tools=skip_tools,
+        output_dir=p5,
     )
     return await _write_and_return(
         p5 / "invariant-kill-rate.json",
