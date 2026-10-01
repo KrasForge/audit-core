@@ -1094,6 +1094,13 @@ class Fingerprint(_Artefact):
     scope: Scope = field(default_factory=Scope)
     compiler: Compiler = field(default_factory=Compiler)
     upgradeModel: str = ""
+    #: The same three-state claim as ``scope.upgradeSurface``: ``detected``,
+    #: ``none-found`` (source was scanned and no upgrade surface matched) or
+    #: ``unknown`` (nothing to scan, or the typed answer was unsure). An empty
+    #: ``upgradeModel`` alone read as "not upgradeable", the one claim a
+    #: pattern scan is not entitled to make, and p1 had no field to say less.
+    #: (#3412, #3823)
+    upgradeSurface: str = ""
     #: The largest in-scope contract — the one a harness, a spec scaffold or a
     #: member lookup binds to by default. FIVE readers (`prepare_invariant_
     #: expressions`, `design_model_check`, `two_instance_harness`,

@@ -185,13 +185,14 @@ Protocol category, ERCs, compiler, upgrade model, and the fingerprint families.
 | `chains` | `list[str]` | Target chains |
 | `scope` / `compiler` | `Scope` / `Compiler` | Surface + toolchain |
 | `upgradeModel` | `str` | Proxy/immutable/etc. |
+| `upgradeSurface` | `str` | `detected` / `none-found` / `unknown`, the claim shape p0 uses |
 | `ercsDetected` | `list[str]` | Standards in use |
 | `assemblyUsed` | `bool` | Inline-assembly flag |
 | `dependencies` | `list[Dependency]` | External deps |
 | `metadataFingerprints` / `selectorFingerprints` / `abiFingerprints` / `structuralFingerprints` / `similarityFingerprints` | `list[…]` | Fingerprint families |
 | `compositionModel` | `str` | How contracts compose |
 
-*(+14 more, see `models.py`, incl. `complexityMetrics`, `storagePatterns`, `panicCount`/`unwrapCount` for packs)*
+*(+15 more, see `models.py`, incl. `complexityMetrics`, `storagePatterns`, `panicCount`/`unwrapCount` for packs, and `jev`, the typed-decision answers, absent without `TYPESAFE_API_KEY`)*
 
 ### `actors.json`: `Actors`
 Privileged roles and the authorization model.

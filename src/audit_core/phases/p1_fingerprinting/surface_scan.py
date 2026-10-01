@@ -1274,6 +1274,20 @@ def run_surface_scan(
         # or a two-instance harness most usefully binds to. (#3574)
         fp.primaryContract = primary_name
 
+    # The three-state claim p0 already carries, so an empty p1 upgradeModel can
+    # no longer read as "not upgradeable". Without the key it is the regex's
+    # value; with it, row 0.1's per-family answers shared with p0. (#3823)
+    fp.upgradeSurface = (
+        "detected" if fp.upgradeModel
+        else "none-found" if source_files else "unknown")
+    if not is_soroban and jev.enabled():
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        decided_upgrade = jev_p1.decide_upgrade_model(
+            repo, source_files, fp.upgradeModel, output_dir=output_dir)
+        if decided_upgrade is not None:
+            fp.upgradeModel, fp.upgradeSurface, fp.jev["upgradeModel"] = decided_upgrade
+
     # One Noul per bucket over the comment-stripped skeleton, with p0's
     # protocol type as an upstream fact. A bucket the model answers with
     # confidence replaces the keyword verdict; an unsure one keeps it. (#3806)

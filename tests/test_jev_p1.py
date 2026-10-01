@@ -339,3 +339,80 @@ def test_1_3_unsure_keeps_the_regex_and_says_so(tmp_path, monkeypatch):
     fp = run_surface_scan(repo, {}, {}, output_dir=_p1(tmp_path), skip_tools=True).to_dict()
     assert fp["ercsDetected"] == ["ERC-20"]
     assert "ERC-20 in src/Router.sol" in fp["coverageLimitation"]
+
+
+# ── 1.4 upgrade model shares row 0.1 (#3823) ────────────────────────────────
+
+_BARE_INIT = {
+    "src/Thing.sol": (
+        "pragma solidity ^0.8.0;\nimport './Initializable.sol';\n"
+        "contract Thing is Initializable {\n"
+        "  uint x;\n  function initialize() external initializer { x = 1; }\n}\n"),
+}
+_UUPS = {
+    "src/Impl.sol": (
+        "pragma solidity ^0.8.0;\n"
+        "contract Impl is UUPSUpgradeable, Initializable {\n"
+        "  function initialize() external initializer {}\n"
+        "  function _authorizeUpgrade(address) internal override {}\n}\n"),
+}
+
+
+def _upgrade_rule(yes: set[str]):
+    def rule(name, q, state):
+        if name.startswith("upgrade."):
+            return 0.95 if name[len("upgrade."):] in yes else 0.05
+        return None
+    return rule
+
+
+def test_1_4_keyless_claim_holds_the_regex_value(tmp_path, keyless):
+    from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
+
+    fp = run_surface_scan(_write(tmp_path / "a", _BARE_INIT), {}, {},
+                          output_dir=_p1(tmp_path), skip_tools=True).to_dict()
+    # Today's regex counts a bare Initializable; keyless keeps that, and the new
+    # claim field says what the regex claimed.
+    assert fp["upgradeModel"] == "Initializable, initializer"
+    assert fp["upgradeSurface"] == "detected"
+    assert not _has_jev(fp)
+    fp = run_surface_scan(_write(tmp_path / "b", {"src/A.sol": "contract A {}\n"}), {}, {},
+                          output_dir=_p1(tmp_path / "b2"), skip_tools=True).to_dict()
+    assert fp["upgradeModel"] == "" and fp["upgradeSurface"] == "none-found"
+
+
+def test_1_4_bare_initializable_sets_no_upgrade_model(tmp_path, monkeypatch):
+    from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
+
+    keyed(monkeypatch, _upgrade_rule(set()))
+    fp = run_surface_scan(_write(tmp_path / "repo", _BARE_INIT), {}, {},
+                          output_dir=_p1(tmp_path), skip_tools=True).to_dict()
+    assert fp["upgradeModel"] == ""
+    assert fp["upgradeSurface"] == "none-found"
+    assert fp["jev"]["upgradeModel"]["heuristicValue"] == "Initializable, initializer"
+
+
+def test_1_4_p0_and_p1_report_one_model_under_one_id(tmp_path, monkeypatch):
+    from audit_core import jev_questions
+    from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
+
+    repo = _write(tmp_path / "repo", _UUPS)
+    keyed(monkeypatch, _upgrade_rule({"UUPS"}))
+    p0 = jev_questions.ask_file_facts(repo, ["src/Impl.sol"],
+                                      output_dir=tmp_path / "out" / "p0_scoping", phase="p0")
+    families, surface, _ = jev_questions.upgrade_claim(p0)
+    fp = run_surface_scan(repo, {}, {}, output_dir=_p1(tmp_path), skip_tools=True).to_dict()
+    assert fp["upgradeModel"] == "UUPS, InitializerBased"
+    assert families == ["UUPS"] and fp["upgradeSurface"] == surface == "detected"
+    rec = fp["jev"]["upgradeModel"]["families"]["UUPS"]["src/Impl.sol"]
+    assert rec["decisionId"] == p0["src/Impl.sol"].get("upgrade.UUPS").decisionId
+
+
+def test_1_4_unsure_is_unknown_not_none_found(tmp_path, monkeypatch):
+    from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
+
+    keyed(monkeypatch, lambda name, q, state: 0.5 if name.startswith("upgrade.") else None)
+    fp = run_surface_scan(_write(tmp_path / "repo", _BARE_INIT), {}, {},
+                          output_dir=_p1(tmp_path), skip_tools=True).to_dict()
+    assert fp["upgradeSurface"] == "unknown"
+    assert fp["upgradeModel"] == "Initializable, initializer"

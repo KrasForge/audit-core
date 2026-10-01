@@ -352,3 +352,43 @@ def decide_ercs(
             f"the typed model was unsure whether {len(unsure)} regex ERC hit(s) "
             f"are implementations, so the regex value is kept for them: {shown}")
     return ercs, {"heuristicValue": list(heuristic), "perFile": per_file}, limitation
+
+
+# ── 1.4 upgrade model, sharing row 0.1's answer (#3823) ─────────────────────
+
+
+def decide_upgrade_model(
+    repo: Path, files: list[Path], heuristic: str, *, output_dir: Path | None,
+) -> tuple[str, str, dict] | None:
+    """``(upgradeModel, upgradeSurface, record)`` from the shared family answers.
+
+    p1 used to run its own regex with different rules from p0's, count a bare
+    ``Initializable`` as an upgrade pattern, and have no claim field, so the
+    two phases could report different models for one checkout. The answers are
+    row 0.1's, asked once per file and shared with p0 under one decision id;
+    the model string is built exactly as p0 builds it (families in report
+    order, ``InitializerBased`` appended only beside a proxy family), so an
+    initializer alone sets no upgrade model. An unsure answer reports the
+    surface ``unknown`` and leaves the regex string in place rather than
+    blanking it.
+    """
+    from audit_core.phases.p0_scoping.scope_recon import _INITIALIZER_PATTERN
+
+    rels = [_rel(repo, f) for f in files]
+    answers = jev_questions.ask_file_facts(repo, rels, output_dir=output_dir, phase=PHASE)
+    if not answers:
+        return None
+    families, surface, records = jev_questions.upgrade_claim(answers)
+    rec = {"heuristicValue": heuristic, "surface": surface, "families": records}
+    if surface == jev_questions.SURFACE_DETECTED:
+        init = False
+        for f in files:
+            try:
+                init = init or bool(_INITIALIZER_PATTERN.search(f.read_text(errors="replace")))
+            except OSError:
+                continue
+        model = ", ".join([*families, *(["InitializerBased"] if init else [])])
+        return model, surface, rec
+    if surface == jev_questions.SURFACE_NONE_FOUND:
+        return "", surface, rec
+    return heuristic, surface, rec
