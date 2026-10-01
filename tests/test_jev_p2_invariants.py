@@ -215,3 +215,66 @@ def test_apply_keyless_unchanged(keyless, tmp_path):
 
     res = apply_invariant_expressions(_inv_file(), {"a1": "target.totalSupply() >= 1"})
     assert "validationWarning" not in json.dumps(res) and "jev" not in json.dumps(res)
+
+
+# ── 2.30 blank-expression triage (#3876) ──────────────────────────────────
+
+
+def _blank_invariants() -> dict:
+    return {"accounting": [
+        {"id": "e-scenario", "description": "only the owner may set the fee",
+         "category": "authorization", "related": ["BasketIndex.setOracle"], "expression": ""},
+        {"id": "e-predicate", "description": "units never exceed issued supply",
+         "category": "accounting", "related": ["BasketIndex.issue"], "expression": ""},
+        {"id": "e-none", "description": "the community stays friendly",
+         "category": "economic", "related": [], "expression": ""},
+    ]}
+
+
+def _triage_rule(name, q, state):
+    desc = state["invariant"]["description"]
+    if name == "encodability":
+        if "owner" in desc:
+            return ("scenario", 0.9)
+        if "units" in desc:
+            return ("predicate", 0.9)
+        return ("not-encodable", 0.9)
+    if name == "contract":
+        return ("BasketIndex", 0.9)
+    return None
+
+
+def test_task_file_keyless_unchanged(keyless, tmp_path):
+    from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+        prepare_invariant_expression_tasks,
+    )
+
+    repo = write_repo(tmp_path, {"Index.sol": INDEX})
+    plain = prepare_invariant_expression_tasks(_blank_invariants())
+    got = prepare_invariant_expression_tasks(_blank_invariants(), repo=repo,
+                                             output_dir=tmp_path / "p2_threat_modeling")
+    assert got == plain
+    assert [t["invariantId"] for t in got["tasks"]] == ["e-scenario", "e-predicate", "e-none"]
+
+
+def test_tasks_carry_the_pre_score_and_predicates_come_first(keyed, tmp_path):
+    from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+        prepare_invariant_expression_tasks,
+    )
+
+    keyed(_triage_rule)
+    out = tmp_path / "p2_threat_modeling"
+    res = prepare_invariant_expression_tasks(
+        _blank_invariants(), repo=write_repo(tmp_path, {"Index.sol": INDEX}), output_dir=out)
+    tasks = res["tasks"]
+    assert [t["invariantId"] for t in tasks][0] == "e-predicate"
+    assert len(tasks) == 3  # not-encodable never removes a task
+    for t in tasks:
+        assert {"encodability", "contract", "members"} <= set(t["jev"])
+        assert t["jev"]["encodability"]["decisionId"]
+        assert "issue" in t["jev"]["members"]
+    # No task carries a model-written expression.
+    assert "expression" not in json.dumps([t["jev"] for t in tasks])
+    written = json.loads((out / "invariant-expression-tasks.json").read_text())
+    assert written["tasks"][0]["invariantId"] == "e-predicate"
+    _ids_resolve(res, tmp_path)

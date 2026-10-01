@@ -5952,6 +5952,11 @@ class InvariantExpressionTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: The typed pre-score: ``encodability`` (predicate / scenario /
+    #: not-encodable), ``contract`` and the candidate ``members`` it concerns,
+    #: with decision ids. Triage only; nothing here is an expression. Absent
+    #: when the model is off. (#3876)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

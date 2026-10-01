@@ -6357,6 +6357,7 @@ async def prepare_invariant_expressions(
     target = str(fingerprint.get("primaryContract") or "")
     result = prepare_invariant_expression_tasks(
         invariants, public_members=list(public_members(r, target)), output_dir=p2,
+        repo=r,
     )
     return await _write_and_return(
         p2 / "invariant-expression-tasks.json", result, ctx

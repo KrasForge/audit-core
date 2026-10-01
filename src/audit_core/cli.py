@@ -6553,7 +6553,7 @@ def _cmd_invariant_expressions_prepare(args: argparse.Namespace) -> None:
     target = args.target_type or str(fingerprint.get("primaryContract") or "")
     result = prepare_invariant_expression_tasks(
         invariants or {}, public_members=list(public_members(repo, target)),
-        output_dir=p2_dir,
+        output_dir=p2_dir, repo=repo,
     )
     _emit(p2_dir / "invariant-expression-tasks.json", result,
           markdown=getattr(args, "markdown", False))
