@@ -5045,6 +5045,7 @@ async def derive_invariants(
         writes_by_function=writes,
         sample_provenance=supply.to_dict(),
         changed_surface=changed,
+        output_dir=p5,
     )
     return await _write_and_return(
         p5 / "invariant-derivation.json",

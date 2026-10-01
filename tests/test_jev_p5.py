@@ -709,3 +709,63 @@ def test_same_property_two_ways_yields_one_merge_proposal(stub, tmp_path):
     marked = [e for e in result["invariants"] if e.get("jev", {}).get("sameProperty")]
     assert len(marked) == 2
     assert proposals[0]["decisionId"] in _decisions(tmp_path / "audit")
+
+
+# ── 5.4 derived-invariant fuzz priority (#3734) ────────────────────────────
+
+VAULT_SRC = """
+pragma solidity ^0.8.20;
+contract Vault is ERC4626 {
+    function convertToAssets(uint256 s) public view returns (uint256) {}
+    function convertToShares(uint256 a) public view returns (uint256) {}
+    function totalAssets() public view returns (uint256) {}
+    function totalSupply() public view returns (uint256) {}
+    function balanceOf(address a) public view returns (uint256) {}
+    function deposit(uint256 a) external {}
+}
+"""
+
+
+def _derive(output_dir):
+    from audit_core.phases.p5_dynamic_analysis.invariant_derivation import (
+        run_invariant_derivation,
+    )
+
+    return run_invariant_derivation(
+        Path("."), [("src/Vault.sol", VAULT_SRC)],
+        value_flow={"tokenSurface": {"feeOnTransfer": True}}, output_dir=output_dir)
+
+
+def test_derivation_keyless_is_untouched(keyless, tmp_path):
+    from audit_core.phases.p5_dynamic_analysis.invariant_derivation import _derive as core
+
+    plain = core(Path("."), [("src/Vault.sol", VAULT_SRC)],
+                 value_flow={"tokenSurface": {"feeOnTransfer": True}}).to_dict()
+    assert _derive(tmp_path).to_dict() == plain
+    assert "jev" not in _walk_keys(plain)
+
+
+def test_fuzz_priority_reorders_but_keeps_the_set(keyless, tmp_path, monkeypatch):
+    off = _derive(tmp_path).to_dict()
+    monkeypatch.setenv(jev.API_KEY_ENV, "k")
+    # Score the alphabetically last template highest: an order the template
+    # severity would never produce.
+    last = sorted(i["id"] for i in off["candidateInvariants"])[-1]
+    last_desc = next(i["description"] for i in off["candidateInvariants"] if i["id"] == last)
+    jev.set_transport(Stub({"fuzzPriority": lambda s, q: 4.0 if s["invariant"] == last_desc
+                            else 0.0}))
+    out = tmp_path / "audit" / "p5_dynamic_analysis"
+    out.mkdir(parents=True)
+    on = _derive(out).to_dict()
+    assert sorted(i["id"] for i in on["candidateInvariants"]) == sorted(
+        i["id"] for i in off["candidateInvariants"])
+    assert on["candidateInvariants"][0]["id"] == last
+    recs = _decisions(tmp_path / "audit")
+    for inv in on["candidateInvariants"]:
+        rec = inv["jev"]["fuzzPriority"]
+        assert rec["heuristicValue"] == inv["severity"]
+        assert recs[rec["decisionId"]]["consumer"].startswith(
+            "p5_dynamic_analysis/invariant-derivation.json#candidateInvariants[")
+    strip = [{k: v for k, v in i.items() if k != "jev"} for i in on["candidateInvariants"]]
+    assert sorted(strip, key=lambda i: i["id"]) == sorted(
+        off["candidateInvariants"], key=lambda i: i["id"])

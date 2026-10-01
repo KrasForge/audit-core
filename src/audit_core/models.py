@@ -4173,6 +4173,10 @@ class DerivedInvariant:
     # as e.g. ``is_erc4626("Vault")`` — so "why did this invariant fire here?" is
     # inspectable, not a templated assertion string.
     preconditions: list[str] = field(default_factory=list)
+    #: The typed-model ``fuzzPriority`` Score that ordered this candidate, with
+    #: the template ``severity`` as its heuristicValue (#3734). Absent when the
+    #: model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
