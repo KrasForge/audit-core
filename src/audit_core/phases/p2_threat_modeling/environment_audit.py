@@ -1142,6 +1142,108 @@ def _scan_external_state_dependencies(
     return results
 
 
+# ── typed-decision model: classify each read from its body (#3746) ─────────
+#
+# The labels above come from a ±15-line window: a bare ``block.number`` nearby
+# once flipped a read to validated (#1825). With the model on, each read site
+# is asked four questions in one request over the reading function's body and
+# its contract skeleton. A label replaces the regex label only when its answer
+# clears the bar, a Noul "validated" replaces ``validationFound`` only when it
+# reads yes or no, and the regex values stay beside them as heuristicValue.
+# The note text is the regex's and is left alone: it explains the regex value.
+
+_READ_TYPES: tuple[str, ...] = tuple(sorted(set(_DEPENDENCY_METHODS.values())))
+_TEMPORAL_WINDOWS: dict[str, str] = {
+    "in-tx": "manipulable within one transaction (spot value, flash-loanable)",
+    "cross-block": "needs multi-block protection (TWAP, commit-reveal, staleness bound)",
+    "validated": "a multi-block or staleness guard protects this read",
+}
+_READ_RISK_LEVELS: tuple[str, ...] = ("low", "medium", "high", "critical")
+
+
+def _read_questions(dep: ExternalStateDependency) -> dict:
+    from audit_core.jev import Choice, Noul, Score
+
+    call = dep.externalCall
+    return {
+        "dependencyType": Choice.of(
+            f"What kind of external state does {call} in {dep.function} read?",
+            _READ_TYPES),
+        "temporalWindow": Choice.of(
+            f"Over what window can an attacker manipulate the value {call} "
+            f"returns, as {dep.function} uses it?", _TEMPORAL_WINDOWS),
+        "validated": Noul(
+            f"Is the value {call} returns validated before {dep.function} uses "
+            f"it (staleness, round completeness, bounds or deviation checked "
+            f"on THIS value, not an unrelated check nearby)?"),
+        "risk": Score(
+            f"How much can manipulating the value {call} returns move funds "
+            f"through {dep.function}?", _READ_RISK_LEVELS),
+    }
+
+
+def _jev_external_reads(
+    deps: list[ExternalStateDependency], repo: Path, output_dir: Path | None,
+) -> None:
+    """Ask the four questions per read site. In place; nothing with the model off."""
+    from audit_core import jev
+
+    if not deps or not jev.enabled():
+        return
+    from audit_core.jev_state import function_state
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    requests = []
+    asked: list[ExternalStateDependency] = []
+    for dep in deps:
+        if not dep.function or dep.function == "<unknown>":
+            continue
+        state = function_state(repo, dep.file, dep.function, context={
+            "externalCall": dep.externalCall, "regexDependencyType": dep.dependencyType})
+        if "skippedReason" in state:
+            continue
+        requests.append((state, _read_questions(dep),
+                         f"{jev_p2.THREAT_MODEL}#externalStateDependencies"
+                         f"[{dep.file}:{dep.function}:{dep.externalCall}]"))
+        asked.append(dep)
+    results = jev_p2.session(output_dir).ask_many(requests)
+    for dep, r in zip(asked, results, strict=True):
+        if r:
+            _apply_read_answers(dep, r)
+
+
+def _apply_read_answers(dep: ExternalStateDependency, result) -> None:
+    from audit_core import jev
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    rec: dict = {}
+    a = result.get("dependencyType")
+    if a is not None:
+        label = jev.choice_label(a)
+        rec["dependencyType"] = a.record(heuristicValue=dep.dependencyType)
+        if label in _READ_TYPES:
+            dep.dependencyType = label
+    a = result.get("temporalWindow")
+    if a is not None:
+        label = jev.choice_label(a)
+        rec["temporalWindow"] = a.record(heuristicValue=dep.temporalWindow)
+        if label in _TEMPORAL_WINDOWS:
+            dep.temporalWindow = label
+    a = result.get("validated")
+    if a is not None:
+        st = jev.noul_state(a)
+        rec["validationFound"] = a.record(heuristicValue=dep.validationFound, state=st)
+        if st != "unknown":
+            dep.validationFound = st == "yes"
+    a = result.get("risk")
+    if a is not None:
+        label = jev_p2.score_label(a, _READ_RISK_LEVELS)
+        rec["risk"] = a.record(heuristicValue=dep.risk)
+        if label:
+            dep.risk = label
+    dep.jev = rec
+
+
 def _dedup_assumptions(
     assumptions: list[EnvironmentAssumption],
 ) -> list[EnvironmentAssumption]:
@@ -1504,6 +1606,7 @@ def run_environment_audit(
         ext_deps = _scan_soroban_external_state_dependencies(repo, scope)
     else:
         ext_deps = _scan_external_state_dependencies(repo, scope)
+        _jev_external_reads(ext_deps, repo, output_dir)
     _log(f"identified {len(ext_deps)} external state dependencies")
 
     result = ThreatModel(

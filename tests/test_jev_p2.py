@@ -458,3 +458,76 @@ def test_2_4_assumption_with_no_candidate_is_not_asked(keyed, nonce_repo, out):
     a = _assumption("Zzzz qqqq xxxx")
     _jev_enforcement([a], nonce_repo, {}, out, is_soroban=False)
     assert fake.calls == [] and a.jev == {}
+
+
+# ── 2.5 external state read classified from its body (#3746) ──────────────
+
+READ_SOL = """\
+pragma solidity ^0.8.0;
+interface IOracle { function latestAnswer() external view returns (int256); }
+contract R {
+    IOracle oracle;
+    uint256 lastBlock;
+    function price() external returns (uint256) {
+        lastBlock = block.number; // unrelated: not stale-checking anything
+        return uint256(oracle.latestAnswer());
+    }
+}
+"""
+
+
+@pytest.fixture
+def read_repo(tmp_path):
+    r = tmp_path / "rd"
+    (r / "src").mkdir(parents=True)
+    (r / "src" / "R.sol").write_text(READ_SOL)
+    return r
+
+
+def _reads(read_repo):
+    from audit_core.phases.p2_threat_modeling.environment_audit import (
+        _scan_external_state_dependencies,
+    )
+
+    deps = _scan_external_state_dependencies(read_repo, {})
+    assert deps, "fixture must produce a read site"
+    return deps
+
+
+def test_2_5_keyless_unchanged(keyless, read_repo, out):
+    from audit_core.phases.p2_threat_modeling.environment_audit import _jev_external_reads
+
+    deps = _reads(read_repo)
+    before = [d.__dict__.copy() for d in deps]
+    _jev_external_reads(deps, read_repo, out)
+    assert [d.__dict__ for d in deps] == before
+
+
+def test_2_5_unrelated_check_does_not_validate_above_threshold(keyed, read_repo, out):
+    from audit_core.phases.p2_threat_modeling.environment_audit import _jev_external_reads
+
+    def answer(state, name, q):
+        return {"validated": noul(0.1), "temporalWindow": choice("in-tx"),
+                "risk": score(3, 4), "dependencyType": choice("price-feed")}.get(name)
+
+    keyed(answer)
+    deps = _reads(read_repo)
+    deps[0].validationFound = True  # the regex shape #1825 produced
+    _jev_external_reads(deps, read_repo, out)
+    d = deps[0]
+    assert d.validationFound is False
+    assert d.jev["validationFound"]["heuristicValue"] is True
+    assert d.temporalWindow == "in-tx" and d.risk == "critical"
+    assert set(_jev_ids(d.jev)) <= _recorded(out)
+
+
+def test_2_5_low_confidence_keeps_regex_labels(keyed, read_repo, out):
+    from audit_core.phases.p2_threat_modeling.environment_audit import _jev_external_reads
+
+    keyed()
+    deps = _reads(read_repo)
+    before = (deps[0].dependencyType, deps[0].temporalWindow, deps[0].risk, deps[0].validationFound)
+    _jev_external_reads(deps, read_repo, out)
+    d = deps[0]
+    assert (d.dependencyType, d.temporalWindow, d.risk, d.validationFound) == before
+    assert d.jev["risk"]["heuristicValue"] == before[2]

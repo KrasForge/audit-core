@@ -2714,6 +2714,10 @@ class ExternalStateDependency:
     multiBlockProtected: bool = False
     risk: str = ""
     note: str = ""
+    #: Typed-model answers for the type, temporal window, validation and
+    #: risk, each beside the regex value as ``heuristicValue``. Empty with the
+    #: model off. (#3746)
+    jev: dict = field(default_factory=dict)
 
 
 # ── adversary-hypotheses.json (Phase 2.1.7) ─────────────────────────────────
