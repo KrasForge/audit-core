@@ -1,6 +1,6 @@
 # Jev integration: the per-phase decision map
 
-Status: **survey and proposal**. Nothing here is built yet. Tracking: #3710
+Status: **in progress**. Tier 0 (the client, the decision record, the state helper, the doctor and validate checks, the bugbench sweep and the cache) is built: `audit_core/jev.py`, `audit_core/jev_state.py`. Tracking: #3710
 (epic), with one group issue per section below (#3711 Tier 0, #3712 to #3722
 Phases 0 to 10, #3723 the defects in §5) and one sub-issue per table row. This document is the
 result of reading every phase module for the places where the framework makes a
@@ -165,6 +165,48 @@ against the FP budget has been measured. The first three things to measure:
 2. The p2 review-queue Score against where the labelled bugs actually sit.
 3. The p7 impact-category Choice and access-level Choice against the platform's
    judged severities on the contest corpora.
+
+### 2.8 The consumer pattern (as built)
+
+Every consumer follows the same five steps, so a reviewer can check one shape:
+
+```python
+from audit_core import jev
+from audit_core.jev import Noul, Choice, Score
+from audit_core.jev_state import function_state, window_state
+
+if jev.enabled():                                   # 1. gate: off = today's code path, unchanged
+    state = function_state(repo, file, fn, context={"finding": f})   # 2. code as state
+    if "skippedReason" not in state:
+        r = jev.ask(state, {                        # 3. every question about this state, one request
+            "accessLevel": Choice.of("Who can call ...?", ACCESS_LEVELS),
+            "guarded": Noul("Can an unprivileged caller reach ...?"),
+        }, output_dir=out_dir, phase="p7",
+           consumer="p7_severity_triage/severity-prep.json#findings[3]")
+        a = r.get("accessLevel")
+        if a is not None:                           # 4. a low-confidence answer is "unknown"
+            label = jev.choice_label(a)
+            if not row.accessLevel and label != "unknown":   # never clobber a value
+                row.accessLevel = label
+            row.jev = {"accessLevel": a.record(heuristicValue=old)}  # 5. provenance beside the value
+```
+
+- **Off is unchanged.** With no key, `jev.enabled()` is false and nothing is
+  asked, written or added. A `jev` key is only ever written beside an answer;
+  `_Artefact.to_dict` drops an empty one, so a dataclass may declare
+  `jev: dict = field(default_factory=dict)` without changing keyless bytes.
+- **Many states, one pass.** `jev.ask_many([(state, questions, consumer), ...])`
+  runs them concurrently. `jev.Session(output_dir, phase)` collects the skip
+  reasons so a producer can record one `skippedReason`.
+- **Reading answers.** `noul_state(a)` gives `yes` / `no` / `unknown` with the
+  `NOUL_YES` / `NOUL_NO` thresholds; `choice_label(a)` gives the label or
+  `unknown` below `CHOICE_MIN_CONFIDENCE`; a Score's `a.value` is the expected
+  level (a float, ideal as a sort key) and `a.level` the most likely level.
+- **What a consumer may write:** a sort key, a pre-score on a task, a
+  `flaggedForReview`-style flag, a blank field (never a filled one), a
+  three-state claim at `unknown` when unsure, or the record beside a heuristic
+  value. Never `status`, `verified`, `poc.verified`, `matchesRiskCluster` or
+  `recordKind`, and never anything in §2.5.
 
 ## 3. The per-phase map
 
