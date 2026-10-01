@@ -115,6 +115,35 @@ def source_index(repo: Path | str, scope: Mapping | None = None) -> tuple[FnRef,
     return out
 
 
+def import_sites(
+    repo: Path | str, needle: str, scope: Mapping | None = None, *, limit: int = 20,
+) -> list[str]:
+    """``file:line: text`` of each in-scope ``import`` line naming *needle*."""
+    from audit_core.sol_scope import in_scope_sol_files
+
+    if not needle:
+        return []
+    root = Path(repo)
+    low = needle.lower()
+    out: list[str] = []
+    try:
+        files = in_scope_sol_files(root, dict(scope) if isinstance(scope, Mapping) else None)
+    except OSError:
+        return []
+    for rel in files:
+        try:
+            lines = (root / rel).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for i, line in enumerate(lines, 1):
+            s = line.strip()
+            if s.startswith("import") and low in s.lower():
+                out.append(f"{rel}:{i}: {s}")
+                if len(out) >= limit:
+                    return out
+    return out
+
+
 def terms_of(*texts: Any) -> list[str]:
     """The distinctive lower-case words of *texts*, first-seen order."""
     seen: dict[str, None] = {}
@@ -234,6 +263,20 @@ def score_label(answer: Answer | None, levels: Sequence[str]) -> str:
     assert answer is not None
     lvl = answer.level
     return levels[lvl] if 0 <= lvl < len(levels) else ""
+
+
+def merge_tm_jev(result: Any, existing_tm: Mapping | None, key: str, value: Any) -> None:
+    """Set ``threat-model.json`` ``jev[key]``, keeping the other producers' keys.
+
+    The CLI and MCP merge a producer's ThreatModel over the accumulated one
+    with a top-level ``update``, so a producer that wrote ``jev`` without the
+    keys already there would erase another producer's record.
+    """
+    prior = (existing_tm or {}).get("jev") if isinstance(existing_tm, Mapping) else None
+    merged = dict(prior) if isinstance(prior, Mapping) else {}
+    merged.update(result.jev or {})
+    merged[key] = value
+    result.jev = merged
 
 
 def session(output_dir: Path | str | None) -> jev.Session:

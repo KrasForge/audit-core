@@ -497,15 +497,22 @@ def _boundaries_from_soroban_patterns(
     return results
 
 
-def _boundaries_from_attack_surface(attack_surface: dict) -> list[TrustBoundary]:
+def _boundaries_from_attack_surface(
+    attack_surface: dict,
+    answers: Mapping[int, tuple[JevResult, bool]] | None = None,
+    filtered: list[dict] | None = None,
+) -> list[TrustBoundary]:
     """Extract boundaries from dependencies and async boundaries.
 
     Only dependencies with evidence of runtime use become boundaries: see
-    :func:`_is_runtime_dependency`.
+    :func:`_is_runtime_dependency`. *answers* maps a dependency's index to the
+    typed-model answer about it and whether in-scope source imports it
+    (#3742); every dependency kept out while the model was asked is appended
+    to *filtered* with its probability and decision id.
     """
     results: list[TrustBoundary] = []
 
-    for dep in attack_surface.get("dependencies", []) or []:
+    for idx, dep in enumerate(attack_surface.get("dependencies", []) or []):
         dep_name = dep.get("name", "")
         dep_type = dep.get("type", "")
         # A build-time devDependency is not a runtime trust boundary. Emitting
@@ -514,7 +521,13 @@ def _boundaries_from_attack_surface(attack_surface: dict) -> list[TrustBoundary]
         # scenarios named "Exploit boundary: Protocol to eslint". Only a
         # dependency whose code the contracts actually import can carry data
         # across a trust boundary at runtime. (#3313)
-        if dep_name and not _is_runtime_dependency(dep):
+        runtime = _is_runtime_dependency(dep)
+        record: dict = {}
+        if dep_name and answers and idx in answers:
+            runtime, record = _apply_dependency_answer(runtime, *answers[idx])
+            if not runtime and filtered is not None:
+                filtered.append({"name": dep_name, **record})
+        if dep_name and not runtime:
             continue
         if dep_name:
             results.append(TrustBoundary(
@@ -522,6 +535,7 @@ def _boundaries_from_attack_surface(attack_surface: dict) -> list[TrustBoundary]
                 crossingData=f"External dependency ({dep_type})",
                 assumptions=dep.get("bugFamilies", []),
                 riskLevel="medium",
+                jev={"runtimeDependency": record} if record else {},
             ))
 
     for ab in attack_surface.get("asyncBoundaries", []) or []:
@@ -558,6 +572,66 @@ def _is_runtime_dependency(dep: dict) -> bool:
     if str(dep.get("type") or "") != "npm":
         return True
     return bool(dep.get("files")) or bool(dep.get("bugFamilies"))
+
+
+# ── typed-decision model: is the dependency crossed at runtime? (#3742) ─────
+#
+# The evidence test above reads package metadata. The model reads the import
+# sites and the functions that name the dependency, and answers whether
+# in-scope code calls it at runtime. A "no" keeps the dependency out and lists
+# it under threat-model.json `jev.filteredDependencies` with its decision id;
+# a "yes" can add a dependency the metadata test dropped only when in-scope
+# source imports it, so the boundary count never exceeds what the code
+# imports; an unsure answer leaves the metadata test standing.
+
+_RUNTIME_DEPENDENCY = {
+    "runtime": Noul(
+        "Is this dependency called at runtime by the in-scope contracts shown "
+        "(its code is linked, inherited or called on-chain), rather than used "
+        "only for building, testing, linting or deployment?"),
+}
+
+
+def _ask_dependency_answers(
+    repo: Path, attack_surface: dict, output_dir: Path | None,
+) -> dict[int, tuple[JevResult, bool]]:
+    """One request per named dependency. Empty with the model off."""
+    if not jev.enabled():
+        return {}
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    requests = []
+    meta: list[tuple[int, bool]] = []
+    for idx, dep in enumerate((attack_surface or {}).get("dependencies", []) or []):
+        name = str((dep or {}).get("name") or "") if isinstance(dep, dict) else ""
+        if not name:
+            continue
+        sites = jev_p2.import_sites(repo, name)
+        refs = jev_p2.candidate_functions(repo, jev_p2.terms_of(name))
+        state = jev_p2.code_state(repo, refs, context={
+            "dependency": {k: dep.get(k) for k in ("name", "type", "files", "declaredRange")},
+            "importSites": sites,
+        })
+        requests.append((state, _RUNTIME_DEPENDENCY,
+                         f"{jev_p2.THREAT_MODEL}#trustBoundaries[dependency={name}]"))
+        meta.append((idx, bool(sites)))
+    results = jev_p2.session(output_dir).ask_many(requests)
+    return {idx: (r, imported) for (idx, imported), r in zip(meta, results, strict=True) if r}
+
+
+def _apply_dependency_answer(
+    heuristic: bool, result: JevResult, imported: bool,
+) -> tuple[bool, dict]:
+    a = result.get("runtime")
+    if a is None:
+        return heuristic, {}
+    state = jev.noul_state(a)
+    keep = heuristic
+    if state == "no":
+        keep = False
+    elif state == "yes" and imported:
+        keep = True
+    return keep, a.record(heuristicValue=heuristic, importedInScope=imported)
 
 
 def _merge_text(existing: str, addition: str) -> str:
@@ -682,7 +756,10 @@ def run_trust_boundaries(
     else:
         boundaries.extend(_boundaries_from_chain_checks(fingerprint, environment))
 
-    boundaries.extend(_boundaries_from_attack_surface(attack_surface))
+    filtered_deps: list[dict] = []
+    boundaries.extend(_boundaries_from_attack_surface(
+        attack_surface, _ask_dependency_answers(repo, attack_surface, output_dir),
+        filtered_deps))
     boundaries = _dedup_boundaries(boundaries)
 
     _log(f"identified {len(boundaries)} trust boundaries")
@@ -711,6 +788,10 @@ def run_trust_boundaries(
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)
+    if filtered_deps:
+        from audit_core.phases.p2_threat_modeling.jev_p2 import merge_tm_jev
+
+        merge_tm_jev(result, existing_tm, "filteredDependencies", filtered_deps)
 
     # Summary
     lines = [

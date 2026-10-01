@@ -244,3 +244,55 @@ def test_2_1_validate_passes_on_mixed_boundaries(keyed, repo, out, monkeypatch):
     (out / "threat-model.json").write_text(json.dumps(tm))
     errors = [i for i in _check_jev_decisions(out.parent) if i.severity == "error"]
     assert errors == []
+
+
+# ── 2.2 dependency is a runtime boundary (#3742) ───────────────────────────
+
+
+def _deps_surface():
+    return {"dependencies": [
+        {"name": "@openzeppelin/contracts", "type": "npm", "files": ["src/Vault.sol"]},
+        {"name": "eslint", "type": "npm", "files": [], "bugFamilies": []},
+        {"name": "prettier", "type": "npm", "files": [], "bugFamilies": []},
+    ]}
+
+
+@pytest.fixture
+def oz_repo(repo):
+    src = repo / "src" / "Vault.sol"
+    src.write_text('import "@openzeppelin/contracts/token/ERC20/IERC20.sol";\n' + VAULT_SOL)
+    return repo
+
+
+def test_2_2_keyless_unchanged(keyless, oz_repo, out):
+    from audit_core.phases.p2_threat_modeling.trust_boundaries import run_trust_boundaries
+
+    tm = run_trust_boundaries(oz_repo, {}, {}, _deps_surface(), {}, output_dir=out).to_dict()
+    assert [b["name"] for b in tm["trustBoundaries"]] == ["Protocol to @openzeppelin/contracts"]
+    assert _no_jev_anywhere(tm)
+
+
+def test_2_2_model_yes_cannot_exceed_what_the_code_imports(keyed, oz_repo, out):
+    from audit_core.phases.p2_threat_modeling.trust_boundaries import run_trust_boundaries
+
+    keyed(lambda s, n, q: noul(0.99))
+    tm = run_trust_boundaries(oz_repo, {}, {}, _deps_surface(), {}, output_dir=out).to_dict()
+    dep_bounds = [b for b in tm["trustBoundaries"] if b["name"].startswith("Protocol to ")]
+    assert len(dep_bounds) <= 1  # only one dependency is imported by in-scope code
+    filtered = tm["jev"]["filteredDependencies"]
+    assert {f["name"] for f in filtered} == {"eslint", "prettier"}
+    assert all(f["decisionId"] for f in filtered)
+    assert set(_jev_ids(tm)) <= _recorded(out)
+
+
+def test_2_2_model_no_filters_and_records(keyed, oz_repo, out):
+    from audit_core.phases.p2_threat_modeling.trust_boundaries import run_trust_boundaries
+
+    keyed(lambda s, n, q: noul(0.05))
+    tm = run_trust_boundaries(oz_repo, {}, {}, _deps_surface(), {"jev": {"other": 1}},
+                              output_dir=out).to_dict()
+    assert not [b for b in tm["trustBoundaries"] if b["name"].startswith("Protocol to ")]
+    rows = {f["name"]: f for f in tm["jev"]["filteredDependencies"]}
+    assert rows["@openzeppelin/contracts"]["heuristicValue"] is True
+    assert rows["@openzeppelin/contracts"]["probability"] == 0.05
+    assert tm["jev"]["other"] == 1  # another producer's record is kept

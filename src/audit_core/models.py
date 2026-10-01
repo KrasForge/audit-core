@@ -2773,6 +2773,11 @@ class ThreatModel(_Artefact):
     #: (#3313)
     substance: dict = field(default_factory=dict)
     notes: str = ""
+    #: Typed-model records that belong to no single row, keyed by the producer
+    #: concern (``filteredDependencies``, ``suppressedAssumptions``): what the
+    #: model kept OUT of a list, with the decision id that did it, so nothing is
+    #: dropped silently. Empty, and so absent, with the model off. (#3742)
+    jev: dict = field(default_factory=dict)
 
 
 # ── invariants.json ────────────────────────────────────────────────────────
