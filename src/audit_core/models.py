@@ -7500,6 +7500,21 @@ class ScannerHealth:
 
 
 @dataclass
+class FixInducedFinding:
+    """One hazard a fix diff introduced, located on a line the diff added.
+
+    ``source`` is ``pattern`` (the 9B.4 regex re-scan) or ``rescan`` (the 9B.6
+    detector run scoped to the diff). (#3906)
+    """
+
+    detector: str = ""
+    file: str = ""
+    line: int = 0
+    source: str = ""
+    description: str = ""
+
+
+@dataclass
 class FixDiffReview:
     findingId: str = ""
     # guard-added | logic-rewrite | access-tightened | removal | unknown
@@ -7521,6 +7536,12 @@ class FixDiffReview:
     fixInducedHits: list[str] = field(default_factory=list)
     # 9B.6 — findings from a real detector run scoped to the fix diff's added lines
     diffScopedFindings: list[str] = field(default_factory=list)
+    #: Both re-scans above as structured rows (file, line, detector). The two
+    #: string lists only ever reached ``regressionRiskNotes`` as prose, so a fix
+    #: that introduced a new reentrancy or unchecked call was still reported
+    #: ``fixed``: a regression the framework itself detected could not block
+    #: sign-off. ``derive_statuses`` reads this list. (#3906)
+    fixInducedFindings: list[FixInducedFinding] = field(default_factory=list)
     #: fix | mitigation | unknown. Defaulted to `fix` for every finding on a run
     #: where nothing was read, which `derive_statuses` then consults. Only
     #: promoted off `unknown` when a diff was actually read. (#3463)

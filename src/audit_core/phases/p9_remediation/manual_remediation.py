@@ -236,6 +236,29 @@ def _verdicts_by_id(overlay: dict | None) -> dict[str, dict]:
     return out
 
 
+def _fix_induced_rows(rv: FixDiffReview | None) -> list[tuple[str, str, int]]:
+    """``(detector, file, line)`` for each hazard the fix diff introduced.
+
+    Tolerates both shapes: the dataclass 9B builds, and the plain dict a review
+    re-read from ``remediation-review.json`` carries. (#3906)
+    """
+    if rv is None:
+        return []
+    def _field(row: object, key: str) -> object:
+        return row.get(key) if isinstance(row, dict) else getattr(row, key, None)
+
+    out: list[tuple[str, str, int]] = []
+    for row in getattr(rv, "fixInducedFindings", None) or []:
+        try:
+            line = int(_field(row, "line") or 0)
+        except (TypeError, ValueError):
+            line = 0
+        out.append((
+            str(_field(row, "detector") or ""), str(_field(row, "file") or ""), line,
+        ))
+    return out
+
+
 def derive_statuses(
     remediation: dict,
     review: RemediationReview,
@@ -344,8 +367,16 @@ def derive_statuses(
         # exploit and the suite failed, with an empty note. A compensating
         # control that demonstrably does not stop the exploit is not a
         # mitigation. (#2227, #1220)
+        # A hazard the fix diff itself introduced, found by 9B's re-scans. These
+        # used to reach only `regressionRiskNotes` as prose, so a fix that added
+        # a reentrancy or an unchecked call was still `fixed`/`accept`: a
+        # regression the framework detected could not block sign-off. (#3906)
+        induced = _fix_induced_rows(rv)
+
         if poc_refutes or regression_fails:
             # Re-run PoC still lands, or the fix breaks the suite → NOT fixed.
+            status = "partial"
+        elif induced:
             status = "partial"
         elif rv is not None and rv.classification == "mitigation":
             status = "mitigated"
@@ -380,6 +411,10 @@ def derive_statuses(
                 note = "re-run PoC still succeeds (exploit-still-works)"
             elif regression_fails:
                 note = "regression suite fails after the fix"
+            elif induced:
+                note = "the fix introduces " + ", ".join(
+                    f"{d} at {f}:{ln}" for d, f, ln in induced[:3]
+                )
         else:  # acknowledged / unreviewed
             verdict = ""
 
