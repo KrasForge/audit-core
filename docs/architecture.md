@@ -8,7 +8,7 @@ module map, the artifact flow, and the data model.
 
 ## The reasoning-layer boundary
 
-**The framework makes no LLM API calls.** It is the tooling and data layer: it
+**The framework makes no generative-model calls.** It is the tooling and data layer: it
 runs analyzers, writes typed artifacts to disk, and exposes tools that sequence
 those steps. An LLM agent (Claude Code, driving the MCP server) is the
 *reasoning* layer. It decides which tool to run next, reads the artifact each one
@@ -16,7 +16,7 @@ produces, interprets findings, forms hypotheses, and writes the prose. This
 separation is deliberate and load-bearing:
 
 - The pipeline is deterministic and inspectable. The same inputs and
-  installed tools give the same artifacts, independent of any model.
+  installed tools give the same artifacts, independent of any generative model.
 - The agent's context is the scarce resource, so the framework is built to spend
   it well. Phase gating, terse returns and the source skeleton (see
   [tool-surface.md](tool-surface.md)) all exist to keep the agent lean.
@@ -25,6 +25,20 @@ separation is deliberate and load-bearing:
   `prepare_*` tool emits a task list, the agent fills it in, and an `apply_*`
   tool folds the decisions back with an audit trail. The framework never guesses
   those. It scaffolds the decision and records the answer.
+
+The boundary is about *generation*, not about models as such. A non-generative
+model, one that returns a typed label, score or probability over state the
+framework supplies (a classifier, or a typed-decision model such as TypeSafe's
+Jev), is an external tool like Slither or Halmos and is wired the same way:
+opt-in behind an API-key env var, reported by `tools_report`, skipped with a
+`skippedReason` when the key is absent, and every answer recorded with the
+question, the probability and the model version. Its output ranks and
+pre-scores. It is never a finding on its own, and an `apply_*` tool never lets
+it clobber an auditor's or the agent's decision. Two consequences follow. A run
+that used such a model is no longer reproducible bit-for-bit from the installed
+tools alone, so it records the model in `coverageLimitations`. And it sends
+target source to a third party, which matters on a private engagement, so the
+tool stays off until the key is set.
 
 ## The engine + packs model
 

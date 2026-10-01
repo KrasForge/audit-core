@@ -60,7 +60,7 @@ Two invariants hold everywhere:
   severity, p8 report, p9 remediation and p10 monitoring. See
   [below](#how-pack_bridge-feeds-the-shared-pipeline).
 
-The framework makes **no LLM API calls**. As with the EVM pipeline, *you* (Claude Code)
+The framework makes **no generative-model calls**. As with the EVM pipeline, *you* (Claude Code)
 sequence the pack verbs and interpret the artefacts.
 
 ## Capability matrix

@@ -4,13 +4,14 @@
 tools and exposes them through a CLI (265 core subcommands), an MCP server (239 tools),
 and a Claude Code integration. The framework is the tooling and data layer. An LLM agent
 is the reasoning layer that sequences the tools and interprets the artifacts, and the
-framework itself makes no LLM API calls.
+framework itself makes no generative-model calls.
 
 ## Start here
 
 - **[Getting started](getting-started.md)**. Prerequisites, install, and running your first audit three ways (CLI, MCP server, Claude Code).
 - **[Architecture](architecture.md)**. The engine + ecosystem-pack model, the module map, the artifact flow, and the reasoning-layer boundary.
 - **[Glossary](glossary.md)**. The framework and smart-contract-security terms used throughout these docs.
+- **[Jev integration](jev-integration.md)**. Survey and proposal: the ~240 per-phase decision points a non-generative typed-decision model could answer, what it must never override, and the tiered roadmap.
 
 ## Core reference
 
