@@ -417,6 +417,10 @@ class TargetProfile(_Artefact):
     #: "unknown", the same way ``Invariants.coverageLimitation`` does. (#3407)
     coverageLimitation: str = ""
     notes: str = ""
+    #: Typed-model provenance: the protocol-type Choice (#3751) and the
+    #: per-contract zk / math Noul (#3756), each beside the regex value.
+    #: Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 0.5 — effort-estimate.json ───────────────────────────────────────

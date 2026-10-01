@@ -485,3 +485,99 @@ def test_report_rows_keyless_never_asks(tmp_path, keyless, monkeypatch):
                                        fetch=True, output_dir=tmp_path)
     assert [(i.severity, i.status) for i in issues] == [("high", "fixed"), ("low", "acknowledged")]
     assert all(not i.jev for i in issues)
+
+
+# ── 0.7 protocol type, 0.8 zk / math flag ──────────────────────────────────
+
+PROFILE_REPO = {
+    "README.md": "# Pie\n\nA weighted basket of tokens you mint and redeem.\n\n## Build\n",
+    "src/Pie.sol": "pragma solidity ^0.8.0;\n"
+                   "contract Pie { function totalAssets() public view returns (uint) {}\n"
+                   "  // repairing the accounting bug; see SignatureVerifier notes\n"
+                   "  function mint(uint w) external {} }\n",
+    "src/Weights.sol": "pragma solidity ^0.8.0;\n"
+                       "contract Weights { function convertToShares(uint a) public {} }\n",
+}
+
+
+def _profile_policy(state, name, q):
+    if name == "protocolType":
+        return ("asset-management", 0.85)
+    if name == "zkOrMathHeavy":
+        return 0.05
+    return None
+
+
+def _profile(repo, out, scope=None):
+    from audit_core.phases.p0_scoping.target_profile import run_target_profile
+
+    return run_target_profile(repo, scope or {}, output_dir=out).to_dict()
+
+
+def test_target_profile_keyless_unchanged(tmp_path, keyless):
+    repo = write(tmp_path / "r", PROFILE_REPO)
+    d = _profile(repo, tmp_path / "o" / "p0_scoping")
+    assert "jev" not in d
+    assert d["protocolType"] == "vault"            # the keyword count
+    assert d["selection"]["zkOrMathHeavy"] is True  # "Verifier" in a comment
+
+
+def test_target_profile_keyed_choice_and_noul(tmp_path, stub):
+    stub.policy = _profile_policy
+    repo = write(tmp_path / "r", PROFILE_REPO)
+    out = tmp_path / "o" / "p0_scoping"
+    d = _profile(repo, out)
+    # #3410: the basket is no longer read as a vault; the count is kept.
+    assert d["protocolType"] == "asset-management"
+    assert d["jev"]["protocolType"]["heuristicValue"] == "vault"
+    assert d["priorityObjectives"]  # derived from the answered type
+    # 0.8: prose and a signature-verifier comment do not set the flag.
+    assert d["selection"]["zkOrMathHeavy"] is False
+    assert d["jev"]["zkOrMathHeavy"]["heuristicValue"] is True
+    assert set(d["jev"]["zkOrMathHeavy"]["files"]) == {"src/Pie.sol", "src/Weights.sol"}
+    assert_ids_resolve(out.parent)
+    rec = json.loads((out.parent / jev.DECISIONS_FILE).read_text())
+    pt = [r for r in rec["decisions"] if r["name"] == "protocolType"][0]
+    # The per-label distribution is on the record for p1 row 1.2.
+    assert "asset-management" in pt["probabilities"] and "vault" in pt["probabilities"]
+
+
+def test_protocol_type_does_not_depend_on_inscope_order(tmp_path, stub):
+    """#3089: no list-order tie-break once the Choice answers."""
+    stub.policy = _profile_policy
+    repo = write(tmp_path / "r", PROFILE_REPO)
+    a = _profile(repo, tmp_path / "o1" / "p0_scoping",
+                 {"inScope": ["src/Pie.sol", "src/Weights.sol"]})
+    b = _profile(repo, tmp_path / "o2" / "p0_scoping",
+                 {"inScope": ["src/Weights.sol", "src/Pie.sol"]})
+    assert a["protocolType"] == b["protocolType"] == "asset-management"
+
+
+def test_protocol_type_low_confidence_keeps_regex_and_says_so(tmp_path, stub):
+    stub.policy = lambda s, n, q: ("asset-management", 0.4) if n == "protocolType" else 0.5
+    repo = write(tmp_path / "r", PROFILE_REPO)
+    d = _profile(repo, tmp_path / "o" / "p0_scoping")
+    assert d["protocolType"] == "vault"
+    assert d["selection"]["zkOrMathHeavy"] is True
+    assert "could not settle the protocol type" in d["coverageLimitation"]
+    assert "zk / math-heavy" in d["coverageLimitation"]
+
+
+def test_explicit_protocol_type_is_never_asked(tmp_path, stub):
+    from audit_core.phases.p0_scoping.target_profile import run_target_profile
+
+    stub.policy = _profile_policy
+    repo = write(tmp_path / "r", PROFILE_REPO)
+    d = run_target_profile(repo, {}, protocol_type="lending",
+                           output_dir=tmp_path / "o" / "p0_scoping").to_dict()
+    assert d["protocolType"] == "lending" and "protocolType" not in d.get("jev", {})
+
+
+def test_zk_math_flag_matches_regex_where_regex_is_right(tmp_path, stub):
+    stub.policy = lambda s, n, q: 0.95 if "mulDiv" in text_of(s) else 0.05
+    repo = write(tmp_path / "r", {
+        "src/Math.sol": "contract M { function f(uint a) public { FullMath.mulDiv(a, 1, 2); } }\n",
+        "src/Plain.sol": "contract P { function g() public {} }\n"})
+    d = _profile(repo, tmp_path / "o" / "p0_scoping")
+    assert d["selection"]["zkOrMathHeavy"] is True
+    assert d["jev"]["zkOrMathHeavy"]["heuristicValue"] is True
