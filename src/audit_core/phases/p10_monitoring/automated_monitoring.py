@@ -31,6 +31,7 @@ from audit_core.models import (
     TraceLink,
     TriageSLA,
 )
+from audit_core.reaudit_delta import CHANGE_CLASS_ACTIONS
 from audit_core.runner import log
 
 PHASE = "10A"
@@ -667,11 +668,15 @@ def _default_diff_triggers() -> list[DiffTrigger]:
     # Actions follow doc 10.3.2's change-class → action table: an upgrade-model
     # change and a dependency bump both re-scope (they re-enter Phase 1), not a
     # lighter diff-aware audit.
+    #
+    # This used to be a second, hand-kept table with only the four on-chain
+    # classes, every row `re-scope`, while the docs described a per-change
+    # classifier that did not exist. The table is now the classifier's own
+    # (`reaudit_delta.CHANGE_CLASS_ACTIONS`), so the default rows and the
+    # per-change decisions in `reaudit-delta.json` cannot drift. (#3909)
     return [
-        DiffTrigger(trigger="upgrade", action="re-scope", reAuditPhase="1"),
-        DiffTrigger(trigger="new-deployment", action="re-scope", reAuditPhase="0"),
-        DiffTrigger(trigger="param-change", action="re-scope", reAuditPhase="2"),
-        DiffTrigger(trigger="dependency-bump", action="re-scope", reAuditPhase="1"),
+        DiffTrigger(trigger=kind, action=action, reAuditPhase=phase)
+        for kind, (action, phase) in CHANGE_CLASS_ACTIONS.items()
     ]
 
 

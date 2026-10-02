@@ -36,6 +36,7 @@ from audit_core.models import (
     SeverityDecisionTask,
     SeverityDecisionTasks,
 )
+from audit_core.redact import redact_obj
 from audit_core.runner import log
 
 PHASE = "7C-proposals"
@@ -132,13 +133,42 @@ def _index(source: dict) -> dict[str, dict]:
 #: put the condition in a summary NOTE; the diagnostic has to travel with the
 #: record, because the note is not what the agent reading this task sees.
 #: (#3668)
+#:
+#: "The finding text itself" used to be text the task did not carry: the task
+#: held the title and two all-null sub-dicts, so the grade for exactly the
+#: records with the least upstream evidence was made from a title. The text is
+#: now in ``context.finding``. (#3915)
 _NO_SIGNALS_INSTRUCTIONS = (
     "No 7A prep or 7B calibration signals exist for this record: it reached "
-    "the graded ledger without passing through them, so every context field "
-    "below is null. Grade it from the finding text itself, and state in the "
-    "justification that the calibration signals were unavailable rather than "
-    "that they were weighed."
+    "the graded ledger without passing through them, so the prep and "
+    "calibration context fields below are null. Grade it from the finding text "
+    "in context.finding (description, rootCause, impact, attackScenario, PoC "
+    "status), and state in the justification that the calibration signals were "
+    "unavailable rather than that they were weighed."
 )
+
+#: The ledger fields that make up "the finding text" a grader reads.
+_FINDING_TEXT_KEYS = (
+    "description", "rootCause", "impact", "attackScenario", "poc", "pocRuns",
+)
+
+
+def _finding_block(*rows: dict) -> dict:
+    """The finding's own text for the task, first non-blank value per key.
+
+    The graded ledger row leads; the prep / calibration rows fill a key it
+    leaves blank. Redacted, because the task file is read outside the
+    framework and finding prose can quote an RPC URL or a key. (#3915)
+    """
+    block: dict = {}
+    for key in _FINDING_TEXT_KEYS:
+        value = next(
+            (r.get(key) for r in rows
+             if isinstance(r, dict) and r.get(key) not in (None, "", [], {})),
+            None,
+        )
+        block[key] = value
+    return redact_obj(block)  # type: ignore[return-value]
 
 
 def prepare_severity_decision_tasks(
@@ -180,6 +210,7 @@ def prepare_severity_decision_tasks(
             title=str(p.get("title") or c.get("title") or g.get("title") or ""),
             targetFields=["finalSeverity", "justification"],
             context={
+                "finding": _finding_block(g, p, c),
                 "prep": {
                     "typicalSeverity": p.get("typicalSeverity"),
                     "impactCategory": p.get("impactCategory"),

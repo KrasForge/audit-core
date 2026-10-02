@@ -198,3 +198,79 @@ class TestRunReauditDelta:
         assert art["scope"]["reAuditScope"] == []
         assert art["scope"]["dependents"] == []
         assert art["counts"]["new"] == 0
+        assert art["changeDecisions"] == []
+
+
+# ── per-change decision (#3909) ─────────────────────────────────────────────
+
+class TestChangeDecisions:
+    """The p10 docs described a per-change no-op / diff-audit / re-scope
+    classifier that did not exist; every default trigger was `re-scope`."""
+
+    def test_out_of_scope_change_and_upgrade(self):
+        art = run_reaudit_delta(
+            [], [],
+            changes=[
+                {"change": "Oracle param", "kind": "param-change",
+                 "contract": "lib/Unrelated.sol"},
+                {"change": "Vault upgrade", "kind": "upgrade",
+                 "contract": "src/Vault.sol"},
+            ],
+            in_scope=["src/"],
+        )
+        got = [(d["change"], d["action"], d["reAuditPhase"])
+               for d in art["changeDecisions"]]
+        assert got == [
+            ("Oracle param", "no-op", ""),
+            ("Vault upgrade", "re-scope", "1"),
+        ]
+        assert all(d["reason"] for d in art["changeDecisions"])
+
+    def test_in_scope_code_change_is_diff_aware(self):
+        sources = {
+            "src/A.sol": "contract A {}",
+            "src/B.sol": "contract B {}",
+        }
+        art = run_reaudit_delta(
+            [], [], changed_files=["src/B.sol"], sources=sources,
+            in_scope=["src/"],
+        )
+        [d] = art["changeDecisions"]
+        assert (d["kind"], d["action"], d["reAuditPhase"]) == (
+            "code-change", "diff-aware-audit", "3")
+
+    def test_code_change_reaching_every_in_scope_file_is_full_reaudit(self):
+        sources = {
+            "src/A.sol": 'import "./B.sol";\ncontract A {}',
+            "src/C.sol": 'import "./B.sol";\ncontract C {}',
+            "src/B.sol": "contract B {}",
+        }
+        art = run_reaudit_delta(
+            [], [], changed_files=["src/B.sol"], sources=sources,
+            in_scope=["src/"],
+        )
+        assert art["changeDecisions"][0]["action"] == "full-reaudit"
+
+    def test_unknown_scope_never_reads_as_no_op(self):
+        from audit_core.reaudit_delta import classify_change
+        d = classify_change(
+            {"kind": "param-change", "contract": "lib/Unrelated.sol"},
+            in_scope=None,
+        )
+        assert d.action == "re-scope"
+
+    def test_unrecognised_class_is_conservative(self):
+        from audit_core.reaudit_delta import classify_change
+        d = classify_change({"kind": "mystery", "contract": "src/V.sol"},
+                            in_scope=["src/"])
+        assert (d.action, d.reAuditPhase) == ("re-scope", "0")
+
+    def test_default_triggers_share_the_classifier_table(self):
+        from audit_core.phases.p10_monitoring.automated_monitoring import (
+            _default_diff_triggers,
+        )
+        from audit_core.reaudit_delta import CHANGE_CLASS_ACTIONS
+        rows = {t.trigger: (t.action, t.reAuditPhase)
+                for t in _default_diff_triggers()}
+        assert rows == CHANGE_CLASS_ACTIONS
+        assert {a for a, _ in rows.values()} != {"re-scope"}

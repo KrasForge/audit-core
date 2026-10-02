@@ -3128,6 +3128,11 @@ class ExpectedPolicy:
     # file:line, or a bare function name when the source is project-level prose.
     locus: str = ""
     function: str = ""       # the function the policy governs, when identifiable
+    #: For a ``doc`` policy, the declared functions whose names overlap the
+    #: sentence, best first; ``function`` is the first. A doc policy used to
+    #: carry no function at all, so ``policy_targets`` could never route it to
+    #: the spec-conformance lane. (#3911)
+    candidateFunctions: list[str] = field(default_factory=list)
     statement: str = ""      # the intended behaviour, in the authors' own words
     # reward-basis | loss-allocation | fee-routing | access-intent | behavioral —
     # the first three (and any statement naming value) are value-affecting, where a
@@ -3398,6 +3403,11 @@ class CorrelationEntry:
     decision: str = ""                             # promote | needs-review | blocked
     detector: str = ""
     file: str = ""
+    #: The finding's line. ``apply_correlation`` joins a verdict to its triage
+    #: row on ``(detector, file, line)``, and without this field every verdict
+    #: was keyed at line 0, so none reached the row it was computed for and a
+    #: ``blocked`` verdict suppressed nothing. (#3900)
+    line: int = 0
     # Why-provenance: the leaf facts (e.g. ``always_promote_detector("...")``,
     # ``threat_review_lane("Vault.sol")``) the correlation rules fired on.
     why: list[str] = field(default_factory=list)
@@ -7509,6 +7519,21 @@ class ScannerHealth:
 
 
 @dataclass
+class FixInducedFinding:
+    """One hazard a fix diff introduced, located on a line the diff added.
+
+    ``source`` is ``pattern`` (the 9B.4 regex re-scan) or ``rescan`` (the 9B.6
+    detector run scoped to the diff). (#3906)
+    """
+
+    detector: str = ""
+    file: str = ""
+    line: int = 0
+    source: str = ""
+    description: str = ""
+
+
+@dataclass
 class FixDiffReview:
     findingId: str = ""
     # guard-added | logic-rewrite | access-tightened | removal | unknown
@@ -7530,6 +7555,12 @@ class FixDiffReview:
     fixInducedHits: list[str] = field(default_factory=list)
     # 9B.6 — findings from a real detector run scoped to the fix diff's added lines
     diffScopedFindings: list[str] = field(default_factory=list)
+    #: Both re-scans above as structured rows (file, line, detector). The two
+    #: string lists only ever reached ``regressionRiskNotes`` as prose, so a fix
+    #: that introduced a new reentrancy or unchecked call was still reported
+    #: ``fixed``: a regression the framework itself detected could not block
+    #: sign-off. ``derive_statuses`` reads this list. (#3906)
+    fixInducedFindings: list[FixInducedFinding] = field(default_factory=list)
     #: fix | mitigation | unknown. Defaulted to `fix` for every finding on a run
     #: where nothing was read, which `derive_statuses` then consults. Only
     #: promoted off `unknown` when a diff was actually read. (#3463)
@@ -8804,9 +8835,32 @@ class IncidentResponse:
 
 @dataclass
 class DiffTrigger:
-    trigger: str = ""  # upgrade | new-deployment | param-change | dependency-bump
+    # upgrade | new-deployment | param-change | dependency-bump | code-change
+    trigger: str = ""
     action: str = ""  # re-scope | diff-aware-audit | full-reaudit | no-op
     reAuditPhase: str = ""
+
+
+@dataclass
+class ChangeDecision:
+    """One change's re-audit decision in ``reaudit-delta.json``. (#3909)
+
+    The p10 docs described a per-change classifier (no-op / diff-aware audit /
+    re-scope) that did not exist: the only decision table was the static
+    ``DiffTrigger`` list, every row ``re-scope``, so the answer was always the
+    most expensive one and there was no field for a classifier to fill.
+    ``reaudit_delta.classify_change`` writes this record by a deterministic rule;
+    a reviewer (row 10.7) may override it with a reason.
+    """
+
+    change: str = ""
+    #: upgrade | new-deployment | param-change | dependency-bump | code-change
+    kind: str = ""
+    #: no-op | diff-aware-audit | full-reaudit | re-scope
+    action: str = ""
+    #: The phase the re-audit re-enters ("" for no-op).
+    reAuditPhase: str = ""
+    reason: str = ""
 
 
 @dataclass

@@ -24,6 +24,10 @@ from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
     canonical_shape,
     cross_source_authority,
 )
+from audit_core.phases.p3_automated_triage.fp_classification import (
+    _STATIC_FP_RULES,
+    _unused_return_is_safe,
+)
 from audit_core.runner import log, save_raw
 
 PHASE = "3.2.1"
@@ -320,26 +324,14 @@ def _cross_source_loser(a: dict, b: dict, authority: str) -> dict:
 
 # ── false positive classification ──────────────────────────────────────────
 
-#: Patterns that are likely false positives — (detector_substring, file/context pattern)
-_FP_RULES: list[tuple[str, str, str]] = [
-    # (detector pattern, file/context pattern, reason)
-    # Specific Slither reentrancy sub-variants must come BEFORE the generic
-    # "reentrancy" rule so the more-specific match wins.
-    ("reentrancy-benign", "", "Slither reentrancy-benign: state change after CALL with no exploitable desync"),
-    ("reentrancy-events", "", "Slither reentrancy-events: event emission after external call; not exploitable"),
-    ("reentrancy", "view", "Reentrancy on view function: no state mutation"),
-    ("reentrancy", "nonreentrant", "Reentrancy with nonReentrant guard"),
-    ("uninitialized", "default", "Uninitialized variable with default-is-correct"),
-    ("unused-return", "", "Unused return value on known-safe call"),
-    ("strict-equality", "enum", "Strict equality on enum comparison: exact by design"),
-    ("missing-zero-check", "constructor", "Missing zero-address check in constructor: deployer controls input"),
-    ("constable-states", "", "State variable could be constant: informational"),
-    ("naming-convention", "", "Naming convention violation: style only"),
-    ("solc-version", "", "Compiler version pragma: informational"),
-    ("dead-code", "", "Dead code detection: informational"),
-    ("pragma", "", "Pragma-related finding: informational"),
-    ("assembly", "", "Inline assembly usage: flagged but may be intentional"),
-]
+#: Patterns that are likely false positives — (detector_substring, context
+#: pattern, reason). This used to be a second hand-kept copy of
+#: ``fp_classification._STATIC_FP_RULES``, and the copies drifted: the
+#: ``_unused_return_is_safe`` guard (#1850) landed on 3.2.3's table only, so the
+#: blanket ``unused-return`` row here dismissed a real unchecked
+#: ``token.transfer()`` in 3.2.1 before the guarded path ever saw it. One table,
+#: one guard. (#3902)
+_FP_RULES: list[tuple[str, str, str]] = _STATIC_FP_RULES
 
 _TEST_PATH_SEGMENTS = ("test/", "tests/", "test_", ".t.sol", "mock/", "mocks/",
                        "Mock", "script/", "scripts/")
@@ -389,6 +381,13 @@ def _match_fp_rule(finding: dict) -> str | None:
 
     for det_pattern, ctx_pattern, reason in _FP_RULES:
         if det_pattern and det_pattern not in detector:
+            continue
+        # The empty context pattern would blanket-dismiss every unused-return
+        # hit, a real unchecked transfer/approve included; only a known-safe
+        # callee is a documented FP. The snippet is read too, because it is
+        # where the ignored call is spelled out. (#1850, #3902)
+        if det_pattern == "unused-return" and not _unused_return_is_safe(
+                f"{combined} {str(finding.get('snippet', '') or '').lower()}"):
             continue
         if ctx_pattern and ctx_pattern not in combined:
             continue

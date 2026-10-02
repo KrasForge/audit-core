@@ -7833,7 +7833,7 @@ async def reaudit_delta(
     """
     from audit_core.gitdiff import UnresolvableRef, changed_files
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.reaudit_delta import run_reaudit_delta
+    from audit_core.reaudit_delta import run_reaudit_delta, scope_in_scope
 
     r, o = _resolve(repo, output_dir)
     baseline_findings = _load_findings(Path(baseline).resolve())
@@ -7858,6 +7858,8 @@ async def reaudit_delta(
         baseline_ref=since or str(baseline or ""),
         changed_files=changed,
         sources=sources,
+        # Without the engagement's scope no change is provably a no-op. (#3909)
+        in_scope=scope_in_scope(_load_json_file(o / "p0_scoping" / "scope.json")),
     )
     out_path = o / "p10_monitoring" / "reaudit-delta.json"
     return await _write_and_return(out_path, artefact, ctx)

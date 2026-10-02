@@ -532,8 +532,14 @@ def assign_severity(
         # signal-count auto-score, then to "medium".
         confidence = resolve_confidence(prep) or "medium"
 
-        # Access from prep
-        access = prep.get("accessLevel", "") or "permissionless"
+        # Access from prep. This used to fall back to "permissionless", which
+        # re-introduced one step later the inflation 7A's ``_infer_access_level``
+        # removed: a record with no prep row (one that reached the ledger by
+        # another route, #3668) was graded as "anyone can do this" on no
+        # evidence. Absent a signal the access level is "unknown"; no
+        # permissionless rule and no trusted-role ceiling keys on it, and the
+        # record says so. (empty != clean) (#3897)
+        access = prep.get("accessLevel", "") or "unknown"
 
         # Impact category — canonical enum, not 7A's human-readable prose.
         impact_cat = _impact_enum(
@@ -574,6 +580,11 @@ def assign_severity(
             sourcePhase=vf.get("sourcePhase", ""),
             sourceId=vf.get("sourceId", ""),
         )
+        if access == "unknown":
+            tf.conditions = (
+                "access level unknown: no 7A access signal, so neither a "
+                "permissionless nor a trusted-role rule was applied"
+            )
 
         # PoC info
         poc_data = vf.get("poc") or {}

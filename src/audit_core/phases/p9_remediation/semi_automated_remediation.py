@@ -27,7 +27,7 @@ import json
 import re
 from pathlib import Path
 
-from audit_core.models import FixDiffReview, RemediationReview
+from audit_core.models import FixDiffReview, FixInducedFinding, RemediationReview
 from audit_core.runner import log, run, save_raw
 
 PHASE = "9B"
@@ -492,9 +492,59 @@ def scan_fix_induced(diff_text: str) -> list[str]:
     return hits
 
 
+def _added_lines_located(diff_text: str):
+    """Yield ``(file, new_line_number, text)`` for every ``+`` line."""
+    for path, block in _diff_file_blocks(diff_text):
+        lineno = 0
+        for line in block:
+            hunk = _HUNK_RE.match(line)
+            if hunk:
+                lineno = int(hunk.group(1))
+                continue
+            if line.startswith(_DIFF_MARKER_PREFIXES):
+                continue
+            if line.startswith("+"):
+                yield path, lineno, line[1:]
+                lineno += 1
+            elif not line.startswith("-"):
+                lineno += 1
+
+
+def locate_fix_induced(diff_text: str) -> list[FixInducedFinding]:
+    """9B.4 as structured rows: each induced-hazard pattern at its added line.
+
+    ``scan_fix_induced`` answers only *whether* a pattern appears, which is all
+    a prose note can carry; a status rule needs to know where. (#3906)
+    """
+    rows: list[FixInducedFinding] = []
+    for path, lineno, text in _added_lines_located(diff_text):
+        for name, pat in _INDUCED_PATTERNS:
+            if pat.search(text):
+                rows.append(FixInducedFinding(
+                    detector=name, file=path, line=lineno, source="pattern",
+                    description=text.strip()[:200],
+                ))
+    return rows
+
+
 def diff_scoped_rescan(
     repo: Path, diff_text: str, *, skip_tools: bool = False,
 ) -> tuple[list[str], str]:
+    """9B.6 as the prose lines ``regressionRiskNotes`` carries.
+
+    See :func:`diff_scoped_rescan_findings` for the structured rows.
+    """
+    rows, note = diff_scoped_rescan_findings(
+        repo, diff_text, skip_tools=skip_tools,
+    )
+    return [
+        f"{r.detector} {r.file}:{r.line} {r.description}"[:200] for r in rows
+    ], note
+
+
+def diff_scoped_rescan_findings(
+    repo: Path, diff_text: str, *, skip_tools: bool = False,
+) -> tuple[list[FixInducedFinding], str]:
     """9B.6 (#709) — run the real detectors, scoped to the fix diff's added lines.
 
     Only Solidity files touched by *diff_text* are scanned (using their current
@@ -537,7 +587,7 @@ def diff_scoped_rescan(
     except Exception as exc:
         return [], f"diff-scoped rescan detector error: {exc}"
 
-    hits: list[str] = []
+    hits: list[FixInducedFinding] = []
     for _tool, findings in results:
         for f in findings:
             if f.file not in touched_set:
@@ -549,9 +599,10 @@ def diff_scoped_rescan(
             # line" contract instead of surfacing pre-existing findings (#1765).
             if f.line not in added.get(f.file, set()):
                 continue
-            hits.append(
-                f"{f.detector} {f.file}:{f.line} {f.description}"[:200]
-            )
+            hits.append(FixInducedFinding(
+                detector=str(f.detector), file=str(f.file), line=int(f.line),
+                source="rescan", description=str(f.description),
+            ))
     return hits, ""
 
 
@@ -637,9 +688,13 @@ def review_single_fix(
     review.incompleteFix = bool(review.incompleteFixLocations)
 
     review.fixInducedHits = scan_fix_induced(prod_diff)
-    review.diffScopedFindings, rescan_note = diff_scoped_rescan(
+    scoped, rescan_note = diff_scoped_rescan_findings(
         repo, diff_text, skip_tools=skip_tools,
     )
+    review.diffScopedFindings = [
+        f"{r.detector} {r.file}:{r.line} {r.description}"[:200] for r in scoped
+    ]
+    review.fixInducedFindings = [*locate_fix_induced(prod_diff), *scoped]
     if rescan_note:
         review.notes = (
             f"{review.notes}; {rescan_note}" if review.notes else rescan_note

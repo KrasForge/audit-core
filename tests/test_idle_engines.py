@@ -161,3 +161,40 @@ class TestCorrelationDrivesTheQueue:
     def test_no_correlation_artifact_is_a_no_op(self) -> None:
         assert apply_correlation(TRIAGE, None) == TRIAGE
         assert "correlationApplied" not in apply_correlation(TRIAGE, {})
+
+
+class TestCorrelationVerdictCarriesTheLine:
+    """`CorrelationEntry` had no `line`, so every verdict `run_correlation`
+    produced was keyed at line 0 and matched no real triage row; the hand-built
+    fixtures above carried a `line` the artefact never did. (#3900)"""
+
+    @staticmethod
+    def _correlation() -> dict:
+        from audit_core.phases.p3_automated_triage.correlation_rules import (
+            run_correlation,
+        )
+        static = {"runs": [{"findings": [
+            {"id": "F1", "detector": "reentrancy-benign", "file": "V.sol",
+             "line": 42},
+        ]}]}
+        return run_correlation(static).to_dict()
+
+    def test_the_entry_carries_the_finding_line(self) -> None:
+        corr = self._correlation()
+        assert corr["blocked"][0]["line"] == 42
+
+    def test_a_blocked_verdict_at_the_same_line_suppresses(self) -> None:
+        triage = {"confirmedLeads": [
+            {"detector": "reentrancy-benign", "file": "V.sol", "line": 42},
+        ], "suspicious": [], "dismissed": []}
+        out = apply_correlation(triage, self._correlation())
+        assert out["confirmedLeads"] == []
+        assert out["dismissed"][0]["line"] == 42
+        assert out["correlationApplied"]["disagreements"] == []
+
+    def test_a_lead_at_another_line_is_untouched(self) -> None:
+        lead = {"detector": "reentrancy-benign", "file": "V.sol", "line": 43}
+        triage = {"confirmedLeads": [lead], "suspicious": [], "dismissed": []}
+        out = apply_correlation(triage, self._correlation())
+        assert out["confirmedLeads"] == [lead]
+        assert out["correlationApplied"]["blockedSuppressed"] == 0

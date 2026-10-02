@@ -10,7 +10,10 @@ pipeline was missing to make an "audit only the delta" run mode economical:
   transitively); and
 * a **findings delta** that compares a baseline run's findings against the
   current run and buckets them into *new / changed / still-open / newly-fixed*,
-  carrying unchanged statuses forward from the baseline.
+  carrying unchanged statuses forward from the baseline; and
+* a **per-change decision** (``classify_change``): each change is ``no-op``,
+  ``diff-aware-audit``, ``full-reaudit`` or ``re-scope``, with the phase the
+  re-audit re-enters and the reason. (#3909)
 
 Both operate on plain data (paths and finding dicts), so they are trivially
 unit-testable and free of pipeline wiring. ``run_reaudit_delta`` assembles the
@@ -21,9 +24,10 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict, deque
+from dataclasses import asdict
 from pathlib import PurePosixPath
 
-from audit_core.models import canonical_finding_id
+from audit_core.models import ChangeDecision, canonical_finding_id
 
 # ── reverse-dependency closure ──────────────────────────────────────────────
 
@@ -234,6 +238,109 @@ def diff_findings(baseline: list[dict], current: list[dict]) -> dict:
     }
 
 
+# ── per-change re-audit decision ────────────────────────────────────────────
+
+#: Change class → (action, phase the re-audit re-enters). The four on-chain
+#: classes keep the doc 10.3.2 mapping ``automated_monitoring`` has always
+#: written (#1248): an upgrade-model change and a dependency bump re-enter
+#: Phase 1, a new deployment Phase 0, a parameter change Phase 2. A source
+#: change to in-scope code is the case the diff-aware mode exists for, so it is
+#: a ``diff-aware-audit`` re-entering triage over the reverse-dependency closure.
+CHANGE_CLASS_ACTIONS: dict[str, tuple[str, str]] = {
+    "upgrade": ("re-scope", "1"),
+    "new-deployment": ("re-scope", "0"),
+    "param-change": ("re-scope", "2"),
+    "dependency-bump": ("re-scope", "1"),
+    "code-change": ("diff-aware-audit", "3"),
+}
+
+
+def _stem(path: str) -> str:
+    return PurePosixPath(str(path).replace("\\", "/")).stem.lower()
+
+
+def _in_scope(locus: str, in_scope: list[str]) -> bool:
+    """Whether *locus* (a path or contract name) is named by *in_scope*."""
+    text = str(locus or "").replace("\\", "/")
+    if not text:
+        return False
+    for entry in in_scope:
+        e = str(entry or "").replace("\\", "/").strip()
+        if not e:
+            continue
+        if e in text or _stem(e) == _stem(text):
+            return True
+    return False
+
+
+def scope_in_scope(scope: object) -> list[str] | None:
+    """The ``inScope`` entries of a ``scope.json`` payload, or ``None``.
+
+    ``None`` (no scope.json, or one with no ``inScope``) means the scope is
+    unknown, which ``classify_change`` must not read as "nothing in scope".
+    """
+    if not isinstance(scope, dict):
+        return None
+    entries = [str(e) for e in (scope.get("inScope") or []) if str(e or "").strip()]
+    return entries or None
+
+
+def classify_change(
+    change: dict,
+    *,
+    in_scope: list[str] | None = None,
+    sources: dict[str, str] | None = None,
+) -> ChangeDecision:
+    """Decide what one change costs to re-audit. Deterministic and pure.
+
+    Rules, in order:
+
+    1. a change whose locus (``file`` / ``contract`` / ``target``) is named by
+       no *in_scope* entry is ``no-op``. Only with a known scope: absent one,
+       nothing is provably out of scope, so the rule does not fire (an unknown
+       scope is not an empty one);
+    2. an unrecognised change class is ``re-scope`` from Phase 0, the
+       conservative answer when the class itself is unknown;
+    3. a ``code-change`` whose reverse-dependency closure reaches every
+       in-scope source file is a ``full-reaudit``: a diff-aware run over it
+       would cover the whole tree anyway;
+    4. otherwise the ``CHANGE_CLASS_ACTIONS`` row for its class.
+    """
+    kind = str(change.get("kind") or change.get("trigger") or "").strip()
+    locus = str(
+        change.get("file") or change.get("contract") or change.get("target") or ""
+    )
+    label = str(change.get("change") or locus or kind)
+
+    if in_scope and locus and not _in_scope(locus, in_scope):
+        return ChangeDecision(
+            change=label, kind=kind, action="no-op", reAuditPhase="",
+            reason=f"{locus} is named by no in-scope entry",
+        )
+    if kind not in CHANGE_CLASS_ACTIONS:
+        return ChangeDecision(
+            change=label, kind=kind, action="re-scope", reAuditPhase="0",
+            reason=f"unrecognised change class {kind!r}: re-scope from Phase 0",
+        )
+    action, phase = CHANGE_CLASS_ACTIONS[kind]
+    if kind == "code-change" and sources and in_scope and locus:
+        scoped = {p for p in sources if _in_scope(p, in_scope)}
+        closure = set(reverse_dependency_closure([locus], sources))
+        if len(scoped) > 1 and scoped <= closure:
+            return ChangeDecision(
+                change=label, kind=kind, action="full-reaudit",
+                reAuditPhase=phase,
+                reason=(
+                    f"{locus} is imported, directly or transitively, by all "
+                    f"{len(scoped)} in-scope source files"
+                ),
+            )
+    return ChangeDecision(
+        change=label, kind=kind, action=action, reAuditPhase=phase,
+        reason=f"{kind} touching in-scope code",
+    )
+
+
 # ── orchestrator ─────────────────────────────────────────────────────────────
 
 
@@ -244,6 +351,8 @@ def run_reaudit_delta(
     baseline_ref: str = "",
     changed_files: list[str] | None = None,
     sources: dict[str, str] | None = None,
+    changes: list[dict] | None = None,
+    in_scope: list[str] | None = None,
 ) -> dict:
     """Assemble the ``reaudit-delta.json`` artefact.
 
@@ -251,6 +360,12 @@ def run_reaudit_delta(
     when *sources* is supplied, their reverse-dependency closure (the changed
     surface widened to its callers). Both scope fields are always present so the
     artefact records what the incremental run actually covered.
+
+    ``changeDecisions`` holds one :class:`ChangeDecision` per change: each
+    changed file as a ``code-change``, plus any on-chain *changes* the caller
+    supplies (``{"change", "kind", "contract"|"file"}``). *in_scope* is the
+    engagement's ``scope.inScope`` list; without it no change is called
+    ``no-op``. (#3909)
     """
     changed = list(changed_files or [])
     scope: dict = {
@@ -265,5 +380,14 @@ def run_reaudit_delta(
         scope["reAuditScope"] = sorted(changed)
         scope["dependents"] = []
 
+    all_changes = [
+        *[c for c in (changes or []) if isinstance(c, dict)],
+        *({"change": f, "kind": "code-change", "file": f} for f in sorted(changed)),
+    ]
+    decisions = [
+        asdict(classify_change(c, in_scope=in_scope, sources=sources))
+        for c in all_changes
+    ]
+
     delta = diff_findings(baseline_findings, current_findings)
-    return {"scope": scope, **delta}
+    return {"scope": scope, "changeDecisions": decisions, **delta}

@@ -438,7 +438,7 @@ policies are ordered first.
 |---|---|---|
 | `status` | `str` | Run status |
 | `policyCount` / `valueAffectingCount` | `int` | Totals, the second is the p4-priority subset |
-| `policies` | `list[ExpectedPolicy]` | `id`, `source` (`natspec`/`doc`/`comment-todo`), `locus`, `function`, `statement`, `category`, `valueAffecting`, `checkHint` |
+| `policies` | `list[ExpectedPolicy]` | `id`, `source` (`natspec`/`doc`/`comment-todo`), `locus`, `function`, `candidateFunctions` (a `doc` policy's name-overlap candidates, best first; `function` is the first), `statement`, `category`, `valueAffecting`, `checkHint` |
 
 ### `checklist.json`
 Protocol-specific historical-findings checklist (produced by `checklist`, with no
@@ -1144,8 +1144,10 @@ which writes each config as a real file under `scaffolds/`.
 | `deployability` | `list[BackendDeployability]` | Per backend: the credential env var, and the reason a deploy would no-op without it |
 | `notes` | `str` | Roll-up |
 
-*Note: `reaudit-delta.json` (`reaudit_delta`) classifies each on-chain change into a
-re-scope decision. It serialises from an element type, not a top-level `_Artefact`.*
+*Note: `reaudit-delta.json` (`reaudit_delta`) classifies each change into a re-audit
+decision: `changeDecisions` holds one `ChangeDecision` (`change`, `kind`, `action` in
+no-op / diff-aware-audit / full-reaudit / re-scope, `reAuditPhase`, `reason`) per change.
+It serialises from an element type, not a top-level `_Artefact`.*
 
 ---
 

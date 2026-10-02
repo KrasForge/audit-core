@@ -449,6 +449,8 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
     # validated-findings.findings[].poc must be an object (PoCInfo), not a str.
     vf = art("p6_exploit_development", "validated-findings.json")
     if isinstance(vf, dict):
+        passing = _passing_poc_runs(art("p6_exploit_development",
+                                        "exploit-validation.json"))
         for i, finding in enumerate(vf.get("findings") or []):
             if not isinstance(finding, dict):
                 continue
@@ -459,8 +461,33 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
                     f"findings[{i}].poc",
                     f"expected an object, got {_category(poc)}",
                 ))
+            # "proven" means a PoC ran green. 6C used to write it from a
+            # `prove-worthy` heuristic verdict alone, and every consumer that
+            # reads `status` took that for a demonstration. (#3913)
+            if str(finding.get("status") or "").strip().lower() == "proven":
+                verified = isinstance(poc, dict) and poc.get("verified") is True
+                fid = str(finding.get("id") or "").strip()
+                if not verified and fid not in passing:
+                    issues.append(ValidationIssue(
+                        "error", "p6_exploit_development/validated-findings.json",
+                        f"findings[{i}].status",
+                        f"{fid or 'finding'} is 'proven' with no passing PoC run "
+                        f"(poc.verified is not true and exploit-validation.json "
+                        f"has no passing pocRuns entry for it)",
+                    ))
 
     return issues
+
+
+def _passing_poc_runs(exploit_validation: object) -> frozenset[str]:
+    """Candidate ids with a ``passing`` row in ``exploit-validation.pocRuns``."""
+    if not isinstance(exploit_validation, dict):
+        return frozenset()
+    return frozenset(
+        str(r.get("candidateId") or "").strip()
+        for r in exploit_validation.get("pocRuns") or []
+        if isinstance(r, dict) and str(r.get("status") or "") == "passing"
+    )
 
 
 def _group_issues(issues: list[dict]) -> dict[tuple[str, str], list[dict]]:
