@@ -713,3 +713,22 @@ DOS_RECOVERABLE = Noul(
     true="a recovery path exists in the code",
     false="once stuck, nothing in the code can unstick it",
 )
+
+# ── Phase 4, rows 4.20 and 4.22: "same bug?" (#3918, #3920) ────────────────
+#
+# Asked about two write-ups of a possible bug: a proposal against an existing
+# finding (4.20, the apply step's dedup) and two lane findings (4.22, lane
+# convergence). One wording, so a pair judged by both reads the same on the
+# record. A dedup hint only: a "yes" never sets a status or `verified`.
+
+
+def same_bug_question(a: str, b: str) -> Noul:
+    """Do write-ups *a* and *b* (keys into the state) report the same bug?"""
+    return Noul(
+        f"Do write-ups {a} and {b} report the same bug: the same root cause in "
+        f"the same code, so that one fix closes both? Two different bugs in one "
+        f"function are not the same bug, and the same bug described in "
+        f"different words, or cited a few lines apart, is.",
+        true="one bug, reported twice",
+        false="two separate bugs",
+    )

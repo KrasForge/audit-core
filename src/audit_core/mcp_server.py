@@ -6344,7 +6344,8 @@ async def apply_finding_proposals(
 
     r, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
-    result = _apply_fp(proposals, output_dir=p4)
+    # *repo* feeds only the typed "same bug?" dedup, off without a key. (#3918)
+    result = _apply_fp(proposals, output_dir=p4, repo=r)
     return await _write_and_return(
         p4 / "finding-proposals-applied.json", result, ctx
     )

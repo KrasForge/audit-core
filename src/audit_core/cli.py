@@ -6554,7 +6554,8 @@ def _cmd_finding_proposals_apply(args: argparse.Namespace) -> None:
     # payload to the phase's own normaliser, which accepts the list, the
     # {"proposals": [...]} wrapper and a single bare proposal. (#2369)
     proposals = _load_required_json(args.proposals, "finding proposals")
-    result = apply_finding_proposals(proposals, output_dir=p4_dir)
+    # *repo* feeds only the typed "same bug?" dedup, off without a key. (#3918)
+    result = apply_finding_proposals(proposals, output_dir=p4_dir, repo=repo)
     _emit(p4_dir / "finding-proposals-applied.json", result,
           markdown=getattr(args, "markdown", False))
 

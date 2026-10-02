@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 from pathlib import Path
+from typing import cast
 
 from audit_core.artifact_io import atomic_write_text
 from audit_core.filelock import artifact_lock
@@ -524,10 +525,127 @@ def _append_apply_provenance(
     return payload
 
 
+# ── typed "same bug?" dedup (#3918) ─────────────────────────────────────
+#
+# `_match_proposal_index` matches only on identical (file, line) plus an exact
+# title or description, so a reworded proposal on the same bug, or one cited
+# two lines away, became a second finding. With the model on, each proposal
+# that matched nothing exactly is paired with the existing findings in the
+# same file within SAME_BUG_WINDOW lines, and every pair of a file is asked
+# "same bug?" in one request, with both write-ups and the code as state. A
+# confident yes is treated as the match the exact test missed (so it is then
+# held to the same never-overwrite-a-confirmed-finding rule); anything else
+# keeps the exact verdict, which rides beside every answer as
+# `heuristicValue`. A dedup hint only: it never sets a status or `verified`.
+
+SAME_BUG_WINDOW = 40
+
+
+def jev_same_bug_pairs(
+    proposals_rows: list[dict],
+    findings_rows: list,
+    *,
+    repo: Path | None,
+    output_dir: Path | None = None,
+) -> dict[int, list[tuple[str, object]]]:
+    """``{proposal index: [(finding id, answer)]}`` for the unmatched proposals.
+
+    ``{}`` with the model off, so the keyless apply asks nothing.
+    """
+    from audit_core import jev
+    from audit_core.jev_questions import same_bug_question
+
+    if not jev.enabled():
+        return {}
+    by_file: dict[str, list[tuple[int, dict]]] = {}
+    for pi, p in enumerate(proposals_rows):
+        if _content_skip_reason(p) or p.get("kind") == "suspicious-site":
+            continue
+        file, line = str(p.get("file", "")), _as_int(p.get("line", 0))
+        if _match_proposal_index(findings_rows, file, line, str(p.get("title", "")),
+                                 str(p.get("description", ""))) is not None:
+            continue
+        cands = [
+            e for e in findings_rows
+            if isinstance(e, dict) and str(e.get("id") or "")
+            and str(e.get("file", "")) == file
+            and abs(_as_int(e.get("line", 0)) - line) <= SAME_BUG_WINDOW
+        ]
+        if cands:
+            by_file.setdefault(file, []).append((pi, {"proposal": p, "candidates": cands}))
+    reqs: list[tuple] = []
+    plans: list[list[tuple[int, str, str]]] = []
+    for file, rows in by_file.items():
+        writeups: dict[str, dict] = {}
+        qs: dict = {}
+        consumers: dict[str, str] = {}
+        plan: list[tuple[int, str, str]] = []
+        lines: set[int] = set()
+        for pi, row in rows:
+            p = row["proposal"]
+            pk = f"p{pi}"
+            writeups[pk] = {k: p.get(k) for k in ("title", "description", "hypothesis", "line")}
+            lines.add(_as_int(p.get("line", 0)))
+            for e in row["candidates"]:
+                fid = str(e["id"])
+                fk = f"f_{fid}"
+                writeups.setdefault(fk, {k: e.get(k) for k in (
+                    "title", "description", "hypothesis", "line")})
+                lines.add(_as_int(e.get("line", 0)))
+                name = f"{pk}__{fid}"
+                qs[name] = same_bug_question(pk, fk)
+                consumers[name] = (f"p4_manual_review/finding-proposals-applied.json"
+                                   f"#proposals[{pi}].sameBug[{fid}]")
+                plan.append((pi, fid, name))
+        state: dict = {"file": file, "writeups": writeups}
+        if repo is not None:
+            from audit_core.jev_state import function_state
+
+            code = {}
+            for ln in sorted(lines):
+                st = function_state(repo, file, ln) if ln > 0 else {}
+                if "function" in st and st.get("name") not in code:
+                    code[st["name"]] = st["function"]
+            if code:
+                state["code"] = code
+        reqs.append((state, qs, consumers))
+        plans.append(plan)
+    out: dict[int, list[tuple[str, object]]] = {}
+    for plan, r in zip(plans, jev.ask_many(reqs, output_dir=output_dir, phase="p4"),
+                       strict=True):
+        if not r:
+            continue
+        for pi, fid, name in plan:
+            a = r.get(name)
+            if a is not None:
+                out.setdefault(pi, []).append((fid, a))
+    return out
+
+
+def _typed_match(
+    findings_rows: list, pairs: list[tuple[str, object]],
+) -> tuple[int | None, dict]:
+    """``(index, record)``: the confident same-bug match, and every pair's answer."""
+    from audit_core import jev
+
+    record: dict = {}
+    best: tuple[float, int] | None = None
+    index = {str(e.get("id") or ""): i for i, e in enumerate(findings_rows)
+             if isinstance(e, dict)}
+    for fid, a in pairs:
+        ans = cast("jev.Answer", a)
+        state = jev.noul_state(ans)
+        record[fid] = ans.record(state=state, heuristicValue=False)
+        if state == "yes" and fid in index and (best is None or ans.probability > best[0]):
+            best = (ans.probability, index[fid])
+    return (best[1] if best else None), ({"sameBug": record} if record else {})
+
+
 def apply_finding_proposals(
     proposals: object,
     *,
     output_dir: Path,
+    repo: Path | None = None,
 ) -> dict:
     """Apply agent-proposed findings / sites (posture-B *apply* step).
 
@@ -546,9 +664,19 @@ def apply_finding_proposals(
     proposals_rows = _normalise_proposals(proposals)
     findings_path = output_dir / "findings.json"
 
+    # The typed "same bug?" pairs are asked from a snapshot, before the lock,
+    # so a network call never holds findings.json; the locked merge resolves
+    # them by finding id against the rows it re-reads. (#3918)
+    from audit_core import jev
+
+    same_bug = jev_same_bug_pairs(
+        proposals_rows, list(_load(findings_path).get("findings") or []),
+        repo=repo, output_dir=output_dir) if jev.enabled() else {}
+
     with artifact_lock(findings_path):
         return _apply_finding_proposals_locked(
             proposals_rows, output_dir=output_dir, findings_path=findings_path,
+            same_bug=same_bug,
         )
 
 
@@ -557,6 +685,7 @@ def _apply_finding_proposals_locked(
     *,
     output_dir: Path,
     findings_path: Path,
+    same_bug: dict[int, list[tuple[str, object]]] | None = None,
 ) -> dict:
     """The load → merge → save body of :func:`apply_finding_proposals`.
 
@@ -578,7 +707,7 @@ def _apply_finding_proposals_locked(
     sites_by_key: dict[tuple, dict] = {}
     skipped: list[dict] = []
 
-    for p in proposals_rows:
+    for pi, p in enumerate(proposals_rows):
         # Content-check every proposal, not just a lone bare dict: the sentinel
         # guard used to live only in `_normalise_proposals`, so a "nothing found"
         # row arriving inside a list — the MCP tool's declared parameter type —
@@ -623,11 +752,17 @@ def _apply_finding_proposals_locked(
         # "proposed", including the blank model default that a rich human finding
         # may carry — a sparse proposal must not replace it). (#1924)
         idx = _match_proposal_index(findings_rows, file, line, title, description)
+        match_jev: dict = {}
+        if idx is None and (same_bug or {}).get(pi):
+            # The exact test missed; a confident typed "same bug" stands in for
+            # it, and every pair asked is recorded beside the miss. (#3918)
+            idx, match_jev = _typed_match(findings_rows, same_bug[pi])  # type: ignore[index]
         if idx is not None and str(findings_rows[idx].get("status", "")) != _STATUS_PROPOSED:
             skipped.append({
                 "title": title, "file": file, "line": line,
                 "reason": f"confirmed finding exists "
                           f"(status={findings_rows[idx].get('status', '')})",
+                **({"jev": match_jev} if match_jev else {}),
             })
             continue
 
@@ -652,7 +787,8 @@ def _apply_finding_proposals_locked(
             needsFormal=bool(p.get("needsFormal", False)),
         ))
         findings_rows = _upsert_raw(findings_rows, fields, idx)
-        added_by_id[fid] = {"id": fid, "title": title, "file": file, "line": line}
+        added_by_id[fid] = {"id": fid, "title": title, "file": file, "line": line,
+                            **({"jev": match_jev} if match_jev else {})}
 
     _save(findings_path, {**raw, "findings": findings_rows, "notes": raw.get("notes", "")})
 
