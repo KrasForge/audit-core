@@ -144,25 +144,10 @@ def target_skeleton(repo: Path, files: Iterable[Path]) -> str:
 # ── 1.2 protocol category, one Noul per bucket (#3806) ──────────────────────
 
 #: What each p1 bucket means, for the question text.
-BUCKET_MEANINGS: dict[str, str] = {
-    "vault-erc4626": "a tokenised vault that issues shares against deposited assets",
-    "lending-cdp": "a lending market or collateralised-debt protocol",
-    "amm-dex": "an automated market maker or exchange that swaps tokens",
-    "staking-rewards": "a staking protocol that accrues and pays rewards",
-    "bridge-messaging": "a cross-chain bridge or messaging protocol",
-    "governance-timelock": "on-chain governance (proposals, votes) or a timelock",
-    "oracle-adapter": "a price-oracle adapter or aggregator",
-    "account-abstraction": "an ERC-4337 smart account, paymaster or related module",
-    "hooks-plugins": "a hook or plugin that a host protocol calls back into",
-    "upgradeable-modular": "an upgradeable or modular contract system",
-}
-
-
 def _bucket_question(bucket: str) -> Noul:
-    meaning = BUCKET_MEANINGS.get(bucket, bucket)
-    return Noul(
-        f"Is this protocol a {bucket}, i.e. {meaning}? Judge from what the code "
-        f"implements and exposes, not from words it happens to use.")
+    # Defined in jev_questions so row 2.8 can find the recorded answer by its
+    # question text.
+    return jev_questions.protocol_category_question(bucket)
 
 
 def ask_categories(

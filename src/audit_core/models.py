@@ -2357,6 +2357,10 @@ class TrustBoundary:
     validation: str = ""
     assumptions: list[str] = field(default_factory=list)
     riskLevel: str = ""
+    #: Typed-model answers beside the template / risk they fed, keyed by the
+    #: actor that implied the boundary. Empty (and dropped) with the model off.
+    #: (#3741)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2365,6 +2369,12 @@ class EnvironmentAssumption:
     enforcedInCode: bool = False
     enforcementLocation: str = ""
     breakageConsequence: str = ""
+    #: Typed-model answers about this assumption. ``enforcedInCode`` stays a
+    #: bool because every consumer reads it as one (a truthy ``"unknown"``
+    #: would read as enforced); the model's three-state answer, ``yes`` /
+    #: ``no`` / ``unknown``, rides here as ``jev.enforcedInCode.state`` beside
+    #: the regex answer. Empty with the model off. (#3744, #3749)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2373,6 +2383,9 @@ class RiskCluster:
     description: str = ""
     risks: list[str] = field(default_factory=list)
     relatedBoundaries: list[str] = field(default_factory=list)
+    #: The typed-model answer that matched (or kept) this cluster, beside the
+    #: keyword match as ``heuristicValue``. Empty with the model off. (#3743)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2390,6 +2403,9 @@ class ReviewQueueEntry:
     externalCalls: list[str] = field(default_factory=list)
     accessControl: str = ""
     crossFunctionDeps: list[str] = field(default_factory=list)
+    #: The typed-model priority Score beside the keyword tier + boost stack
+    #: (``heuristicValue``). Empty with the model off. (#3792, #3798)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2448,6 +2464,10 @@ class Hypothesis:
     weakestActor: str = ""
     profitability: str = ""
     feasibility: str = ""
+    #: Typed-model answers for the test strategy, weakest actor, profitability
+    #: and flash-loanability, beside the keyword ladders. Empty with the model
+    #: off. (#3778)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2460,6 +2480,10 @@ class AttackTreeNode:
     mitigated: bool = False
     mitigatedBy: str = ""  # name of the trust-boundary defense that mitigates this leaf
     children: list[AttackTreeNode] = field(default_factory=list)
+    #: Typed-model answers for a leaf's feasibility and mitigation, beside the
+    #: template prior / word-overlap answer. Empty with the model off.
+    #: (#3770, #3775)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2468,6 +2492,9 @@ class AttackTree:
     id: str = ""
     protocolType: str = ""
     root: AttackTreeNode = field(default_factory=AttackTreeNode)
+    #: The upstream typed-model decision that selected this template, beside
+    #: the keyword selection. Empty with the model off. (#3762)
+    jev: dict = field(default_factory=dict)
 
 
 # ── attack-scenarios.json (ASP cut-set enumeration, #2013) ───────────────
@@ -2792,6 +2819,10 @@ class ExternalStateDependency:
     multiBlockProtected: bool = False
     risk: str = ""
     note: str = ""
+    #: Typed-model answers for the type, temporal window, validation and
+    #: risk, each beside the regex value as ``heuristicValue``. Empty with the
+    #: model off. (#3746)
+    jev: dict = field(default_factory=dict)
 
 
 # ── adversary-hypotheses.json (Phase 2.1.7) ─────────────────────────────────
@@ -2823,6 +2854,9 @@ class AdversaryHypothesis:
     rationale: str = ""
     confidence: str = "candidate"
     source: str = ""                     # "" deterministic | "llm"
+    #: The typed-model answers per precondition that set ``plausibility``,
+    #: beside the formula value. Empty with the model off. (#3787)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2860,6 +2894,11 @@ class ThreatModel(_Artefact):
     #: (#3313)
     substance: dict = field(default_factory=dict)
     notes: str = ""
+    #: Typed-model records that belong to no single row, keyed by the producer
+    #: concern (``filteredDependencies``, ``suppressedAssumptions``): what the
+    #: model kept OUT of a list, with the decision id that did it, so nothing is
+    #: dropped silently. Empty, and so absent, with the model off. (#3742)
+    jev: dict = field(default_factory=dict)
 
 
 # ── invariants.json ────────────────────────────────────────────────────────

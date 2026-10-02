@@ -866,9 +866,11 @@ def _rel(repo: Path, p: Path) -> str:
 def protocol_type_question() -> jev.Choice:
     """One Choice over the taxonomy plus ``unknown``. Shared with p1 row 1.2,
     which reads the recorded distribution through the decision id."""
-    return jev.Choice.of(
-        "Which protocol type best describes this codebase as a whole?",
-        [*PROTOCOL_TYPES, "unknown"])
+    from audit_core.jev_questions import PROTOCOL_TYPE
+
+    # Defined in jev_questions so row 2.8 can find the recorded answer by its
+    # question text.
+    return PROTOCOL_TYPE
 
 
 def _jev_protocol_type(

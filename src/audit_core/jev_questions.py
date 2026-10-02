@@ -81,6 +81,74 @@ def recorded_label(record: Any, *, min_confidence: float = CHOICE_MIN_CONFIDENCE
     return ans if isinstance(ans, str) and ans != "unknown" else ""
 
 
+# ── protocol type and category: rows 0.7, 1.2, 2.8 ─────────────────────────
+#
+# Row 0.7 (``target_profile``) asks the Choice and row 1.2 (``jev_p1``) asks
+# one Noul per bucket, with the definitions below. Row 2.8
+# (``threat_tooling._detect_protocol_types``) asks nothing: it reads both
+# answers from ``jev-decisions.json`` by the question text, which is why the
+# text lives here rather than in either producer.
+#
+# The vocabularies are spelled out rather than imported: ``target_profile`` and
+# ``surface_scan`` are the modules that ask these questions, so importing them
+# here would make this module part of their import cycle. A test holds the two
+# copies equal (tests/test_jev_p2.py).
+
+#: ``target_profile._OBJECTIVE_MAP`` keys: the whole p0 protocol-type vocabulary.
+PROTOCOL_TYPES: tuple[str, ...] = (
+    "vault", "asset-management", "yield-aggregator", "yield-tokenization",
+    "lending", "stablecoin", "amm", "orderbook-dex", "aggregator-router",
+    "intents-solver", "perpetuals", "options-derivatives", "prediction-market",
+    "staking", "liquid-staking", "restaking", "bridge", "governance",
+    "dao-treasury", "wallet-multisig", "account-abstraction", "upgradeable",
+    "hooks-plugins", "launchpad", "airdrop-distribution", "payments-streaming",
+    "escrow", "token", "nft", "nft-marketplace", "rwa", "gaming", "oracle",
+    "insurance", "zk", "new-deployment",
+)
+
+#: ``surface_scan.BUCKET_SIGNALS`` keys: the p1 protocol-category buckets.
+PROTOCOL_CATEGORIES: tuple[str, ...] = (
+    "vault-erc4626", "lending-cdp", "amm-dex", "staking-rewards",
+    "bridge-messaging", "governance-timelock", "oracle-adapter",
+    "account-abstraction", "hooks-plugins", "upgradeable-modular",
+)
+
+PROTOCOL_TYPE_NAME = "protocolType"
+
+#: Row 0.7: one Choice over the taxonomy plus ``unknown``.
+PROTOCOL_TYPE = Choice.of(
+    "Which protocol type best describes this codebase as a whole?",
+    [*PROTOCOL_TYPES, "unknown"],
+)
+
+#: What each p1 bucket means, as row 1.2's Noul names it.
+BUCKET_MEANINGS: dict[str, str] = {
+    "vault-erc4626": "a tokenised vault that issues shares against deposited assets",
+    "lending-cdp": "a lending market or collateralised-debt protocol",
+    "amm-dex": "an automated market maker or exchange that swaps tokens",
+    "staking-rewards": "a staking protocol that accrues and pays rewards",
+    "bridge-messaging": "a cross-chain bridge or messaging protocol",
+    "governance-timelock": "on-chain governance (proposals, votes) or a timelock",
+    "oracle-adapter": "a price-oracle adapter or aggregator",
+    "account-abstraction": "an ERC-4337 smart account, paymaster or related module",
+    "hooks-plugins": "a hook or plugin that a host protocol calls back into",
+    "upgradeable-modular": "an upgradeable or modular contract system",
+}
+
+
+def protocol_category_question(bucket: str) -> Noul:
+    """Row 1.2's Noul for one bucket."""
+    meaning = BUCKET_MEANINGS.get(bucket, bucket)
+    return Noul(
+        f"Is this protocol a {bucket}, i.e. {meaning}? Judge from what the code "
+        f"implements and exposes, not from words it happens to use.")
+
+
+PROTOCOL_CATEGORY: dict[str, Noul] = {
+    bucket: protocol_category_question(bucket) for bucket in PROTOCOL_CATEGORIES
+}
+
+
 # ── 0.2 / 1.1 / 3.3: is this file audited target code ──────────────────────
 
 IN_SCOPE_FILE = Noul(

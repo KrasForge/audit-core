@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 
 from audit_core.models import EnvironmentAssumption, ExternalStateDependency, ThreatModel
 from audit_core.runner import log, save_raw, which
@@ -122,6 +123,79 @@ def _assumptions_from_weird_erc20(fingerprint: dict) -> list[EnvironmentAssumpti
         ))
 
     return results
+
+
+# ── typed-decision model: which weird-ERC20 behaviours matter here (#3749) ──
+#
+# The checklist above is emitted whole as soon as ERC-20 is detected, so a
+# target that only moves whitelisted tokens through SafeERC20 carries the same
+# twelve assumptions as one that trusts `amount` on any token. With the model
+# on, one request asks a Noul per behaviour over the value-moving functions and
+# the p1 token-compatibility rows. A "no" moves the assumption to
+# threat-model.json `jev.suppressedAssumptions` with its probability and
+# decision id, so nothing is lost; any other answer keeps it, with the record.
+
+
+def _value_moving_refs(repo: Path, scope: dict, value_flow: dict | None) -> list:
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    rows = [r for r in (value_flow or {}).get("tokenCompatibilityMatrix") or []
+            if isinstance(r, dict)]
+    wanted = {(str(r.get("file") or ""), str(r.get("function") or "")) for r in rows}
+    refs = [r for r in jev_p2.source_index(repo, scope) if (r.file, r.name) in wanted]
+    if not refs:
+        refs = jev_p2.candidate_functions(
+            repo, ["safetransferfrom", "transferfrom", "safetransfer", "transfer"], scope=scope)
+    return refs[:jev_p2.MAX_FUNCTIONS]
+
+
+def _jev_weird_erc20(
+    assumptions: list[EnvironmentAssumption],
+    repo: Path,
+    scope: dict,
+    value_flow: dict | None,
+    output_dir: Path | None,
+    suppressed: list[dict],
+) -> list[EnvironmentAssumption]:
+    """The weird-ERC20 assumptions the token code depends on. Unchanged when off."""
+    from audit_core import jev
+    from audit_core.jev import Noul
+
+    if not assumptions or not jev.enabled():
+        return assumptions
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    by_text = {a: b for b, a, _c in _WEIRD_ERC20_BEHAVIOURS}
+    questions = {
+        by_text[a.assumption]: Noul(
+            f"Does the token-handling code shown depend on this assumption "
+            f"holding: '{a.assumption}'? It does when a token that breaks it "
+            f"would break this code; it does not when the code already handles "
+            f"such a token or cannot receive one.")
+        for a in assumptions if a.assumption in by_text
+    }
+    if not questions:
+        return assumptions
+    rows = [r for r in (value_flow or {}).get("tokenCompatibilityMatrix") or []
+            if isinstance(r, dict)][:12]
+    state = jev_p2.code_state(repo, _value_moving_refs(repo, scope, value_flow),
+                              context={"tokenCompatibility": rows})
+    r = jev_p2.session(output_dir).ask(
+        state, questions, f"{jev_p2.THREAT_MODEL}#environmentAssumptions[weird-erc20]")
+    if not r:
+        return assumptions
+    kept: list[EnvironmentAssumption] = []
+    for a in assumptions:
+        ans = r.get(by_text.get(a.assumption, ""))
+        if ans is None:
+            kept.append(a)
+            continue
+        if jev.noul_state(ans) == "no":
+            suppressed.append({"assumption": a.assumption, **ans.record()})
+            continue
+        a.jev = {**a.jev, "dependsOn": ans.record()}
+        kept.append(a)
+    return kept
 
 
 def _run_erc20_verifier(
@@ -1142,6 +1216,108 @@ def _scan_external_state_dependencies(
     return results
 
 
+# ── typed-decision model: classify each read from its body (#3746) ─────────
+#
+# The labels above come from a ±15-line window: a bare ``block.number`` nearby
+# once flipped a read to validated (#1825). With the model on, each read site
+# is asked four questions in one request over the reading function's body and
+# its contract skeleton. A label replaces the regex label only when its answer
+# clears the bar, a Noul "validated" replaces ``validationFound`` only when it
+# reads yes or no, and the regex values stay beside them as heuristicValue.
+# The note text is the regex's and is left alone: it explains the regex value.
+
+_READ_TYPES: tuple[str, ...] = tuple(sorted(set(_DEPENDENCY_METHODS.values())))
+_TEMPORAL_WINDOWS: dict[str, str] = {
+    "in-tx": "manipulable within one transaction (spot value, flash-loanable)",
+    "cross-block": "needs multi-block protection (TWAP, commit-reveal, staleness bound)",
+    "validated": "a multi-block or staleness guard protects this read",
+}
+_READ_RISK_LEVELS: tuple[str, ...] = ("low", "medium", "high", "critical")
+
+
+def _read_questions(dep: ExternalStateDependency) -> dict:
+    from audit_core.jev import Choice, Noul, Score
+
+    call = dep.externalCall
+    return {
+        "dependencyType": Choice.of(
+            f"What kind of external state does {call} in {dep.function} read?",
+            _READ_TYPES),
+        "temporalWindow": Choice.of(
+            f"Over what window can an attacker manipulate the value {call} "
+            f"returns, as {dep.function} uses it?", _TEMPORAL_WINDOWS),
+        "validated": Noul(
+            f"Is the value {call} returns validated before {dep.function} uses "
+            f"it (staleness, round completeness, bounds or deviation checked "
+            f"on THIS value, not an unrelated check nearby)?"),
+        "risk": Score(
+            f"How much can manipulating the value {call} returns move funds "
+            f"through {dep.function}?", _READ_RISK_LEVELS),
+    }
+
+
+def _jev_external_reads(
+    deps: list[ExternalStateDependency], repo: Path, output_dir: Path | None,
+) -> None:
+    """Ask the four questions per read site. In place; nothing with the model off."""
+    from audit_core import jev
+
+    if not deps or not jev.enabled():
+        return
+    from audit_core.jev_state import function_state
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    requests = []
+    asked: list[ExternalStateDependency] = []
+    for dep in deps:
+        if not dep.function or dep.function == "<unknown>":
+            continue
+        state = function_state(repo, dep.file, dep.function, context={
+            "externalCall": dep.externalCall, "regexDependencyType": dep.dependencyType})
+        if "skippedReason" in state:
+            continue
+        requests.append((state, _read_questions(dep),
+                         f"{jev_p2.THREAT_MODEL}#externalStateDependencies"
+                         f"[{dep.file}:{dep.function}:{dep.externalCall}]"))
+        asked.append(dep)
+    results = jev_p2.session(output_dir).ask_many(requests)
+    for dep, r in zip(asked, results, strict=True):
+        if r:
+            _apply_read_answers(dep, r)
+
+
+def _apply_read_answers(dep: ExternalStateDependency, result) -> None:
+    from audit_core import jev
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    rec: dict = {}
+    a = result.get("dependencyType")
+    if a is not None:
+        label = jev.choice_label(a)
+        rec["dependencyType"] = a.record(heuristicValue=dep.dependencyType)
+        if label in _READ_TYPES:
+            dep.dependencyType = label
+    a = result.get("temporalWindow")
+    if a is not None:
+        label = jev.choice_label(a)
+        rec["temporalWindow"] = a.record(heuristicValue=dep.temporalWindow)
+        if label in _TEMPORAL_WINDOWS:
+            dep.temporalWindow = label
+    a = result.get("validated")
+    if a is not None:
+        st = jev.noul_state(a)
+        rec["validationFound"] = a.record(heuristicValue=dep.validationFound, state=st)
+        if st != "unknown":
+            dep.validationFound = st == "yes"
+    a = result.get("risk")
+    if a is not None:
+        label = jev_p2.score_label(a, _READ_RISK_LEVELS)
+        rec["risk"] = a.record(heuristicValue=dep.risk)
+        if label:
+            dep.risk = label
+    dep.jev = rec
+
+
 def _dedup_assumptions(
     assumptions: list[EnvironmentAssumption],
 ) -> list[EnvironmentAssumption]:
@@ -1311,6 +1487,124 @@ def _detect_enforcement(
                 break
 
 
+# ── typed-decision model: is the assumption enforced, and where? (#3744) ────
+#
+# The five probes above cover five assumptions, and everything else defaulted
+# to ``enforcedInCode=False``, which reads as "unenforced" when it means
+# "unmeasured" (#978); a bare ``nonces`` mapping once flipped one to enforced
+# (#2491). With the model on, each assumption gets a deterministic candidate
+# list (the probe's anchor when a probe covers it, else the functions its words
+# point at) and one request: a Noul per candidate ("does this body enforce
+# it?") and a Choice of the enforcement site. A "yes" anywhere sets enforced
+# with that site, "no" on every candidate clears a regex "enforced", and
+# anything else leaves the regex answer standing with the model's state
+# recorded as ``unknown``. The model never invents a candidate.
+
+_SITE_NONE = "none of these"
+
+
+def _enforcement_candidates(a: EnvironmentAssumption, repo: Path, scope: dict) -> list:
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    subject = a.assumption.lower()
+    index = jev_p2.source_index(repo, scope)
+    for triggers, anchor_re, _guard in _ENFORCEMENT_PROBES:
+        if any(t in subject for t in triggers):
+            pat = re.compile(anchor_re.pattern, re.IGNORECASE)
+            hits = [r for r in index if pat.search(r.text)]
+            if hits:
+                return hits[:jev_p2.MAX_FUNCTIONS]
+    return jev_p2.candidate_functions(repo, jev_p2.terms_of(a.assumption), scope=scope)
+
+
+def _site_label(ref) -> str:
+    return f"{ref.file}:{ref.line} {ref.name}"
+
+
+def _jev_enforcement(
+    assumptions: list[EnvironmentAssumption],
+    repo: Path,
+    scope: dict,
+    output_dir: Path | None,
+    *,
+    is_soroban: bool,
+) -> None:
+    """Ask, per assumption, which candidate body enforces it. In place."""
+    from audit_core import jev
+    from audit_core.jev import Choice, Noul
+
+    if is_soroban or not assumptions or not jev.enabled():
+        return
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    requests = []
+    asked: list[tuple[EnvironmentAssumption, list]] = []
+    for a in assumptions:
+        cands = _enforcement_candidates(a, repo, scope)
+        if not cands:
+            continue
+        questions: dict = {
+            f"enforces{i}": Noul(
+                f"Does the body of {c.name} enforce this assumption in code: "
+                f"'{a.assumption}'? A guard that only mentions it, or a "
+                f"variable declared but never checked or updated, does not "
+                f"enforce it.")
+            for i, c in enumerate(cands)
+        }
+        questions["site"] = Choice.of(
+            f"Which function is where the code enforces '{a.assumption}'?",
+            [*(_site_label(c) for c in cands), _SITE_NONE])
+        state = jev_p2.code_state(repo, cands, context={
+            "assumption": a.assumption, "breakageConsequence": a.breakageConsequence})
+        requests.append((state, questions,
+                         f"{jev_p2.THREAT_MODEL}#environmentAssumptions[{a.assumption}]"))
+        asked.append((a, cands))
+    results = jev_p2.session(output_dir).ask_many(requests)
+    for (a, cands), r in zip(asked, results, strict=True):
+        if r:
+            _apply_enforcement(a, cands, r)
+
+
+def _apply_enforcement(a: EnvironmentAssumption, cands: list, result) -> None:
+    from audit_core import jev
+
+    per: dict[str, dict] = {}
+    yes: list[tuple[float, Any]] = []
+    states: list[str] = []
+    for i, c in enumerate(cands):
+        ans = result.get(f"enforces{i}")
+        if ans is None:
+            states.append("unknown")
+            continue
+        st = jev.noul_state(ans)
+        states.append(st)
+        per[_site_label(c)] = ans.record()
+        if st == "yes":
+            yes.append((ans.probability, c))
+    h_enforced, h_loc = a.enforcedInCode, a.enforcementLocation
+    site = result.get("site")
+    if yes:
+        state = "yes"
+        best = max(yes, key=lambda t: t[0])[1]
+        picked = jev.choice_label(site) if site is not None else "unknown"
+        by_label = {_site_label(c): c for _p, c in yes}
+        chosen = by_label.get(picked, best)
+        a.enforcedInCode = True
+        a.enforcementLocation = f"{chosen.file}:{chosen.line}"
+    elif states and all(s == "no" for s in states):
+        state = "no"
+        a.enforcedInCode = False
+        a.enforcementLocation = ""
+    else:
+        state = "unknown"
+    a.jev = {**a.jev, "enforcedInCode": {
+        "state": state, "heuristicValue": h_enforced,
+        "heuristicLocation": h_loc, "perSite": per,
+    }}
+    if site is not None:
+        a.jev["enforcementSite"] = site.record(heuristicValue=h_loc)
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_environment_audit(
@@ -1334,6 +1628,7 @@ def run_environment_audit(
     _log("starting environment and assumption audit")
 
     assumptions: list[EnvironmentAssumption] = []
+    suppressed: list[dict] = []
     assumptions.extend(_assumptions_from_fingerprint(fingerprint))
     assumptions.extend(_assumptions_from_attack_surface(attack_surface))
     assumptions.extend(_assumptions_from_value_flow(value_flow))
@@ -1362,7 +1657,9 @@ def run_environment_audit(
     else:
         assumptions.extend(_assumptions_from_chain_checks(fingerprint, environment))
         # Weird-ERC20 checklist
-        assumptions.extend(_assumptions_from_weird_erc20(fingerprint))
+        assumptions.extend(_jev_weird_erc20(
+            _assumptions_from_weird_erc20(fingerprint), repo, scope, value_flow,
+            output_dir, suppressed))
         # ERC-20 verifier tool
         if not skip_tools:
             tool_dir = output_dir / "env-tools" if output_dir else repo / "env-tools"
@@ -1373,6 +1670,7 @@ def run_environment_audit(
 
     # Resolve each assumption to enforced/unenforced with a location (2.1.3).
     _detect_enforcement(assumptions, repo, scope, is_soroban=is_soroban)
+    _jev_enforcement(assumptions, repo, scope, output_dir, is_soroban=is_soroban)
     enforced_count = sum(1 for a in assumptions if a.enforcedInCode)
 
     _log(
@@ -1385,6 +1683,7 @@ def run_environment_audit(
         ext_deps = _scan_soroban_external_state_dependencies(repo, scope)
     else:
         ext_deps = _scan_external_state_dependencies(repo, scope)
+        _jev_external_reads(ext_deps, repo, output_dir)
     _log(f"identified {len(ext_deps)} external state dependencies")
 
     result = ThreatModel(
@@ -1400,6 +1699,10 @@ def run_environment_audit(
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)
+    if suppressed:
+        from audit_core.phases.p2_threat_modeling.jev_p2 import merge_tm_jev
+
+        merge_tm_jev(result, existing_tm, "suppressedAssumptions", suppressed)
 
     lines = [
         "=== Phase 2.1.3: Environment and Assumption Audit ===",

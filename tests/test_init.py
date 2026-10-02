@@ -318,7 +318,10 @@ def _model_top_keys(cls: type) -> set[str]:
     """Extract top-level field names from a dataclass."""
     if not dataclasses.is_dataclass(cls):
         return set()
-    return {f.name for f in dataclasses.fields(cls)}
+    # ``jev`` is written only beside a typed-model answer and dropped when
+    # empty, so a keyless artifact, and so a template, never carries it.
+    # (#3711, #3742)
+    return {f.name for f in dataclasses.fields(cls)} - {"jev"}
 
 
 def _inner_type(tp: type) -> type | None:
@@ -343,6 +346,8 @@ def _model_keys_recursive(cls: type, prefix: str = "", _seen: set | None = None)
     _seen = _seen | {cls}
     hints = typing.get_type_hints(cls)
     for f in dataclasses.fields(cls):
+        if f.name == "jev":
+            continue  # never in a keyless artifact; see _model_top_keys
         full = f"{prefix}.{f.name}" if prefix else f.name
         keys.add(full)
         tp = hints.get(f.name, f.type)
