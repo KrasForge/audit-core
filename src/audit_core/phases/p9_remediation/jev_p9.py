@@ -295,6 +295,33 @@ SAME_ROOT_CAUSE_UNFIXED = Noul(
     false="the site is a different bug, or the fix covers it",
 )
 
+#: 9.12: the root-cause verdict task, pre-filled. The labels are the overlay's
+#: own vocabulary (``fix_verdict_proposals._VALID_VERDICTS``).
+ROOT_CAUSE_VERDICTS: dict[str, str] = {
+    "fixed-root-cause": "the diff removes the root cause the finding describes",
+    "symptom-only": "the diff blocks the reported exploit path but the root "
+                    "cause is still there (another path or input reaches it)",
+    "new-issue": "the diff introduces a new problem of its own",
+}
+
+ROOT_CAUSE_VERDICT = Choice.of(
+    "Does this fix address the finding's root cause, only mask the symptom, or "
+    "introduce a new issue? Weigh the diff against the stated root cause, the "
+    "fixed function and the PoC re-run result.",
+    ROOT_CAUSE_VERDICTS,
+)
+
+#: The verdicts that may not derive ``fixed``.
+ADVERSE_VERDICTS = frozenset({"symptom-only", "new-issue"})
+
+
+def distribution_text(answer: Any) -> str:
+    """A Choice answer's distribution, as the rationale of an unconfirmed pre-fill."""
+    probs = getattr(answer, "probabilities", None) or {}
+    parts = [f"{k} {float(v):.2f}" for k, v in sorted(probs.items(), key=lambda kv: -kv[1])]
+    return "typed-model distribution: " + ", ".join(parts) if parts else ""
+
+
 #: 9.11: is a hit the fix's own diff introduced a real new bug.
 REAL_NEW_BUG = Noul(
     "A detector flagged the line shown, which the fix added. Given the "

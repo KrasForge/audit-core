@@ -6312,6 +6312,9 @@ class RootCauseVerdictTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: ``{rootCauseVerdict: record}``: the typed model's pre-filled verdict for
+    #: the agent to confirm (#3813). Never written into the agent's overlay.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

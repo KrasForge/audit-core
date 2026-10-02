@@ -929,3 +929,90 @@ def test_9_11_hit_below_threshold_only_reaches_the_notes(keyed, gitrepo, tmp_pat
                for n in res.regressionRiskNotes)
     [st] = _statuses(rv)
     assert st.status == "fixed" and "fixInducedBug" not in st.jev
+
+
+# ── 9.12 (#3813): the root-cause verdict pre-filled, and an input to the ladder ──
+
+
+def _prepare(repo, fix, out):
+    from audit_core.phases.p9_remediation.fix_verdict_proposals import (
+        prepare_rootcause_verdict_tasks,
+    )
+
+    remediation = {"fixes": [{"findingId": "F-1", "commitHash": fix,
+                              "status": "fix-identified", "rootCauseAddressed": True,
+                              "pocResult": "exploit-neutralised"}]}
+    return prepare_rootcause_verdict_tasks(remediation, {"findings": [FINDING]},
+                                           repo=repo, output_dir=out)
+
+
+def test_9_12_keyless_tasks_and_ladder_unchanged(keyless, gitrepo, tmp_path):
+    from audit_core.models import RemediationReview
+    from audit_core.phases.p9_remediation.manual_remediation import derive_statuses
+
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_FIXED}, "F-1 fix")
+    tasks = _prepare(repo, fix, tmp_path / "p9_remediation")
+    assert "jev" not in tasks["tasks"][0]
+    # The agent's adverse verdict stays a note hint, as before.
+    overlay = {"verdicts": [{"findingId": "F-1", "rootCauseVerdict": "symptom-only",
+                             "rootCauseRationale": "second path"}]}
+    [st] = derive_statuses(FIXED_SUITE_GREEN, RemediationReview(), rootcause_verdicts=overlay)
+    assert st.status == "fixed" and "symptom-only" in st.note and st.jev == {}
+
+
+def test_9_12_symptom_only_does_not_derive_fixed(keyed, gitrepo, tmp_path):
+    from audit_core.models import RemediationReview
+    from audit_core.phases.p9_remediation.fix_verdict_proposals import rootcause_prefill
+    from audit_core.phases.p9_remediation.manual_remediation import derive_statuses
+
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_FIXED}, "F-1 fix")
+    keyed(lambda n, q, s: "symptom-only" if n == "rootCauseVerdict" else None)
+    out = tmp_path / "out" / "p9_remediation"
+    tasks = _prepare(repo, fix, out)
+    rec = tasks["tasks"][0]["jev"]["rootCauseVerdict"]
+    assert rec["label"] == "symptom-only"
+    assert rec["rootCauseRationale"].startswith("typed-model distribution: symptom-only")
+    prefill = rootcause_prefill(tasks)
+    # The PoC is neutralised and the suite passes, and still not `fixed`.
+    [st] = derive_statuses(FIXED_SUITE_GREEN, RemediationReview(), rootcause_prefill=prefill)
+    assert st.status == "partial" and st.verdict == "reject"
+    assert st.jev["rootCauseVerdict"]["source"] == "model"
+    _assert_resolves({"jev": st.jev}, out)
+
+
+def test_9_12_agent_verdict_is_never_overwritten_and_wins(keyed, gitrepo, tmp_path):
+    from audit_core.models import RemediationReview
+    from audit_core.phases.p9_remediation.fix_verdict_proposals import (
+        apply_rootcause_verdicts,
+        rootcause_prefill,
+    )
+    from audit_core.phases.p9_remediation.manual_remediation import derive_statuses
+
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_FIXED}, "F-1 fix")
+    out = tmp_path / "out" / "p9_remediation"
+    overlay = apply_rootcause_verdicts(
+        [{"findingId": "F-1", "rootCauseVerdict": "fixed-root-cause",
+          "rootCauseRationale": "the debit moved above the call"}], output_dir=out)
+    before = (out / "rootcause-verdicts.json").read_bytes()
+    keyed(lambda n, q, s: "symptom-only" if n == "rootCauseVerdict" else None)
+    tasks = _prepare(repo, fix, out)
+    assert (out / "rootcause-verdicts.json").read_bytes() == before
+    [st] = derive_statuses(FIXED_SUITE_GREEN, RemediationReview(), rootcause_verdicts=overlay,
+                           rootcause_prefill=rootcause_prefill(tasks))
+    assert st.status == "fixed"
+    assert st.jev["rootCauseVerdict"]["source"] == "agent"
+
+
+def test_9_12_finalize_reads_the_prefill_from_the_tasks_file(keyed, gitrepo, tmp_path):
+    from audit_core.phases.p9_remediation.manual_remediation import run_manual_remediation
+
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_FIXED}, "F-1 fix")
+    keyed(lambda n, q, s: "new-issue" if n == "rootCauseVerdict" else None)
+    out = tmp_path / "out" / "p9_remediation"
+    _prepare(repo, fix, out)
+    rem = run_manual_remediation(repo, FIXED_SUITE_GREEN, {}, output_dir=out)
+    assert [s.status for s in rem.statuses] == ["partial"]
