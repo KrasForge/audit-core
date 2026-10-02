@@ -7666,7 +7666,7 @@ async def exploit_monitor(
         run_exploit_monitors,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p10 = o / "p10_monitoring"
     chains = _upstream(o, "p6_exploit_development", "exploit-chains.json")
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
@@ -7674,6 +7674,7 @@ async def exploit_monitor(
     result = run_exploit_monitors(
         chains or None, validated or None,
         existing=existing or None, severity=severity,
+        repo=r, jev_output_dir=p10,
     )
     return await _write_and_return(
         p10 / "monitor-patterns.json",
@@ -7743,13 +7744,14 @@ async def monitor_placement(
         run_monitor_placement,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p10 = o / "p10_monitoring"
     vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
     monitoring = _upstream(o, "p10_monitoring", "monitoring.json")
     patterns = _upstream(o, "p10_monitoring", "monitor-patterns.json")
     result = run_monitor_placement(
-        vf or None, monitoring or None, patterns or None, budget=budget)
+        vf or None, monitoring or None, patterns or None, budget=budget,
+        repo=r, jev_output_dir=p10)
     return await _write_and_return(
         p10 / "monitor-placement.json",
         _stamped("monitor_placement", o, result.to_dict()), ctx)

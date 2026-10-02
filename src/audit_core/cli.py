@@ -8426,6 +8426,7 @@ def _cmd_exploit_monitor(args: argparse.Namespace) -> None:
         chains or None, validated or None,
         existing=existing or None,
         severity=getattr(args, "severity", "critical"),
+        repo=repo, jev_output_dir=p10_dir,
     )
     _emit(p10_dir / "monitor-patterns.json",
           _stamped("exploit_monitor", output_dir, result.to_dict()),
@@ -8481,7 +8482,8 @@ def _cmd_monitor_placement(args: argparse.Namespace) -> None:
     monitoring = _read_json_or_none(p10_dir / "monitoring.json")
     patterns = _read_json_or_none(p10_dir / "monitor-patterns.json")
     result = run_monitor_placement(
-        value_flow or None, monitoring, patterns, budget=args.budget)
+        value_flow or None, monitoring, patterns, budget=args.budget,
+        repo=repo, jev_output_dir=p10_dir)
     _emit(p10_dir / "monitor-placement.json",
           _stamped("monitor_placement", output_dir, result.to_dict()),
           markdown=getattr(args, "markdown", False))

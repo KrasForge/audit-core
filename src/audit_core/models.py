@@ -9347,6 +9347,9 @@ class UnloweredSource:
     sourceId: str = ""
     source: str = ""      # the invariant expression / scenario title
     reason: str = ""
+    #: The typed answers that flagged an exploit step for the agent (10.10);
+    #: absent without TYPESAFE_API_KEY. (#3893)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

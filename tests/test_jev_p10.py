@@ -583,3 +583,114 @@ def test_dedup_ranks_restated_finding_first(keyed, repo, tmp_path):
     # Ranking only: submissionsTriaged is the report baseline, unchanged.
     assert all("known-reported" in s for s in mon["bugBounty"]["submissionsTriaged"])
     _ids_resolve(mon, tmp_path / "o")
+
+
+# ── 10.10 exploit-monitor event and correlation key (#3893) ────────────────
+
+BOX = """\
+pragma solidity ^0.8.0;
+contract Box {
+    uint256 x;
+    function poke() external { x += 1; }
+}
+"""
+CHAINS = {"chains": [{"id": "C1", "title": "drain", "steps": [{"action": "withdraw"}]},
+                     {"id": "C2", "title": "poke it", "steps": [{"action": "poke"}]}]}
+
+
+def _lower(repo, out, **kw):
+    from audit_core.phases.p10_monitoring.monitor_lowering import run_exploit_monitors
+
+    return run_exploit_monitors(CHAINS, None, repo=repo,
+                                jev_output_dir=out / "p10_monitoring", **kw).to_dict()
+
+
+def test_exploit_keyless_guesses_name(keyless, repo, tmp_path):
+    (repo / "src" / "Box.sol").write_text(BOX)
+    from audit_core.phases.p10_monitoring.monitor_lowering import run_exploit_monitors
+
+    d = _lower(repo, tmp_path / "o")
+    assert d == run_exploit_monitors(CHAINS, None).to_dict()
+    assert [p["events"] for p in d["patterns"]] == [["Withdraw"], ["Poke"]]
+
+
+def test_exploit_event_from_declared_events(keyed, repo, tmp_path):
+    (repo / "src" / "Box.sol").write_text(BOX)
+
+    def rule(name, q, state):
+        if name == "event":
+            labels = list(q["criteria"])
+            return ("Withdrawn", 0.9) if "Withdrawn" in labels else ("none", 0.9)
+        if name == "correlationKey":
+            labels = list(q["criteria"])
+            return ("Withdrawn.user", 0.9) if "Withdrawn.user" in labels else ("none", 0.9)
+        return None
+
+    fake = keyed(rule)
+    d = _lower(repo, tmp_path / "o")
+    [pat] = d["patterns"]
+    assert pat["sourceId"] == "C1" and pat["events"] == ["Withdrawn"]
+    step = pat["jev"]["steps"]["0"]
+    assert step["event"]["heuristicValue"] == "Withdraw"
+    assert step["correlationKey"]["label"] == "user"
+    # The contract with no event yields unknown and a flag, not an invented name.
+    [flag] = [s for s in d["skipped"] if s["sourceId"] == "C2"]
+    assert "Flagged for the agent" in flag["reason"]
+    assert flag["jev"]["steps"]["0"]["event"]["label"] == "none"
+    # The options offered were the contract's own declared events.
+    offered = [set(c[1]["event"]["criteria"]) for c in fake.calls]
+    assert {"Withdrawn", "FeeSet", "none"} in offered and {"none"} in offered
+    _ids_resolve(d, tmp_path / "o")
+
+
+# ── 10.11 monitor covers flow, cost tier (#3894) ───────────────────────────
+
+MON_FOR_PLACEMENT = {"monitoringPlan": {"monitors": [
+    {"id": "M001", "type": "value-movement", "trigger": "large outflow through withdraw()",
+     "threshold": "any", "severity": "critical"},
+    {"id": "M002", "type": "invariant", "trigger": "fee never above cap",
+     "threshold": "invariant == false", "severity": "critical"},
+]}}
+
+
+def _place(repo, out):
+    from audit_core.phases.p10_monitoring.monitor_placement import run_monitor_placement
+
+    return run_monitor_placement(VALUE_FLOW, MON_FOR_PLACEMENT, None, budget=10, repo=repo,
+                                 jev_output_dir=out / "p10_monitoring").to_dict()
+
+
+def test_placement_keyless_name_match(keyless, repo, tmp_path):
+    from audit_core.phases.p10_monitoring.monitor_placement import run_monitor_placement
+
+    d = _place(repo, tmp_path / "o")
+    assert d == run_monitor_placement(VALUE_FLOW, MON_FOR_PLACEMENT, None, budget=10).to_dict()
+    m1 = next(c for c in d["chosen"] + d["rejected"] if c["id"] == "M001")
+    assert m1["covers"] == []        # names no flow
+
+
+def test_placement_covers_by_function_and_cost_tier(keyed, repo, tmp_path):
+    def rule(name, q, state):
+        if name.startswith("flow_"):
+            mon = state["monitor"]
+            if "'balances'" in q["instructions"]:
+                return 0.9 if "withdraw" in mon.get("trigger", "") else 0.1
+            if "'fee'" in q["instructions"]:
+                return 0.9 if mon["id"] == "M002" else 0.1
+        if name == "costTier":
+            return 0
+        return None
+
+    fake = keyed(rule)
+    d = _place(repo, tmp_path / "o")
+    rows = {c["id"]: c for c in d["chosen"] + d["rejected"]}
+    assert rows["M001"]["covers"] == ["balances"]
+    assert rows["M001"]["jev"]["covers"]["balances"]["heuristicValue"] is False
+    assert rows["M002"]["cost"] == 1 and rows["M002"]["jev"]["cost"]["heuristicValue"] == 5
+    assert rows["M002"]["costMeasured"] is False
+    # The function the flow passes through is in the state.
+    m1_state = next(c[0] for c in fake.calls if c[0]["monitor"]["id"] == "M001")
+    assert "withdraw" in m1_state["functions"]
+    # The solver is deterministic on its inputs: same answers, same set.
+    assert _place(repo, tmp_path / "p")["chosen"] == d["chosen"]
+    _ids_resolve(d, tmp_path / "o")
