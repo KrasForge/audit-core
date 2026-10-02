@@ -645,8 +645,12 @@ def review_single_fix(
     upgradeable: bool = False,
     skip_tools: bool = False,
     output_dir: Path | None = None,
+    layout_diff: dict | None = None,
 ) -> FixDiffReview:
     """Assemble a :class:`FixDiffReview` for one verified fix.
+
+    *layout_diff* is 9A.7's ``storageLayoutDiff``; where it diffed a contract
+    the fix touches, its verdict sets ``storageLayoutSafe`` (#3809).
 
     With the typed-decision model on, the heuristic verdicts are then asked of
     the code in one request per fix (:func:`_jev_review`, #3766 onwards).
@@ -681,8 +685,19 @@ def review_single_fix(
     # asserted layout safety for every finding on a run with no fix branch at
     # all, and `apply_layout_verdicts` copied it back onto remediation.json.
     # (#3463)
+    #
+    # The 9A.7 compiler storage-layout diff is a MEASUREMENT of the same
+    # question, and it used to lose to the regex: a safe append at the end of
+    # an upgradeable contract's layout was "a new storage var" and blocked
+    # sign-off (#3463) even when the compiler said nothing moved. Where the
+    # compiler diffed a contract this fix touches, its verdict is the answer;
+    # the regex (and 9.9's model fallback) only speaks where it did not.
+    # (#3809)
+    compiler = _compiler_layout_verdict(repo, files, layout_diff) if files else None
     if not files:
         review.storageLayoutSafe = None
+    elif compiler is not None:
+        review.storageLayoutSafe = compiler
     elif upgradeable and review.newStorageVars:
         review.storageLayoutSafe = False
     else:
@@ -720,8 +735,45 @@ def review_single_fix(
         )
         review.notes = f"{review.notes}; {gap}" if review.notes else gap
     if files and jev.enabled():
-        _jev_review(repo, review, finding, diff_text, prod_diff, output_dir)
+        # The layout question is a fallback for the compiler, and only worth
+        # asking where the heuristic would block on it. (#3809)
+        ask_layout = compiler is None and review.storageLayoutSafe is False
+        _jev_review(repo, review, finding, diff_text, prod_diff, output_dir,
+                    ask_layout=ask_layout)
     return review
+
+
+_CONTRACT_NAME_RE = re.compile(r"\b(?:abstract\s+contract|contract)\s+(\w+)")
+
+
+def _compiler_layout_verdict(
+    repo: Path, files: list[str], layout_diff: dict | None,
+) -> bool | None:
+    """The 9A.7 compiler verdict for the contracts *files* declare, or ``None``.
+
+    ``None`` when the compiler diff did not run, or ran without diffing any
+    contract this fix touches: unmeasured, so the heuristic still speaks. A
+    breaking change in any touched contract is ``False``, whatever else says
+    otherwise. (#3809)
+    """
+    if not isinstance(layout_diff, dict) or layout_diff.get("status") != "run":
+        return None
+    diffs = layout_diff.get("diffs")
+    if not isinstance(diffs, dict) or not diffs:
+        return None
+    touched: set[str] = set()
+    for rel in files:
+        if not rel.endswith(".sol") or _TEST_PATH_RE.search(rel):
+            continue
+        try:
+            text = (repo / rel).read_text(errors="replace")
+        except OSError:
+            continue
+        touched.update(_CONTRACT_NAME_RE.findall(text))
+    rows = [diffs[name] for name in sorted(touched) if isinstance(diffs.get(name), dict)]
+    if not rows:
+        return None
+    return not any(r.get("breakingChanges") or r.get("isBreaking") for r in rows)
 
 
 # ── typed-decision model: the per-fix review (#3766 onwards) ───────────────
@@ -790,6 +842,8 @@ def _jev_review(
     diff_text: str,
     prod_diff: str,
     output_dir: Path | None,
+    *,
+    ask_layout: bool = False,
 ) -> None:
     from audit_core.jev import Noul
     from audit_core.phases.p9_remediation import jev_p9
@@ -797,6 +851,12 @@ def _jev_review(
     questions: dict = {"fixCategory": jev_p9.FIX_CATEGORY, "fixKind": jev_p9.FIX_KIND,
                        "causalPath": jev_p9.CAUSAL_PATH}
     ctx: dict = {"diff": prod_diff}
+    if ask_layout:
+        questions["storageLayout"] = jev_p9.STORAGE_LAYOUT
+        ctx["newStorageVars"] = list(review.newStorageVars)
+        baseline = jev_p9.storage_baseline(output_dir)
+        if baseline:
+            ctx["storageLayoutBaseline"] = baseline
     deleted = _deleted_test_lines(diff_text)
     if deleted:
         ctx["deletedTests"] = deleted
@@ -817,6 +877,17 @@ def _jev_review(
     if not r:
         return
     _jev_apply_suspicious(review, r, deleted_names)
+
+    # 9.9: only asked when the compiler diff did not cover this fix and the
+    # heuristic said unsafe. A confident safe-append lifts the block; an
+    # unsure answer leaves it.
+    a = r.get("storageLayout")
+    if a is not None:
+        label = jev.choice_label(a)
+        review.jev["storageLayoutSafe"] = a.record(
+            heuristicValue=review.storageLayoutSafe, label=label)
+        if label in jev_p9.STORAGE_LAYOUT_SAFE:
+            review.storageLayoutSafe = jev_p9.STORAGE_LAYOUT_SAFE[label]
 
     a = r.get("fixCategory")
     if a is not None:
@@ -925,6 +996,7 @@ def run_semi_automated_remediation(
             repo, fix, finding, triage,
             upgradeable=upgradeable, skip_tools=skip_tools,
             output_dir=output_dir,
+            layout_diff=remediation.get("storageLayoutDiff"),
         )
         result.reviews.append(review)
 

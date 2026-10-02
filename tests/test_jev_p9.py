@@ -670,3 +670,53 @@ def test_9_7_deleting_the_only_test_of_the_bug_stays_suspicious(keyed, inherit_r
     assert rv.suspicious is True
     assert any(r.startswith(semi._DELETED_TEST_REASON) for r in rv.suspiciousReasons)
     assert jev_p9.recorded_noul(rv.jev["suspicious"]["deletedTests"]["test/Vault.t.sol"]) == "yes"
+
+
+# ── 9.9 (#3809): storage layout from the compiler first, the model as fallback ──
+
+VAULT_APPEND = VAULT.replace(
+    "mapping(address => uint256) public balances;",
+    "mapping(address => uint256) public balances;\n    uint256 public totalDeposits;")
+
+
+def _layout(breaking: bool) -> dict:
+    return {"status": "run", "breakingCount": int(breaking),
+            "diffs": {"Vault": {"isBreaking": breaking, "breakingChanges": []}}}
+
+
+def test_9_9_keyless_without_compiler_diff_unchanged(keyless, gitrepo, tmp_path):
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_APPEND}, "F-1 fix")
+    rv = _review(repo, fix, out=tmp_path / "out", upgradeable=True)
+    assert rv.newStorageVars and rv.storageLayoutSafe is False and rv.jev == {}
+
+
+def test_9_9_compiler_safe_append_no_longer_blocks(keyless, gitrepo, tmp_path):
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_APPEND}, "F-1 fix")
+    rv = _review(repo, fix, out=tmp_path / "out", upgradeable=True,
+                 layout_diff=_layout(False))
+    assert rv.storageLayoutSafe is True
+
+
+def test_9_9_compiler_reorder_wins_over_any_model_answer(keyed, gitrepo, tmp_path):
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_APPEND}, "F-1 fix")
+    fake = keyed(lambda n, q, s: "safe-append" if n == "storageLayout" else None)
+    rv = _review(repo, fix, out=tmp_path / "out", upgradeable=True,
+                 layout_diff=_layout(True))
+    assert rv.storageLayoutSafe is False
+    assert all("storageLayout" not in qs for _s, qs in fake.calls)
+    assert "storageLayoutSafe" not in rv.jev
+
+
+def test_9_9_model_fallback_when_the_compiler_diff_is_absent(keyed, gitrepo, tmp_path):
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_APPEND}, "F-1 fix")
+    keyed(lambda n, q, s: "safe-append" if n == "storageLayout" else None)
+    out = tmp_path / "out" / "p9_remediation"
+    rv = _review(repo, fix, out=out, upgradeable=True,
+                 layout_diff={"status": "skipped", "diffs": {}})
+    assert rv.storageLayoutSafe is True
+    assert rv.jev["storageLayoutSafe"]["heuristicValue"] is False
+    _assert_resolves({"jev": rv.jev}, out)

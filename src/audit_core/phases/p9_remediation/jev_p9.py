@@ -262,3 +262,51 @@ FIX_KIND = Choice.of(
 #: compensating control beside it does not make the fix a mitigation (#2239).
 FIX_KIND_CLASSIFICATION = {"root-cause-fix": "fix", "compensating-control": "mitigation",
                            "mixed": "fix"}
+
+
+# ── 9.9: storage layout, when the compiler diff is not there ───────────────
+
+STORAGE_LAYOUTS: dict[str, str] = {
+    "safe-append": "new state variables are appended after every existing one, "
+                   "or the new declarations are not storage at all",
+    "unsafe-reorder": "an existing variable moves slot: one is inserted before "
+                      "it, removed, or reordered",
+    "unsafe-type-change": "an existing variable keeps its slot but changes type "
+                          "or size",
+    "unknown": "the diff does not show where the new declarations land",
+}
+
+STORAGE_LAYOUT = Choice.of(
+    "This fix to an upgradeable contract adds state-variable declarations. "
+    "From the diff of the declarations, the contract's declaration list and "
+    "the audited layout baseline if given, does the new layout keep every "
+    "existing variable in its slot?",
+    STORAGE_LAYOUTS,
+)
+
+#: ``storageLayoutSafe`` for each label. ``unknown`` is absent: an unsure
+#: answer leaves the heuristic value standing.
+STORAGE_LAYOUT_SAFE = {"safe-append": True, "unsafe-reorder": False,
+                       "unsafe-type-change": False}
+
+_BASELINE_CAP = 30_000
+
+
+def storage_baseline(output_dir: Path | str | None) -> Any:
+    """p1's ``storage-layout-baseline.json`` when it exists and fits, else ``None``."""
+    import json
+
+    root = jev.audit_root(output_dir)
+    if root is None:
+        return None
+    path = root / "p1_fingerprinting" / "storage-layout-baseline.json"
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    if len(text) > _BASELINE_CAP:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
