@@ -1295,6 +1295,9 @@ _HAZARD_LANE: dict[str, tuple[str, ...]] = {
     "stale-read": ("reentrancy-composition",),
     "ordering": ("cross-chain", "mev-ordering"),
     "double-claim": ("cross-chain", "mev-ordering"),
+    # Only a typed-model answer names this hazard (#3904): message replay is
+    # the cross-chain lane's own subject.
+    "replay": ("cross-chain",),
 }
 
 #: taint sink label → the lane that owns the sink it reaches.

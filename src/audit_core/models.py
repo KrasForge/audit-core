@@ -3966,11 +3966,16 @@ class AsyncReviewItem:
     # request | pending | claim | settle | callback | unknown — `_phase_fallback`
     # may also substitute a named upstream lifecycle state for `unknown`. (#2479)
     lifecyclePhase: str = ""
-    # reentrancy | ordering | stale-read | double-claim
+    # reentrancy | ordering | stale-read | double-claim (and, only from a
+    # typed-model answer, replay) (#3904)
     hazard: str = ""
     invariant: str = ""           # what must hold across the async gap
     reviewerPrompt: str = ""
     severity: str = "medium"
+    #: The typed per-boundary answers behind ``hazard`` / ``lifecyclePhase`` /
+    #: ``severity``, each with its decision id and the template value as
+    #: ``heuristicValue``. Absent when the model is off. (#3904)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

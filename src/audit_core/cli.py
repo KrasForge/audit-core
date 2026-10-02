@@ -7601,7 +7601,9 @@ def _cmd_review_prep(args: argparse.Namespace) -> None:
 
 
 def _cmd_async_composition(args: argparse.Namespace) -> None:
+    from audit_core.jev import enabled as jev_enabled
     from audit_core.phases.p4_manual_review.async_composition_review import (
+        ask_boundary_questions,
         run_async_composition_review,
     )
 
@@ -7619,7 +7621,15 @@ def _cmd_async_composition(args: argparse.Namespace) -> None:
     tm = _load_json(
         args.threat_model, p2 / "threat-model.json", None, "threat-model.json",
     )
-    result = run_async_composition_review(atk or None, threat_model=tm or None)
+    # With the typed model on, each boundary is classified from its handler
+    # code; off, this returns {} without reading a file. (#3904)
+    answers = ask_boundary_questions(
+        atk or None, repo=repo,
+        message_catalog=_load_json(
+            None, p2 / "message-catalog.json", None, "message-catalog.json"),
+        output_dir=p4) if jev_enabled() else {}
+    result = run_async_composition_review(
+        atk or None, threat_model=tm or None, jev_answers=answers)
 
     out_path = p4 / "async-composition.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)

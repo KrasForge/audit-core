@@ -3967,7 +3967,9 @@ async def async_composition(
     hold across the async gap, and a reviewer prompt. Writes
     p4_manual_review/async-composition.json.
     """
+    from audit_core.jev import enabled as jev_enabled
     from audit_core.phases.p4_manual_review.async_composition_review import (
+        ask_boundary_questions,
         run_async_composition_review,
     )
 
@@ -3975,7 +3977,13 @@ async def async_composition(
     p4 = o / "p4_manual_review"
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
-    result = run_async_composition_review(atk or None, threat_model=tm or None)
+    # Typed per-boundary classification; {} with the model off. (#3904)
+    answers = ask_boundary_questions(
+        atk or None, repo=r,
+        message_catalog=_upstream(o, "p2_threat_modeling", "message-catalog.json"),
+        output_dir=p4) if jev_enabled() else {}
+    result = run_async_composition_review(
+        atk or None, threat_model=tm or None, jev_answers=answers)
     return await _write_and_return(p4 / "async-composition.json", result, ctx)
 
 
