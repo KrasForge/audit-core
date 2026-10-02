@@ -7033,6 +7033,10 @@ class ReportFinding:
     #: `poc` text so #3539's dispositive permissionless route survives the
     #: p6 -> p8 copy. (#3671)
     pocVerified: bool = False
+    #: Typed-decision answer behind the fallback ``cwe`` / ``swc`` class, beside
+    #: the keyword hit (``heuristicValue``). Only a finding with no resolvable
+    #: explicit class is ever asked. Absent without ``TYPESAFE_API_KEY``. (#3842)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7110,6 +7114,11 @@ class Report(_Artefact):
     # across the pipeline. Feeds the auto "Coverage & Limitations" section so an
     # empty/partial run reads as "unknown", not "clean". Default = full run. (#1290)
     provenance: RunProvenance = field(default_factory=RunProvenance)
+    #: Typed-decision answers behind the executive summary's risk-theme order:
+    #: one Score per theme, beside the alphabetical order it replaced. The
+    #: summary prose stays the agent's. Absent without ``TYPESAFE_API_KEY``.
+    #: (#3851)
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 4A — Automated Review Prep ─────────────────────────────────────

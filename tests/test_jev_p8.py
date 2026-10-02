@@ -591,3 +591,154 @@ def test_immunefi_keyless_is_unchanged(keyless, tmp_path):
     assert "jev" not in res
     body = (out / "p8_reporting" / res["files"][0]).read_text()
     assert "An attacker must already hold owner / admin." in body
+
+
+# ── 8.5 finding-class fallback (#3842) ──────────────────────────────────────
+
+
+def test_class_fallback_asks_only_findings_without_an_explicit_class(stub, tmp_path):
+    from audit_core.phases.p8_reporting.manual_report_writing import polish_findings
+
+    stub.answers = {"findingClass": "access-control"}
+    _repo, out = _workspace(tmp_path)
+    pre = [{"assignedId": "H-01", "title": "Reentrancy", "classification": "reentrancy"},
+           {"assignedId": "H-02", "title": "Anyone can take ownership through setOwner"},
+           {"assignedId": "L-01", "title": "Oracle reads a stale price"}]
+    stub.answers = {"findingClass": _by_title({"ownership": "access-control",
+                                               "Oracle": ("none", 0.5)})}
+    rows = {f.id: f for f in polish_findings({"preFilled": pre}, {},
+                                             output_dir=out / "p8_reporting")}
+    asked = [c[0]["finding"]["title"] for c in stub.calls]
+    assert "Reentrancy" not in asked and len(asked) == 2
+    assert rows["H-01"].cwe == "CWE-841" and not rows["H-01"].jev
+    assert rows["H-02"].cwe == "CWE-284"
+    assert rows["H-02"].jev["findingClass"]["heuristicValue"] == ""
+    # Below the bar the keyword answer stands.
+    assert rows["L-01"].cwe == "CWE-345"
+    assert rows["L-01"].jev["findingClass"]["heuristicValue"] == "oracle-abuse"
+
+
+def test_class_none_returns_blank_tags(stub, tmp_path):
+    from audit_core.phases.p8_reporting.manual_report_writing import polish_findings
+
+    stub.answers = {"findingClass": "none"}
+    _repo, out = _workspace(tmp_path)
+    rows = polish_findings({"preFilled": [
+        {"assignedId": "L-01", "title": "Oracle reads a stale price"}]}, {},
+        output_dir=out / "p8_reporting")
+    assert (rows[0].cwe, rows[0].swc) == ("", "")
+
+
+def test_class_fallback_keyless_tags_unchanged(keyless):
+    from audit_core.phases.p8_reporting.cwe_swc import cwe_swc_for, derive_finding_class
+
+    f = {"title": "Oracle reads a stale price"}
+    assert derive_finding_class(f) == "oracle-abuse"
+    assert cwe_swc_for(f) == ("CWE-345", "")
+
+
+# ── 8.6 chain escalation fallback (#3845) ───────────────────────────────────
+
+
+def test_structured_chain_verdict_is_never_asked(stub, tmp_path):
+    from audit_core.phases.p8_reporting.manual_report_writing import build_chained_exploits
+
+    _repo, out = _workspace(tmp_path)
+    chains = {"chains": [c for c in copy.deepcopy(CHAINS)["chains"] if "escalated" in c]}
+    got = build_chained_exploits(chains, triaged_findings=TRIAGED, output_dir=out / "p8_reporting")
+    assert stub.calls == []
+    assert [c["id"] for c in got] == ["CH-3"] and "jev" not in got[0]
+
+
+def test_legacy_chain_follows_the_noul_with_grep_beside(stub, tmp_path):
+    from audit_core.phases.p8_reporting.manual_report_writing import build_chained_exploits
+
+    def answer(state, _q):
+        return 0.1 if state["chain"]["title"].startswith("Takeover") else 0.9
+
+    stub.answers = {"escalates": answer}
+    _repo, out = _workspace(tmp_path)
+    got = build_chained_exploits(copy.deepcopy(CHAINS), triaged_findings=TRIAGED,
+                                 output_dir=out / "p8_reporting")
+    assert [c["id"] for c in got] == ["CH-2", "CH-3"]
+    ch2 = got[0]
+    assert ch2["jev"]["escalates"]["heuristicValue"] is False
+    assert len(stub.calls) == 2
+    state = next(c[0] for c in stub.calls if c[0]["chain"]["title"].startswith("Takeover"))
+    assert set(state["members"]) == {"F-1", "F-2"}
+    assert set(_all_jev_ids(got)) <= _decision_ids(out)
+
+
+def test_unsure_chain_answer_keeps_the_grep(stub, tmp_path):
+    from audit_core.phases.p8_reporting.manual_report_writing import build_chained_exploits
+
+    stub.answers = {"escalates": 0.5}
+    _repo, out = _workspace(tmp_path)
+    got = build_chained_exploits(copy.deepcopy(CHAINS), triaged_findings=TRIAGED,
+                                 output_dir=out / "p8_reporting")
+    assert [c["id"] for c in got] == ["CH-1", "CH-3"]
+
+
+# ── 8.7 theme ranking (#3851) ───────────────────────────────────────────────
+
+
+def test_themes_ranked_by_score_set_unchanged(stub, tmp_path):
+    stub.answers = {"theme_reentrancy": 4.0, "theme_misconfiguration": 2.0,
+                    "theme_dilution": 1.0}
+    res = run_p8(tmp_path)
+    out = tmp_path / "audit-output"
+    summary = res["report"]["executiveSummary"]
+    assert "Key risk themes: reentrancy, misconfiguration, dilution." in summary
+    recs = res["report"]["jev"]["riskThemes"]
+    assert recs["reentrancy"]["rank"] == 1 and recs["reentrancy"]["heuristicValue"] == 3
+    theme_calls = [c for c in stub.calls if "themes" in c[0]]
+    assert len(theme_calls) == 1 and len(theme_calls[0][1]) == 3
+    assert set(_all_jev_ids(res["report"])) <= _decision_ids(out)
+
+
+def test_theme_score_tie_falls_back_to_severity_then_count_then_name(monkeypatch):
+    from audit_core.jev import Answer
+    from audit_core.phases.p8_reporting import manual_report_writing as mrw
+
+    triaged = {"findings": [
+        {"title": "a", "finalSeverity": "Low", "impactCategory": "zeta"},
+        {"title": "b", "finalSeverity": "High", "impactCategory": "alpha"},
+        {"title": "c", "finalSeverity": "High", "impactCategory": "beta"},
+        {"title": "d", "finalSeverity": "Low", "impactCategory": "beta"},
+    ]}
+
+    def ans(name):
+        return Answer(name=name, primitive="score", value=2.0, probability=0.8,
+                      confidence=0.8, probabilities={"2": 0.8}, modelVersion="m",
+                      stateDigest="d", decisionId="JEV-x")
+
+    monkeypatch.setattr(mrw.jev, "enabled", lambda: True)
+    monkeypatch.setattr(mrw, "ask_theme_scores",
+                        lambda stats, output_dir: {s["theme"]: ans(s["theme"]) for s in stats})
+    order, _ = mrw.rank_risk_themes(triaged, None)
+    assert order == ["beta", "alpha", "zeta"]
+    assert order == mrw.rank_risk_themes(triaged, None)[0]
+
+
+# ── whole-phase keyed run: every id resolves, nothing forbidden moves ──────
+
+
+def test_keyed_run_records_every_answer_and_moves_no_verdict(stub, tmp_path):
+    res = run_p8(tmp_path)
+    out = tmp_path / "audit-output"
+    ids = set()
+    for k in ("prep", "validation", "report", "bugReports"):
+        ids |= set(_all_jev_ids(res[k]))
+    assert ids and ids <= _decision_ids(out)
+    consumers = {d["consumer"].split("#")[0]
+                 for d in json.loads((out / jev.DECISIONS_FILE).read_text())["decisions"]}
+    assert consumers <= {"p8_reporting/report-prep.json", "p8_reporting/report-validation.json",
+                         "p8_reporting/report.json", "p8_reporting/bug-reports.json"}
+    # Severity, status and the PoC verdict are untouched.
+    keyed = {f["findingId"]: (f["severity"], f["status"], f["pocVerified"])
+             for f in res["report"]["findings"]}
+    jev.set_transport(None)
+    assert keyed == {"F-1": ("High", "open", False), "F-2": ("High", "open", False),
+                     "F-3": ("Low", "open", False), "F-4": ("Low", "open", False),
+                     "F-5": ("Medium", "open", False)}
+    assert "coverage" in json.dumps(res["report"]["meta"]).lower()

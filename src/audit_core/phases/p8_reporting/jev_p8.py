@@ -441,3 +441,121 @@ def ask_immunefi(
         if r.answers:
             out[fid] = dict(r.answers)
     return out
+
+
+# ── 8.5 finding-class fallback (#3842) ──────────────────────────────────────
+
+NO_CLASS = "none"
+
+
+def finding_class_question(classes: Iterable[str]) -> Choice:
+    options: dict[str, str | None] = dict.fromkeys(classes)
+    options[NO_CLASS] = "none of these classes fits the finding"
+    return Choice.of(
+        "Which vulnerability class is this finding? Answer from what goes "
+        "wrong in the code, not from words the write-up happens to use.",
+        options,
+    )
+
+
+def ask_finding_classes(
+    rows: Sequence[tuple[str, Mapping]],
+    classes: Iterable[str],
+    *,
+    output_dir: Path | str | None,
+) -> dict[str, Answer]:
+    """``{reportId: Answer}`` for the findings that reached the fallback branch."""
+    q = {"findingClass": finding_class_question(classes)}
+    reqs = [({"finding": finding_text(f)}, q, f"{REPORT}#findings.{aid}.jev")
+            for aid, f in rows]
+    out: dict[str, Answer] = {}
+    for (aid, _f), r in zip(rows, jev.ask_many(reqs, output_dir=output_dir, phase=PHASE), strict=True):
+        a = r.get("findingClass")
+        if a is not None:
+            out[aid] = a
+    return out
+
+
+# ── 8.6 chain escalation fallback (#3845) ───────────────────────────────────
+
+CHAIN_ESCALATES = Noul(
+    "Does this chain of findings manufacture a higher impact than any member "
+    "finding has alone: does an earlier step give the attacker a capability "
+    "that a later step turns into a loss it could not cause by itself? Members "
+    "that merely share state or sit in the same contract do not escalate.",
+    true="the chain escalates past its members",
+    false="the members are co-located, not an escalation",
+)
+
+
+def chain_state(chain: Mapping, members: Mapping[str, Mapping]) -> dict:
+    steps = []
+    for s in chain.get("steps") or []:
+        if not isinstance(s, Mapping):
+            continue
+        steps.append({k: s.get(k) for k in ("order", "findingId", "title", "role",
+                                            "action", "precondition", "postcondition")
+                      if s.get(k)})
+    state: dict[str, Any] = {
+        "chain": {k: chain.get(k) for k in ("title", "combinedSeverity",
+                                            "combinedImpact", "rationale") if chain.get(k)},
+        "steps": steps,
+    }
+    found = {}
+    for s in steps:
+        fid = str(s.get("findingId") or "")
+        if fid and fid in members:
+            found[fid] = finding_text(members[fid])
+    if found:
+        state["members"] = found
+    return state
+
+
+def ask_chain_escalation(
+    chains: Sequence[tuple[int, Mapping]],
+    members: Mapping[str, Mapping],
+    *,
+    output_dir: Path | str | None,
+) -> dict[int, Answer]:
+    """``{chain index: Answer}`` for the chains with no structured verdict."""
+    reqs = [(chain_state(c, members), {"escalates": CHAIN_ESCALATES},
+             f"{REPORT}#chainedExploits.{c.get('id') or i}.jev")
+            for i, c in chains]
+    out: dict[int, Answer] = {}
+    for (i, _c), r in zip(chains, jev.ask_many(reqs, output_dir=output_dir, phase=PHASE), strict=True):
+        a = r.get("escalates")
+        if a is not None:
+            out[i] = a
+    return out
+
+
+# ── 8.7 executive-summary theme ranking (#3851) ─────────────────────────────
+
+THEME_LEVELS = ("incidental", "minor", "notable", "major", "central")
+
+
+def theme_question(theme: str) -> Score:
+    return Score(
+        f"How central is the risk theme '{theme}' to the risk this audit "
+        f"found? Weigh how severe its findings are, how many there are, and "
+        f"whether the highest-impact findings belong to it.",
+        THEME_LEVELS,
+    )
+
+
+def ask_theme_scores(
+    themes: Sequence[Mapping], *, output_dir: Path | str | None,
+) -> dict[str, Answer]:
+    """``{theme: Answer}``, one request carrying one Score per theme.
+
+    Each entry of *themes* is ``{theme, count, topSeverity, titles}``.
+    """
+    from audit_core.jev_questions import safe_key
+
+    names = {safe_key(t["theme"], "theme"): str(t["theme"]) for t in themes}
+    if not names or len(names) != len(themes):
+        return {}
+    qs = {k: theme_question(v) for k, v in names.items()}
+    r = jev.ask({"themes": list(themes)}, qs, output_dir=output_dir, phase=PHASE,
+                consumer=f"{REPORT}#jev.riskThemes")
+    return {names[k]: a for k, a in (r.answers or {}).items()}

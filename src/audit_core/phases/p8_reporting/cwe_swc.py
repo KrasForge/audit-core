@@ -136,6 +136,44 @@ def canonical_class(token: str) -> str:
     return _ALIASES.get(norm, "")
 
 
+def explicit_finding_class(finding: dict) -> str:
+    """The class an explicit field resolves to, or "". (#3842)"""
+    for key in ("classification", "category", "bugClass", "vulnClass",
+                "impactCategory"):
+        cls = canonical_class(finding.get(key, ""))
+        if cls:
+            return cls
+    return ""
+
+
+def keyword_finding_class(finding: dict) -> str:
+    """The first keyword hit over title + root cause + impact, or "". (#3842)"""
+    haystack = " ".join(
+        str(finding.get(k, "")) for k in ("title", "rootCause", "impact")
+    ).lower()
+    for keyword, cls in _KEYWORD_TO_CLASS:
+        if keyword in haystack:
+            return cls
+    return ""
+
+
+#: The class labels the fallback Choice picks from, in table order. (#3842)
+FINDING_CLASSES: tuple[str, ...] = tuple(_CLASS_TO_TAGS)
+
+
+def class_from_label(label: str, keyword_class: str) -> str:
+    """The fallback class given a typed Choice *label*. (#3842)
+
+    A canonical key is the answer; ``none`` is "" as a keyword miss is today;
+    ``unknown`` (below the bar) leaves the keyword answer standing.
+    """
+    if label in _CLASS_TO_TAGS:
+        return label
+    if label == "none":
+        return ""
+    return keyword_class
+
+
 def derive_finding_class(finding: dict) -> str:
     """Best-effort vulnerability class for a finding dict.
 
@@ -163,8 +201,13 @@ def derive_finding_class(finding: dict) -> str:
     return ""
 
 
-def cwe_swc_for(finding: dict) -> tuple[str, str]:
-    """Return ``(cwe, swc)`` tags for a finding dict; ("", "") when unknown."""
-    cls = derive_finding_class(finding)
+def cwe_swc_for(finding: dict, finding_class: str | None = None) -> tuple[str, str]:
+    """Return ``(cwe, swc)`` tags for a finding dict; ("", "") when unknown.
+
+    *finding_class*, when given, is the class already resolved for the
+    fallback branch (:func:`class_from_label`); the class-to-tag mapping stays
+    this table either way. (#3842)
+    """
+    cls = derive_finding_class(finding) if finding_class is None else finding_class
     swc, cwe = _CLASS_TO_TAGS.get(cls, ("", ""))
     return cwe, swc
