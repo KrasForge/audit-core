@@ -484,14 +484,13 @@ def extract_structural_facts(
                 candidates.append((rel, fline, fname))
             answer = (jev_answers or {}).get(key)
             if answer is not None:
-                _adjudicate_facts(
-                    facts, first_fact, answer, suppressed,
-                    lambda kind, rel=rel, fline=fline, fname=fname, fm=fm: add(
-                        kind=kind, file=rel, line=fline, subject=fname,
+                def emit(kind: str, rel: str = rel, fline: int = fline,
+                         fname: str = fname, decl: str = fm.group(0)) -> None:
+                    add(kind=kind, file=rel, line=fline, subject=fname,
                         detail=f"{fname}(): {FACT_QUESTIONS[kind][1]}",
-                        fragment=_fragment(fm.group(0)), function=fname,
-                    ),
-                )
+                        fragment=_fragment(decl), function=fname)
+
+                _adjudicate_facts(facts, first_fact, answer, suppressed, emit)
 
     return _cap_by_kind(facts)
 
@@ -853,7 +852,8 @@ def locus_routing(allocation: dict | None) -> dict[str, dict]:
         if not isinstance(routing, dict):
             continue
         ep = str(row.get("entryPoint") or "")
-        lanes_rec = routing.get("lanes") if isinstance(routing.get("lanes"), dict) else {}
+        raw_lanes = routing.get("lanes")
+        lanes_rec: dict = raw_lanes if isinstance(raw_lanes, dict) else {}
         yes = [lane for lane, rec in lanes_rec.items()
                if isinstance(rec, dict) and rec.get("state") == "yes" and lane in ROUTABLE_LANES]
         no = {lane for lane, rec in lanes_rec.items()

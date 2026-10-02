@@ -788,13 +788,13 @@ def ask_convergence_questions(
         if not r:
             continue
         for k, fid in keys.items():
-            a = r.get(f"m_{k}")
-            if a is not None:
-                mechanisms[fid] = a
+            mech = r.get(f"m_{k}")
+            if mech is not None:
+                mechanisms[fid] = mech
         for name, pair in pair_keys.items():
-            a = r.get(name)
-            if a is not None:
-                pairs_out[pair] = a
+            verdict = r.get(name)
+            if verdict is not None:
+                pairs_out[pair] = verdict
     if not mechanisms and not pairs_out:
         return {}
     return {"mechanisms": mechanisms, "pairs": pairs_out}
