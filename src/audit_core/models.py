@@ -7736,6 +7736,9 @@ class KnowledgeCaptured:
     flowTemplates: list[str] = field(default_factory=list)
     adversarialMocks: list[str] = field(default_factory=list)
     postEngagementReview: str = ""
+    #: ``{bugClass: {findingId: record}}``: each captured finding's class from
+    #: a closed taxonomy, beside the verbatim title (#3765).
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

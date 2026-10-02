@@ -471,3 +471,42 @@ def test_9_4_key_control_fills_blank_multisig_and_is_readable_by_p10(keyed, tmp_
     rem = {"operationalReadiness": {"jev": op.jev}}
     assert jev_questions.readiness_record(rem, "Treasury", "keyControl") == \
         op.jev["keyControl"]["Treasury"]
+
+
+# ── 9.5 (#3765): a bug class for each captured finding ─────────────────────
+
+TWO_REENTRANCY = {"findings": [
+    {"id": "F-1", "title": "Reentrancy in withdraw", "severity": "High",
+     "rootCause": "external call before the balance is debited"},
+    {"id": "F-7", "title": "Claim can be called twice in one transaction", "severity": "Medium",
+     "rootCause": "external call before the claimed flag is set"},
+    {"id": "F-9", "title": "Typo in event name", "severity": "Informational",
+     "rootCause": "naming"},
+]}
+
+
+def test_9_5_keyless_unchanged(keyless):
+    from audit_core.phases.p9_remediation.automated_remediation import capture_knowledge
+
+    kc = capture_knowledge(TWO_REENTRANCY, {})
+    assert kc.jev == {}
+    assert kc.bugPatterns == ["[High] Reentrancy in withdraw",
+                              "[Medium] Claim can be called twice in one transaction",
+                              "[Informational] Typo in event name"]
+
+
+def test_9_5_same_root_cause_pattern_gets_the_same_class(keyed, tmp_path):
+    from audit_core.phases.p9_remediation.automated_remediation import capture_knowledge
+
+    def rule(name, q, state):
+        if "external call before" in state["finding"].get("rootCause", ""):
+            return "reentrancy"
+        return ("business-logic", 0.4)
+
+    keyed(rule)
+    kc = capture_knowledge(TWO_REENTRANCY, {}, output_dir=tmp_path)
+    classes = kc.jev["bugClass"]
+    assert classes["F-1"]["bugClass"] == classes["F-7"]["bugClass"] == "reentrancy"
+    assert classes["F-9"]["bugClass"] == "unknown"  # low confidence is not the top option
+    assert kc.bugPatterns[0] == "[High] Reentrancy in withdraw"  # the title is untouched
+    _assert_resolves({"jev": kc.jev}, tmp_path)

@@ -1383,9 +1383,19 @@ def _jev_readiness(
 def capture_knowledge(
     findings: dict,
     test_results: dict,
+    *,
+    repo: Path | None = None,
+    fixes: list[FixVerification] | None = None,
+    output_dir: Path | None = None,
 ) -> KnowledgeCaptured:
-    """9A.4 — Extract reusable patterns from findings and test results."""
+    """9A.4 — Extract reusable patterns from findings and test results.
+
+    With the typed-decision model on, each finding is also given a bug class
+    from a closed taxonomy (:func:`_jev_bug_classes`, #3765).
+    """
     kc = KnowledgeCaptured()
+    if jev.enabled():
+        _jev_bug_classes(kc, findings, repo, fixes or [], output_dir)
 
     # Bug patterns from finding titles/descriptions
     for f in findings.get("findings", []):
@@ -1411,6 +1421,50 @@ def capture_knowledge(
     _log(f"recorded {len(kc.bugPatterns)} bug pattern(s) from finding titles, "
          f"{len(kc.invariantTemplates)} invariant templates")
     return kc
+
+
+# The captured pattern is the verbatim title, "a record, not a pattern"
+# (#3465): two findings of one class with different titles never fold
+# together. With the model on, each finding is asked one Choice over
+# `jev_p9.BUG_CLASSES` from its root cause, the fixed function and the fix
+# diff. The class lands under `knowledgeCaptured.jev.bugClass`, with a
+# low-confidence answer recorded as `unknown`; the titles stay as they are.
+def _jev_bug_classes(
+    kc: KnowledgeCaptured,
+    findings: dict,
+    repo: Path | None,
+    fixes: list[FixVerification],
+    output_dir: Path | None,
+) -> None:
+    from audit_core.phases.p9_remediation import jev_p9
+
+    commit_of = {f.findingId: f.commitHash for f in fixes if f.commitHash}
+    ids: list[str] = []
+    requests = []
+    for f in findings.get("findings", []):
+        if not isinstance(f, dict):
+            continue
+        fid = str(f.get("id") or f.get("findingId") or "")
+        if not fid or not (f.get("title") or f.get("rootCause") or f.get("description")):
+            continue
+        ctx: dict = {}
+        if repo is not None and commit_of.get(fid):
+            diff = jev_p9.production_diff(jev_p9.commit_diff(repo, commit_of[fid]))
+            if diff.strip():
+                ctx["diff"] = diff
+        ids.append(fid)
+        requests.append((jev_p9.locus_state(repo, f, ctx), {"bugClass": jev_p9.BUG_CLASS},
+                         f"{jev_p9.REMEDIATION}#knowledgeCaptured.bugClass[{fid}]"))
+    if not requests:
+        return
+    results = jev.ask_many(requests, output_dir=output_dir, phase=jev_p9.PHASE)
+    classes = {}
+    for fid, r in zip(ids, results, strict=True):
+        a = r.get("bugClass")
+        if a is not None:
+            classes[fid] = a.record(bugClass=jev.choice_label(a))
+    if classes:
+        kc.jev["bugClass"] = classes
 
 
 # ── 9A.5  Scanner Health ───────────────────────────────────────────────
@@ -1622,6 +1676,7 @@ def run_automated_remediation(
     # 9A.4 — capture knowledge from the same delivered finding set
     rem.knowledgeCaptured = capture_knowledge(
         fix_set, test_results or {},
+        repo=repo, fixes=rem.fixes, output_dir=output_dir,
     )
 
     # 9A.5

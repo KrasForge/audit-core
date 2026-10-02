@@ -186,3 +186,37 @@ POC_OUTCOME = Choice.of(
     "and the fix diff, what does the failure mean?",
     POC_OUTCOMES,
 )
+
+
+# ── 9.5: the bug class a captured finding belongs to ───────────────────────
+
+#: A closed taxonomy, so two findings of one class fold together in the
+#: knowledge base whatever their titles say. ``other`` is a real answer (the
+#: class is not in the list); ``unknown`` is what a low-confidence answer is
+#: recorded as, and is never offered as an option.
+BUG_CLASSES: dict[str, str] = {
+    "reentrancy": "an external call lets the callee re-enter before state is settled",
+    "access-control": "a privileged action is reachable by a caller who should not have it",
+    "oracle-manipulation": "a price or rate the protocol reads can be moved or is stale",
+    "rounding-precision": "rounding direction or precision loss moves value between parties",
+    "accounting-inconsistency": "two pieces of state that must agree drift apart",
+    "input-validation": "a parameter is accepted without the bound or check it needs",
+    "unchecked-external-call": "the result of a call or token transfer is not checked",
+    "denial-of-service": "a function or funds can be blocked from working",
+    "front-running-mev": "transaction ordering lets someone extract value or grief",
+    "signature-replay": "a signature or message can be reused, forged or misbound",
+    "upgradeability-storage": "a proxy, initializer or storage layout is unsafe",
+    "economic-flash-loan": "the attack is profitable only with borrowed or pooled capital",
+    "token-standard-deviation": "a token's non-standard behaviour breaks an assumption",
+    "cross-chain-messaging": "a cross-domain message is unauthenticated, replayable or lost",
+    "governance": "voting, proposal or timelock logic can be captured or bypassed",
+    "arithmetic-overflow": "an integer over- or underflows where it must not",
+    "business-logic": "the code does something other than the protocol's own rules say",
+    "other": "the finding fits none of the classes above",
+}
+
+BUG_CLASS = Choice.of(
+    "Which bug class does this finding belong to? Judge from the root cause, "
+    "the fixed function and the fix diff, not from the finding's title.",
+    BUG_CLASSES,
+)
