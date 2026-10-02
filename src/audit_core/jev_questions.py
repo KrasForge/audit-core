@@ -677,3 +677,39 @@ def contract_names(repo: Path | str | None, *, limit: int = 200) -> list[str]:
 def safe_key(text: str, prefix: str = "q") -> str:
     """A request-local question name derived from *text*."""
     return prefix + "_" + re.sub(r"\W+", "_", str(text)).strip("_")[:60]
+
+
+# ── Rounding beneficiary: 5.12 (reference differential), shared with the p3
+# rounding scan's own classifier (rounding_scan.classify_function) and 1.10's
+# rounding strategy. ─────────────────────────────────────────────────────────
+
+#: The labels map one-to-one onto ``rounding_scan.Credits``: ``undetermined`` is
+#: ``Credits.UNKNOWN``. Kept as the issue spells them so the decision record
+#: reads the same as the question.
+ROUNDING_FAVOURS_LABELS: dict[str, str] = {
+    "caller": "the value this function computes is paid or credited TO the "
+              "caller (shares minted, assets paid out, a refund)",
+    "protocol": "the value this function computes is owed BY the caller to the "
+                "protocol (assets pulled in, shares burned, a fee charged)",
+    "undetermined": "the body does not settle who the value is credited to",
+}
+
+ROUNDING_FAVOURS = Choice.of(
+    "Read the function body. The rounding step it performs computes an amount. "
+    "Is that amount credited to the caller, or owed by the caller to the "
+    "protocol? Answer from what the body does with the amount, not from the "
+    "function's name.",
+    ROUNDING_FAVOURS_LABELS,
+)
+
+# ── DoS recovery: 5.13 (gas/DoS hotspots), shared with 7.11's "DoS has a
+# recovery path?" calibration predicate. ───────────────────────────────────
+
+DOS_RECOVERABLE = Noul(
+    "Once this loop or collection has grown too large to process in one "
+    "transaction, can a caller still recover: is there a paginated, bounded or "
+    "per-item path that removes entries or processes them in parts, so that "
+    "the affected funds or functions are not stuck for good?",
+    true="a recovery path exists in the code",
+    false="once stuck, nothing in the code can unstick it",
+)

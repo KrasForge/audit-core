@@ -58,6 +58,7 @@ from audit_core.models import (
     ReferenceDivergence,
 )
 from audit_core.phases.p3_automated_triage.rounding_scan import (
+    Credits,
     Direction,
     caller_favourable,
     classify_function,
@@ -445,6 +446,8 @@ def parse_reference(data: Mapping | None) -> list[Observation]:
 
 def diff_vectors(
     onchain: Sequence[Observation], reference: Sequence[Observation],
+    *,
+    credits_by_function: Mapping[str, tuple[Credits, Mapping]] | None = None,
 ) -> list[ReferenceDivergence]:
     """Every input where the two implementations disagree. Pure.
 
@@ -453,6 +456,11 @@ def diff_vectors(
     rule, applied to the function's name. An equal pair is not reported: this
     lane reports divergence, and "they agreed on 4096 inputs" is the campaign
     summary, not a finding.
+
+    *credits_by_function* is the typed-model answer per function
+    (:func:`credits_from_bodies`): where present it replaces the name-based
+    ``credits`` and its record rides on the row. The measured values, the
+    direction and the delta are computed exactly as without it. (#3784)
     """
     by_key = {obs.key: obs for obs in reference}
     out: list[ReferenceDivergence] = []
@@ -462,6 +470,9 @@ def diff_vectors(
             continue
         direction = Direction.CEIL if obs.value > exact.value else Direction.FLOOR
         credits = classify_function(obs.function)
+        model = (credits_by_function or {}).get(obs.function)
+        if model is not None:
+            credits = model[0]
         favours = caller_favourable(credits, direction)
         out.append(ReferenceDivergence(
             function=obs.function,
@@ -480,8 +491,59 @@ def diff_vectors(
             pocSeed=(
                 f"{obs.function}({', '.join(str(a) for a in obs.args)}) returns "
                 f"{obs.value}; the exact value is {exact.value}"),
+            jev=dict(model[1]) if model is not None else {},
         ))
     out.sort(key=lambda d: (not d.favoursCaller, d.function, d.args))
+    return out
+
+
+def credits_from_bodies(
+    divergences: Sequence[ReferenceDivergence],
+    *,
+    repo: Path,
+    path: str,
+    output_dir: Path | None,
+) -> dict[str, tuple[Credits, Mapping]]:
+    """Who each diverging function credits, from its body. (#3784)
+
+    ``classify_function`` decides from the NAME, and the note this module
+    writes when it cannot says so: "the name does not settle here". One Choice
+    per diverging function, over the function body, the contract skeleton and
+    the directions the differential MEASURED. Only a confident ``caller`` or
+    ``protocol`` replaces the name-based answer; ``undetermined`` or low
+    confidence keeps it. Every answer carries the name-based one as
+    ``heuristicValue``. Off: ``{}``.
+    """
+    from audit_core import jev
+    from audit_core.jev_questions import ROUNDING_FAVOURS
+    from audit_core.jev_state import function_state
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    if not jev.enabled() or not divergences:
+        return {}
+    observed: dict[str, set[str]] = {}
+    for d in divergences:
+        observed.setdefault(d.function, set()).add(
+            f"{d.direction} (on-chain {'above' if d.delta > 0 else 'below'} the exact value)")
+    names = sorted(observed)
+    states = []
+    for fn in names:
+        st = function_state(repo, path, fn, context={
+            "measuredRounding": sorted(observed[fn])})
+        if "skippedReason" in st:
+            st = {"function_name": fn, "measuredRounding": sorted(observed[fn])}
+        states.append((st, {"credits": ROUNDING_FAVOURS},
+                       f"p5_dynamic_analysis/reference-differential.json#divergences[{fn}]"))
+    results = jev_p5.ask_rows(states, output_dir=output_dir)
+    out: dict[str, tuple[Credits, Mapping]] = {}
+    for fn, res in zip(names, results, strict=True):
+        a = res.get("credits") if res else None
+        if a is None:
+            continue
+        heuristic = classify_function(fn)
+        label = jev.choice_label(a)
+        chosen = {"caller": Credits.CALLER, "protocol": Credits.PROTOCOL}.get(label, heuristic)
+        out[fn] = (chosen, {"credits": a.record(heuristicValue=str(heuristic))})
     return out
 
 
@@ -730,6 +792,13 @@ def run_reference_differential(
                 f"divergence"))
 
     divergences = diff_vectors(onchain, reference)
+    # Who each diverging function credits, from its body rather than its name.
+    # The diff is recomputed with the answers so `credits` / `favoursCaller`
+    # follow them; every measured value is the same computation. A no-op
+    # without TYPESAFE_API_KEY. (#3784)
+    by_body = credits_from_bodies(divergences, repo=repo, path=path, output_dir=output_dir)
+    if by_body:
+        divergences = diff_vectors(onchain, reference, credits_by_function=by_body)
     return ReferenceDifferential(
         status="run",
         requestedTarget=target_name,

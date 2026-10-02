@@ -5088,6 +5088,7 @@ def _cmd_derive_invariants(args: argparse.Namespace) -> None:
         writes_by_function=writes,
         sample_provenance=supply.to_dict(),
         changed_surface=changed,
+        output_dir=p5_dir,
     )
     _emit(p5_dir / "invariant-derivation.json",
           _stamped("derive_invariants", output_dir, result.to_dict()),
@@ -5762,6 +5763,7 @@ def _cmd_invariant_kill_rate(args: argparse.Namespace) -> None:
             else DEFAULT_MAX_MUTANTS
         ),
         skip_tools=args.skip_tools,
+        output_dir=p5_dir,
     )
     _emit(p5_dir / "invariant-kill-rate.json",
           _stamped("invariant_kill_rate", output_dir, result.to_dict(),
@@ -5926,12 +5928,17 @@ def _cmd_test_results(args: argparse.Namespace) -> None:
     # own summaries onto this same file, and this tool is the natural last call
     # in the phase, so writing its dict wholesale dropped whatever they had
     # already computed. (#3425)
+    from audit_core.dyn_dedupe import same_observation_hints
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
         preserve_sibling_summaries,
     )
 
+    # Merge hints go on the document as written, so the indexes they name are
+    # the indexes a reader sees. A no-op without TYPESAFE_API_KEY. (#3767)
     _emit(tr_path,
-          preserve_sibling_summaries(_read_json_or_none(tr_path), result.to_dict()),
+          same_observation_hints(
+              preserve_sibling_summaries(_read_json_or_none(tr_path), result.to_dict()),
+              output_dir=p5_dir),
           markdown=getattr(args, "markdown", False))
 
 

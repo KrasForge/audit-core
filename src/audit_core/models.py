@@ -3006,6 +3006,9 @@ class ConsolidatedInvariant:
     #: A ready-made regression test — the fix must make this one pass.
     witness: str = ""
     machineCheckable: bool = False
+    #: Typed-model answers: the in-tier ``priority`` Score and any
+    #: ``sameProperty`` merge proposals (#3731). Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3060,6 +3063,10 @@ class ReferenceDivergence:
     note: str = ""
     #: A concrete argument tuple that reproduces the divergence: a p6 PoC seed.
     pocSeed: str = ""
+    #: The typed-model ``credits`` answer from the function body, with the
+    #: name-based classification as its heuristicValue (#3784). The measured
+    #: values above are never touched by it. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4158,6 +4165,11 @@ class TriagedInvariant:
     source: str = ""
     verdict: str = "test-worthy"
     assignedTo: str = ""
+    #: Typed-model answers beside the heuristic verdict and lane: the
+    #: test-worthiness probability and a paraphrase ``duplicateOf`` proposal
+    #: (#3725), the lane Choice with its ``heuristicValue`` (#3728). Empty, and
+    #: absent from the artifact, when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4212,6 +4224,12 @@ class SuiteRun:
     # carries through to the derived Violation (#1270); read by p7 reproduction
     # detection (testRuns[].findingId). Empty for untagged/tool-native output.
     findingId: str = ""
+    #: The typed-model counterexample class of a ``fail`` run (#3754): one of
+    #: ``jev_p5.TRIAGE_CLASSES`` or ``unknown``. ``result`` stays what forge
+    #: measured; this sits beside it. Empty, and absent from the artifact, when
+    #: the model did not run.
+    triageClass: str = ""
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4222,6 +4240,31 @@ class Violation:
     counterexample: str = ""
     severity: str = ""
     findingId: str = ""
+    #: Counterexample triage (#3750): breach, harness artefact, unreachable
+    #: precondition, wrong assertion, or fee/donation sink, or ``unknown`` below
+    #: the confidence bar. One more signal beside ``severity``, never a change
+    #: to it. Empty, and absent from the artifact, when the model did not run.
+    triageClass: str = ""
+    #: The finding this violation most likely restates (#3773): a PROPOSAL for
+    #: the agent to apply. It never sets ``dynamicallyConfirmed`` and never
+    #: stops the ``DYN-NNN`` entry being created.
+    proposedFindingId: str = ""
+    jev: dict = field(default_factory=dict)
+
+
+#: Row keys a keyless run never writes. Declared on the row dataclasses so the
+#: model has one shape, and dropped from the artifact while empty so a run
+#: without TYPESAFE_API_KEY writes the bytes it wrote before they existed.
+#: (#3750, #3773)
+_MODEL_ONLY_ROW_KEYS = ("triageClass", "proposedFindingId")
+
+
+def drop_empty_model_keys(row: dict) -> dict:
+    """*row* without an empty model-only key (and without an empty ``jev``)."""
+    return {
+        k: v for k, v in row.items()
+        if not ((k in _MODEL_ONLY_ROW_KEYS or k == "jev") and not v)
+    }
 
 
 @dataclass
@@ -4265,6 +4308,15 @@ class DynamicAnalysisResults(_Artefact):
     #: the caller's own. (#3597, #3562)
     undecidedLanes: list[dict] = field(default_factory=list)
 
+    def to_dict(self) -> dict:
+        d = _Artefact.to_dict(self)
+        for key in ("testRuns", "violations"):
+            rows = d.get(key)
+            if isinstance(rows, list):
+                d[key] = [drop_empty_model_keys(r) if isinstance(r, dict) else r
+                          for r in rows]
+        return d
+
 
 # ── Phase 5 — Invariant/harness derivation (invariant-derivation.json) ──────
 #
@@ -4291,6 +4343,10 @@ class DerivedInvariant:
     # as e.g. ``is_erc4626("Vault")`` — so "why did this invariant fire here?" is
     # inspectable, not a templated assertion string.
     preconditions: list[str] = field(default_factory=list)
+    #: The typed-model ``fuzzPriority`` Score that ordered this candidate, with
+    #: the template ``severity`` as its heuristicValue (#3734). Absent when the
+    #: model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4513,6 +4569,10 @@ class MutationSurvivor:
     operator: str = ""
     snippet: str = ""
     reason: str = ""
+    #: The typed model's ``equivalent`` Noul: is the mutant semantically the
+    #: original (#3794)? The row stays a survivor either way. Absent when the
+    #: model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4631,6 +4691,10 @@ class DischargeCrossCheck:
     mutantsKilled: int = 0
     divergence: bool = False
     note: str = ""
+    #: The typed model's proposed ``cause`` of a divergence (#3794): a proposal
+    #: for the human the flag is for, never a resolution of it. Absent when the
+    #: model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4688,6 +4752,11 @@ class GasHotspot:
     snippet: str = ""
     severity: str = "medium"
     rationale: str = ""
+    #: Typed-model ``growable`` / ``recoverable`` Nouls and the ``severity``
+    #: Score that ordered this hotspot, with the fixed regex grade as its
+    #: heuristicValue (#3789). ``severity`` above is never changed by them.
+    #: Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

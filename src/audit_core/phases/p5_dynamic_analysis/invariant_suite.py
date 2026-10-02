@@ -1797,6 +1797,8 @@ def infer_target_from_members(repo: Path, props: Sequence[Property]) -> str:
 
 def gate_entries(
     entries: Sequence[Mapping], discharge: Mapping | None,
+    *,
+    priorities: Mapping[str, tuple[float, Mapping]] | None = None,
 ) -> tuple[list[Mapping], DischargeGate]:
     """Consolidated entries with the discharge-degenerate ones removed. (#3369)
 
@@ -1804,10 +1806,13 @@ def gate_entries(
     ``invariant-discharge.json`` verdict has to bite. The gate itself lives in
     ``invariant_harness`` and is shared with the legacy handler generator, so the
     two cannot come to different conclusions about the same verdict.
+
+    *priorities* is :func:`invariant_harness.score_contingent`'s output: it
+    orders the contingent pool and touches nothing else. (#3737)
     """
     gate = gate_on_discharge(
         [(str(e.get("id") or ""), str(e.get("expression") or "")) for e in entries],
-        discharge,
+        discharge, priorities=priorities,
     )
     return [entries[i] for i in gate.order()], gate
 
@@ -1828,6 +1833,7 @@ def build(
     declared_types: frozenset[str] | None = None,
     instance_map: Mapping[str, str] | None = None,
     emit_binding: bool = True,
+    discharge_priorities: Mapping[str, tuple[float, Mapping]] | None = None,
 ) -> tuple[InvariantSuite, dict[str, str]]:
     """Pure core: consolidated invariants in, artefact + ``{filename: source}`` out.
 
@@ -1839,7 +1845,9 @@ def build(
 
     *discharge* is an ``invariant-discharge.json`` payload. A property it
     classified degenerate is never encoded, and a contingent one is encoded
-    first; without it the pool is unchanged. (#3369)
+    first; without it the pool is unchanged. (#3369) *discharge_priorities*
+    orders the contingent ones among themselves, when the typed model scored
+    them (#3737).
     """
     # A caller-supplied `target_type` reached the emitter as a Solidity type
     # name with NO validation that it names a declared contract, so
@@ -1858,7 +1866,7 @@ def build(
 
     raw = consolidated.get("invariants") if isinstance(consolidated, Mapping) else None
     entries = [e for e in raw if isinstance(e, Mapping)] if isinstance(raw, list) else []
-    gated, gate = gate_entries(entries, discharge)
+    gated, gate = gate_entries(entries, discharge, priorities=discharge_priorities)
     props, skipped = encodable(
         gated, members, type_hints, ghost_hints, declared_types, instance_map)
     # A dropped property is REPORTED, not deleted: `skipped` is what tells a
@@ -2352,7 +2360,18 @@ def run_invariant_suite(
     # encoded, so inferring them from a pool that still holds the dropped
     # candidates would type the fixture against a property the suite never emits.
     # (#3369)
-    entries, _gate = gate_entries(entries, discharge)
+    # The contingent pool's order, when the typed model is on: asked once here
+    # and handed to both gates below so the fixture typing and the emitted
+    # suite see the same order. `{}` without the key, which is today's order.
+    # (#3737)
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import score_contingent
+
+    priorities = score_contingent(
+        [(str(e.get("id") or ""), str(e.get("expression") or ""),
+          str(e.get("description") or "")) for e in entries],
+        discharge, output_dir=output_dir,
+        consumer="p5_dynamic_analysis/invariant-suite.json#dischargeGate.decisions")
+    entries, _gate = gate_entries(entries, discharge, priorities=priorities)
     # Every type the target itself declares, so a fixture binding can never
     # shadow one and a caller-supplied `target_type` can be validated against
     # them (#3592), plus the contract-typed state variables a multi-contract
@@ -2445,6 +2464,7 @@ def run_invariant_suite(
             type_hints=type_hints, ghost_hints=ghost_hints, discharge=discharge,
             declared_types=declared, instance_map=instances,
             emit_binding=emit_binding,
+            discharge_priorities=priorities,
         )
         suite.skipped = list(suite.skipped) + [
             {"id": pid, "reason": f"dropped: {why}", "evidence": ""}

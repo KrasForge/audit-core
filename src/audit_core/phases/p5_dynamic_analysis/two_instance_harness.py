@@ -665,7 +665,7 @@ def harness_violations(
         counterexample = str(v.get("counterexample") or "")
         if any(m in counterexample.lower() for m in _UNWIRED_MARKERS):
             continue
-        out.append({
+        row = {
             "property": prop,
             "invariantIds": asserted,
             "counterexample": counterexample,
@@ -675,7 +675,16 @@ def harness_violations(
                 str(m) for m in ((manifest or {}).get("relayerAdversary") or [])
                 if isinstance(m, str)
             ],
-        })
+        }
+        # The 5C collector triages every violation in test-results.json; a
+        # two-instance break is one of them, so its class travels with it
+        # rather than being asked a second time. Copied only when present, so
+        # a keyless row is unchanged. (#3750)
+        if v.get("triageClass"):
+            row["triageClass"] = str(v["triageClass"])
+        if isinstance(v.get("jev"), dict) and v["jev"].get("triageClass"):
+            row["jev"] = {"triageClass": v["jev"]["triageClass"]}
+        out.append(row)
     return out
 
 
