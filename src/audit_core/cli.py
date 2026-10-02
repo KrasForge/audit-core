@@ -6349,7 +6349,7 @@ def _cmd_known_exploits(args: argparse.Namespace) -> None:
     result = run_known_exploit_matching(
         triage or {}, attack_surface or {}, composability=composability or None,
         value_flow=value_flow or None, graph_analysis_data=graph_analysis or None,
-        output_dir=p3_dir,
+        output_dir=p3_dir, repo=repo,
     )
     _emit(p3_dir / "known-exploit-matches.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))

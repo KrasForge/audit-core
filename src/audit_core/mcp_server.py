@@ -3806,7 +3806,7 @@ async def known_exploit_matching(
     ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
     result = run_known_exploit_matching(
         triage, atk, composability=comp, value_flow=vf,
-        graph_analysis_data=ga, output_dir=p3,
+        graph_analysis_data=ga, output_dir=p3, repo=r,
     )
     return await _write_and_return(
         p3 / "known-exploit-matches.json", result.to_dict(), ctx,

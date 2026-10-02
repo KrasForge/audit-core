@@ -1299,6 +1299,95 @@ def score_blind_spots(
     return [out[i] for i in order]
 
 
+# ── 3.18: does this target exhibit the precondition of exploit E ───────────
+
+EXPLOIT_STRENGTH_LEVELS: tuple[str, ...] = (
+    "weak: the target shares names or primitives with the exploit, nothing more",
+    "partial: some of the exploited preconditions hold in this code",
+    "strong: the precondition the exploit used holds in this code",
+)
+_STRENGTH_CONFIDENCE = ("low", "medium", "high")
+
+
+def ask_known_exploits(
+    repo: Path | str | None, matches: Sequence[Any], exploits: Mapping[str, Mapping],
+    triage: Mapping, *, output_dir: Path | str | None,
+) -> dict[str, jev.Answer]:
+    """Row 3.18: every matched exploit's precondition and strength, one request.
+
+    The state is the matched exploits (name, bug class, the patterns that hit),
+    the bodies of the functions the confirmed leads sit in, and the run's p1
+    skeleton when it fits. Returns answers by question name.
+    """
+    from audit_core import jev_state
+
+    if not jev.enabled() or repo is None or not matches:
+        return {}
+    functions: dict[str, str] = {}
+    for lead in (triage or {}).get("confirmedLeads") or []:
+        if len(functions) >= 12 or not isinstance(lead, dict):
+            break
+        file, line = str(lead.get("file") or ""), int(lead.get("line") or 0)
+        if line <= 0 or _resolve(repo, file) is None:
+            continue
+        st = jev_state.function_state(repo, file, line)
+        if "function" in st:
+            functions.setdefault(f"{st.get('contract', '')}.{st.get('name', '')}", st["function"])
+    state: dict[str, Any] = {"exploits": {}, "functions": functions}
+    skel = jev_questions.run_skeleton(output_dir)
+    if skel:
+        state["skeleton"] = skel
+    qs: dict[str, Question] = {}
+    cons: dict[str, str] = {}
+    for m in matches:
+        ex = exploits.get(m.exploitName, {})
+        state["exploits"][m.matchId] = {
+            "name": m.exploitName, "protocol": m.protocol, "bugClass": m.bugClass,
+            "patternsMatched": m.pattern, "reference": ex.get("reference", "")}
+        qs[f"precondition_{m.matchId}"] = Noul(
+            f"Does this target exhibit the precondition of exploit {m.matchId} "
+            f"({m.exploitName}, {m.bugClass}) listed under exploits: the code shape "
+            f"that made that exploit possible, not merely the same names?",
+            true="the precondition holds here", false="only the names overlap")
+        qs[f"strength_{m.matchId}"] = Score(
+            f"How strongly does this target match exploit {m.matchId}?",
+            EXPLOIT_STRENGTH_LEVELS)
+        for k in ("precondition", "strength"):
+            cons[f"{k}_{m.matchId}"] = (
+                f"p3_automated_triage/known-exploit-matches.json#matches[{m.matchId}].jev.{k}")
+    res = jev.Session(output_dir, PHASE).ask(state, qs, cons)
+    return dict(res.answers or {})
+
+
+def apply_known_exploit(m: Any, answers: Mapping[str, jev.Answer]) -> None:
+    """Row 3.18 on one match: ``no`` is ``low``; ``yes`` takes the strength.
+
+    A ``yes`` whose strength Score is under the confidence bar reads as
+    ``medium``. ``unknown`` keeps the hit-count confidence. The hit-count
+    value is kept as ``heuristicValue``.
+    """
+    pre = answers.get(f"precondition_{m.matchId}")
+    strength = answers.get(f"strength_{m.matchId}")
+    if pre is None:
+        return
+    heuristic = m.confidence
+    st = jev.noul_state(pre)
+    if st == "no":
+        value = "low"
+    elif st == "yes":
+        if strength is not None and strength.confidence >= jev.CHOICE_MIN_CONFIDENCE:
+            value = _STRENGTH_CONFIDENCE[max(0, min(2, strength.level))]
+        else:
+            value = "medium"
+    else:
+        value = heuristic
+    m.confidence = value
+    block = {"precondition": pre.record(heuristicValue=heuristic, applied=value != heuristic)}
+    if strength is not None:
+        block["strength"] = strength.record()
+    m.jev = block
+
+
 def pair_verdict(heuristic: bool, a: jev.Answer | None) -> bool:
     """A decided answer replaces the token test; ``unknown`` or none keeps it."""
     st = jev.noul_state(a) if a is not None else "unknown"
