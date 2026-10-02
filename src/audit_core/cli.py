@@ -6528,6 +6528,10 @@ def _cmd_finding_proposals_prepare(args: argparse.Namespace) -> None:
     result = prepare_finding_proposal_tasks(
         review_prep or {}, review_workspace or {},
         max_tasks=args.max_tasks, output_dir=p4_dir, scope=scope,
+        # Read only by the typed pre-score, which is off without a key. (#3916)
+        repo=repo,
+        threat_model=_read_json_or_none(
+            output_dir / "p2_threat_modeling" / "threat-model.json"),
     )
     _emit(p4_dir / "finding-proposal-tasks.json", result,
           markdown=getattr(args, "markdown", False))

@@ -34,6 +34,7 @@ from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
 from audit_core.filelock import artifact_lock
+from audit_core.jev import JevResult
 from audit_core.models import (
     Finding,
     FindingProposalApplyResult,
@@ -107,6 +108,8 @@ def prepare_finding_proposal_tasks(
     max_tasks: int = 40,
     output_dir: Path | None = None,
     scope: dict | None = None,
+    repo: Path | None = None,
+    threat_model: dict | None = None,
 ) -> dict:
     """Prepare the Phase-4 finding-proposal tasks (posture-B *prepare* step).
 
@@ -121,6 +124,10 @@ def prepare_finding_proposal_tasks(
     phase addressed to a `make`-generated duplicate that the target's own
     Makefile deletes. Refusing to emit it surfaces the bug at the first task
     rather than the fortieth. (#3521)
+
+    With the typed model on and *repo* given, every task is pre-scored before
+    the cap and its closed-vocabulary fields pre-filled; see
+    :func:`jev_prescore_tasks`. (#3916, #3917)
     """
     tasks: list[FindingProposalTask] = []
     excluded_targets: list[str] = []
@@ -165,8 +172,18 @@ def prepare_finding_proposal_tasks(
             instructions=_INSTRUCTIONS,
         ))
 
-    # Highest-priority leads first; cap so the queue stays actionable.
-    tasks.sort(key=lambda t: t.priority, reverse=True)
+    # Highest-priority leads first; cap so the queue stays actionable. With the
+    # typed model on, a yield Score replaces `priority` for the sort and the
+    # cap, and a confident "not worth a pass" sorts a task to the back, so the
+    # cap cuts it first; `priority` itself is left as it was. (#3916)
+    answers = jev_prescore_tasks(
+        tasks, repo=repo, threat_model=threat_model, output_dir=output_dir)
+    if answers:
+        order = {id(t): i for i, t in enumerate(sorted(
+            tasks, key=lambda t: t.priority, reverse=True))}
+        tasks.sort(key=lambda t: _jev_sort_key(t, order[id(t)]))
+    else:
+        tasks.sort(key=lambda t: t.priority, reverse=True)
     truncated = len(tasks) > max_tasks
     tasks = tasks[:max_tasks]
 
@@ -199,6 +216,182 @@ def prepare_finding_proposal_tasks(
         atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
 
+
+
+# ── typed pre-score and pre-fill (#3916, #3917) ─────────────────────────
+#
+# The tasks were sorted by `priority` and cut at 40, and every checklist task
+# carries priority 0, so the cap kept the first 40 leads and cut the checklist
+# almost wholesale, whatever either one held. With the model on, each task is
+# asked, in ONE request with its code as state, how likely it is to yield a
+# reportable finding (a Score that replaces `priority` for the sort and the
+# cap), whether it is worth an agent's generative pass (a Noul: a confident
+# "no" sorts it to the back), and the closed-vocabulary proposal fields:
+# `kind`, `lane` (the 2.16 lane Choice), `attackObjective`, `riskCluster`,
+# `severity` and the three `needs*` flags. Those land under `jev.prefill` for
+# the agent to confirm or change. `title`, `description` and `hypothesis` are
+# generative and stay the agent's, and the apply step never reads a pre-fill,
+# so an agent's value can never be overwritten by one.
+
+TASK_YIELD_LEVELS: tuple[str, ...] = (
+    "very unlikely: the code has nothing on this axis",
+    "unlikely: the axis applies but the code looks guarded",
+    "possible: the axis applies and the guard is not obvious",
+    "likely: a concrete weakness on this axis is visible",
+    "very likely: the code shows a specific exploitable shape",
+)
+
+SEVERITY_LEVELS: tuple[str, ...] = ("Info", "Low", "Medium", "High", "Critical")
+
+_NEEDS: dict[str, str] = {
+    "needsPoc": "Would a finding here need a Phase-6 proof-of-concept exploit to demonstrate?",
+    "needsFuzz": "Would a finding here need Phase-5 fuzzing to establish?",
+    "needsFormal": "Would a finding here need formal verification to establish?",
+}
+
+
+def _task_questions(objectives: dict[str, str], clusters: list[str]) -> dict:
+    from audit_core.jev import Choice, Noul, Score
+    from audit_core.jev_questions import lane_questions
+
+    qs: dict = {
+        "yield": Score("How likely is this review task to yield a reportable "
+                       "finding?", TASK_YIELD_LEVELS),
+        "worth": Noul("Is this task worth an agent's generative pass: is there "
+                      "a concrete question about this code to answer?"),
+        "kind": Choice.of(
+            "If this task yields anything, is it a finding or only a "
+            "suspicious site to keep?",
+            {"finding": "a plausible, grounded bug",
+             "suspicious-site": "a lead not yet confirmed",
+             "unknown": "the code does not settle it"}),
+        "lane": lane_questions()["primaryLane"],
+        "severity": Score("If this task yields a finding, how severe is it "
+                          "likely to be?", SEVERITY_LEVELS),
+        **{k: Noul(v) for k, v in _NEEDS.items()},
+    }
+    if objectives:
+        qs["attackObjective"] = Choice.of(
+            "Which attack-checklist objective does this task serve?",
+            {**objectives, "0": "none of these"})
+    if clusters:
+        qs["riskCluster"] = Choice.of(
+            "Which threat-model risk cluster would a finding here belong to?",
+            [*clusters, "none"])
+    return qs
+
+
+def _task_state(task: FindingProposalTask, repo: Path, clusters: list[dict]) -> dict:
+    from audit_core.jev_questions import code_state, contract_skeleton
+
+    state: dict = {"task": {"kind": task.kind, "target": task.target,
+                            "objective": task.objective, "context": task.context}}
+    code = code_state(repo, task.target) if task.kind == "lead" else {}
+    if "function" in code:
+        state["code"] = {k: code[k] for k in ("file", "name", "line", "function",
+                                              "contract_context") if k in code}
+    else:
+        skel = contract_skeleton(repo, task.target)
+        if skel:
+            state["code"] = {"contract": task.target, "contract_context": skel}
+    if clusters:
+        state["threatModel"] = {"riskClusters": clusters}
+    return state
+
+
+def jev_prescore_tasks(
+    tasks: list[FindingProposalTask],
+    *,
+    repo: Path | None,
+    threat_model: dict | None = None,
+    output_dir: Path | None = None,
+) -> dict[str, object]:
+    """Pre-score and pre-fill every task in place; ``{taskId: answers}``.
+
+    ``{}`` with the model off or no repo, and then no task is touched.
+    """
+    from audit_core import jev
+
+    if not jev.enabled() or repo is None or not tasks:
+        return {}
+    from audit_core.phases.p4_manual_review.semi_automated_review import _OBJECTIVES
+
+    objectives = {str(i): label for i, label in _OBJECTIVES}
+    clusters = [
+        {"name": str(c.get("name") or ""), "description": str(c.get("description") or "")}
+        for c in ((threat_model or {}).get("riskClusters") or [])
+        if isinstance(c, dict) and str(c.get("name") or "").strip()
+    ][:60]
+    qs = _task_questions(objectives, [c["name"] for c in clusters])
+    states = [_task_state(t, repo, clusters) for t in tasks]
+    reqs = [(s, qs, f"p4_manual_review/finding-proposal-tasks.json#tasks[{t.taskId}]")
+            for t, s in zip(tasks, states, strict=True)]
+    results = jev.ask_many(reqs, output_dir=output_dir, phase="p4")
+    out: dict[str, object] = {}
+    for t, s, r in zip(tasks, states, results, strict=True):
+        if not r:
+            continue
+        out[t.taskId] = r
+        t.jev = _task_record(t, r, objectives)
+        t.jev["state"] = s
+        if t.jev.get("prefill"):
+            t.instructions += (
+                "\n\njev.prefill holds typed pre-filled values for the "
+                "closed-vocabulary fields, each with its probability. Confirm "
+                "or change them; your value always wins, and title, "
+                "description and hypothesis are yours alone.")
+    return out
+
+
+def _task_record(task: FindingProposalTask, r: JevResult,
+                 objectives: dict[str, str]) -> dict:
+    """``{priority, worthAgentPass, prefill}`` for one task's answers. Pure."""
+    from audit_core import jev
+
+    get = r.get
+    rec: dict = {}
+    y = get("yield")
+    if y is not None:
+        rec["priority"] = y.record(heuristicValue=task.priority)
+    w = get("worth")
+    if w is not None:
+        rec["worthAgentPass"] = w.record(state=jev.noul_state(w))
+    prefill: dict = {}
+    for name in ("kind", "lane", "attackObjective", "riskCluster"):
+        a = get(name)
+        if a is None:
+            continue
+        label = jev.choice_label(a)
+        if name == "attackObjective":
+            value: object = int(label) if label in objectives else 0
+        else:
+            value = "" if label in ("unknown", "none") else label
+        prefill[name] = {"value": value, **a.record()}
+    s = get("severity")
+    if s is not None:
+        level = s.level
+        prefill["severity"] = {
+            "value": SEVERITY_LEVELS[level] if 0 <= level < len(SEVERITY_LEVELS) else "",
+            **s.record()}
+    for name in _NEEDS:
+        a = get(name)
+        if a is None:
+            continue
+        state = jev.noul_state(a)
+        prefill[name] = {"value": {"yes": True, "no": False}.get(state, "unknown"),
+                         **a.record(state=state)}
+    if prefill:
+        rec["prefill"] = prefill
+    return rec
+
+
+def _jev_sort_key(task: FindingProposalTask, fallback: int) -> tuple:
+    """Not-worth-a-pass last, then the yield Score, then today's order."""
+    rec = task.jev or {}
+    worth = (rec.get("worthAgentPass") or {}).get("state")
+    pr = rec.get("priority")
+    level = float(pr["answer"]) if isinstance(pr, dict) else None
+    return (worth == "no", 0 if level is not None else 1, -(level or 0.0), fallback)
 
 
 def _is_excluded(target: str, scope: dict | None) -> bool:

@@ -6306,6 +6306,9 @@ async def prepare_finding_proposals(
         prep, workspace, max_tasks=max_tasks, output_dir=p4,
         # Validate the anchors this step inherits. (#3521)
         scope=_upstream(o, "p0_scoping", "scope.json"),
+        # Read only by the typed pre-score, which is off without a key. (#3916)
+        repo=r,
+        threat_model=_upstream(o, "p2_threat_modeling", "threat-model.json"),
     )
     return await _write_and_return(p4 / "finding-proposal-tasks.json", result, ctx)
 

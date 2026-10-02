@@ -7365,6 +7365,11 @@ class FindingProposalTask(_Artefact):
     priority: int = 0
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: The typed pre-score (``priority`` Score, ``worthAgentPass`` Noul) and the
+    #: ``prefill`` of the closed-vocabulary proposal fields, each with its
+    #: decision id; ``state`` is the code the model read. The agent's values
+    #: always win. Absent when the model is off. (#3916, #3917)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
