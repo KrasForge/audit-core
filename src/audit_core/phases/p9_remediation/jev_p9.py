@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from audit_core import jev
-from audit_core.jev import Choice, Noul
+from audit_core.jev import Choice, Noul, Score
 
 PHASE = "p9"
 
@@ -283,6 +283,31 @@ STORAGE_LAYOUT = Choice.of(
     "existing variable in its slot?",
     STORAGE_LAYOUTS,
 )
+
+#: 9.8: the rubric each new external call is scored on. Level 0 is the lowest.
+REENTRANCY_LEVELS: tuple[str, ...] = (
+    "none: the call is guarded (nonReentrant or equivalent), or nothing the "
+    "callee could exploit is read or written after it",
+    "low: state is touched after the call, but only state a re-entrant caller "
+    "cannot profit from",
+    "moderate: the call precedes a state write, and a guard elsewhere may or "
+    "may not cover the re-entry path",
+    "high: the call precedes a state write a re-entrant caller can exploit, "
+    "with no guard on this function",
+    "critical: an unguarded low-level call that hands control to the caller "
+    "before the balance or accounting it depends on is updated",
+)
+
+
+def reentrancy_question(call: str) -> Score:
+    """9.8's Score for one new external call, named by its source text."""
+    return Score(
+        f"The fix adds this external call: `{call}`. Given the modifiers and "
+        f"guards on the enclosing function and the order of the state writes "
+        f"around the call, how exposed is it to reentrancy?",
+        REENTRANCY_LEVELS,
+    )
+
 
 #: ``storageLayoutSafe`` for each label. ``unknown`` is absent: an unsure
 #: answer leaves the heuristic value standing.

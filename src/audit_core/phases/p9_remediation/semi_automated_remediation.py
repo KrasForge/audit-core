@@ -740,7 +740,96 @@ def review_single_fix(
         ask_layout = compiler is None and review.storageLayoutSafe is False
         _jev_review(repo, review, finding, diff_text, prod_diff, output_dir,
                     ask_layout=ask_layout)
+        if review.newExternalCalls:
+            _jev_score_calls(repo, review, prod_diff, output_dir)
     return review
+
+
+# ── typed-decision model: how exposed each new external call is (#3805) ────
+#
+# 9B.2 extracts new external calls by regex and reports them flat, so a call
+# inside a nonReentrant function and an unguarded low-level call before a
+# state write read the same. With the model on, each extracted call is scored
+# on `jev_p9.REENTRANCY_LEVELS` over its enclosing function (modifiers
+# included) and contract context, one request per enclosing function. The
+# score lands beside the hit under `reviews[].jev.regressionRiskScore` and
+# orders the call notes in `regressionRiskNotes`; WHICH calls were extracted
+# stays the regex's.
+
+
+def _locate_calls(prod_diff: str, calls: list[str]) -> list[tuple[str, str, int]]:
+    """``(call text, file, line)`` for each extracted call found on an added line."""
+    pending = list(calls)
+    out: list[tuple[str, str, int]] = []
+    for path, lineno, text in _added_lines_located(prod_diff):
+        line = text.strip()
+        if not line or line.startswith("//") or not _EXT_CALL_RE.search(line):
+            continue
+        key = line[:160]
+        if key in pending:
+            pending.remove(key)
+            out.append((key, path, lineno))
+    return out
+
+
+def _jev_score_calls(
+    repo: Path, review: FixDiffReview, prod_diff: str, output_dir: Path | None,
+) -> None:
+    from audit_core.jev_state import function_state
+    from audit_core.phases.p9_remediation import jev_p9
+    from audit_core.source_bodies import function_at_line
+
+    groups: dict[tuple[str, int], list[tuple[str, str, int]]] = {}
+    for call, path, line in _locate_calls(prod_diff, review.newExternalCalls):
+        try:
+            src = (repo / path).read_text(errors="replace")
+        except OSError:
+            continue
+        loc = function_at_line(src, line)
+        if loc is None:
+            continue
+        groups.setdefault((path, loc[1]), []).append((call, path, line))
+    requests = []
+    members: list[list[tuple[str, str, int]]] = []
+    for (path, _decl), rows in groups.items():
+        state = function_state(repo, path, rows[0][2], context={"diff": prod_diff})
+        if "skippedReason" in state:
+            continue
+        questions = {f"call_{i}": jev_p9.reentrancy_question(c) for i, (c, _p, _l) in
+                     enumerate(rows)}
+        members.append(rows)
+        requests.append((state, questions,
+                         f"{jev_p9.REVIEW}#reviews[findingId={review.findingId}]"
+                         f".regressionRiskScore"))
+    if not requests:
+        return
+    results = jev.ask_many(requests, output_dir=output_dir, phase=jev_p9.PHASE)
+    scored: list[dict] = []
+    for rows, r in zip(members, results, strict=True):
+        for i, (call, path, line) in enumerate(rows):
+            a = r.get(f"call_{i}")
+            if a is not None:
+                scored.append({"call": call, "file": path, "line": line,
+                               **a.record(heuristicValue="extracted")})
+    if scored:
+        review.jev["regressionRiskScore"] = scored
+
+
+def _calls_by_risk(review: FixDiffReview) -> list[str]:
+    """``newExternalCalls`` ordered by the model's score, highest first.
+
+    Unscored calls keep their extraction order after the scored ones; with the
+    model off this is the list unchanged. (#3805)
+    """
+    scores: dict[str, float] = {}
+    for row in (review.jev or {}).get("regressionRiskScore") or []:
+        if isinstance(row, dict) and isinstance(row.get("answer"), (int, float)):
+            scores.setdefault(str(row.get("call")), float(row["answer"]))
+    if not scores:
+        return list(review.newExternalCalls)
+    indexed = list(enumerate(review.newExternalCalls))
+    indexed.sort(key=lambda t: (t[1] not in scores, -scores.get(t[1], 0.0), t[0]))
+    return [c for _i, c in indexed]
 
 
 _CONTRACT_NAME_RE = re.compile(r"\b(?:abstract\s+contract|contract)\s+(\w+)")
@@ -1007,7 +1096,7 @@ def run_semi_automated_remediation(
                 f"{fid}: new storage var(s) in an upgradeable contract. "
                 f"Verify storage layout compatibility"
             )
-        for call in review.newExternalCalls:
+        for call in _calls_by_risk(review):
             result.regressionRiskNotes.append(
                 f"{fid}: new external call introduced by fix: {call}"
             )

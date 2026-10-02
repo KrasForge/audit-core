@@ -187,7 +187,7 @@ def test_9_1_keyless_unchanged(keyless, gitrepo, tmp_path):
     repo, _ = gitrepo
     _commit(repo, {"src/Vault.sol": VAULT_FIXED}, "reorder the debit")
     out = tmp_path / "out" / "p9_remediation"
-    [v] = verify_fixes(repo, {"findings": [FINDING]}, output_dir=out, skip_tools=True)
+    [v] = verify_fixes(repo, {"findings": [FINDING]}, output_dir=out)
     assert v.status == "no-fix-found"
     assert v.jev == {}
     assert not jev.decisions_path(out).exists()
@@ -205,7 +205,7 @@ def test_9_1_commit_without_the_id_is_matched(keyed, gitrepo, tmp_path):
 
     keyed(rule)
     out = tmp_path / "out" / "p9_remediation"
-    [v] = verify_fixes(repo, {"findings": [FINDING]}, output_dir=out, skip_tools=True)
+    [v] = verify_fixes(repo, {"findings": [FINDING]}, output_dir=out)
     assert v.status == "fix-identified"
     assert v.commitHash == fix
     assert v.rootCauseAddressed is True
@@ -224,7 +224,7 @@ def test_9_1_no_line_finding_is_no_longer_forced_partial(keyed, gitrepo, tmp_pat
     finding = {k: v for k, v in FINDING.items() if k != "line"}
     keyed(lambda n, q, s: 0.9 if s["commit"]["hash"] == fix else 0.1)
     out = tmp_path / "out" / "p9_remediation"
-    [v] = verify_fixes(repo, {"findings": [finding]}, output_dir=out, skip_tools=True)
+    [v] = verify_fixes(repo, {"findings": [finding]}, output_dir=out)
     assert v.status == "fix-identified" and v.commitHash == fix
     # The heuristic cannot measure a window without a line; the causal answer fills it.
     row = next(r for r in v.jev["commitMatch"] if r["commit"] == fix)
@@ -239,7 +239,7 @@ def test_9_1_model_never_uncredits_a_heuristic_match(keyed, gitrepo, tmp_path):
     fix = _commit(repo, {"src/Vault.sol": VAULT_FIXED}, "F-1: reorder the debit")
     keyed(lambda n, q, s: 0.02)
     out = tmp_path / "out" / "p9_remediation"
-    [v] = verify_fixes(repo, {"findings": [FINDING]}, output_dir=out, skip_tools=True)
+    [v] = verify_fixes(repo, {"findings": [FINDING]}, output_dir=out)
     assert v.status == "fix-identified" and v.commitHash == fix
     assert v.rootCauseAddressed is True
     assert "matchedBy" not in v.jev
@@ -719,4 +719,73 @@ def test_9_9_model_fallback_when_the_compiler_diff_is_absent(keyed, gitrepo, tmp
                  layout_diff={"status": "skipped", "diffs": {}})
     assert rv.storageLayoutSafe is True
     assert rv.jev["storageLayoutSafe"]["heuristicValue"] is False
+    _assert_resolves({"jev": rv.jev}, out)
+
+
+# ── 9.8 (#3805): a reentrancy score for each new external call ─────────────
+
+VAULT_TWO_CALLS = VAULT.replace("""    function deposit() external payable {""", """    modifier nonReentrant() { _; }
+
+    function guardedOut(uint256 a) external nonReentrant {
+        (bool ok, ) = payable(msg.sender).call{value: a}("");
+        require(ok);
+        balances[msg.sender] -= a;
+    }
+
+    function rawOut(uint256 a) external {
+        (bool sent, ) = msg.sender.call{value: a}("");
+        balances[msg.sender] -= a;
+    }
+
+    function deposit() external payable {""")
+
+
+def _remediation_for(commit):
+    return {"fixes": [{"findingId": "F-1", "commitHash": commit, "status": "fix-identified"}]}
+
+
+def test_9_8_keyless_order_unchanged(keyless, gitrepo, tmp_path):
+    from audit_core.phases.p9_remediation.semi_automated_remediation import (
+        run_semi_automated_remediation,
+    )
+
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_TWO_CALLS}, "F-1 fix")
+    res = run_semi_automated_remediation(repo, _remediation_for(fix),
+                                         findings={"findings": [FINDING]},
+                                         output_dir=tmp_path / "out")
+    notes = [n for n in res.regressionRiskNotes if "new external call" in n]
+    assert "payable(msg.sender)" in notes[0] and "sent" in notes[1]
+    assert "jev" not in json.dumps(res.to_dict())
+
+
+def test_9_8_guarded_call_scores_lower_and_orders_the_notes(keyed, gitrepo, tmp_path):
+    from audit_core.phases.p9_remediation.semi_automated_remediation import (
+        run_semi_automated_remediation,
+        scan_regression,
+    )
+
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_TWO_CALLS}, "F-1 fix")
+
+    def rule(name, q, state):
+        if name.startswith("call_"):
+            return 0.0 if "nonReentrant" in state["function"] else 4.0
+        return None
+
+    keyed(rule)
+    out = tmp_path / "out" / "p9_remediation"
+    res = run_semi_automated_remediation(repo, _remediation_for(fix),
+                                         findings={"findings": [FINDING]},
+                                         output_dir=out)
+    [rv] = res.reviews
+    diff = jev_p9.production_diff(jev_p9.commit_diff(repo, fix))
+    assert rv.newExternalCalls == scan_regression(diff)[0]  # extraction unchanged
+    scores = {row["call"]: row["answer"] for row in rv.jev["regressionRiskScore"]}
+    assert set(scores) == set(rv.newExternalCalls)  # every extracted call is scored
+    guarded = next(c for c in scores if "payable(msg.sender)" in c)
+    raw = next(c for c in scores if "sent" in c)
+    assert scores[guarded] < scores[raw]
+    notes = [n for n in res.regressionRiskNotes if "new external call" in n]
+    assert "sent" in notes[0] and "payable(msg.sender)" in notes[1]
     _assert_resolves({"jev": rv.jev}, out)
