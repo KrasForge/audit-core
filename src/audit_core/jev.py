@@ -137,7 +137,7 @@ class Choice:
 
     def wire(self) -> dict:
         return {"type": "choice", "instructions": self.instructions,
-                "criteria": {k: v for k, v in self.options}}
+                "criteria": dict(self.options)}
 
 
 @dataclass(frozen=True, slots=True)
