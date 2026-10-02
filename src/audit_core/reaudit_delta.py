@@ -27,7 +27,7 @@ from collections import defaultdict, deque
 from dataclasses import asdict
 from pathlib import PurePosixPath
 
-from audit_core.models import ChangeDecision, canonical_finding_id
+from audit_core.models import ChangeDecision, _strip_empty_jev, canonical_finding_id
 
 # ── reverse-dependency closure ──────────────────────────────────────────────
 
@@ -385,7 +385,7 @@ def run_reaudit_delta(
         *({"change": f, "kind": "code-change", "file": f} for f in sorted(changed)),
     ]
     decisions = [
-        asdict(classify_change(c, in_scope=in_scope, sources=sources))
+        _strip_empty_jev(asdict(classify_change(c, in_scope=in_scope, sources=sources)))
         for c in all_changes
     ]
 

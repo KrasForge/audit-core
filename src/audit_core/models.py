@@ -5838,6 +5838,9 @@ class MonitorCandidate:
     #: budget without meeting the word that says the prices are estimated.
     costMeasured: bool = False
     covers: list[str] = field(default_factory=list)
+    #: Typed-decision answers (row 10.11, flow coverage per pair and the cost tier) beside the value they fed; absent
+    #: without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3894)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -9065,6 +9068,9 @@ class Monitor:
     # when the monitor guards no traced finding. (#1284)
     findingId: str = ""
     sourceId: str = ""
+    #: Typed-decision answers (row 10.1 severity, 10.2 importance, 10.3 event, 10.4 finding, 10.9 tier) beside the value they fed; absent
+    #: without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3883, #3884, #3903, #3885, #3892)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -9073,6 +9079,9 @@ class MonitoringPlan:
     onCallRotation: str = ""
     coverageSource: str = "remediation.operationalReadiness.monitoring"
     monitors: list[Monitor] = field(default_factory=list)
+    #: Typed-decision answers (row 10.3 and 10.4: the events and findings not emitted, with their answers) beside the value they fed; absent
+    #: without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3903, #3885)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -9087,6 +9096,9 @@ class IncidentResponse:
     pausePathExists: bool = False
     pausePaths: list[str] = field(default_factory=list)
     responsePlaybooks: list[str] = field(default_factory=list)
+    #: Typed-decision answers (row 10.5 pause coverage, 10.6 escalation class, 10.8 runbook applicability) beside the value they fed; absent
+    #: without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3886, #3888, #3891)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -9117,6 +9129,9 @@ class ChangeDecision:
     #: The phase the re-audit re-enters ("" for no-op).
     reAuditPhase: str = ""
     reason: str = ""
+    #: Typed-decision answers (row 10.7, the per-change action and re-entry phase) beside the value they fed; absent
+    #: without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3890)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -9161,6 +9176,9 @@ class BugBounty:
     triageSLA: TriageSLA = field(default_factory=TriageSLA)
     dedupSource: str = "report.json + remediation.json"
     submissionsTriaged: list[str] = field(default_factory=list)
+    #: Typed-decision answers (row 10.13, the submission dedup ranking) beside the value they fed; absent
+    #: without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3898)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -9172,6 +9190,9 @@ class InvariantCoverage:
     status: str = ""
     monitorId: str = ""
     reason: str = ""
+    #: Typed-decision answers (row 10.2, observability and importance) beside the value they fed; absent
+    #: without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3884)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -9308,6 +9329,9 @@ class MonitorPattern:
     #: ``monitor_dsl.pattern_from_dict`` when the compiler reads it back.
     body: dict = field(default_factory=dict)
     provenance: dict = field(default_factory=dict)
+    #: Typed-decision answers (row 10.10, the event and correlation key per step) beside the value they fed; absent
+    #: without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3893)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

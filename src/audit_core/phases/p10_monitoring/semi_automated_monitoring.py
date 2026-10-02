@@ -379,6 +379,18 @@ def incident_runbook_markdown(kind: str, monitoring: dict) -> str:
     return "\n".join(lines)
 
 
+def _runbook_applicable(monitoring: dict, kind: str) -> bool:
+    """False only when 10A recorded the *kind* as not applicable (10.8). (#3891)
+
+    No record, or an unconfident one, is "applicable": the runbook is emitted
+    as before, because a missing runbook in an incident costs more than a
+    spare one.
+    """
+    ir = monitoring.get("incidentResponse", {}) if isinstance(monitoring, dict) else {}
+    rec = (((ir or {}).get("jev") or {}).get("runbooks") or {}).get(kind)
+    return not (isinstance(rec, dict) and rec.get("applicable") is False)
+
+
 def _runbook_function(kind: str) -> str:
     return {
         "pause": "pause()",
@@ -623,7 +635,14 @@ def run_semi_automated_monitoring(
         ))
 
     # 10B.6 — on-chain incident-response runbook scaffolds (pause/upgrade/rescue).
+    # All three used to be emitted for every target, so the IR package told the
+    # responder of an immutable contract with no pause to pause it. 10A records
+    # whether the target supports each action (10.8, behind the typed-model
+    # key); a kind recorded as not applicable is not emitted, and its record in
+    # incidentResponse.jev.runbooks carries the reason. Text is unchanged. (#3891)
     for kind in ("pause", "upgrade", "rescue"):
+        if not _runbook_applicable(monitoring, kind):
+            continue
         rel = f"incident/{kind}_runbook.md"
         path = _write(scaffold_dir, rel, incident_runbook_markdown(kind, monitoring))
         scaffolds.append(MonitorScaffold(

@@ -1,0 +1,378 @@
+"""Phase 10 typed-decision consumers (#3722, children #3883 to #3898).
+
+Each test pins one of three things per issue: (a) without the key the
+transport is never called and the artifact carries nothing new; (b) with a stub
+transport the documented effect appears, and only that effect; (c) the issue's
+own acceptance bullets. The stub decides every answer, so what is under test is
+where an answer lands and what it may not touch, never whether a finding
+appears.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from audit_core import jev
+from audit_core.phases.p10_monitoring import automated_monitoring as am
+from audit_core.phases.p10_monitoring import jev_p10
+from audit_core.phases.p10_monitoring.semi_automated_monitoring import (
+    run_semi_automated_monitoring,
+)
+from tests import jev_p2_stub as stub
+
+# The shared fixtures, bound by assignment so each module collects them.
+_clean = stub._clean
+keyed = stub.keyed
+keyless = stub.keyless
+
+VAULT = """\
+pragma solidity ^0.8.0;
+import "../lib/oz/Pausable.sol";
+
+contract Vault is Pausable {
+    event Withdrawn(address indexed user, uint256 amount);
+    event FeeSet(uint256 fee);
+    uint256 public fee;
+
+    function withdraw(uint256 amount) external {
+        emit Withdrawn(msg.sender, amount);
+    }
+
+    function setFee(uint256 f) external onlyOwner {
+        fee = f;
+        emit FeeSet(f);
+    }
+
+    function sweepTreasury(address to) external onlyOwner {
+        payable(to).transfer(address(this).balance);
+    }
+
+    function upgradeTo(address impl) external onlyOwner {
+        _impl = impl;
+    }
+}
+"""
+
+PAUSABLE = """\
+pragma solidity ^0.8.0;
+abstract contract Pausable {
+    function _pause() internal { paused = true; }
+    modifier whenNotPaused() { _; }
+}
+"""
+
+ENS = """\
+pragma solidity ^0.8.0;
+contract Resolver {
+    event AddrChanged(bytes32 indexed node, address a);
+    function setAddr(bytes32 node, address a) external { emit AddrChanged(node, a); }
+}
+"""
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    r = tmp_path / "target"
+    (r / "src").mkdir(parents=True)
+    (r / "src" / "Vault.sol").write_text(VAULT)
+    (r / "lib" / "oz").mkdir(parents=True)
+    (r / "lib" / "oz" / "Pausable.sol").write_text(PAUSABLE)
+    (r / "lib" / "ens").mkdir(parents=True)
+    (r / "lib" / "ens" / "Resolver.sol").write_text(ENS)
+    return r
+
+
+ACTORS = {"actors": [
+    {"name": "feeAdmin", "powers": ["setFee"]},
+    {"name": "treasurer", "powers": ["sweepTreasury"]},
+    {"name": "guardian", "trustLevel": "trusted"},
+    {"name": "operator", "powers": ["upgradeTo"]},
+]}
+VALUE_FLOW = {"valueCustody": {"direct": True, "ledgers": ["balances"]},
+              "feeExtractionPoints": ["fee"]}
+INVARIANTS = {"accounting": [
+    {"id": f"INV-{i}", "description": f"balance invariant number {i} must hold"}
+    for i in range(1, 7)
+]}
+REMEDIATION = {"operationalReadiness": {"monitoring": ["AddrChanged", "Withdrawn"],
+                                        "emergencyProcedures": ""}}
+REPORT = {"findings": [
+    {"id": f"F-{i}", "title": f"finding {i}", "severity": "high"} for i in range(1, 12)
+]}
+
+
+def _run(repo: Path, out: Path, **kw):
+    args = {"remediation": REMEDIATION, "report": REPORT, "actors": ACTORS,
+            "value_flow": VALUE_FLOW, "invariants": INVARIANTS,
+            "fingerprint": {"upgradeModel": "none"}, "output_dir": out / "p10_monitoring"}
+    args.update(kw)
+    return am.run_monitoring_setup(repo, **args)
+
+
+def _keys(obj) -> set[str]:
+    out: set[str] = set()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            out.add(k)
+            out |= _keys(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            out |= _keys(v)
+    return out
+
+
+def _ids_resolve(artifact: dict, root: Path) -> None:
+    ids = {d["id"] for d in jev.load_decisions(root)["decisions"]}
+    carried = [i for _p, i in jev.decision_ids_in(artifact)]
+    assert carried, "a keyed run must carry decision ids"
+    assert set(carried) <= ids
+
+
+# ── (a) keyless: nothing asked, nothing added ──────────────────────────────
+
+
+def test_keyless_monitoring_setup_unchanged(keyless, repo, tmp_path):
+    out = _run(repo, tmp_path / "out").to_dict()
+    assert "jev" not in _keys(out)
+    assert not (tmp_path / "out" / "jev-decisions.json").exists()
+    mons = out["monitoringPlan"]["monitors"]
+    # Today's selection: the first five invariants in bucket order, every event
+    # name, the first ten findings in report order, per-type severities.
+    inv = [m for m in mons if m["trigger"].startswith("invariant broken")]
+    assert [m["trigger"][-18:] for m in inv] == [
+        f"number {i} must hold" for i in range(1, 6)]
+    assert {m["trigger"] for m in mons if m["severity"] == "medium"} == {"AddrChanged", "Withdrawn"}
+    kf = [m for m in mons if m["type"] == "known-finding"]
+    assert [m["trigger"].split(": ")[1].split(" ")[0] for m in kf] == [f"F-{i}" for i in range(1, 11)]
+    assert {m["severity"] for m in mons if m["type"] == "privileged-action"} == {"high"}
+    assert out["incidentResponse"]["escalationTree"][:3] == ["on-call", "security-lead", "treasurer"]
+
+
+def test_keyless_runbooks_all_emitted(keyless, repo, tmp_path):
+    mon = _run(repo, tmp_path / "out").to_dict()
+    scaffolds, _ = run_semi_automated_monitoring(repo, mon)
+    assert {s.id for s in scaffolds if s.type == "incident-runbook"} == {
+        "S-incident-pause", "S-incident-upgrade", "S-incident-rescue"}
+
+
+# ── 10.1 severity per actor and flow (#3883) ───────────────────────────────
+
+
+def test_severity_scored_per_actor(keyed, repo, tmp_path):
+    def rule(name, q, state):
+        if name == "severity":
+            actor = (state.get("actor") or {}).get("name")
+            return {"feeAdmin": 1, "treasurer": 3}.get(actor, 2)
+        return None
+
+    keyed(rule)
+    mon = _run(repo, tmp_path / "out")
+    pa = {m.owner: m for m in mon.monitoringPlan.monitors if m.type == "privileged-action"}
+    assert pa["feeAdmin"].severity == "medium"
+    assert pa["treasurer"].severity == "critical"
+    assert pa["feeAdmin"].severity != pa["treasurer"].severity
+    for m in pa.values():
+        assert m.jev["severity"]["heuristicValue"] == "high"
+        assert m.jev["severity"]["decisionId"].startswith("JEV-")
+    # The state carries the power's body, so the answer is about the code.
+    _ids_resolve(mon.to_dict(), tmp_path / "out")
+
+
+def test_severity_unconfident_keeps_literal(keyed, repo, tmp_path):
+    fake = keyed()
+    orig = fake.__call__
+
+    def low_conf(state, questions, model):
+        resp = orig(state, questions, model)
+        for a in resp["answers"].values():
+            if a["type"] == "score":
+                a["confidence"] = 0.2
+        return resp
+
+    jev.set_transport(low_conf)
+    mon = _run(repo, tmp_path / "out")
+    for m in mon.monitoringPlan.monitors:
+        if m.type == "privileged-action":
+            assert m.severity == "high"
+            assert m.jev["severity"]["label"] == "unknown"
+
+
+# ── 10.2 invariants by observability and importance (#3884) ────────────────
+
+
+def test_invariant_top_n_by_importance(keyed, repo, tmp_path):
+    def rule(name, q, state):
+        inv = (state.get("invariant") or {}).get("id")
+        if name == "importance":
+            return 3 if inv == "INV-6" else (0 if inv == "INV-1" else 1)
+        if name == "observability":
+            return ("per-block-state", 0.9)
+        return None
+
+    keyed(rule)
+    mon = _run(repo, tmp_path / "out")
+    d = mon.to_dict()
+    inv_mons = [m for m in d["monitoringPlan"]["monitors"]
+                if m["trigger"].startswith("invariant broken")]
+    texts = [m["trigger"] for m in inv_mons]
+    assert texts[0].endswith("number 6 must hold")     # sixth in bucket order, first by score
+    assert not any(t.endswith("number 1 must hold") for t in texts)  # displaced
+    assert all("importance" in m["jev"] for m in inv_mons)
+    cov = {e["invariantId"]: e for e in d["invariantCoverage"]["entries"]}
+    assert cov["INV-6"]["status"] == "monitored"
+    assert cov["INV-1"]["status"] == "unmonitored"
+    # Coverage and monitor loop read one selection: every monitored entry's
+    # monitorId names the monitor whose trigger carries its description.
+    by_id = {m["id"]: m for m in inv_mons}
+    for e in cov.values():
+        if e["status"] == "monitored":
+            assert by_id[e["monitorId"]]["trigger"].endswith(e["description"])
+    _ids_resolve(d, tmp_path / "out")
+
+
+def test_invariant_offchain_choice_drives_both(keyed, repo, tmp_path):
+    def rule(name, q, state):
+        inv = (state.get("invariant") or {}).get("id")
+        if name == "observability":
+            return ("off-chain", 0.9) if inv == "INV-2" else ("per-block-state", 0.9)
+        return None
+
+    keyed(rule)
+    d = _run(repo, tmp_path / "out").to_dict()
+    cov = {e["invariantId"]: e for e in d["invariantCoverage"]["entries"]}
+    assert cov["INV-2"]["status"] == "unmonitorable-offchain"
+    assert cov["INV-2"]["jev"]["observability"]["heuristicValue"] == "on-chain"
+    assert not any(m["trigger"].endswith("number 2 must hold")
+                   for m in d["monitoringPlan"]["monitors"])
+
+
+# ── 10.3 event relevance (#3903) ───────────────────────────────────────────
+
+
+def test_event_monitor_gated(keyed, repo, tmp_path):
+    seen = {}
+
+    def rule(name, q, state):
+        if name == "relevant":
+            seen[state["event"]] = state
+            return 0.95 if state["event"] == "Withdrawn" else 0.05
+        return None
+
+    keyed(rule)
+    mon = _run(repo, tmp_path / "out")
+    triggers = {m.trigger: m for m in mon.monitoringPlan.monitors}
+    assert "Withdrawn" in triggers and "AddrChanged" not in triggers
+    assert triggers["Withdrawn"].jev["event"]["decisionId"]
+    assert "AddrChanged" in mon.monitoringPlan.jev["skippedEvents"]
+    # The vendored ENS resolver is not in the state: only in-scope code is.
+    assert seen["AddrChanged"]["declaredInScope"] is False
+    assert seen["AddrChanged"]["emittedBy"] == {}
+    assert seen["Withdrawn"]["declaredInScope"] is True
+    assert any("withdraw" in k for k in seen["Withdrawn"]["emittedBy"])
+
+
+# ── 10.4 known-finding selection (#3885) ───────────────────────────────────
+
+
+def test_known_findings_filtered_and_ordered(keyed, repo, tmp_path):
+    def rule(name, q, state):
+        fid = (state.get("finding") or {}).get("id")
+        if name == "observable":
+            return 0.1 if fid == "F-2" else 0.9
+        if name == "likelihood":
+            return 3 if fid == "F-11" else 1
+        return None
+
+    keyed(rule)
+    mon = _run(repo, tmp_path / "out")
+    kf = [m for m in mon.monitoringPlan.monitors if m.type == "known-finding"]
+    ids = [m.trigger.split(": ")[1].split(" ")[0] for m in kf]
+    assert len(kf) <= am._FINDING_MONITOR_CAP
+    assert ids[0] == "F-11"           # eleventh in report order, top by score
+    assert "F-2" not in ids           # unobservable: no monitor
+    assert all(m.severity == "high" for m in kf)   # finding severity untouched
+    assert all(m.jev["likelihood"]["decisionId"] for m in kf)
+    assert "F-2" in mon.monitoringPlan.jev["skippedFindings"]
+
+
+# ── 10.5 pause coverage (#3886) ────────────────────────────────────────────
+
+
+def test_pause_unguarded_withdraw_not_a_pause_path(keyed, repo, tmp_path):
+    keyed(lambda n, q, s: 0.05 if n == "pauseCovers" else None)
+    mon = _run(repo, tmp_path / "out")
+    ir = mon.incidentResponse
+    assert ir.pausePathExists is False and ir.pausePaths == []
+    assert ir.jev["pausePaths"]["heuristicValue"] == ["src/Vault.sol"]
+    assert "src/Vault.sol" in ir.jev["pausePaths"]["files"]
+
+
+def test_pause_covered_and_vendored_never_counts(keyed, repo, tmp_path):
+    keyed(lambda n, q, s: 0.95 if n == "pauseCovers" else None)
+    mon = _run(repo, tmp_path / "out")
+    assert mon.incidentResponse.pausePaths == ["src/Vault.sol"]
+    # Only the in-scope file was asked; lib/ never reaches the question.
+    assert set(mon.incidentResponse.jev["pausePaths"]["files"]) == {"src/Vault.sol"}
+
+
+def test_pause_paths_pure_rules():
+    def ans(p):
+        return jev.Answer("x", "noul", p, p, abs(p - .5) * 2, {}, "m", "d", "JEV-1")
+
+    exists, paths, _ = jev_p10.pause_paths(
+        {"a.sol": ans(0.5), "b.sol": ans(0.9)}, ["a.sol", "lib/P.sol"], "note")
+    assert exists and paths == ["a.sol", "b.sol"]       # unknown keeps regex, lib dropped
+    exists, paths, _ = jev_p10.pause_paths({"a.sol": ans(0.1)}, ["a.sol", "note"], "note")
+    assert not exists and paths == []                    # note never stands alone
+
+
+# ── 10.6 escalation class (#3888) ──────────────────────────────────────────
+
+
+def test_escalation_from_powers(keyed, repo, tmp_path):
+    def rule(name, q, state):
+        if name == "escalation":
+            actor = state["actor"]["name"]
+            return {"operator": ("governance", 0.9), "guardian": ("operational", 0.9)}.get(
+                actor, ("operational", 0.4))
+        return None
+
+    keyed(rule)
+    mon = _run(repo, tmp_path / "out")
+    tree = mon.incidentResponse.escalationTree
+    assert tree.index("guardian") < tree.index("operator")
+    esc = mon.incidentResponse.jev["escalation"]
+    assert esc["guardian"]["heuristicValue"] == 2 and esc["operator"]["heuristicValue"] == 1
+    assert esc["feeAdmin"]["label"] == "unknown"   # unconfident: name rank stands
+    assert set(esc) == {"feeAdmin", "treasurer", "guardian", "operator"}
+
+
+# ── 10.8 runbook applicability (#3891) ─────────────────────────────────────
+
+
+def test_runbooks_gated_on_support(keyed, repo, tmp_path):
+    keyed(lambda n, q, s: 0.05 if n in ("pause", "upgrade", "rescue") else None)
+    mon = _run(repo, tmp_path / "out").to_dict()
+    recs = mon["incidentResponse"]["jev"]["runbooks"]
+    assert {k: r["applicable"] for k, r in recs.items()} == {
+        "pause": False, "upgrade": False, "rescue": False}
+    assert all("not emitted" in r["reason"] for r in recs.values())
+    scaffolds, _ = run_semi_automated_monitoring(repo, mon)
+    assert not [s for s in scaffolds if s.type == "incident-runbook"]
+
+
+def test_runbooks_supported_text_unchanged(keyed, repo, tmp_path):
+    keyed(lambda n, q, s: 0.95 if n in ("pause", "upgrade", "rescue") else None)
+    mon = _run(repo, tmp_path / "out").to_dict()
+    a = tmp_path / "a"
+    run_semi_automated_monitoring(repo, mon, output_dir=a)
+    b = tmp_path / "b"
+    plain = json.loads(json.dumps(mon))
+    del plain["incidentResponse"]["jev"]
+    run_semi_automated_monitoring(repo, plain, output_dir=b)
+    for kind in ("pause", "upgrade", "rescue"):
+        rel = f"scaffolds/incident/{kind}_runbook.md"
+        assert (a / rel).read_bytes() == (b / rel).read_bytes()
