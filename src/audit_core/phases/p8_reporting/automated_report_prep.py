@@ -17,9 +17,12 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
+from typing import Any
 
+from audit_core import jev
 from audit_core.dedup import merge_findings_by_locus
 from audit_core.exploit_chaining import severity_rank
 from audit_core.models import (
@@ -32,6 +35,12 @@ from audit_core.models import (
     ReportPrep,
     canonical_finding_id,
     effective_severity,
+)
+from audit_core.phases.p8_reporting.jev_p8 import (
+    NO_DUPLICATE,
+    ask_presort,
+    decide,
+    tier_rank_key,
 )
 from audit_core.phases.p8_reporting.platform import (
     DEFAULT_TEMPLATE,
@@ -284,10 +293,26 @@ def gas_optimizations(triaged_findings: object) -> list[GasOptimization]:
     return out
 
 
+def _tier_of(f: dict) -> str:
+    """The severity bucket 8A.2 numbers *f* in; an unrecognised label is Informational."""
+    sev = (effective_severity(f) or f.get("typicalSeverity") or "").strip()
+    sev_norm = sev.capitalize() if sev else ""
+    for known in _SEVERITY_ORDER:
+        if sev_norm.lower() == known.lower():
+            return known
+    return "Informational"
+
+
 def assign_finding_ids(
     triaged_findings: list[dict],
+    jev_answers: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[FindingIdMapping]:
-    """8A.2 — Auto-assign platform-style IDs grouped by severity."""
+    """8A.2 — Auto-assign platform-style IDs grouped by severity.
+
+    *jev_answers* (from :func:`jev_p8.ask_presort`, only when the typed model
+    is on) supplies a within-tier Score that breaks a confidence tie before the
+    title does. The tier itself never moves. (#3820)
+    """
     # Group by severity
     groups: dict[str, list[dict]] = {s: [] for s in _SEVERITY_ORDER}
     #: Labels that matched no bucket, counted so the absorb is stated rather
@@ -328,11 +353,17 @@ def assign_finding_ids(
             + ", ".join(_SEVERITY_ORDER)
         )
 
-    # Sort within each group: confidence desc, then title asc
-    def _sort_key(f: dict) -> tuple[int, str]:
+    # Sort within each group: confidence desc, then title asc. The alphabetical
+    # tie-break is what the reader sees first in every tier, and it says nothing
+    # about the findings; with the typed model on, a within-tier Score sits
+    # between confidence and title, and a Score tie still falls back to the
+    # title, so the order stays deterministic. (#3613, #3820)
+    def _sort_key(f: dict) -> tuple:
         conf = (f.get("confidence") or f.get("autoConfidence") or "").lower()
         conf_rank = {"high": 0, "medium": 1, "low": 2}.get(conf, 3)
         title = (f.get("title") or "").lower()
+        if jev_answers:
+            return (conf_rank, tier_rank_key(jev_answers, canonical_finding_id(f)), title)
         return (conf_rank, title)
 
     mappings: list[FindingIdMapping] = []
@@ -863,8 +894,20 @@ def _title_similarity(a: str, b: str) -> float:
 def presort_submissions(
     id_mappings: list[FindingIdMapping],
     triaged_findings: list[dict],
+    jev_answers: Mapping[str, Mapping[str, Any]] | None = None,
+    jev_records: dict | None = None,
 ) -> list[str]:
-    """8A.5 — Pre-sort submission order and flag duplicates / low-value."""
+    """8A.5 — Pre-sort submission order and flag duplicates / low-value.
+
+    With *jev_answers* (the typed model on, :func:`jev_p8.ask_presort`), three
+    presort signals change and nothing else does: the low-value flag follows a
+    QA-class Noul, the possible-duplicate flag follows a "duplicate of" Choice
+    over the tier's other findings, and a within-tier Score breaks the tie
+    before the title. A low-confidence answer leaves the regex or similarity
+    verdict standing. Each answer is written into *jev_records* under the
+    finding id, with the rule's verdict as ``heuristicValue``. They are presort
+    signals only: the severity, the tier and the partition never move. (#3820)
+    """
     # Build lookup
     finding_map: dict[str, dict] = {}
     for f in triaged_findings:
@@ -873,7 +916,7 @@ def presort_submissions(
             finding_map[fid] = f
 
     # Sort mappings by severity rank then confidence
-    def _sort_key(m: FindingIdMapping) -> tuple[int, int, str]:
+    def _sort_key(m: FindingIdMapping) -> tuple:
         # Canonical ladder, normalised (case + info/informational tolerant): a
         # title-case or lowercase severity can no longer miss the table and
         # silently sort last. Negated because the canonical rank is descending
@@ -882,6 +925,9 @@ def presort_submissions(
         f = finding_map.get(m.findingId, {})
         conf = (f.get("confidence") or f.get("autoConfidence") or "").lower()
         conf_rank = {"high": 0, "medium": 1, "low": 2}.get(conf, 3)
+        if jev_answers:
+            return (sev_rank, conf_rank, tier_rank_key(jev_answers, m.findingId),
+                    m.title.lower())
         return (sev_rank, conf_rank, m.title.lower())
 
     sorted_mappings = sorted(id_mappings, key=_sort_key)
@@ -897,22 +943,49 @@ def presort_submissions(
         if conf == "low":
             flags.append("low-confidence-review")
 
+        answers = (jev_answers or {}).get(m.findingId) or {}
+
         # Check for low-value patterns
         title_lower = m.title.lower()
         root_lower = (f.get("rootCause") or "").lower()
         combined = f"{title_lower} {root_lower}"
-        for rx in _LOW_VALUE_RES:
-            if rx.search(combined):
-                flags.append("low-value-pattern")
-                break
+        low_value = any(rx.search(combined) for rx in _LOW_VALUE_RES)
+        if answers:
+            low_value, rec = decide(low_value, answers.get("qaClass"))
+            if rec and jev_records is not None:
+                jev_records.setdefault(m.findingId, {})["qaClass"] = rec
+        if low_value:
+            flags.append("low-value-pattern")
 
         # Check for potential self-duplicates (title similarity)
+        dup = ""
+        best = 0.0
         for other in sorted_mappings:
             if other.assignedId == m.assignedId:
                 continue
-            if _title_similarity(m.title, other.title) >= 0.7:
-                flags.append(f"possible-duplicate:{other.assignedId}")
+            sim = _title_similarity(m.title, other.title)
+            if sim >= 0.7:
+                dup, best = other.assignedId, sim
                 break
+        dup_answer = answers.get("duplicateOf")
+        if dup_answer is not None:
+            heuristic = {"duplicateOf": dup, "similarity": round(best, 4)}
+            label = jev.choice_label(dup_answer)
+            by_finding = {o.findingId: o.assignedId for o in sorted_mappings}
+            if label == NO_DUPLICATE:
+                dup = ""
+            elif label in by_finding and by_finding[label] != m.assignedId:
+                dup = by_finding[label]
+            if jev_records is not None:
+                jev_records.setdefault(m.findingId, {})["duplicateOf"] = dup_answer.record(
+                    label=label, heuristicValue=heuristic)
+        if dup:
+            flags.append(f"possible-duplicate:{dup}")
+
+        rank = answers.get("tierRank")
+        if rank is not None and jev_records is not None:
+            jev_records.setdefault(m.findingId, {})["tierRank"] = rank.record(
+                heuristicValue="title")
 
         if flags:
             entry += f" [{'; '.join(flags)}]"
@@ -1024,9 +1097,17 @@ def run_automated_report_prep(
         scope, fingerprint, test_results, report_date=report_date,
     )
 
+    # The 8A.2 / 8A.5 presort signals, one typed request per finding, asked
+    # only when the model is on. Off, this is None and both steps take the
+    # exact path they took before. (#3820)
+    presort_answers: dict | None = None
+    if jev.enabled():
+        presort_answers = ask_presort(
+            findings, _tier_of, canonical_finding_id, output_dir=output_dir) or None
+
     # 8A.2
     _log("── 8A.2 Finding ID Assignment ──")
-    id_mappings = assign_finding_ids(findings)
+    id_mappings = assign_finding_ids(findings, presort_answers)
 
     # 8A.3
     _log("── 8A.3 Finding Template Pre-Fill ──")
@@ -1049,7 +1130,9 @@ def run_automated_report_prep(
 
     # 8A.5
     _log("── 8A.5 Submission Order Pre-Sort ──")
-    submission_order = presort_submissions(id_mappings, findings)
+    presort_records: dict = {}
+    submission_order = presort_submissions(
+        id_mappings, findings, presort_answers, presort_records)
 
     # The p0 gates were computed and never consulted again — the intake gate
     # said "FAIL — do not start" and the pipeline produced a client-shaped
@@ -1075,6 +1158,7 @@ def run_automated_report_prep(
         findingsBeforeMerge=pre_merge,
         mergeGroups=merge_groups,
         excludedRecords=excluded,
+        jev={"submissionPreSort": presort_records} if presort_records else {},
     )
 
     if output_dir:

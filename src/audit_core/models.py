@@ -6868,6 +6868,11 @@ class ReportPrep(_Artefact):
     #: numbered informationals. They are excluded, and the exclusion is recorded
     #: here rather than being a silent drop. (#3613, and #2198 for the p6 half)
     excludedRecords: list[ExcludedRecord] = field(default_factory=list)
+    #: Typed-decision answers behind the 8A.5 presort: per finding id, the
+    #: QA-class Noul, the duplicate-of Choice and the within-tier Score, each
+    #: beside the regex / similarity / title verdict it sits next to. Presort
+    #: signals only. Absent without ``TYPESAFE_API_KEY``. (#3820)
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 8B — Semi-Automated Report Validation ─────────────────────────
@@ -6879,6 +6884,9 @@ class HardeningFlag:
     flag: str = ""
     category: str = ""
     suggestion: str = ""
+    #: Typed-decision answer behind this flag, beside the rule's verdict
+    #: (``heuristicValue``). Absent without ``TYPESAFE_API_KEY``. (#3825)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6893,6 +6901,9 @@ class PackagingWarning:
     assignedId: str = ""
     mistake: str = ""
     details: str = ""
+    #: Typed-decision answer behind this flag, beside the rule's verdict
+    #: (``heuristicValue``). Absent without ``TYPESAFE_API_KEY``. (#3825)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6907,6 +6918,10 @@ class DisputePrep:
     assignedId: str = ""
     likelyCounterarguments: list[str] = field(default_factory=list)
     rebuttalTemplates: list[str] = field(default_factory=list)
+    #: Typed-decision answers per dispute category ("could a judge reasonably
+    #: dispute this as <category>?"), each beside the whole-word trigger verdict
+    #: (``heuristicValue``). Absent without ``TYPESAFE_API_KEY``. (#3830)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6943,6 +6958,10 @@ class ReportValidation(_Artefact):
     #: threshold would make the report worse and still not detect a skipped
     #: section. This compares the document against itself. (#3623)
     styleCoverage: list[SectionStyle] = field(default_factory=list)
+    #: Every typed answer to an 8B.1 / 8B.3 prose check, per report id, beside
+    #: the rule's verdict, including the answers that cleared a rule's flag and
+    #: so have no flag to ride on. Absent without ``TYPESAFE_API_KEY``. (#3825)
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 8C — Manual Report Writing ────────────────────────────────────
@@ -7014,6 +7033,10 @@ class ReportFinding:
     #: `poc` text so #3539's dispositive permissionless route survives the
     #: p6 -> p8 copy. (#3671)
     pocVerified: bool = False
+    #: Typed-decision answer behind the fallback ``cwe`` / ``swc`` class, beside
+    #: the keyword hit (``heuristicValue``). Only a finding with no resolvable
+    #: explicit class is ever asked. Absent without ``TYPESAFE_API_KEY``. (#3842)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7091,6 +7114,11 @@ class Report(_Artefact):
     # across the pipeline. Feeds the auto "Coverage & Limitations" section so an
     # empty/partial run reads as "unknown", not "clean". Default = full run. (#1290)
     provenance: RunProvenance = field(default_factory=RunProvenance)
+    #: Typed-decision answers behind the executive summary's risk-theme order:
+    #: one Score per theme, beside the alphabetical order it replaced. The
+    #: summary prose stays the agent's. Absent without ``TYPESAFE_API_KEY``.
+    #: (#3851)
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 4A — Automated Review Prep ─────────────────────────────────────
