@@ -6868,6 +6868,11 @@ class ReportPrep(_Artefact):
     #: numbered informationals. They are excluded, and the exclusion is recorded
     #: here rather than being a silent drop. (#3613, and #2198 for the p6 half)
     excludedRecords: list[ExcludedRecord] = field(default_factory=list)
+    #: Typed-decision answers behind the 8A.5 presort: per finding id, the
+    #: QA-class Noul, the duplicate-of Choice and the within-tier Score, each
+    #: beside the regex / similarity / title verdict it sits next to. Presort
+    #: signals only. Absent without ``TYPESAFE_API_KEY``. (#3820)
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 8B — Semi-Automated Report Validation ─────────────────────────
