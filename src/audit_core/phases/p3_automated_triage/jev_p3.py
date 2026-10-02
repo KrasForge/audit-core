@@ -1200,6 +1200,105 @@ def ask_synthesis(
     return out
 
 
+# ── 3.17: coverage blind-spot priority from the uncovered body ─────────────
+
+#: The rubric for an untested function, lowest first. Levels 3 and up rank a
+#: blind spot ``critical``.
+BLIND_SPOT_LEVELS: tuple[str, ...] = (
+    "none: a view, pure helper or event; controls nothing",
+    "low: writes state that holds no value and grants no privilege",
+    "moderate: updates accounting, configuration or a parameter",
+    "high: moves value or changes a privileged setting",
+    "critical: moves value or grants privilege, reachable by any caller",
+)
+_CRITICAL_LEVEL = 3
+#: Uncovered functions scored per file at most.
+MAX_BLIND_SPOT_FUNCTIONS = 12
+
+
+def blind_spot_question(name: str) -> Score:
+    """Row 3.17."""
+    return Score(f"The function {name} has no test coverage. How much value or "
+                 f"privilege does its body control?", BLIND_SPOT_LEVELS)
+
+
+def _same_file(a: str, b: str) -> bool:
+    a, b = str(a).replace("\\", "/"), str(b).replace("\\", "/")
+    return a == b or a.endswith("/" + b) or b.endswith("/" + a)
+
+
+def score_blind_spots(
+    repo: Path | str | None, targets: list[dict], zero_functions: Sequence[Mapping], *,
+    output_dir: Path | str | None,
+) -> list[dict]:
+    """Row 3.17: re-rank coverage review targets from their uncovered bodies.
+
+    One request per target file holds a Score per uncovered function (the
+    LCOV zero-hit functions in that file, or every function the file declares
+    when the whole file is uncovered). A confident answer at level 3 or above
+    makes the target ``critical``, below it ``high``; the filename-substring
+    value is kept as ``heuristicValue``, and the list is re-sorted, critical
+    first and then by the strongest Score, stable otherwise. (#3839)
+    """
+    from audit_core import jev_state
+
+    if not jev.enabled() or repo is None or not targets:
+        return targets
+    reqs: list[tuple[dict, dict, dict]] = []
+    owners: list[tuple[int, dict[str, str]]] = []
+    for t_i, t in enumerate(targets):
+        file = str(t.get("file") or "")
+        path = _resolve(repo, file)
+        if path is None:
+            continue
+        names = [str(f.get("function") or "") for f in zero_functions
+                 if _same_file(str(f.get("file") or ""), file) and f.get("function")]
+        if not names:
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            names = re.findall(r"\bfunction\s+(\w+)\s*\(", text)
+        names = list(dict.fromkeys(names))[:MAX_BLIND_SPOT_FUNCTIONS]
+        functions: dict[str, str] = {}
+        context = ""
+        for n in names:
+            st = jev_state.function_state(repo, file, n)
+            if "function" in st:
+                functions[n] = st["function"]
+                context = context or st.get("contract_context", "")
+        if not functions:
+            continue
+        qmap = {f"value_{k}": n for k, n in enumerate(functions)}
+        state = {"file": file, "functions": functions}
+        if context:
+            state["contract_context"] = context
+        qs = {q: blind_spot_question(n) for q, n in qmap.items()}
+        cons = {q: f"p3_automated_triage/coverage-analysis.json#reviewTargets[{file}].{n}"
+                for q, n in qmap.items()}
+        reqs.append((state, qs, cons))
+        owners.append((t_i, qmap))
+    if not reqs:
+        return targets
+    results = jev.Session(output_dir, PHASE).ask_many(reqs)
+    strength: dict[int, float] = {}
+    out = [dict(t) for t in targets]
+    for (t_i, qmap), res in zip(owners, results, strict=True):
+        confident = [(q, a) for q, a in (res.answers or {}).items()
+                     if a.confidence >= jev.CHOICE_MIN_CONFIDENCE]
+        if not confident:
+            continue
+        q, a = max(confident, key=lambda qa: qa[1].value)
+        heuristic = out[t_i].get("priority", "")
+        out[t_i]["priority"] = "critical" if a.level >= _CRITICAL_LEVEL else "high"
+        out[t_i]["jev"] = {"priority": a.record(function=qmap[q], heuristicValue=heuristic,
+                                                applied=out[t_i]["priority"] != heuristic)}
+        strength[t_i] = float(a.value)
+    order = sorted(range(len(out)), key=lambda i: (
+        0 if out[i].get("priority") == "critical" else 1, -strength.get(i, -1.0)))
+    return [out[i] for i in order]
+
+
 def pair_verdict(heuristic: bool, a: jev.Answer | None) -> bool:
     """A decided answer replaces the token test; ``unknown`` or none keeps it."""
     st = jev.noul_state(a) if a is not None else "unknown"
