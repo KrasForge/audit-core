@@ -1500,8 +1500,32 @@ def cross_ref_custody_with_triage(value_flow: dict, triage: dict) -> list[dict]:
     return results
 
 
+def _lead_threatens(related: list[str], lead: dict) -> bool:
+    """The whole-word test: a related function named in the lead's file or reason."""
+    # Null file / reason / matchesRiskCluster likewise defeat the
+    # defaults and would crash the concatenation / .lower(). (#1847)
+    lead_file = (lead.get("file") or "").lower()
+    lead_reason = (
+        (lead.get("reason") or "") + " " + (lead.get("matchesRiskCluster") or "")
+    ).lower()
+    # Whole-word match so related fn "mint" does not hit "mintable"
+    # (or a file like "Minting.sol"). (#1048)
+    return any(func and (_word_in(func, lead_file) or _word_in(func, lead_reason))
+               for func in related)
+
+
+def invariant_lead_pairs(invariants: dict, triage: dict) -> set[tuple[int, int]]:
+    """``(invariant position, lead index)`` pairs the whole-word test matches."""
+    from audit_core.phases.p3_automated_triage.jev_p3 import all_invariants
+
+    leads = triage.get("confirmedLeads") or []
+    return {(n, j) for n, inv in enumerate(all_invariants(invariants))
+            for j, lead in enumerate(leads)
+            if isinstance(lead, dict) and _lead_threatens(inv.get("related") or [], lead)}
+
+
 def find_invariants_threatened_by_triage(
-    invariants: dict, triage: dict
+    invariants: dict, triage: dict, *, typed=None,
 ) -> list[dict]:
     """Check every invariant (all categories) against confirmed triage leads.
 
@@ -1524,7 +1548,7 @@ def find_invariants_threatened_by_triage(
     confirmed: list[dict] = triage.get("confirmedLeads", [])
 
     results: list[dict] = []
-    for inv in all_invariants:
+    for n, inv in enumerate(all_invariants):
         inv_id = inv.get("id", "")
         description = inv.get("description", "")
         category = inv.get("category", "")
@@ -1532,34 +1556,39 @@ def find_invariants_threatened_by_triage(
         related: list[str] = inv.get("related") or []
 
         threatening: list[dict] = []
-        for lead in confirmed:
-            # Null file / reason / matchesRiskCluster likewise defeat the
-            # defaults and would crash the concatenation / .lower(). (#1847)
-            lead_file = (lead.get("file") or "").lower()
-            lead_reason = (
-                (lead.get("reason") or "") + " " + (lead.get("matchesRiskCluster") or "")
-            ).lower()
-            for func in related:
-                if not func:
-                    continue
-                # Whole-word match so related fn "mint" does not hit "mintable"
-                # (or a file like "Minting.sol"). (#1048)
-                if _word_in(func, lead_file) or _word_in(func, lead_reason):
-                    threatening.append({
-                        "detector": lead.get("detector", ""),
-                        "file": lead.get("file", ""),
-                        "line": lead.get("line", 0),
-                    })
-                    break  # one match per lead is sufficient
+        records: list[dict] = []
+        for j, lead in enumerate(confirmed):
+            hit = _lead_threatens(related, lead)
+            if typed is not None:
+                # Row 3.16: a decided "does this lead threaten this
+                # invariant?" replaces the whole-word test. (#3834)
+                from audit_core.phases.p3_automated_triage.jev_p3 import (
+                    finding_ref,
+                    pair_verdict,
+                )
+
+                a = typed.invariants.get((n, j))
+                if a is not None:
+                    records.append(a.record(lead=finding_ref(lead), heuristicValue=hit))
+                hit = pair_verdict(hit, a)
+            if hit:
+                threatening.append({
+                    "detector": lead.get("detector", ""),
+                    "file": lead.get("file", ""),
+                    "line": lead.get("line", 0),
+                })
 
         if threatening:
-            results.append({
+            entry = {
                 "invariantId": inv_id,
                 "description": description,
                 "category": category,
                 "relatedFunctions": related,
                 "threateningFindings": threatening,
-            })
+            }
+            if records:
+                entry["jev"] = {"threateningFindings": records}
+            results.append(entry)
 
     return results
 
@@ -1586,7 +1615,32 @@ def find_uncovered_risk_clusters(threat_model: dict, triage: dict) -> list[str]:
     ]
 
 
-def score_attack_tree_leaf_coverage(threat_model: dict, triage: dict) -> dict:
+def _leaf_hit(leaf: str, text: str) -> bool:
+    """≥2 distinct significant words of *leaf* in *text*."""
+    significant = {w for w in leaf.lower().split() if len(w) > 4}
+    return sum(1 for w in significant if w in text) >= 2
+
+
+def _lead_text(lead: dict) -> str:
+    return " ".join([
+        lead.get("reason", ""),
+        lead.get("detector", ""),
+        lead.get("matchesRiskCluster", ""),
+        lead.get("category", ""),
+    ]).lower()
+
+
+def leaf_lead_pairs(threat_model: dict, triage: dict) -> set[tuple[int, str, int]]:
+    """``(tree position, leaf goal, lead index)`` pairs whose text overlaps."""
+    from audit_core.phases.p3_automated_triage.jev_p3 import tree_leaves
+
+    leads = triage.get("confirmedLeads") or []
+    return {(t, goal, j) for t, goal in tree_leaves(threat_model)
+            for j, lead in enumerate(leads)
+            if isinstance(lead, dict) and _leaf_hit(goal, _lead_text(lead))}
+
+
+def score_attack_tree_leaf_coverage(threat_model: dict, triage: dict, *, typed=None) -> dict:
     """For each attack tree, count how many leaf nodes have a confirmed finding.
 
     A leaf node is any node in the tree that has no children.  Matching is
@@ -1629,7 +1683,7 @@ def score_attack_tree_leaf_coverage(threat_model: dict, triage: dict) -> dict:
         return leaves
 
     result: dict = {}
-    for tree in attack_trees:
+    for t_pos, tree in enumerate(attack_trees):
         # Key by the tree's id (fall back to protocolType), consistent with
         # match_attack_tree. The AttackTree model has no "name" field, so an
         # index fallback keeps distinct keys if both are somehow blank.
@@ -1639,15 +1693,17 @@ def score_attack_tree_leaf_coverage(threat_model: dict, triage: dict) -> dict:
 
         covered_leaves: list[str] = []
         uncovered_leaves: list[str] = []
+        leaf_records: dict[str, dict] = {}
         for leaf in leaves:
             # Require ≥2 distinct significant words (> 4 chars) to hit — the same
             # threshold match_attack_tree uses.  A single shared word ("price")
             # is too weak to call an attack path "covered"; counting it as
             # covered would drop a genuine blind spot out of uncoveredLeaves,
             # i.e. a blind-spot detector that hides blind spots. (#1847)
-            significant = {w for w in leaf.lower().split() if len(w) > 4}
-            hits = sum(1 for w in significant if w in confirmed_text)
-            if hits >= 2:
+            hit = _leaf_hit(leaf, confirmed_text)
+            if typed is not None:
+                hit = _typed_leaf(typed, t_pos, leaf, len(confirmed), hit, leaf_records)
+            if hit:
                 covered_leaves.append(leaf)
             else:
                 uncovered_leaves.append(leaf)
@@ -1665,8 +1721,31 @@ def score_attack_tree_leaf_coverage(threat_model: dict, triage: dict) -> dict:
             "covered": len(covered_leaves),
             "uncoveredLeaves": uncovered_leaves,
         }
+        if leaf_records:
+            result[key]["jev"] = {"covered": leaf_records}
 
     return result
+
+
+def _typed_leaf(typed, t_pos: int, leaf: str, n_leads: int, heuristic: bool,
+                records: dict) -> bool:
+    """Row 3.16 for one leaf: any lead covering it says yes; all saying no
+    uncovers it; otherwise the word test stands. (#3834)"""
+    from audit_core import jev
+
+    answers = [a for j in range(n_leads)
+               if (a := typed.leaves.get((t_pos, leaf, j))) is not None]
+    if not answers:
+        return heuristic
+    states = [jev.noul_state(a) for a in answers]
+    if "yes" in states:
+        value, a = True, max(answers, key=lambda x: x.probability)
+    elif all(st == "no" for st in states):
+        value, a = False, min(answers, key=lambda x: x.probability)
+    else:
+        value, a = heuristic, max(answers, key=lambda x: x.probability)
+    records[leaf] = a.record(heuristicValue=heuristic, applied=value != heuristic)
+    return value
 
 
 # Ceiling used to invert the threat-model ``priority`` scale.  That scale is
@@ -1682,6 +1761,8 @@ def synthesize_review_priority_queue(
     triage: dict,
     coverage: dict,
     kex: dict,
+    *,
+    typed=None,
 ) -> list[dict]:
     """Re-score threat-model reviewQueue entries using Phase 3 evidence.
 
@@ -1779,7 +1860,7 @@ def synthesize_review_priority_queue(
             boost.append(f"+{kex_bonus} high-confidence KEX pattern overlap")
 
         total_boost = (2 if ep_leads else 0) + lead_bonus + cov_bonus + kex_bonus
-        results.append({
+        row = {
             "entryPoint": ep,
             "callChain": entry.get("callChain", []),
             "accessControl": entry.get("accessControl", ""),
@@ -1790,10 +1871,34 @@ def synthesize_review_priority_queue(
             # medium entry (priority=3) with a couple boosts rose to the top. (#1847)
             "finalPriority": (_PRIORITY_CEILING - base) + total_boost,
             "boostReasons": boost,
-        })
+        }
+        if typed is not None:
+            _typed_queue_score(row, typed.queue.get(ep), base)
+        results.append(row)
 
     results.sort(key=lambda e: e["finalPriority"], reverse=True)
     return results
+
+
+def _typed_queue_score(row: dict, a, base: int) -> None:
+    """Row 3.16: a confident Score replaces the boost stack, for ordering only.
+
+    Two boost points per rubric level (0 to 8 on the five-level locus-risk
+    rubric), the same range as the stack's 0 to 9, added to the same inverted
+    base. A Score under the confidence bar leaves the stack's value. (#3834)
+    """
+    from audit_core import jev
+
+    if a is None:
+        return
+    heuristic = row["finalPriority"]
+    applied = a.confidence >= jev.CHOICE_MIN_CONFIDENCE
+    if applied:
+        row["finalPriority"] = (_PRIORITY_CEILING - base) + round(2 * float(a.value))
+        row["boostReasons"] = [*row["boostReasons"],
+                               f"typed-model review urgency {float(a.value):.2f} "
+                               f"replaces the boosts above"]
+    row["jev"] = {"finalPriority": a.record(heuristicValue=heuristic, applied=applied)}
 
 
 def find_unvalidated_hypotheses(
@@ -1918,6 +2023,8 @@ def build_audit_synopsis(
     triage: dict,
     coverage: dict,
     kex: dict,
+    *,
+    typed=None,
 ) -> dict:
     """Top-level briefing dict aggregating all Phase 2/3 signal.
 
@@ -1972,10 +2079,11 @@ def build_audit_synopsis(
     hypo_rate = validated_count / len(hypotheses) if hypotheses else 0.0
 
     # Invariants threatened
-    threatened = find_invariants_threatened_by_triage(invariants, triage)
+    threatened = find_invariants_threatened_by_triage(invariants, triage, typed=typed)
 
     # Top priority entry points (top 5)
-    priority_queue = synthesize_review_priority_queue(threat_model, triage, coverage, kex)
+    priority_queue = synthesize_review_priority_queue(
+        threat_model, triage, coverage, kex, typed=typed)
     top5 = priority_queue[:5]
 
     # High-confidence KEX matches

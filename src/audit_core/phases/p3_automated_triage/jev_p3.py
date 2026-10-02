@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from audit_core import jev, jev_questions
-from audit_core.jev import Choice, Noul, Question
+from audit_core.jev import Choice, Noul, Question, Score
 
 PHASE = "p3"
 SA = "p3_automated_triage/static-analysis.json"
@@ -1054,6 +1054,156 @@ def apply_flow_spec(heuristic: str | None, answers: Mapping[str, jev.Answer],
         verdict = None if all_no else heuristic
     return verdict, a.record(statement=sid, heuristicValue=heuristic or "",
                              applied=verdict != heuristic), a
+
+
+# ── 3.16: the synthesis queue, threatened invariants, leaf coverage ────────
+
+#: Pairs asked per kind per lead at most. Above it only the pairs the token
+#: test matched are asked, so the answer can veto them but adds none.
+MAX_SYNTH_ITEMS = 30
+
+
+@dataclass
+class SynthAnswers:  # mutable builder: one synthesis run's answers
+    """Row 3.16's answers: the queue Scores and the two pairings."""
+
+    #: entryPoint -> Score answer
+    queue: dict[str, jev.Answer] = field(default_factory=dict)
+    #: (invariant position, confirmed-lead index) -> Noul answer
+    invariants: dict[tuple[int, int], jev.Answer] = field(default_factory=dict)
+    #: (tree position, leaf goal, confirmed-lead index) -> Noul answer
+    leaves: dict[tuple[int, str, int], jev.Answer] = field(default_factory=dict)
+
+
+def all_invariants(invariants: Mapping) -> list[dict]:
+    """``find_invariants_threatened_by_triage``'s iteration order, in one list."""
+    out: list[dict] = []
+    for bucket in ("accounting", "authorization", "lifecycle", "economic"):
+        out.extend(x for x in (invariants or {}).get(bucket) or [] if isinstance(x, dict))
+    return out
+
+
+def tree_leaves(threat_model: Mapping) -> list[tuple[int, str]]:
+    """``(tree position, leaf goal)`` in ``score_attack_tree_leaf_coverage``'s order."""
+    out: list[tuple[int, str]] = []
+
+    def walk(node: Mapping) -> list[str]:
+        kids = node.get("children", [])
+        if not kids:
+            g = node.get("goal", "")
+            return [g] if g else []
+        return [g for k in kids for g in walk(k)]
+
+    for t, tree in enumerate(threat_model.get("attackTrees") or []):
+        for goal in walk(tree.get("root", tree)):
+            out.append((t, goal))
+    return out
+
+
+def queue_question() -> Score:
+    """Row 3.16's Score, on row 2.17's locus-risk rubric."""
+    return Score(
+        "Given this entry point's code and the static-analysis leads in its "
+        "file (each with its true-positive probability), how urgent is a manual "
+        "review of it?", jev_questions.LOCUS_RISK_LEVELS)
+
+
+def ask_synthesis(
+    repo: Path | str | None, threat_model: Mapping, invariants: Mapping, triage: Mapping,
+    *, heuristic_inv: Iterable[tuple[int, int]] = (), heuristic_leaf: Iterable[tuple[int, str, int]] = (),
+    output_dir: Path | str | None,
+) -> SynthAnswers:
+    """Ask row 3.16's three kinds of question. Off returns an empty result."""
+    from types import SimpleNamespace
+
+    out = SynthAnswers()
+    if not jev.enabled() or repo is None:
+        return out
+    leads = [x for x in triage.get("confirmedLeads") or [] if isinstance(x, dict)]
+    s = jev.Session(output_dir, PHASE)
+
+    # Score per queue entry: its code, and the leads in its file.
+    from audit_core.phases.p3_automated_triage.cross_referencing import (
+        _basename_stem,
+        _entry_point_stem,
+    )
+
+    reqs: list[tuple[dict, dict, str]] = []
+    eps: list[str] = []
+    for entry in threat_model.get("reviewQueue") or []:
+        ep = str((entry or {}).get("entryPoint") or "")
+        if not ep:
+            continue
+        stem = _entry_point_stem(ep)
+        mine = [{"detector": x.get("detector", ""), "file": x.get("file", ""),
+                 "line": x.get("line", 0), "truePositive": tp_probability(x)}
+                for x in leads if _basename_stem(str(x.get("file") or "")) == stem]
+        state = jev_questions.code_state(repo, ep, context={
+            "entry": {"entryPoint": ep, "accessControl": entry.get("accessControl", ""),
+                      "basePriority": entry.get("priority", 0)},
+            "leads": mine})
+        if "skippedReason" in state:
+            continue
+        reqs.append((state, {"reviewUrgency": queue_question()},
+                     f"p3_automated_triage/phase3-synthesis.json#reviewPriorityQueue[{ep}]"))
+        eps.append(ep)
+    for ep, res in zip(eps, s.ask_many(reqs), strict=True):
+        a = res.get("reviewUrgency")
+        if a is not None:
+            out.queue[ep] = a
+
+    # Nouls per (invariant, lead) and (leaf, lead), every pair of a file in one request.
+    invs = all_invariants(invariants)
+    leaves = tree_leaves(threat_model)
+    inv_h = {(i, j) for i, j in heuristic_inv}
+    leaf_h = {(t, g, j) for t, g, j in heuristic_leaf}
+    rows = [SimpleNamespace(**{k: x.get(k, "") for k in ("detector", "file", "line", "reason",
+                                                        "tool", "severity")}) for x in leads]
+    batches, keys = row_batches(rows, desc=descriptions(output_dir))
+    names: dict[str, tuple] = {}
+    for j, r in enumerate(rows):
+        key = keys.get(j)
+        if key is None:
+            continue
+        b = batches[r.file]
+        inv_idx = range(len(invs)) if len(invs) <= MAX_SYNTH_ITEMS else \
+            [i for i in range(len(invs)) if (i, j) in inv_h]
+        for i in inv_idx:
+            ik = f"inv{i}"
+            b.extra.setdefault("invariants", {})[ik] = str(invs[i].get("description") or "")
+            name = f"invariant_{key}_{ik}"
+            b.add(name, Noul(
+                f"Does finding {key} evidence a threat to invariant {ik} (listed under "
+                f"invariants): if the finding is real, can the invariant be broken?"),
+                f"p3_automated_triage/phase3-synthesis.json#threatenedInvariants[{ik}]", (key,))
+            names[name] = ("inv", i, j)
+        leaf_idx = range(len(leaves)) if len(leaves) <= MAX_SYNTH_ITEMS else \
+            [n for n, (t, g) in enumerate(leaves) if (t, g, j) in leaf_h]
+        for n in leaf_idx:
+            t, goal = leaves[n]
+            lk = f"leaf{n}"
+            b.extra.setdefault("attackTreeLeaves", {})[lk] = goal
+            name = f"leaf_{key}_{lk}"
+            b.add(name, Noul(
+                f"Does finding {key} cover attack-tree leaf {lk} (listed under "
+                f"attackTreeLeaves): is it evidence that this attack step is possible here?"),
+                f"p3_automated_triage/phase3-synthesis.json#attackTreeCoverage[{lk}]", (key,))
+            names[name] = ("leaf", t, goal, j)
+    for name, a in ask_batches(repo, batches.values(), output_dir=output_dir, session=s).items():
+        tag = names.get(name)
+        if tag is None:
+            continue
+        if tag[0] == "inv":
+            out.invariants[(tag[1], tag[2])] = a
+        else:
+            out.leaves[(tag[1], tag[2], tag[3])] = a
+    return out
+
+
+def pair_verdict(heuristic: bool, a: jev.Answer | None) -> bool:
+    """A decided answer replaces the token test; ``unknown`` or none keeps it."""
+    st = jev.noul_state(a) if a is not None else "unknown"
+    return heuristic if st == "unknown" else st == "yes"
 
 
 def xref_confidence(tp: float | None, pairs: Iterable[jev.Answer]) -> float | None:

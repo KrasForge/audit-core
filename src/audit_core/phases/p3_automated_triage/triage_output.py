@@ -510,6 +510,7 @@ def run_phase3_synthesis(
     *,
     graph_analysis: dict | None = None,
     output_dir: Path | None = None,
+    repo: Path | None = None,
 ) -> dict:
     """Phase 3 synthesis — consolidate all Phase 3 artifacts into one JSON.
 
@@ -580,19 +581,39 @@ def run_phase3_synthesis(
         prioritize_exploit_matches,
     )
 
+    # ── typed-model answers (row 3.16) ──────────────────────────────
+    # Off, or without the repo, `typed` is None and every ranker below is
+    # the boost stack and token test it always was. (#3834)
+    typed = None
+    from audit_core import jev
+
+    if repo is not None and jev.enabled():
+        from audit_core.phases.p3_automated_triage.cross_referencing import (
+            invariant_lead_pairs,
+            leaf_lead_pairs,
+        )
+        from audit_core.phases.p3_automated_triage.jev_p3 import ask_synthesis
+
+        typed = ask_synthesis(
+            repo, threat_model or {}, invariants or {}, triage or {},
+            heuristic_inv=invariant_lead_pairs(invariants or {}, triage or {}),
+            heuristic_leaf=leaf_lead_pairs(threat_model or {}, triage or {}),
+            output_dir=output_dir)
+
     # ── run cross_referencing synthesis ─────────────────────────────
     _log("running cross-referencing synthesis")
     custody_cross_ref = cross_ref_custody_with_triage(value_flow, triage)
-    threatened_invariants = find_invariants_threatened_by_triage(invariants, triage)
+    threatened_invariants = find_invariants_threatened_by_triage(
+        invariants, triage, typed=typed)
     uncovered_clusters = find_uncovered_risk_clusters(threat_model, triage)
-    attack_tree_coverage = score_attack_tree_leaf_coverage(threat_model, triage)
+    attack_tree_coverage = score_attack_tree_leaf_coverage(threat_model, triage, typed=typed)
     review_priority_queue = synthesize_review_priority_queue(
-        threat_model, triage, coverage_analysis, known_exploits,
+        threat_model, triage, coverage_analysis, known_exploits, typed=typed,
     )
     unvalidated_hypotheses = find_unvalidated_hypotheses(threat_model, triage)
     spec_drift_correlations = correlate_spec_drift_with_triage(threat_model, triage)
     audit_synopsis = build_audit_synopsis(
-        threat_model, invariants, triage, coverage_analysis, known_exploits,
+        threat_model, invariants, triage, coverage_analysis, known_exploits, typed=typed,
     )
 
     # ── run bytecode synthesis ───────────────────────────────────────

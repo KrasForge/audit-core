@@ -3092,7 +3092,7 @@ async def triage_output(
         run_triage_output,
     )
 
-    _r, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p3 = o / "p3_automated_triage"
     result = run_triage_output(
         _upstream(o, "p3_automated_triage", "triage.json"),
@@ -3118,7 +3118,7 @@ async def triage_output(
         _upstream(o, "p2_threat_modeling", "invariants.json"),
         _upstream(o, "p1_fingerprinting", "value-flow.json"),
         graph_analysis=_upstream(o, "p1_fingerprinting", "graph-analysis.json"),
-        output_dir=p3)
+        output_dir=p3, repo=r)
     # The gate stamp is carried onto the synthesis too, which is what keeps
     # this fix from being worse than the bug it closes: an unstamped synthesis
     # built on absent upstreams ships `reviewPriorityQueue: []`,

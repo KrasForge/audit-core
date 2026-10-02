@@ -4182,11 +4182,11 @@ def _cmd_triage_output(args: argparse.Namespace) -> None:
     # `triage.json` is written FIRST and the synthesis is best-effort after it:
     # the queue is the artifact p4 cannot proceed without, and a synthesis that
     # raises on an odd upstream must not take it down. (#3482)
-    _run_phase3_synthesis(output_dir, result.to_dict(), stamp)
+    _run_phase3_synthesis(output_dir, result.to_dict(), stamp, repo=repo)
 
 
 def _run_phase3_synthesis(
-    output_dir: Path, triage: dict, stamp: dict,
+    output_dir: Path, triage: dict, stamp: dict, *, repo: Path | None = None,
 ) -> None:
     """Write ``phase3-synthesis.json`` beside ``triage.json``. (#3482)
 
@@ -4219,6 +4219,7 @@ def _run_phase3_synthesis(
         _read_json_or_none(p1 / "value-flow.json") or {},
         graph_analysis=_read_json_or_none(p1 / "graph-analysis.json"),
         output_dir=p3,
+        repo=repo,
     )
     if INCOMPLETE_KEY in stamp:
         synthesis[INCOMPLETE_KEY] = stamp[INCOMPLETE_KEY]
