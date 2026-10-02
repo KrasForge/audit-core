@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from audit_core import jev
-from audit_core.jev import Noul
+from audit_core.jev import Choice, Noul
 
 PHASE = "p9"
 
@@ -161,4 +161,28 @@ CAUSAL_PATH = Noul(
     "different contract the vulnerable code never reaches is not.",
     true="the changed code executes on the path the finding's exploit takes",
     false="the changed code is not reached by the finding's exploit",
+)
+
+
+# ── 9.2: what a failed PoC re-run means ────────────────────────────────────
+
+POC_OUTCOMES: dict[str, str] = {
+    "neutralised-by-fix": "the exploit's own step now reverts or no longer "
+                          "produces the gain, because of the fix (a checked-"
+                          "arithmetic panic, a new require, a reentrancy guard)",
+    "failed-unrelated": "the test failed for a reason that has nothing to do "
+                        "with the fix: setUp drifted, a fork block moved, an "
+                        "unrelated helper reverted",
+    "build/setup-error": "the test never ran its exploit: compilation, "
+                         "dependency or test-discovery failure",
+    "still-exploitable-different-assert": "the exploit still works, but the "
+                                          "test's assertion no longer matches "
+                                          "how it now shows",
+}
+
+POC_OUTCOME = Choice.of(
+    "A proof-of-concept test that passed while the exploit worked was re-run "
+    "after the fix and exited non-zero. From the output tail, the test source "
+    "and the fix diff, what does the failure mean?",
+    POC_OUTCOMES,
 )

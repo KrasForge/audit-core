@@ -243,3 +243,82 @@ def test_9_1_model_never_uncredits_a_heuristic_match(keyed, gitrepo, tmp_path):
     assert v.status == "fix-identified" and v.commitHash == fix
     assert v.rootCauseAddressed is True
     assert "matchedBy" not in v.jev
+
+
+# ── 9.2 (#3761): classify the ambiguous PoC re-run ─────────────────────────
+
+PANIC = ("Ran 1 test for test/Exploit.t.sol:Exploit\n"
+         "[FAIL: panic: arithmetic underflow or overflow (0x11)] testExploit() (gas: 41234)\n"
+         "Suite result: FAILED. 0 passed; 1 failed; 0 skipped\n")
+
+
+@pytest.fixture
+def poc_run(monkeypatch):
+    from audit_core.phases.p9_remediation import automated_remediation as am
+
+    def install(rc: int, stdout: str = "", stderr: str = ""):
+        monkeypatch.setattr(am, "which", lambda b: "/usr/bin/" + b)
+        monkeypatch.setattr(am, "run", lambda *a, **k: subprocess.CompletedProcess(
+            a[0], rc, stdout, stderr))
+    return install
+
+
+POC = {"command": "forge test --match-test testExploit", "file": "test/Exploit.t.sol"}
+
+
+def test_9_2_keyless_unchanged(keyless, poc_run, tmp_path):
+    from audit_core.phases.p9_remediation.automated_remediation import (
+        reexecute_poc,
+        reexecute_poc_classified,
+    )
+
+    poc_run(1, PANIC)
+    assert reexecute_poc(tmp_path, POC) == "exploit-neutralised"
+    assert reexecute_poc_classified(tmp_path, POC, output_dir=tmp_path) == (
+        "exploit-neutralised", {})
+    poc_run(1, "Error: compilation failed\n")
+    assert reexecute_poc(tmp_path, POC) == "not-runnable"
+
+
+def test_9_2_panic_after_checked_arithmetic_is_neutralised_by_fix(keyed, poc_run, tmp_path):
+    from audit_core.phases.p9_remediation.automated_remediation import reexecute_poc_classified
+
+    fake = keyed(lambda n, q, s: "neutralised-by-fix")
+    poc_run(1, PANIC + "stack backtrace:\n")  # a setup signature the heuristic trips on
+    result, rec = reexecute_poc_classified(tmp_path, POC, finding=FINDING, output_dir=tmp_path)
+    assert result == "exploit-neutralised"
+    assert rec["label"] == "neutralised-by-fix"
+    assert rec["heuristicValue"] == "not-runnable"
+    assert "panic: arithmetic underflow" in fake.calls[0][0]["pocOutputTail"]
+    _assert_resolves({"jev": rec}, tmp_path)
+
+
+def test_9_2_model_never_manufactures_still_works(keyed, poc_run, tmp_path):
+    from audit_core.phases.p9_remediation.automated_remediation import reexecute_poc_classified
+
+    keyed(lambda n, q, s: "still-exploitable-different-assert")
+    poc_run(1, PANIC)
+    result, rec = reexecute_poc_classified(tmp_path, POC, finding=FINDING, output_dir=tmp_path)
+    assert result == "not-runnable"
+    assert rec["heuristicValue"] == "exploit-neutralised"
+
+
+def test_9_2_unsure_answer_keeps_the_signature_match(keyed, poc_run, tmp_path):
+    from audit_core.phases.p9_remediation.automated_remediation import reexecute_poc_classified
+
+    keyed(lambda n, q, s: ("build/setup-error", 0.4))
+    poc_run(1, PANIC)
+    result, rec = reexecute_poc_classified(tmp_path, POC, finding=FINDING, output_dir=tmp_path)
+    assert result == "exploit-neutralised"
+    assert rec["label"] == "unknown"
+
+
+@pytest.mark.parametrize("rc,expected", [(0, "exploit-still-works"), (124, "not-runnable")])
+def test_9_2_rc_0_and_124_never_reach_the_model(keyed, poc_run, tmp_path, rc, expected):
+    from audit_core.phases.p9_remediation.automated_remediation import reexecute_poc_classified
+
+    fake = keyed(lambda n, q, s: "neutralised-by-fix")
+    poc_run(rc, PANIC)
+    assert reexecute_poc_classified(tmp_path, POC, finding=FINDING,
+                                    output_dir=tmp_path) == (expected, {})
+    assert fake.calls == []

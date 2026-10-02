@@ -286,30 +286,93 @@ def reexecute_poc(
     actually ran and failed; a compile/setup failure (the test never ran)
     returns ``not-runnable`` so a build break is not mistaken for a fix.
     """
+    return reexecute_poc_classified(repo, poc, skip_tools=skip_tools)[0]
+
+
+#: How a failed PoC run maps onto the ``pocResult`` vocabulary. Only
+#: ``neutralised-by-fix`` is evidence the fix works; the other three are not,
+#: and the model may never manufacture ``exploit-still-works``, which is a
+#: claim only a measured rc 0 makes. (#3761)
+_POC_OUTCOME_RESULT = {
+    "neutralised-by-fix": "exploit-neutralised",
+    "failed-unrelated": "not-runnable",
+    "build/setup-error": "not-runnable",
+    "still-exploitable-different-assert": "not-runnable",
+}
+
+#: The tail of a PoC run sent as state: the failing line and the trace above it.
+_POC_OUTPUT_TAIL = 4000
+_POC_SOURCE_CAP = 30_000
+
+
+def reexecute_poc_classified(
+    repo: Path,
+    poc: dict,
+    *,
+    skip_tools: bool = False,
+    finding: dict | None = None,
+    diff_text: str = "",
+    output_dir: Path | None = None,
+) -> tuple[str, dict]:
+    """:func:`reexecute_poc`, plus the typed-model record when one was asked.
+
+    Return codes 0 and 124 are measured and are answered before the model is
+    ever consulted. Only the ambiguous branch, a non-zero exit that is not a
+    timeout, is classified by a Choice over the PoC output tail, the PoC test
+    source and the fix diff; the signature match is kept as ``heuristicValue``
+    and an unsure answer leaves it standing. (#3761)
+    """
     command = (poc.get("command") or "").strip()
     if skip_tools or not command:
-        return "not-runnable"
+        return "not-runnable", {}
     try:
         parts = shlex.split(command)
     except ValueError:
-        return "not-runnable"
+        return "not-runnable", {}
     if not parts or not which(parts[0]):
-        return "not-runnable"
+        return "not-runnable", {}
     try:
         result = run(parts, cwd=repo, timeout=180)
     except Exception:
-        return "not-runnable"
+        return "not-runnable", {}
     if result.returncode == 0:
-        return "exploit-still-works"
+        return "exploit-still-works", {}
     # A timeout (runner.run returns rc 124) means the PoC never finished, not
     # that the exploit was neutralised — reading it as a fix would be a false
     # positive. Treat it as inconclusive/not-runnable.
     if result.returncode == 124:
-        return "not-runnable"
-    output = f"{getattr(result, 'stdout', '') or ''}\n{getattr(result, 'stderr', '') or ''}".lower()
+        return "not-runnable", {}
+    raw = f"{getattr(result, 'stdout', '') or ''}\n{getattr(result, 'stderr', '') or ''}"
+    output = raw.lower()
     if any(sig in output for sig in _POC_SETUP_ERROR_SIGNATURES):
-        return "not-runnable"
-    return "exploit-neutralised"
+        heuristic = "not-runnable"
+    else:
+        heuristic = "exploit-neutralised"
+    if not jev.enabled():
+        return heuristic, {}
+
+    from audit_core.phases.p9_remediation import jev_p9
+
+    state: dict = {"pocOutputTail": raw[-_POC_OUTPUT_TAIL:], "exitCode": result.returncode,
+                   "finding": jev_p9.finding_record(finding), "diff": diff_text}
+    src_file = str(poc.get("file") or "")
+    if src_file:
+        try:
+            text = (repo / src_file).read_text(errors="replace")
+        except OSError:
+            text = ""
+        if text and len(text) <= _POC_SOURCE_CAP:
+            state["pocSource"] = text
+    fid = str((finding or {}).get("id") or (finding or {}).get("findingId") or "")
+    r = jev.ask(state, {"outcome": jev_p9.POC_OUTCOME}, output_dir=output_dir,
+                phase=jev_p9.PHASE,
+                consumer=f"{jev_p9.REMEDIATION}#fixes[findingId={fid}].pocResult")
+    a = r.get("outcome")
+    if a is None:
+        return heuristic, {}
+    label = jev.choice_label(a)
+    verdict = _POC_OUTCOME_RESULT.get(label, heuristic)
+    return verdict, a.record(heuristicValue=heuristic, label=label)
 
 
 def _collect_fix_commits(
@@ -566,7 +629,17 @@ def _verify_single_fix(
 
     # #708 — re-execute the validated PoC against the patched code.
     if poc:
-        v.pocResult = reexecute_poc(repo, poc, skip_tools=skip_tools)
+        if jev.enabled():
+            from audit_core.phases.p9_remediation import jev_p9
+
+            diff = jev_p9.production_diff(jev_p9.commit_diff(repo, v.commitHash))
+            v.pocResult, rec = reexecute_poc_classified(
+                repo, poc, skip_tools=skip_tools, finding=finding,
+                diff_text=diff, output_dir=output_dir)
+            if rec:
+                v.jev["pocResult"] = rec
+        else:
+            v.pocResult = reexecute_poc(repo, poc, skip_tools=skip_tools)
 
     return v
 
