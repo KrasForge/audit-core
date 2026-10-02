@@ -7767,10 +7767,16 @@ async def monitor_finalize(
     re_audit_workflow: dict | None = None,
     re_audit_scope: str = "",
     last_diff_reviewed: str = "",
+    submissions: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 10C — Populate ownership, incident response, bug bounty, thresholds → monitoring.json."""
+    """Phase 10C — Populate ownership, incident response, bug bounty, thresholds → monitoring.json.
+
+    ``submissions`` is a JSON file of bounty submissions to rank against the
+    report's findings for duplicates (needs TYPESAFE_API_KEY).
+    """
     from audit_core.phases.p10_monitoring.manual_monitoring import (
+        monitor_finalize_jev_inputs,
         run_manual_monitoring,
     )
 
@@ -7788,6 +7794,7 @@ async def monitor_finalize(
         re_audit_scope=re_audit_scope,
         last_diff_reviewed=last_diff_reviewed,
         output_dir=p10,
+        **monitor_finalize_jev_inputs(o, submissions),
     )
     return await _write_and_return(p10 / "monitoring.json", result.to_dict(), ctx)
 

@@ -8489,6 +8489,7 @@ def _cmd_monitor_placement(args: argparse.Namespace) -> None:
 
 def _cmd_monitor_finalize(args: argparse.Namespace) -> None:
     from audit_core.phases.p10_monitoring.manual_monitoring import (
+        monitor_finalize_jev_inputs,
         run_manual_monitoring,
     )
 
@@ -8525,6 +8526,7 @@ def _cmd_monitor_finalize(args: argparse.Namespace) -> None:
         re_audit_scope=getattr(args, "re_audit_scope", None) or "",
         last_diff_reviewed=getattr(args, "last_diff_reviewed", None) or "",
         output_dir=p10_dir,
+        **monitor_finalize_jev_inputs(output_dir, getattr(args, "submissions", None)),
     )
 
     out_path = p10_dir / "monitoring.json"
@@ -13259,6 +13261,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mfi.add_argument(
         "--last-diff-reviewed", type=str, default=None, dest="last_diff_reviewed",
         help="Commit/diff ref confirming the last reviewed change",
+    )
+    p_mfi.add_argument(
+        "--submissions", type=Path, default=None,
+        help="Bounty submissions (JSON list, or {\"submissions\": [...]}) to rank "
+             "against the report's findings for duplicates; needs TYPESAFE_API_KEY",
     )
     p_mfi.add_argument(
         "--output-dir", type=Path, default=None,

@@ -499,3 +499,87 @@ def test_pairing_and_missing_classification(keyed, repo, tmp_path):
     assert d["jev"]["pairs"]["F-7"]["baselineId"] == "F-1"
     assert d["jev"]["missing"]["F-2"]["heuristicValue"] == "fixed"
     _ids_resolve(d, tmp_path / "o")
+
+
+# ── 10.9 threshold tier (#3892) ────────────────────────────────────────────
+
+PLAN = {"monitoringPlan": {"monitors": [
+    {"id": "M001", "type": "value-movement", "trigger": "large custody outflow",
+     "threshold": "> configured per-tx and per-day cap", "severity": "critical"},
+    {"id": "M002", "type": "privileged-action", "trigger": "admin call",
+     "threshold": "any invocation", "severity": "high"},
+]}}
+
+
+def _final(repo, out, **kw):
+    from audit_core.phases.p10_monitoring.manual_monitoring import run_manual_monitoring
+
+    return run_manual_monitoring(repo, json.loads(json.dumps(PLAN)), report=REPORT,
+                                 output_dir=out / "p10_monitoring", **kw)
+
+
+def test_threshold_keyless_static_default(keyless, repo, tmp_path):
+    mon = _final(repo, tmp_path / "o", scope={"target": {"tvl": "$2B"}})
+    vm = mon.monitoringPlan.monitors[0]
+    assert vm.threshold == "> 50000 USD per tx or > 250000 USD per day"
+    assert "jev" not in _keys(mon.to_dict())
+
+
+def test_threshold_tier_by_tvl(keyed, repo, tmp_path):
+    from audit_core.phases.p10_monitoring.manual_monitoring import _THRESHOLD_TIERS
+
+    def rule(name, q, state):
+        if name == "tier":
+            return 0 if (state.get("tvlUsd") or 0) < 1e6 else 3
+        return None
+
+    keyed(rule)
+    small = _final(repo, tmp_path / "a", scope={"target": {"tvl": "$200k"}})
+    large = _final(repo, tmp_path / "b", scope={"target": {"tvl": "$2B"}})
+    t_small = small.monitoringPlan.monitors[0].threshold
+    t_large = large.monitoringPlan.monitors[0].threshold
+    assert t_small != t_large
+    assert {t_small, t_large} <= set(_THRESHOLD_TIERS["value-movement"])
+    rec = small.monitoringPlan.monitors[0].jev["thresholdTier"]
+    assert rec["heuristicValue"] == "> 50000 USD per tx or > 250000 USD per day"
+    # A monitor with a concrete threshold is not asked about.
+    assert "jev" not in small.to_dict()["monitoringPlan"]["monitors"][1]
+    _ids_resolve(small.to_dict(), tmp_path / "a")
+
+
+# ── 10.13 bounty submission dedup (#3898) ──────────────────────────────────
+
+SUBMISSIONS = [
+    {"id": "S-1", "description": "Calling withdraw lets anyone pull more than they "
+                                 "deposited because the amount is never checked"},
+    {"id": "S-2", "description": "The NFT marketplace lists expired orders"},
+]
+
+
+def test_dedup_keyless_records_skip(keyless, repo, tmp_path):
+    mon = _final(repo, tmp_path / "o", submissions=SUBMISSIONS).to_dict()
+    dedup = mon["bugBounty"]["jev"]["submissionDedup"]
+    assert "TYPESAFE_API_KEY" in dedup["skippedReason"]
+    assert "decisionId" not in json.dumps(dedup)
+    # No submissions: nothing at all.
+    assert "jev" not in _final(repo, tmp_path / "p").to_dict()["bugBounty"]
+
+
+def test_dedup_ranks_restated_finding_first(keyed, repo, tmp_path):
+    def rule(name, q, state):
+        if not name.startswith("dup_"):
+            return None
+        sub = json.dumps(state["submission"])
+        restates = "withdraw" in sub and "F-3" in q["instructions"]
+        return 0.9 if restates else 0.1
+
+    keyed(rule)
+    mon = _final(repo, tmp_path / "o", submissions=SUBMISSIONS).to_dict()
+    rows = {r["submission"]: r for r in mon["bugBounty"]["jev"]["submissionDedup"]}
+    assert rows["S-1"]["pairs"][0]["findingId"] == "F-3"
+    assert rows["S-1"]["pairs"][0]["jev"]["decisionId"]
+    assert rows["S-1"]["likelyDuplicateOf"] == ["F-3"]
+    assert rows["S-2"]["likelyDuplicateOf"] == []
+    # Ranking only: submissionsTriaged is the report baseline, unchanged.
+    assert all("known-reported" in s for s in mon["bugBounty"]["submissionsTriaged"])
+    _ids_resolve(mon, tmp_path / "o")
