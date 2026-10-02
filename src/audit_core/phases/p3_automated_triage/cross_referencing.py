@@ -992,6 +992,18 @@ def run_cross_referencing(
         f"{len(existing_dismissed)} dismissed"
     )
 
+    # ── typed-model threat pairings (rows 3.10, 3.11) ───────────────────
+    # Off, `typed` is None and both loops below run as they always have.
+    typed = _typed_threat_pairs(
+        [*existing_confirmed, *existing_suspicious],
+        {"risk_clusters": risk_clusters, "top_risk_contracts": top_risk_contracts,
+         "review_queue": review_queue, "zero_coverage_files": zero_coverage,
+         "custom_rules": rules, "hypotheses": hypotheses, "invariants": invariants_data,
+         "attack_trees": attack_trees, "privilege_matrix": privilege_matrix,
+         "related_exploits": related_exploits},
+        repo, output_dir,
+    )
+
     # ── re-evaluate confirmed leads (enrich reasons) ────────────────────
     enriched_confirmed: list[ConfirmedLead] = []
     for c in existing_confirmed:
@@ -1031,6 +1043,10 @@ def run_cross_referencing(
         if new_parts:
             reason = reason + "; " + "; ".join(new_parts) if reason else "; ".join(new_parts)
 
+        confidence = max(c.confidence, xref.confidence_score())
+        block = c.jev
+        if typed is not None:
+            confidence, block = _typed_xref(c, xref, confidence, typed)
         cluster = c.matchesRiskCluster or xref.risk_cluster
         # ``replace`` rather than a field-by-field rebuild: the explicit form
         # silently dropped ``llmReasoning`` and ``tool`` — data 3.2.1 writes and
@@ -1039,7 +1055,8 @@ def run_cross_referencing(
             c,
             matchesRiskCluster=cluster,
             reason=reason,
-            confidence=max(c.confidence, xref.confidence_score()),
+            confidence=confidence,
+            jev=block,
         ))
 
     # ── build unguarded-write file set from printers ──────────────────
@@ -1071,6 +1088,7 @@ def run_cross_referencing(
                 # Carried, not dropped: 3.2.3 reads the reasoning 3.2.1
                 # attached to the item. (#2755)
                 llmReasoning=s.llmReasoning,
+                jev=s.jev,
             ))
             continue
 
@@ -1083,7 +1101,12 @@ def run_cross_referencing(
         # A style or gas row is never promoted by a FILE-level cross-reference.
         # Only an explicit custom rule or a high-signal detector can lift one,
         # and neither of those is a proximity match. (#3583)
-        if is_style_or_gas(s.detector) and s.detector not in _HIGH_SIGNAL_DETECTORS:
+        # With the typed model on, the recorded style/gas answer (row 3.7)
+        # decides instead of the name, and an unknown leaves the name. (#3777)
+        style = is_style_or_gas(s.detector)
+        if typed is not None:
+            style = _typed_style(s, style)
+        if style and s.detector not in _HIGH_SIGNAL_DETECTORS:
             remaining_suspicious.append(s)
             continue
 
@@ -1113,7 +1136,19 @@ def run_cross_referencing(
                 "near-zero FP rate in DeFi. Warrants manual review"
             )
 
-        if xref.should_promote or in_unguarded or high_signal_reason:
+        confidence = max(s.confidence, xref.confidence_score())
+        block = s.jev
+        promote = bool(xref.should_promote or in_unguarded or high_signal_reason)
+        if typed is not None:
+            confidence, block = _typed_xref(s, xref, confidence, typed)
+            promote = bool(xref.should_promote or in_unguarded or high_signal_reason)
+            if promote and _tp_state(s) == "no":
+                # Promotion needs the cross-reference and the true-positive
+                # answer (row 3.8) to agree. (#3783, #3793)
+                block = {**block, "heldBack": "confirmed"}
+                promote = False
+
+        if promote:
             promo_reason = xref.promotion_reason()
             if high_signal_reason:
                 promo_reason = (
@@ -1138,8 +1173,9 @@ def run_cross_referencing(
                 reason=promo_reason,
                 # Never drop below the upstream confidence — cross-ref evidence
                 # can only raise it. An item with no matching cross-ref must not
-                # have its confidence overwritten to 0.0. (#1042)
-                confidence=max(s.confidence, xref.confidence_score()),
+                # have its confidence overwritten to 0.0. (#1042) With the typed
+                # model on, the combined probability replaces that max (#3799).
+                confidence=confidence,
                 category=s.category,
                 correlationGroup=s.correlationGroup,
                 # Promotion changes the item's *class*, not its provenance: the
@@ -1148,6 +1184,7 @@ def run_cross_referencing(
                 # (#1051, #2755)
                 llmReasoning=s.llmReasoning,
                 tool=s.tool,
+                jev=block,
             ))
             promoted_count += 1
         else:
@@ -1162,7 +1199,8 @@ def run_cross_referencing(
                 reason=reason,
                 # Preserve the upstream confidence; a suspicious item matching
                 # no cross-ref must not silently drop to 0.0. (#1042)
-                confidence=max(s.confidence, xref.confidence_score()),
+                confidence=confidence,
+                jev=block,
             ))
 
     _log(
@@ -1260,6 +1298,81 @@ def run_cross_referencing(
     return result
 
 
+# ── typed-model hooks (rows 3.7, 3.8, 3.10, 3.11; #3715) ────────────────────
+
+
+class _TypedXref:  # mutable builder: one run's pairings
+    """The threat items and the answered pairs, keyed by row identity."""
+
+    __slots__ = ("items", "answers")
+
+    def __init__(self, items: dict, answers: dict) -> None:
+        self.items = items
+        self.answers = answers
+
+
+def _typed_threat_pairs(rows: list, ctx: dict, repo: Path | None,
+                        output_dir: Path | None) -> _TypedXref | None:
+    """Ask row 3.10 for every row, or ``None`` when the model is off."""
+    from audit_core import jev
+
+    if repo is None or not jev.enabled() or not rows:
+        return None
+    from audit_core.phases.p3_automated_triage import jev_p3
+
+    items = jev_p3.threat_items(
+        ctx["risk_clusters"], ctx["hypotheses"], ctx["invariants"] or {},
+        ctx["attack_trees"], ctx["privilege_matrix"])
+    heuristic = []
+    for r in rows:
+        x = cross_reference_item(r.detector, r.file, r.reason, **ctx)
+        heuristic.append({k: getattr(x, k) for k in jev_p3.THREAT_KINDS})
+    answers = jev_p3.ask_threat_pairs(
+        repo, rows, heuristic, items, output_dir=output_dir,
+        desc=jev_p3.descriptions(output_dir))
+    return _TypedXref({it.key: it for it in items},
+                      {id(rows[i]): a for i, a in answers.items()})
+
+
+def _tp_state(row) -> str:
+    from audit_core.jev_questions import recorded_noul_state, true_positive_record
+
+    return recorded_noul_state(true_positive_record(row))
+
+
+def _typed_style(row, heuristic: bool) -> bool:
+    from audit_core.phases.p3_automated_triage.jev_p3 import style_gas_state
+
+    st = style_gas_state(row)
+    return heuristic if st == "unknown" else st == "yes"
+
+
+def _typed_xref(row, xref: CrossRefResult, heuristic_conf: float,
+                typed: _TypedXref) -> tuple[float, dict]:
+    """Apply row 3.10's answers to *xref* and row 3.11's confidence to *row*."""
+    from audit_core.jev_questions import TRUE_POSITIVE_KEY
+    from audit_core.phases.p3_automated_triage import jev_p3
+
+    answers = typed.answers.get(id(row), {})
+    block = dict(row.jev or {})
+    recs = jev_p3.apply_threat_answers(xref, answers, typed.items)
+    if recs:
+        block["threat"] = recs
+    tp = jev_p3.tp_probability(row)
+    conf = jev_p3.xref_confidence(tp, answers.values())
+    if conf is None:
+        return heuristic_conf, block
+    if answers:
+        best = max(answers.values(), key=lambda a: a.probability)
+        rec = best.record(heuristicValue=heuristic_conf, combined=conf)
+    else:
+        rec = {**block[TRUE_POSITIVE_KEY], "heuristicValue": heuristic_conf, "combined": conf}
+    if TRUE_POSITIVE_KEY in block:
+        rec["truePositiveDecision"] = block[TRUE_POSITIVE_KEY]["decisionId"]
+    block["xrefConfidence"] = rec
+    return conf, block
+
+
 # ── internal helpers ───────────────────────────────────────────────────────
 
 _EXTRA_TARGET_FIELDS = ("file", "function", "reason")
@@ -1293,6 +1406,7 @@ def _reconstruct_dismissed(d: dict):
         # Carried forward means *all* of it — dropping ``llmReasoning`` here
         # wiped the reasoning 3.2.1 wrote on every round-trip. (#2755)
         llmReasoning=d.get("llmReasoning", ""),
+        jev=dict(d.get("jev") or {}),
     )
 
 

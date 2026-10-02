@@ -690,3 +690,183 @@ def row_batches(
             severity=str(getattr(r, "severity", "") or ""), description=text)
         keys[i] = key
     return batches, keys
+
+
+# ── 3.10 / 3.11: does this finding threaten threat-model item X ─────────────
+
+#: The ``CrossRefResult`` fields a threat pairing can fill, with the noun the
+#: question uses for each.
+THREAT_KINDS: dict[str, str] = {
+    "risk_cluster": "risk cluster",
+    "hypothesis_match": "threat hypothesis",
+    "invariant_match": "protocol invariant",
+    "attack_tree_match": "attack-tree leaf",
+    "privilege_matrix_match": "privileged power",
+}
+
+#: A kind with at most this many items has every item asked about; above it,
+#: only the item the token matcher picked. Small threat models get pairings the
+#: matcher missed; a large one is not flooded with pairs.
+ASK_ALL_BELOW = 6
+
+
+@dataclass(frozen=True, slots=True)
+class ThreatItem:
+    key: str
+    kind: str
+    text: str
+    #: What the ``CrossRefResult`` field holds when this item matches: the
+    #: same string the token matcher returns for it.
+    value: str
+
+
+def threat_items(
+    risk_clusters: Sequence[Mapping], hypotheses: Sequence[Mapping], invariants: Mapping,
+    attack_trees: Sequence[Mapping], privilege_matrix: Sequence[Mapping],
+) -> list[ThreatItem]:
+    """Every threat-model item a finding can be paired with. Pure."""
+    from audit_core.phases.p3_automated_triage.cross_referencing import _collect_leaves
+
+    items: list[ThreatItem] = []
+    for i, rc in enumerate(risk_clusters or []):
+        name = str(rc.get("name") or "")
+        if name:
+            risks = "; ".join(str(r) for r in rc.get("risks") or [])
+            items.append(ThreatItem(f"rc{i}", "risk_cluster",
+                                    f"{name}: {rc.get('description') or ''} {risks}".strip(), name))
+    for i, h in enumerate(hypotheses or []):
+        desc = str(h.get("description") or h.get("hypothesis") or "")
+        if desc:
+            items.append(ThreatItem(f"hy{i}", "hypothesis_match", desc, desc))
+    n = 0
+    for cat in ("accounting", "authorization", "lifecycle", "economic"):
+        for inv in (invariants or {}).get(cat) or []:
+            desc = str((inv or {}).get("description") or "")
+            if desc:
+                items.append(ThreatItem(f"inv{n}", "invariant_match", desc, desc))
+                n += 1
+    n = 0
+    for tree in attack_trees or []:
+        tree_id = tree.get("id", tree.get("protocolType", ""))
+        for leaf in _collect_leaves(tree.get("root", {})):
+            goal = str(leaf.get("goal") or "")
+            if goal:
+                items.append(ThreatItem(f"leaf{n}", "attack_tree_match",
+                                        f"{goal}. {leaf.get('description') or ''}".strip(),
+                                        f"{goal} [tree:{tree_id}]"))
+                n += 1
+    for i, e in enumerate(privilege_matrix or []):
+        func = str(e.get("function") or "")
+        if not func:
+            continue
+        flags = [k for k in ("canSteal", "canFreeze", "canBrick") if e.get(k)]
+        impact = ", ".join(flags) if flags else "privileged"
+        items.append(ThreatItem(f"priv{i}", "privilege_matrix_match",
+                                f"{func} held by {e.get('actor', '')} ({impact})",
+                                f"affects privileged function '{func}' "
+                                f"(actor={e.get('actor', '')}, {impact})"))
+    return items
+
+
+def threat_question(row_key: str, item: ThreatItem) -> Noul:
+    """Row 3.10."""
+    return Noul(
+        f"Does finding {row_key} threaten {item.key}, the "
+        f"{THREAT_KINDS[item.kind]} listed under threatItems: would the defect "
+        f"the finding reports, if it is real, break or realise that item?",
+        true="the finding threatens this item",
+        false="the finding is unrelated to this item")
+
+
+def ask_threat_pairs(
+    repo: Path | str | None, rows: Sequence[Any], heuristic: Sequence[Mapping[str, str]],
+    items: Sequence[ThreatItem], *, output_dir: Path | str | None,
+    desc: Mapping[tuple[str, str, int], str] | None = None,
+) -> dict[int, dict[str, jev.Answer]]:
+    """``row index -> {item key: answer}`` for the candidate pairs of every row.
+
+    One request per file holds every pair of that file's rows. A row's
+    candidates per kind are the item its token matcher picked plus, for a kind
+    with at most :data:`ASK_ALL_BELOW` items, every item of that kind.
+    """
+    if not jev.enabled() or not items or not rows:
+        return {}
+    by_kind: dict[str, list[ThreatItem]] = {}
+    for it in items:
+        by_kind.setdefault(it.kind, []).append(it)
+    batches, keys = row_batches(rows, desc=desc)
+    names: dict[str, tuple[int, str]] = {}
+    for i, r in enumerate(rows):
+        key = keys.get(i)
+        if key is None:
+            continue
+        b = batches[str(getattr(r, "file", ""))]
+        picked: list[ThreatItem] = []
+        for kind, kind_items in by_kind.items():
+            hv = (heuristic[i] or {}).get(kind, "")
+            cands = list(kind_items) if len(kind_items) <= ASK_ALL_BELOW else \
+                [it for it in kind_items if hv and it.value == hv][:1]
+            picked.extend(cands)
+        for it in picked:
+            name = f"threat_{key}_{it.key}"
+            b.extra.setdefault("threatItems", {})[it.key] = it.text
+            b.add(name, threat_question(key, it),
+                  f"{TRIAGE}#{finding_ref(r)}.jev.threat.{it.kind}", (key,))
+            names[name] = (i, it.key)
+    answers = ask_batches(repo, batches.values(), output_dir=output_dir)
+    out: dict[int, dict[str, jev.Answer]] = {}
+    for name, a in answers.items():
+        if name in names:
+            i, ik = names[name]
+            out.setdefault(i, {})[ik] = a
+    return out
+
+
+def apply_threat_answers(xref: Any, answers: Mapping[str, jev.Answer],
+                         items: Mapping[str, ThreatItem]) -> dict[str, dict]:
+    """Row 3.10 on one ``CrossRefResult``: fill or clear each matcher field.
+
+    A ``yes`` fills the field with the most probable item; with no ``yes``, a
+    ``no`` about the item the matcher picked clears it; anything else leaves
+    the matcher's value. Returns the record per kind, with the matcher value as
+    ``heuristicValue``.
+    """
+    records: dict[str, dict] = {}
+    for kind in THREAT_KINDS:
+        answered = [(items[k], a) for k, a in answers.items() if k in items and items[k].kind == kind]
+        if not answered:
+            continue
+        heuristic = getattr(xref, kind)
+        yes = [(it, a) for it, a in answered if jev.noul_state(a) == "yes"]
+        if yes:
+            it, a = max(yes, key=lambda ia: ia[1].probability)
+            value = it.value
+        else:
+            mine = [(it, a) for it, a in answered if heuristic and it.value == heuristic]
+            if mine and jev.noul_state(mine[0][1]) == "no":
+                it, a = mine[0]
+                value = ""
+            else:
+                it, a = max(answered, key=lambda ia: ia[1].probability)
+                value = heuristic
+        setattr(xref, kind, value)
+        records[kind] = a.record(item=it.key, heuristicValue=heuristic, applied=value != heuristic)
+    return records
+
+
+def xref_confidence(tp: float | None, pairs: Iterable[jev.Answer]) -> float | None:
+    """Row 3.11: the true-positive and strongest pairing probability, combined.
+
+    ``XREF_TP_WEIGHT * p_tp + (1 - XREF_TP_WEIGHT) * max(p_pair)``, or
+    whichever of the two exists. ``None`` when neither does, and the caller
+    keeps today's weighted value.
+    """
+    probs = [a.probability for a in pairs]
+    best = max(probs) if probs else None
+    if tp is None and best is None:
+        return None
+    if tp is None:
+        return _clip(best)
+    if best is None:
+        return _clip(tp)
+    return _clip(XREF_TP_WEIGHT * tp + (1 - XREF_TP_WEIGHT) * best)
