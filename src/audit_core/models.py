@@ -7421,6 +7421,10 @@ class SurfaceConsequence:
     line: int = 0
     snippet: str = ""
     note: str = ""
+    #: The typed sink-kind answer (or, for a write the name-gated regex missed,
+    #: the "security-critical write" answer), with the regex label as
+    #: ``heuristicValue``. Absent when the model is off. (#3907)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7437,6 +7441,10 @@ class EntrypointSweep:
     # true when >1 distinct consequence — the "enumerate them all" signal that a
     # single flagship finding would otherwise leave the rest of unreviewed.
     multiConsequence: bool = False
+    #: The typed ``privileged`` / ``attackerControlled`` answers and the
+    #: exposure ``rank`` Score, each beside the regex or bucket value as
+    #: ``heuristicValue``. Absent when the model is off. (#3907, #3908)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
