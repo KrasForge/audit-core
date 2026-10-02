@@ -6157,6 +6157,11 @@ class AuthorFieldTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: The typed-model proposal for ``invariantViolated`` / ``requiresBroken``
+    #: (6.10, #3847) under ``proposal``, with a decision record per answer.
+    #: A proposal, never a value: it reaches the finding only through
+    #: ``apply_author_field_proposals``. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

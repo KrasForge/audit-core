@@ -429,3 +429,88 @@ def test_outcome_fills_only_a_blank(keyed, tmp_path):
     assert filled.jev["outcome"]["decisionId"].startswith("JEV-")
     kept = by_id["CAND-002"].economics
     assert kept.outcome == "transfer" and "outcome" not in kept.jev
+
+
+# ── 6.10 author-field proposals ────────────────────────────────────────────
+
+VALIDATED_610 = {"findings": [
+    {"id": "CAND-001", "title": "fee drain", "sourceId": "F-001",
+     "classification": "theft", "poc": {"verified": True},
+     "rootCause": "", "impact": "", "preconditions": [], "callSequence": [],
+     "invariantViolated": "", "requiresBroken": [], "redTeamReason": ""},
+    {"id": "CAND-002", "title": "sweep", "sourceId": "F-002",
+     "classification": "trust-violation", "poc": {},
+     "rootCause": "", "impact": "", "preconditions": [], "callSequence": [],
+     "invariantViolated": "invariant_feeBounded",
+     "requiresBroken": ["none (self-contained)"], "redTeamReason": ""},
+]}
+
+INVARIANTS_610 = [("invariant_feeBounded", "fee never exceeds 10%"),
+                  ("invariant_solvent", "assets cover liabilities")]
+
+
+def _author(tmp_path):
+    from audit_core.phases.p6_exploit_development.author_proposals import (
+        prepare_author_field_tasks,
+    )
+
+    return prepare_author_field_tasks(
+        copy.deepcopy(VALIDATED_610), {}, output_dir=_out(tmp_path),
+        repo=_repo(tmp_path), invariants=INVARIANTS_610)
+
+
+def _610_rule(name, q, state):
+    if name == "invariantViolated":
+        return ("invariant_feeBounded", 0.9)
+    if name.startswith("requiresBroken_"):
+        return 0.1
+    return None
+
+
+def test_author_tasks_keyless_are_unchanged(keyless, tmp_path):
+    tasks = _author(tmp_path)
+    assert "jev" not in _keys(tasks)
+
+
+def test_blank_requires_broken_gets_a_proposal_with_a_decision_per_invariant(keyed, tmp_path):
+    keyed(_610_rule)
+    tasks = {t["findingId"]: t for t in _author(tmp_path)["tasks"]}
+    t1 = tasks["CAND-001"]
+    assert t1["jev"]["proposal"] == {
+        "invariantViolated": "invariant_feeBounded",
+        "requiresBroken": [jev_p6.SELF_CONTAINED]}
+    assert set(t1["jev"]["requiresBroken"]) == {i for i, _ in INVARIANTS_610}
+    # CAND-002 already decided both typed fields: no typed question is asked.
+    t2 = tasks["CAND-002"]
+    assert "proposal" not in t2.get("jev", {})
+    for t in tasks.values():
+        prop = t.get("jev", {}).get("proposal", {})
+        assert not ({"callSequence", "attackPath", "redTeamReason", "preconditions",
+                     "rootCause", "impact"} & set(prop))
+
+
+def test_unknown_answers_propose_no_requires_broken(keyed, tmp_path):
+    keyed(lambda n, q, s: 0.5 if n.startswith("requiresBroken_") else _610_rule(n, q, s))
+    t1 = next(t for t in _author(tmp_path)["tasks"] if t["findingId"] == "CAND-001")
+    assert "requiresBroken" not in t1["jev"]["proposal"]
+
+
+def test_apply_fills_blank_fields_with_their_records_and_never_clobbers(keyed, tmp_path):
+    from audit_core.phases.p6_exploit_development.author_proposals import (
+        apply_author_field_proposals,
+        typed_proposals,
+    )
+
+    keyed(_610_rule)
+    tasks = _author(tmp_path)
+    validated = copy.deepcopy(VALIDATED_610)
+    props = typed_proposals(tasks)
+    # Point a proposal at the already-authored finding too: it must not land.
+    props.append({"findingId": "CAND-002", "invariantViolated": "invariant_solvent",
+                  "jev": {"invariantViolated": props[0]["jev"]["invariantViolated"]}})
+    out = apply_author_field_proposals(validated, props, output_dir=_out(tmp_path))
+    by_id = {f["id"]: f for f in out["validatedFindings"]["findings"]}
+    assert by_id["CAND-001"]["requiresBroken"] == [jev_p6.SELF_CONTAINED]
+    assert by_id["CAND-001"]["jev"]["invariantViolated"]["decisionId"].startswith("JEV-")
+    assert by_id["CAND-002"]["invariantViolated"] == "invariant_feeBounded"
+    assert "jev" not in by_id["CAND-002"]

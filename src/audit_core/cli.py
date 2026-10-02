@@ -6470,7 +6470,7 @@ def _cmd_author_fields_prepare(args: argparse.Namespace) -> None:
         None, "test-results.json",
     )
     result = prepare_author_field_tasks(
-        validated or {}, test_results or None, output_dir=p6_dir,
+        validated or {}, test_results or None, output_dir=p6_dir, repo=repo,
     )
     _emit(p6_dir / "author-field-tasks.json", result,
           markdown=getattr(args, "markdown", False))
