@@ -284,6 +284,17 @@ STORAGE_LAYOUT = Choice.of(
     STORAGE_LAYOUTS,
 )
 
+#: 9.10: is a candidate site the same bug, still unfixed.
+SAME_ROOT_CAUSE_UNFIXED = Noul(
+    "The state shows a finding, the function its fix changed, the fix diff, and "
+    "a candidate site elsewhere that a detector put in the same category. Does "
+    "the candidate site have the SAME root cause as the finding, and is it still "
+    "unfixed after this diff? A different bug of the same category is not the "
+    "same root cause.",
+    true="the same bug is still present at the candidate site",
+    false="the site is a different bug, or the fix covers it",
+)
+
 #: 9.8: the rubric each new external call is scored on. Level 0 is the lowest.
 REENTRANCY_LEVELS: tuple[str, ...] = (
     "none: the call is guarded (nonReentrant or equivalent), or nothing the "

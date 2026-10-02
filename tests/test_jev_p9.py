@@ -789,3 +789,81 @@ def test_9_8_guarded_call_scores_lower_and_orders_the_notes(keyed, gitrepo, tmp_
     notes = [n for n in res.regressionRiskNotes if "new external call" in n]
     assert "sent" in notes[0] and "payable(msg.sender)" in notes[1]
     _assert_resolves({"jev": rv.jev}, out)
+
+
+# ── 9.10 (#3811): an incomplete fix judged per site, by root cause ─────────
+
+OTHER = """pragma solidity ^0.8.20;
+contract Rewards {
+    mapping(address => uint256) public owed;
+    function claim() external {
+        uint256 amt = owed[msg.sender];
+        (bool ok, ) = msg.sender.call{value: amt}("");
+        require(ok);
+        owed[msg.sender] = 0;
+    }
+}
+"""
+
+VAULT_TWO_SITES = VAULT.replace("""    function deposit() external payable {""", """    function emergencyOut(uint256 amount) external {
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        require(ok);
+        balances[msg.sender] -= amount;
+    }
+
+    function deposit() external payable {""")
+
+REENTRANCY_FINDING = {**FINDING, "classification": "reentrancy"}
+
+
+@pytest.fixture
+def sites_repo(gitrepo):
+    repo, _ = gitrepo
+    _commit(repo, {"src/Vault.sol": VAULT_TWO_SITES, "src/Rewards.sol": OTHER}, "more code")
+    fixed = VAULT_TWO_SITES.replace(
+        """    function withdraw(uint256 amount) external {
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        require(ok, "send failed");
+        balances[msg.sender] -= amount;""",
+        """    function withdraw(uint256 amount) external {
+        balances[msg.sender] -= amount;
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        require(ok, "send failed");""")
+    fix = _commit(repo, {"src/Vault.sol": fixed}, "F-1 fix")
+    src = (repo / "src" / "Vault.sol").read_text().splitlines()
+    second = next(i for i, ln in enumerate(src, 1) if "function emergencyOut" in ln) + 1
+    triage = {"findings": [
+        {"id": "F-1", "classification": "reentrancy", "file": "src/Vault.sol:12"},
+        {"id": "L-3", "classification": "reentrancy", "file": "src/Rewards.sol:6"},
+        {"id": "L-4", "classification": "reentrancy", "file": f"src/Vault.sol:{second}"},
+    ]}
+    return repo, fix, triage, second
+
+
+def _same_root(name, q, state):
+    if name == "sameRootCause":
+        return 0.9 if state["file"] == "src/Vault.sol" else 0.1
+    return None
+
+
+def test_9_10_keyless_unchanged(keyless, sites_repo, tmp_path):
+    repo, fix, triage, _ = sites_repo
+    rv = _review(repo, fix, finding=REENTRANCY_FINDING, out=tmp_path / "out", triage=triage)
+    assert rv.incompleteFixLocations == ["src/Rewards.sol:6"]
+    assert rv.incompleteFix is True and rv.jev == {}
+
+
+def test_9_10_unrelated_lead_elsewhere_does_not_make_the_fix_partial(keyed, sites_repo,
+                                                                    tmp_path):
+    repo, fix, triage, second = sites_repo
+    keyed(_same_root)
+    out = tmp_path / "out" / "p9_remediation"
+    rv = _review(repo, fix, finding=REENTRANCY_FINDING, out=out, triage=triage)
+    assert "src/Rewards.sol:6" not in rv.incompleteFixLocations
+    rec = rv.jev["incompleteFix"]["src/Rewards.sol:6"]
+    assert rec["heuristicValue"] is True and jev_p9.recorded_noul(rec) == "no"
+    # The second unfixed site of the same pattern in the same contract is seen.
+    assert rv.incompleteFixLocations == [f"src/Vault.sol:{second}"]
+    assert rv.incompleteFix is True
+    assert "src/Vault.sol:12" not in rv.jev["incompleteFix"]  # the finding's own site
+    _assert_resolves({"jev": rv.jev}, out)

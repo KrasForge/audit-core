@@ -742,7 +742,85 @@ def review_single_fix(
                     ask_layout=ask_layout)
         if review.newExternalCalls:
             _jev_score_calls(repo, review, prod_diff, output_dir)
+        _jev_incomplete_fix(repo, review, finding, triage, files, prod_diff, output_dir)
     return review
+
+
+# ── typed-decision model: is a candidate site the same bug (#3811) ─────────
+#
+# 9B.3 marked every same-category hit outside the touched files as an
+# incomplete fix, so one unrelated reentrancy lead anywhere made a reentrancy
+# fix `partial`, and a second unfixed site in the SAME file was never seen. With
+# the model on, every same-category site (touched files included, the
+# finding's own site excluded) is asked one Noul over the finding, the fixed
+# function, the fix diff and the site's neighbourhood. A site counts only when
+# the answer is "yes"; an unanswered site keeps the heuristic. The per-site
+# records land under `reviews[].jev.incompleteFix`.
+
+
+def _site(loc: str) -> tuple[str, int | None]:
+    file, _, rest = loc.partition(":")
+    digits = re.match(r"\d+", rest.strip())
+    return file.strip(), (int(digits.group(0)) if digits else None)
+
+
+def _jev_incomplete_fix(
+    repo: Path, review: FixDiffReview, finding: dict, triage: dict,
+    files: list[str], prod_diff: str, output_dir: Path | None,
+) -> None:
+    from audit_core.jev_state import window_state
+    from audit_core.phases.p9_remediation import jev_p9
+
+    heuristic = list(review.incompleteFixLocations)
+    # Every same-category site, touched files included: the call with no
+    # touched files returns them all, in the heuristic's own order.
+    every = detect_incomplete_fix(finding, triage, [])
+    fid = review.findingId
+    own_ids = {fid} - {""}
+    own_locs = {str(finding.get("file") or "")}
+    line = finding.get("line")
+    if line:
+        own_locs.add(f"{finding.get('file')}:{line}")
+    for e in _triage_entries(triage):
+        if own_ids & {e.get("id"), e.get("findingId"), e.get("sourceId")}:
+            own_locs.add(_entry_location(e))
+    candidates = [loc for loc in every if loc not in own_locs]
+    if not candidates:
+        return
+
+    fixed = jev_p9.locus_state(repo, finding).get("function", "")
+    targets: list[str] = []
+    requests = []
+    for loc in candidates:
+        file, ln = _site(loc)
+        if not file or ln is None:
+            continue
+        ctx = {"finding": jev_p9.finding_record(finding), "diff": prod_diff}
+        if fixed:
+            ctx["fixedFunction"] = fixed
+        state = window_state(repo, file, ln, context=ctx)
+        if "skippedReason" in state:
+            continue
+        targets.append(loc)
+        requests.append((state, {"sameRootCause": jev_p9.SAME_ROOT_CAUSE_UNFIXED},
+                         f"{jev_p9.REVIEW}#reviews[findingId={fid}]"
+                         f".incompleteFixLocations[{loc}]"))
+    if not requests:
+        return
+    results = jev.ask_many(requests, output_dir=output_dir, phase=jev_p9.PHASE)
+    records: dict[str, dict] = {}
+    for loc, r in zip(targets, results, strict=True):
+        a = r.get("sameRootCause")
+        if a is not None:
+            records[loc] = a.record(heuristicValue=loc in heuristic)
+    if not records:
+        return
+    kept = [loc for loc in candidates
+            if (jev_p9.recorded_noul(records[loc]) == "yes" if loc in records
+                else loc in heuristic)]
+    review.jev["incompleteFix"] = records
+    review.incompleteFixLocations = kept
+    review.incompleteFix = bool(kept)
 
 
 # ── typed-decision model: how exposed each new external call is (#3805) ────
