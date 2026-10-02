@@ -3058,6 +3058,8 @@ def _cmd_review_allocation(args: argparse.Namespace) -> None:
         triage=triage or None,
         expected_policies=expected_policies or None,
         fingerprint=fingerprint or None,
+        repo=repo,
+        jev_output_dir=output_dir,
     )
     _emit(tm_dir / "review-allocation.json",
           _stamped("review_allocation", output_dir, result.to_dict()),
@@ -3187,7 +3189,10 @@ def _cmd_threat_tooling(args: argparse.Namespace) -> None:
 
 def _cmd_checklist(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.phases.p2_threat_modeling.findings_corpus import build_checklist
+    from audit_core.phases.p2_threat_modeling.findings_corpus import (
+        build_checklist,
+        jev_rank_checklist,
+    )
 
     repo: Path = args.repo.resolve()
     if not repo.is_dir():
@@ -3202,6 +3207,7 @@ def _cmd_checklist(args: argparse.Namespace) -> None:
         "fingerprint.json",
     )
     data = build_checklist(fingerprint, gather_sources(repo))
+    data = jev_rank_checklist(data, fingerprint, repo, output_dir)
     out_path = output_dir / "p2_threat_modeling" / "checklist.json"
     _emit(out_path, data, markdown=getattr(args, "markdown", False))
 
@@ -3816,7 +3822,7 @@ def _cmd_assumption_liveness(args: argparse.Namespace) -> None:
                                  tm_dir / "expected-policies.json") if p.is_file()
             ],
         )
-    result = analyze_assumption_liveness(inp, output_dir=tm_dir)
+    result = analyze_assumption_liveness(inp, output_dir=tm_dir, repo=repo)
     _check_strict(args, result.validationErrors)
 
     out_path = tm_dir / "assumption-liveness.json"
@@ -6561,7 +6567,7 @@ def _cmd_invariant_expressions_prepare(args: argparse.Namespace) -> None:
     target = args.target_type or str(fingerprint.get("primaryContract") or "")
     result = prepare_invariant_expression_tasks(
         invariants or {}, public_members=list(public_members(repo, target)),
-        output_dir=p2_dir,
+        output_dir=p2_dir, repo=repo,
     )
     _emit(p2_dir / "invariant-expression-tasks.json", result,
           markdown=getattr(args, "markdown", False))

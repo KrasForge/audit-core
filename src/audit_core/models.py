@@ -2448,6 +2448,10 @@ class PrivilegeMatrixEntry:
     canSteal: bool = False
     canFreeze: bool = False
     canBrick: bool = False
+    #: The typed answers behind the three flags, each with its decision id and
+    #: the keyword flag as ``heuristicValue``. Absent when the model is off.
+    #: (#3844)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2467,6 +2471,9 @@ class Hypothesis:
     #: Typed-model answers for the test strategy, weakest actor, profitability
     #: and flash-loanability, beside the keyword ladders. Empty with the model
     #: off. (#3778)
+    #: ``applicability`` (does this hypothesis apply to this target, a Noul
+    #: that orders the list) and the test-strategy Choice, with decision ids.
+    #: Absent, not zero, when the model is off. (#3848)
     jev: dict = field(default_factory=dict)
 
 
@@ -2737,6 +2744,10 @@ class AllocatedLocus:
     #: Why the risk weight is what it is, one phrase per contribution. An
     #: unexplained weight is a number the reviewer cannot argue with.
     drivers: list[str] = field(default_factory=list)
+    #: The typed-model answers that routed this locus and scored it, each with
+    #: its decision id and the keyword answer as ``heuristicValue``. Empty, and
+    #: so absent from the artifact, when the model is off. (#3802, #3810)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2932,6 +2943,12 @@ class InvariantEntry:
     # every downstream consumer can now tell reconstructed intent from
     # boilerplate. (#3410)
     origin: str = ""
+    #: Typed-model answers about this entry: whether its template applies to
+    #: this target (#3815), whether its actor is corroborated and its power is
+    #: a member and how risky (#3821), whether its expression states its
+    #: description (#3828). Each carries a decision id; empty, and so absent,
+    #: when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2945,6 +2962,10 @@ class Invariants(_Artefact):
     #: complete set; mythril's target cap already records its own limit this
     #: way. (#3313)
     coverageLimitation: str = ""
+    #: The typed-model template gate (#3815): every template block's answer,
+    #: the blocks it rejected (restorable by hand), and the powers the 25-cap
+    #: cut with their risk Score (#3821). Absent when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 # ── invariants-consolidated.json ────────────────────────────────────────────
@@ -3271,6 +3292,11 @@ class ExpectedPolicy:
     category: str = "behavioral"
     valueAffecting: bool = False
     checkHint: str = ""      # what the reviewer should verify against the code
+    #: Typed-model answers about a doc sentence: is it a policy, its category,
+    #: whether it is value-affecting, and which function implements it, each
+    #: with its decision id and the heuristic value beside it. Absent when the
+    #: model is off. (#3832)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6069,6 +6095,11 @@ class InvariantExpressionTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: The typed pre-score: ``encodability`` (predicate / scenario /
+    #: not-encodable), ``contract`` and the candidate ``members`` it concerns,
+    #: with decision ids. Triage only; nothing here is an expression. Absent
+    #: when the model is off. (#3876)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8285,6 +8316,10 @@ class MessageEdge:
     peerAuthenticated: bool = False  # trusted-remote / peer check present
     failable: bool = True           # message can fail / be retried
     notes: str = ""
+    #: The typed per-edge answers behind the four delivery flags and the
+    #: handler pairing, each with its decision id and the protocol-wide flag
+    #: as ``heuristicValue``. Absent when the model is off. (#3858)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8325,6 +8360,10 @@ class CrossInstanceInvariant:
     coversExamples: list[str] = field(default_factory=list)
     confidence: str = ""     # "" = deterministic template
     tested: bool = False     # is there a harness that checks it?
+    #: The typed ledger / backing binding, with decision ids and the
+    #: positional pick as ``heuristicValue``. Absent when the model is off.
+    #: (#3862)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8422,6 +8461,10 @@ class AssumptionLedgerRow:
     status: str = "unverified"  # verified | unverified | contradicted
     source: str = ""
     notes: str = ""
+    #: The typed Choice behind each ledger column, with its decision id and
+    #: the keyword-ladder value as ``heuristicValue``. Absent when the model
+    #: is off. (#3871)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8565,6 +8608,11 @@ class StateMachineRisk:
     fromState: str = ""
     toState: str = ""
     description: str = ""
+    #: ``modelSignal``: the typed answer to the signal this risk cannot
+    #: decide on its own (is a backward transition intended, is a transition
+    #: access-controlled), with its decision id. It orders the risks and never
+    #: removes one. Absent when the model is off. (#3868)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8589,6 +8637,11 @@ class StateMachine:
     #: Detecting a lifecycle and not emitting it as a machine is equivalent to
     #: not detecting it. (#3411)
     shape: str = ""
+    #: ``terminal``: per dead-end state, the typed answer to "is this a
+    #: terminal state by design?" (the signal #2549 withholds), with its
+    #: decision id. Read by the p4 lifecycle review. Absent when the model is
+    #: off. (#3868)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
