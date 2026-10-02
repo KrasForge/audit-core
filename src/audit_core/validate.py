@@ -924,7 +924,13 @@ def _check_jev_decisions(output_dir: Path) -> list[ValidationIssue]:
     import json as _json
     import os
 
-    from audit_core.jev import API_KEY_ENV, CACHE_DIR, DECISIONS_FILE, decision_ids_in, load_decisions
+    from audit_core.jev import (
+        API_KEY_ENV,
+        CACHE_DIR,
+        DECISIONS_FILE,
+        decision_ids_in,
+        load_decisions,
+    )
 
     issues: list[ValidationIssue] = []
     root = Path(output_dir)

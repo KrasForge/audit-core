@@ -17,11 +17,12 @@ from pathlib import Path
 
 from audit_core import jev
 from audit_core.phases.p6_exploit_development import jev_p6
-from tests.jev_p2_stub import (  # noqa: F401 - fixtures are used by name
-    _clean,
-    keyed,
-    keyless,
-)
+from tests import jev_p2_stub as stub
+
+# The shared fixtures, bound by assignment so this module collects them.
+_clean = stub._clean
+keyed = stub.keyed
+keyless = stub.keyless
 
 # ── fixtures ───────────────────────────────────────────────────────────────
 
