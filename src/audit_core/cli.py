@@ -4382,7 +4382,12 @@ def _cmd_correlate(args: argparse.Namespace) -> None:
         args.threat_model, output_dir / "p2_threat_modeling" / "threat-model.json",
         None, "threat-model.json",
     )
-    result = run_correlation(static_analysis or None, threat_model or None)
+    # The triage rows carry the true-positive answer (row 3.8) the ruleset
+    # reads as a per-finding fact; absent, or with the model off, nothing
+    # changes. (#3822)
+    triage_rows = _load_json(None, triage_dir / "triage.json", None, "triage.json")
+    result = run_correlation(static_analysis or None, threat_model or None,
+                             triage=triage_rows or None)
     _emit(triage_dir / "correlation.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 

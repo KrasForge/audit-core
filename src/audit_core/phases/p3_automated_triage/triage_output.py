@@ -329,6 +329,7 @@ def build_review_queue_additions(triage: Triage) -> list[dict]:
                 f"{entry['reason']}; {detail}" if entry["reason"] else detail
             )
 
+    files: list[str] = list(confirmed_by_file)
     for e in triage.extraReviewTargets:
         key = e.file
         if key and key not in seen:
@@ -338,9 +339,50 @@ def build_review_queue_additions(triage: Triage) -> list[dict]:
                 "reason": e.reason,
                 "source": "triage-extra",
             })
+            files.append(key)
             seen.add(key)
 
+    from audit_core import jev
+
+    if jev.enabled():
+        additions = _typed_priorities(additions, files, triage)
     return additions
+
+
+def _typed_priorities(additions: list[dict], files: list[str], triage: Triage) -> list[dict]:
+    """Row 3.15: order the additions by their leads' true-positive probabilities.
+
+    No new question: each file's priority is ``2 - p``, where ``p`` is the
+    highest recorded row 3.8 probability among the file's confirmed and
+    suspicious leads, so a file with one strong lead outranks one with ten weak
+    ones and the 1-is-most-urgent scale is kept. A file with no recorded answer
+    keeps its 1 or 2. The binary value is kept as ``heuristicValue``, and the
+    list is re-sorted on the result (stable, so ties keep today's order).
+    (#3826)
+    """
+    from audit_core.jev_questions import true_positive_record
+
+    best: dict[str, dict] = {}
+    for row in (*triage.confirmedLeads, *triage.suspicious):
+        rec = true_positive_record(row)
+        if rec is None or not row.file:
+            continue
+        try:
+            p = float(rec.get("probability"))
+        except (TypeError, ValueError):
+            continue
+        if row.file not in best or p > best[row.file]["probability"]:
+            best[row.file] = {"decisionId": rec["decisionId"], "probability": round(p, 4)}
+    if not best:
+        return additions
+    for entry, file in zip(additions, files, strict=True):
+        ev = best.get(file)
+        if ev is None:
+            continue
+        heuristic = entry["priority"]
+        entry["priority"] = round(2 - ev["probability"], 4)
+        entry["jev"] = {"priority": {**ev, "heuristicValue": heuristic}}
+    return sorted(additions, key=lambda e: e["priority"])
 
 
 # ── orchestrator ───────────────────────────────────────────────────────────
@@ -766,7 +808,7 @@ def apply_correlation(triage: dict, correlation: dict | None) -> dict:
                 "correlationWhy": verdict["why"],
             }
             if verdict["decision"] == "blocked":
-                blocked_rows.append({
+                blocked = {
                     "detector": row.get("detector", ""),
                     "file": row.get("file", ""),
                     "line": _as_int(row.get("line", 0)),
@@ -774,7 +816,14 @@ def apply_correlation(triage: dict, correlation: dict | None) -> dict:
                         "blocked by the correlation ruleset: "
                         + ("; ".join(verdict["why"]) or "no ground facts recorded")
                     ),
-                })
+                }
+                # The row's typed-model provenance travels with it (row
+                # 3.19); a keyless row carries neither key's value. (#3850)
+                if row.get("llmReasoning"):
+                    blocked["llmReasoning"] = row["llmReasoning"]
+                if row.get("jev"):
+                    blocked["jev"] = row["jev"]
+                blocked_rows.append(blocked)
                 continue
             if verdict["decision"] != imperative:
                 disagreements.append({

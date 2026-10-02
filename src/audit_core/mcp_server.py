@@ -3637,7 +3637,8 @@ async def correlate(
     p3 = o / "p3_automated_triage"
     sa = _upstream(o, "p3_automated_triage", "static-analysis.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
-    result = run_correlation(sa or None, tm or None)
+    result = run_correlation(sa or None, tm or None,
+                             triage=_upstream(o, "p3_automated_triage", "triage.json") or None)
     return await _write_and_return(p3 / "correlation.json", result.to_dict(), ctx)
 
 
