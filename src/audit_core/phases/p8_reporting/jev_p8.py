@@ -156,3 +156,157 @@ def tier_rank_key(answers: Mapping[str, Mapping[str, Answer]] | None, fid: str) 
     """The within-tier sort key: the negated expected level, ``0.0`` when unasked."""
     a = (answers or {}).get(fid, {}).get("tierRank")
     return -float(a.value) if a is not None else 0.0
+
+
+# ── 8.2 hardening and packaging checks over the authored prose (#3825) ─────
+
+#: One Noul per prose-judgement check, keyed by the check's name. The structural
+#: checks (an empty field, a word count) are measurements and are not asked.
+PROSE_CHECKS: dict[str, Noul] = {
+    "vagueRootCause": Noul(
+        "Read rootCause. Is it vague: does it fail to name the specific code "
+        "path, variable or state transition that goes wrong?"),
+    "unquantifiedImpact": Noul(
+        "Read impact. Does it fail to quantify the damage: no amount, share of "
+        "funds, bound, or concrete affected population?"),
+    "placeholderPoc": Noul(
+        "Read poc. Is it a placeholder pointer (such as 'see test') or an "
+        "unimplemented scaffold, rather than an actual proof of concept or a "
+        "reference to one?"),
+    "vagueCodeLink": Noul(
+        "Read affectedCode. Does it fail to point at a specific file and line "
+        "or function?"),
+    "ambiguousWording": Noul(
+        "Read title, attackScenario and impact. Do they hedge ('could "
+        "potentially', 'might', 'it seems') where a definite statement of what "
+        "the attacker can do is expected?"),
+    "missingPreconditions": Noul(
+        "Read attackScenario. Does it fail to state the preconditions the "
+        "attack needs: the state, the role, the timing or the configuration "
+        "that must hold first?"),
+    "impactInflation": Noul(
+        "Read severity and impact. Does the impact claim more damage than the "
+        "stated severity supports, such as a total loss on a Low finding?"),
+    "bundledIssues": Noul(
+        "Read title and rootCause. Does this one finding bundle two or more "
+        "unrelated issues that a judge would ask to be split into separate "
+        "submissions?"),
+    "dangerousRecommendation": Noul(
+        "Read recommendation. Does it remove or weaken a security control, or "
+        "add a fix without explaining why that fix is the right remedy?"),
+}
+
+
+def prose_check_names(f: Mapping) -> list[str]:
+    """The checks that apply to *f*: each needs the field it reads to be present.
+
+    The same preconditions the rules carry, so a check is never asked about a
+    field the rule would not have looked at.
+    """
+    sev = _s(f.get("severity")).lower()
+    names: list[str] = []
+    if _s(f.get("rootCause")):
+        names += ["vagueRootCause", "bundledIssues"]
+    elif _s(f.get("title")):
+        names.append("bundledIssues")
+    if _s(f.get("impact")):
+        names.append("unquantifiedImpact")
+        if sev in ("low", "informational"):
+            names.append("impactInflation")
+    if _s(f.get("poc")):
+        names.append("placeholderPoc")
+    if _s(f.get("affectedCode")):
+        names.append("vagueCodeLink")
+    if any(_s(f.get(k)) for k in ("title", "attackScenario", "impact")):
+        names.append("ambiguousWording")
+    if _s(f.get("attackScenario")) and sev in ("medium", "low"):
+        names.append("missingPreconditions")
+    if _s(f.get("recommendation")):
+        names.append("dangerousRecommendation")
+    return [n for n in PROSE_CHECKS if n in names]
+
+
+def ask_prose_checks(
+    pre_filled: Sequence[Mapping], *, output_dir: Path | str | None,
+) -> dict[str, dict[str, Answer]]:
+    """``{assignedId: {check: Answer}}``, one request per finding for all checks."""
+    reqs: list[tuple[Any, Mapping[str, Question], str]] = []
+    keys: list[str] = []
+    for f in pre_filled:
+        aid = _s(f.get("assignedId"))
+        names = prose_check_names(f)
+        if not aid or not names:
+            continue
+        state = {"finding": finding_text(f, (*_TEXT_FIELDS, "poc"))}
+        reqs.append((state, {n: PROSE_CHECKS[n] for n in names},
+                     f"{VALIDATION}#jev.checks.{aid}"))
+        keys.append(aid)
+    out: dict[str, dict[str, Answer]] = {}
+    for aid, r in zip(keys, jev.ask_many(reqs, output_dir=output_dir, phase=PHASE), strict=True):
+        if r.answers:
+            out[aid] = dict(r.answers)
+    return out
+
+
+# ── 8.3 dispute categories (#3830) ──────────────────────────────────────────
+
+#: What a judge would argue for each of 8B.5's dispute categories. Keyed by the
+#: ``_DISPUTE_PATTERNS`` names; the counterargument and rebuttal text stays the
+#: canned template there.
+DISPUTE_GROUNDS: dict[str, str] = {
+    "privileged-actor": (
+        "the attack needs a privileged role (an owner, admin, governance, "
+        "multisig or timelock holder) that the protocol trusts by design"),
+    "rounding": (
+        "the loss is a rounding or precision error small enough to call dust"),
+    "dos": (
+        "the impact is a denial of service or griefing that is temporary, "
+        "self-resolving or more costly to the attacker than to the victim"),
+    "oracle": (
+        "the attack depends on manipulating a price oracle, or on an oracle "
+        "failure, that is too costly or is the oracle provider's responsibility"),
+    "reentrancy": (
+        "the attack is a reentrancy through an external call or callback that "
+        "a guard or checks-effects-interactions ordering already prevents"),
+    "design-issue": (
+        "the behaviour is intended, documented or an acknowledged design "
+        "trade-off rather than a bug"),
+}
+
+
+def dispute_question(category: str) -> Noul:
+    return Noul(
+        f"Could a contest judge reasonably dispute this finding on the ground "
+        f"that {DISPUTE_GROUNDS[category]}? Answer from what the finding and the "
+        f"threat-model entries say happens, not from words that merely appear "
+        f"in them.",
+        true="a judge could reasonably raise this objection",
+        false="this objection does not apply to the finding",
+    )
+
+
+def ask_dispute_categories(
+    rows: Iterable[tuple[str, Mapping, str, str]],
+    *,
+    output_dir: Path | str | None,
+) -> dict[str, dict[str, Answer]]:
+    """``{assignedId: {category: Answer}}`` from ``(aid, finding, threat_text, platform)``."""
+    reqs: list[tuple[Any, Mapping[str, Question], str]] = []
+    keys: list[str] = []
+    qs = {c: dispute_question(c) for c in DISPUTE_GROUNDS}
+    for aid, f, threat_text, platform in rows:
+        if not aid:
+            continue
+        state: dict[str, Any] = {
+            "finding": finding_text(f, (*_TEXT_FIELDS, "designVsImpl", "conditions"))}
+        if threat_text:
+            state["threatModel"] = threat_text
+        if platform:
+            state["platform"] = platform
+        reqs.append((state, qs, f"{VALIDATION}#disputePrep.{aid}.jev.categories"))
+        keys.append(aid)
+    out: dict[str, dict[str, Answer]] = {}
+    for aid, r in zip(keys, jev.ask_many(reqs, output_dir=output_dir, phase=PHASE), strict=True):
+        if r.answers:
+            out[aid] = dict(r.answers)
+    return out

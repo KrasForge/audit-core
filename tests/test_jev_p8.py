@@ -365,3 +365,135 @@ def test_presort_state_is_redacted(stub, tmp_path):
     run_automated_report_prep(repo, triaged, {}, {}, {}, {}, {"findings": []},
                               output_dir=out / "p8_reporting")
     assert stub.calls and all(secret not in json.dumps(c[0]) for c in stub.calls)
+
+
+# ── 8.2 hardening and packaging (#3825) ─────────────────────────────────────
+
+
+def _validate(tmp_path, prep_findings=None):
+    from audit_core.phases.p8_reporting.semi_automated_report_validation import (
+        run_semi_automated_report_validation,
+    )
+
+    repo, out = _workspace(tmp_path)
+    pre = prep_findings or [
+        {"assignedId": "L-01", "title": "Missing event emission on owner change",
+         "severity": "Low", "rootCause": "improper event", "impact": "bad",
+         "attackScenario": "Indexers miss the change", "recommendation": "Emit an event",
+         "affectedCode": "src/Vault.sol:10", "poc": "see test"},
+        {"assignedId": "H-01", "title": "Reentrancy in withdraw, setOwner, mint and deposit",
+         "severity": "High", "rootCause": "withdraw sends ETH before the caller balance is final",
+         "impact": "An attacker drains all ETH held by the vault",
+         "attackScenario": "The attacker re-enters withdraw", "recommendation": "remove the check",
+         "affectedCode": "src/Vault.sol:5", "poc": "test/Exploit.t.sol"},
+    ]
+    return run_semi_automated_report_validation(
+        repo, {"preFilled": pre}, {"findings": []}, {}, {},
+        output_dir=out / "p8_reporting").to_dict(), out
+
+
+def test_prose_checks_one_request_per_finding_with_all_checks(stub, tmp_path):
+    stub.answers = {"vagueRootCause": 0.5}
+    _validate(tmp_path)
+    prose_calls = [c for c in stub.calls if "vagueRootCause" in c[1]]
+    assert len(prose_calls) == 2
+    low = next(c for c in prose_calls if c[0]["finding"]["title"].startswith("Missing"))
+    assert {"vagueRootCause", "unquantifiedImpact", "placeholderPoc", "vagueCodeLink",
+            "ambiguousWording", "missingPreconditions", "impactInflation",
+            "bundledIssues", "dangerousRecommendation"} == set(low[1])
+
+
+def test_prose_check_flags_follow_the_noul_with_rule_beside(stub, tmp_path):
+    stub.answers = {
+        "vagueRootCause": _by_title({"Missing": 0.1, "Reentrancy": 0.9}),
+        "unquantifiedImpact": 0.5,              # unknown: the rule stands
+        "placeholderPoc": _by_title({"Missing": 0.1}, 0.5),
+        "bundledIssues": 0.1,                   # clears the " and " + commas rule
+        "dangerousRecommendation": 0.5,
+    }
+    val, out = _validate(tmp_path)
+    flags = {(h["assignedId"], h["category"]): h for h in val["hardeningFlags"]}
+    assert ("L-01", "vague-root-cause") not in flags      # model no clears the rule
+    rc = flags[("H-01", "vague-root-cause")]              # model yes, rule no
+    assert rc["jev"]["heuristicValue"] is False and rc["jev"]["state"] == "yes"
+    uq = flags[("L-01", "unquantified-impact")]           # unknown, rule yes stands
+    assert uq["jev"]["heuristicValue"] is True and uq["jev"]["state"] == "unknown"
+    assert ("L-01", "missing-poc") not in flags           # "see test" judged a real pointer
+    warnings = {(w["assignedId"], w["mistake"]) for w in val["packagingWarnings"]}
+    assert ("H-01", "bundled-issues") not in warnings
+    assert ("H-01", "dangerous-recommendation") in warnings   # unknown, rule stands
+    # An answer that cleared a flag is still on the artefact, with the rule's verdict.
+    assert val["jev"]["checks"]["L-01"]["vagueRootCause"]["heuristicValue"] is True
+    assert val["jev"]["checks"]["H-01"]["bundledIssues"]["heuristicValue"] is True
+    assert set(_all_jev_ids(val)) <= _decision_ids(out)
+
+
+def test_prose_checks_change_only_the_flag_lists(stub, keyless, tmp_path, monkeypatch):
+    keyless_val, _ = _validate(tmp_path / "a")
+    monkeypatch.setenv(jev.API_KEY_ENV, "test-key")
+    s = Stub({"vagueRootCause": 0.9, "unquantifiedImpact": 0.1})
+    jev.set_transport(s)
+    keyed_val, _ = _validate(tmp_path / "b")
+    for key in ("completenessChecks", "platformCompliance", "styleCoverage"):
+        assert keyed_val[key] == keyless_val[key]
+    # Messages stay the existing templates.
+    assert all(h["flag"] for h in keyed_val["hardeningFlags"])
+    vague = [h for h in keyed_val["hardeningFlags"] if h["category"] == "vague-root-cause"]
+    assert {h["flag"].split(":")[0] for h in vague} == {"Root cause is vague"}
+
+
+def test_an_empty_field_is_a_measurement_and_never_asked(stub, tmp_path):
+    pre = [{"assignedId": "M-01", "title": "Rounding", "severity": "Medium"}]
+    stub.answers = {"ambiguousWording": 0.1}
+    val, _ = _validate(tmp_path, pre)
+    cats = {h["category"] for h in val["hardeningFlags"]}
+    assert {"vague-root-cause", "missing-poc", "missing-code-link",
+            "unstated-precondition"} <= cats
+    asked = set().union(*(set(c[1]) for c in stub.calls)) if stub.calls else set()
+    assert not asked & {"vagueRootCause", "placeholderPoc", "vagueCodeLink",
+                        "unquantifiedImpact", "missingPreconditions"}
+
+
+# ── 8.3 dispute categories (#3830) ──────────────────────────────────────────
+
+
+def test_dispute_categories_follow_six_nouls_with_trigger_beside(stub, tmp_path):
+    from audit_core.phases.p8_reporting.jev_p8 import DISPUTE_GROUNDS
+    from audit_core.phases.p8_reporting.semi_automated_report_validation import (
+        _DISPUTE_PATTERNS,
+    )
+
+    assert set(DISPUTE_GROUNDS) == set(_DISPUTE_PATTERNS)
+    stub.answers = {"privileged-actor": 0.1, "oracle": 0.9, "reentrancy": 0.5}
+    val, out = _validate(tmp_path)
+    dispute_calls = [c for c in stub.calls if "privileged-actor" in c[1]]
+    assert len(dispute_calls) == 2 and all(len(c[1]) == 6 for c in dispute_calls)
+    h01 = next(d for d in val["disputePrep"] if d["assignedId"] == "H-01")
+    cats = h01["jev"]["categories"]
+    # Trigger "reentrancy" fired; the model was unsure, so the trigger stands.
+    assert cats["reentrancy"]["heuristicValue"] is True
+    assert "Function follows checks-effects-interactions" in h01["likelyCounterarguments"]
+    # Oracle: no trigger, model yes, so the canned oracle counterarguments appear.
+    assert cats["oracle"]["heuristicValue"] is False
+    assert "Oracle manipulation requires large capital" in h01["likelyCounterarguments"]
+    # The text is the canned template, never model output.
+    from itertools import chain
+    canned = set(chain.from_iterable(p["counterarguments"] for p in _DISPUTE_PATTERNS.values()))
+    assert set(h01["likelyCounterarguments"]) <= canned
+    assert set(_all_jev_ids(val)) <= _decision_ids(out)
+
+
+def test_dispute_state_carries_threat_entries_and_platform(stub, tmp_path):
+    from audit_core.phases.p8_reporting.semi_automated_report_validation import (
+        run_semi_automated_report_validation,
+    )
+
+    repo, out = _workspace(tmp_path)
+    run_semi_automated_report_validation(
+        repo, {"preFilled": [{"assignedId": "H-01", "title": "Owner withdraw settings bypass",
+                              "rootCause": "withdraw settings are unchecked"}]},
+        {"findings": []}, {"engagement": {"platform": "code4rena"}}, THREAT,
+        output_dir=out / "p8_reporting")
+    call = next(c for c in stub.calls if "privileged-actor" in c[1])
+    assert "withdraw settings" in call[0]["threatModel"]
+    assert call[0]["platform"] == "code4rena"

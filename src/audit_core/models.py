@@ -6884,6 +6884,9 @@ class HardeningFlag:
     flag: str = ""
     category: str = ""
     suggestion: str = ""
+    #: Typed-decision answer behind this flag, beside the rule's verdict
+    #: (``heuristicValue``). Absent without ``TYPESAFE_API_KEY``. (#3825)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6898,6 +6901,9 @@ class PackagingWarning:
     assignedId: str = ""
     mistake: str = ""
     details: str = ""
+    #: Typed-decision answer behind this flag, beside the rule's verdict
+    #: (``heuristicValue``). Absent without ``TYPESAFE_API_KEY``. (#3825)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6912,6 +6918,10 @@ class DisputePrep:
     assignedId: str = ""
     likelyCounterarguments: list[str] = field(default_factory=list)
     rebuttalTemplates: list[str] = field(default_factory=list)
+    #: Typed-decision answers per dispute category ("could a judge reasonably
+    #: dispute this as <category>?"), each beside the whole-word trigger verdict
+    #: (``heuristicValue``). Absent without ``TYPESAFE_API_KEY``. (#3830)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6948,6 +6958,10 @@ class ReportValidation(_Artefact):
     #: threshold would make the report worse and still not detect a skipped
     #: section. This compares the document against itself. (#3623)
     styleCoverage: list[SectionStyle] = field(default_factory=list)
+    #: Every typed answer to an 8B.1 / 8B.3 prose check, per report id, beside
+    #: the rule's verdict, including the answers that cleared a rule's flag and
+    #: so have no flag to ride on. Absent without ``TYPESAFE_API_KEY``. (#3825)
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 8C — Manual Report Writing ────────────────────────────────────
