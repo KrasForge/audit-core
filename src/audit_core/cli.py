@@ -1734,7 +1734,7 @@ def _load_findings(path: Path) -> list[dict]:
 def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
     from audit_core.gitdiff import UnresolvableRef, changed_files
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.reaudit_delta import run_reaudit_delta, scope_in_scope
+    from audit_core.reaudit_delta import reaudit_jev_inputs, run_reaudit_delta, scope_in_scope
 
     repo = args.repo.resolve()
     if not repo.is_dir():
@@ -1775,6 +1775,7 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
         # Without the engagement's scope no change is provably a no-op. (#3909)
         in_scope=scope_in_scope(
             _read_json_or_none(output_dir / "p0_scoping" / "scope.json")),
+        **reaudit_jev_inputs(repo, output_dir, since, getattr(args, "until", None), changed),
     )
 
     out_path = output_dir / "p10_monitoring" / "reaudit-delta.json"
@@ -8426,6 +8427,7 @@ def _cmd_exploit_monitor(args: argparse.Namespace) -> None:
         chains or None, validated or None,
         existing=existing or None,
         severity=getattr(args, "severity", "critical"),
+        repo=repo, jev_output_dir=p10_dir,
     )
     _emit(p10_dir / "monitor-patterns.json",
           _stamped("exploit_monitor", output_dir, result.to_dict()),
@@ -8481,7 +8483,8 @@ def _cmd_monitor_placement(args: argparse.Namespace) -> None:
     monitoring = _read_json_or_none(p10_dir / "monitoring.json")
     patterns = _read_json_or_none(p10_dir / "monitor-patterns.json")
     result = run_monitor_placement(
-        value_flow or None, monitoring, patterns, budget=args.budget)
+        value_flow or None, monitoring, patterns, budget=args.budget,
+        repo=repo, jev_output_dir=p10_dir)
     _emit(p10_dir / "monitor-placement.json",
           _stamped("monitor_placement", output_dir, result.to_dict()),
           markdown=getattr(args, "markdown", False))
@@ -8489,6 +8492,7 @@ def _cmd_monitor_placement(args: argparse.Namespace) -> None:
 
 def _cmd_monitor_finalize(args: argparse.Namespace) -> None:
     from audit_core.phases.p10_monitoring.manual_monitoring import (
+        monitor_finalize_jev_inputs,
         run_manual_monitoring,
     )
 
@@ -8525,6 +8529,7 @@ def _cmd_monitor_finalize(args: argparse.Namespace) -> None:
         re_audit_scope=getattr(args, "re_audit_scope", None) or "",
         last_diff_reviewed=getattr(args, "last_diff_reviewed", None) or "",
         output_dir=p10_dir,
+        **monitor_finalize_jev_inputs(output_dir, getattr(args, "submissions", None)),
     )
 
     out_path = p10_dir / "monitoring.json"
@@ -13259,6 +13264,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mfi.add_argument(
         "--last-diff-reviewed", type=str, default=None, dest="last_diff_reviewed",
         help="Commit/diff ref confirming the last reviewed change",
+    )
+    p_mfi.add_argument(
+        "--submissions", type=Path, default=None,
+        help="Bounty submissions (JSON list, or {\"submissions\": [...]}) to rank "
+             "against the report's findings for duplicates; needs TYPESAFE_API_KEY",
     )
     p_mfi.add_argument(
         "--output-dir", type=Path, default=None,

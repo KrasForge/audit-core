@@ -779,3 +779,127 @@ def called_bodies(source: str, body: str, *, limit: int = 6,
         out[name] = text
         used += len(text)
     return out
+
+
+# ── Phase 10, rows 10.1 to 10.13 (#3722) ───────────────────────────────────
+#
+# Shared with Phase 9: the pause-coverage Noul (10.5) is row 9.4's "exercisable
+# emergency stop" question, worded once here so the operational-readiness
+# consumer and the incident-response consumer record the same proposition. The
+# same-issue Noul is asked by the re-audit delta pairing (10.12) and the bounty
+# submission dedup (10.13). The declared-event index feeds 10.2, 10.3, 10.4 and
+# 10.10, which all need "which events can this target emit".
+
+PAUSE_COVERS_FUNDS = Noul(
+    "Does this contract have an emergency stop (a pause, circuit breaker or "
+    "freeze) that a privileged caller can actually exercise, AND does that stop "
+    "guard every function here that moves funds out or in (withdraw, redeem, "
+    "transfer, borrow, claim, swap)? A Pausable import or a pause() function "
+    "that no fund-moving function checks does not count.",
+    true="an exercisable stop covers the fund-moving functions",
+    false="no stop, or the stop leaves a fund-moving function unguarded",
+)
+
+
+def same_issue_question(other_id: str) -> Noul:
+    """Is the record in the state the same issue as finding *other_id*? (10.12, 10.13)"""
+    return Noul(
+        f"Is the issue described in the state the same issue as finding "
+        f"{other_id}: the same root cause at the same code location, even if it "
+        f"is worded differently or carries a different id?",
+        true="the same issue",
+        false="a different issue",
+    )
+
+
+_EVENT_DECL_RE = re.compile(r"\bevent\s+(\w+)\s*\(([^)]*)\)")
+
+
+def event_params(params: str) -> list[str]:
+    """Parameter names of an event declaration's parameter list, in order."""
+    out: list[str] = []
+    for raw in params.split(","):
+        toks = [t for t in raw.split() if t not in ("indexed", "memory", "calldata")]
+        if len(toks) >= 2 and re.fullmatch(r"[A-Za-z_]\w*", toks[-1]):
+            out.append(toks[-1])
+    return out
+
+
+def declared_events(repo: Path | str | None, *, contract: str = "",
+                    limit: int = 80) -> dict[str, str]:
+    """``{EventName: "EventName(type name, ...)"}`` over the in-scope sources.
+
+    With *contract*, only the files that declare that contract (an event is
+    usually declared in the contract or an interface it imports, so the file is
+    the right grain). Vendored and test files are not in the index, so a
+    library's events (an ENS resolver's ``AddrChanged``) never appear here
+    unless the target declares them itself.
+    """
+    if repo is None:
+        return {}
+    con = re.compile(
+        rf"\b(?:contract|library|abstract\s+contract|interface)\s+{re.escape(contract)}\b"
+    ) if contract else None
+    out: dict[str, str] = {}
+    for _rel, text in _sources(repo):
+        if con is not None and not con.search(text):
+            continue
+        for m in _EVENT_DECL_RE.finditer(text):
+            if m.group(1) not in out:
+                out[m.group(1)] = f"{m.group(1)}({' '.join(m.group(2).split())})"
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+def emitting_bodies(repo: Path | str | None, event: str, *, limit: int = 4) -> dict[str, str]:
+    """``{file:function: body}`` of the in-scope functions that emit *event*."""
+    if repo is None:
+        return {}
+    from audit_core import jev_state
+    from audit_core.source_bodies import function_at_line
+
+    pat = re.compile(rf"\bemit\s+{re.escape(event)}\s*\(")
+    out: dict[str, str] = {}
+    for rel, text in _sources(repo):
+        for m in pat.finditer(text):
+            line = text.count("\n", 0, m.start()) + 1
+            loc = function_at_line(text, line)
+            if loc is None:
+                continue
+            key = f"{rel}:{loc[0]}"
+            if key in out:
+                continue
+            s = jev_state.function_state(repo, rel, line)
+            if "function" in s:
+                out[key] = s["function"]
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def target_skeleton(repo: Path | str | None, output_dir: Path | str | None = None,
+                    *, max_chars: int = 60_000) -> str:
+    """The p1 skeleton when the run has one, else the in-scope skeleton built here.
+
+    Over *max_chars* returns ``""``: the caller then has no state and asks
+    nothing, rather than asking about a cut-off view of the target.
+    """
+    text = run_skeleton(output_dir, max_chars=max_chars)
+    if text or repo is None:
+        return text
+    from audit_core.phases.p1_fingerprinting.skeleton import skeletonize_solidity
+
+    parts: list[str] = []
+    size = 0
+    for rel, src in _sources(repo):
+        try:
+            sk = skeletonize_solidity(src).strip()
+        except Exception:  # noqa: BLE001 - a parser failure degrades to a skip
+            return ""
+        chunk = f"// {rel}\n{sk}\n"
+        size += len(chunk)
+        if size > max_chars:
+            return ""
+        parts.append(chunk)
+    return "\n".join(parts)

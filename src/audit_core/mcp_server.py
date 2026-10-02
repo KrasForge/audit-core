@@ -7667,7 +7667,7 @@ async def exploit_monitor(
         run_exploit_monitors,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p10 = o / "p10_monitoring"
     chains = _upstream(o, "p6_exploit_development", "exploit-chains.json")
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
@@ -7675,6 +7675,7 @@ async def exploit_monitor(
     result = run_exploit_monitors(
         chains or None, validated or None,
         existing=existing or None, severity=severity,
+        repo=r, jev_output_dir=p10,
     )
     return await _write_and_return(
         p10 / "monitor-patterns.json",
@@ -7744,13 +7745,14 @@ async def monitor_placement(
         run_monitor_placement,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p10 = o / "p10_monitoring"
     vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
     monitoring = _upstream(o, "p10_monitoring", "monitoring.json")
     patterns = _upstream(o, "p10_monitoring", "monitor-patterns.json")
     result = run_monitor_placement(
-        vf or None, monitoring or None, patterns or None, budget=budget)
+        vf or None, monitoring or None, patterns or None, budget=budget,
+        repo=r, jev_output_dir=p10)
     return await _write_and_return(
         p10 / "monitor-placement.json",
         _stamped("monitor_placement", o, result.to_dict()), ctx)
@@ -7768,10 +7770,16 @@ async def monitor_finalize(
     re_audit_workflow: dict | None = None,
     re_audit_scope: str = "",
     last_diff_reviewed: str = "",
+    submissions: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 10C — Populate ownership, incident response, bug bounty, thresholds → monitoring.json."""
+    """Phase 10C — Populate ownership, incident response, bug bounty, thresholds → monitoring.json.
+
+    ``submissions`` is a JSON file of bounty submissions to rank against the
+    report's findings for duplicates (needs TYPESAFE_API_KEY).
+    """
     from audit_core.phases.p10_monitoring.manual_monitoring import (
+        monitor_finalize_jev_inputs,
         run_manual_monitoring,
     )
 
@@ -7789,6 +7797,7 @@ async def monitor_finalize(
         re_audit_scope=re_audit_scope,
         last_diff_reviewed=last_diff_reviewed,
         output_dir=p10,
+        **monitor_finalize_jev_inputs(o, submissions),
     )
     return await _write_and_return(p10 / "monitoring.json", result.to_dict(), ctx)
 
@@ -7850,7 +7859,7 @@ async def reaudit_delta(
     """
     from audit_core.gitdiff import UnresolvableRef, changed_files
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.reaudit_delta import run_reaudit_delta, scope_in_scope
+    from audit_core.reaudit_delta import reaudit_jev_inputs, run_reaudit_delta, scope_in_scope
 
     r, o = _resolve(repo, output_dir)
     baseline_findings = _load_findings(Path(baseline).resolve())
@@ -7877,6 +7886,7 @@ async def reaudit_delta(
         sources=sources,
         # Without the engagement's scope no change is provably a no-op. (#3909)
         in_scope=scope_in_scope(_load_json_file(o / "p0_scoping" / "scope.json")),
+        **reaudit_jev_inputs(r, o, since, until, changed),
     )
     out_path = o / "p10_monitoring" / "reaudit-delta.json"
     return await _write_and_return(out_path, artefact, ctx)

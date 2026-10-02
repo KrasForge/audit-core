@@ -148,6 +148,7 @@ def _existing_patterns(existing: dict | None, keep_origin: str) -> list[MonitorP
                 dict(row["provenance"])
                 if isinstance(row.get("provenance"), dict) else {}
             ),
+            jev=dict(row["jev"]) if isinstance(row.get("jev"), dict) else {},
         ))
     return out
 
@@ -192,6 +193,7 @@ def _merge(
             sourceId=str(r.get("sourceId") or ""),
             source=str(r.get("source") or ""),
             reason=str(r.get("reason") or ""),
+            jev=dict(r["jev"]) if isinstance(r.get("jev"), dict) else {},
         )
         for r in kept_skipped
     ] + fresh_skipped
@@ -382,8 +384,17 @@ def build_exploit_monitors(
     *,
     existing: dict | None = None,
     severity: str = "critical",
+    judge=None,
 ) -> MonitorPatterns:
     """Lower every p6 exploit sequence to a correlated detection pattern. Pure.
+
+    *judge* ``(source_id, step actions, guessed event names)`` may name each
+    step's event from the contract's declared events and its correlation
+    parameter (10.10, the typed model behind ``TYPESAFE_API_KEY``). The guess
+    from the call name used to be the only answer, so a monitor watching
+    ``Withdraw`` for a function that emits ``Withdrawn`` never fired. A step the
+    judge located but found no declared event for is not lowered under the
+    guess: the record goes to ``skipped``, flagged for the agent. (#3893)
 
     Same reason as the invariant side for driving ``lower_scenario`` per record
     instead of the ``lower_scenarios`` roll-up: the roll-up loses which chain or
@@ -396,7 +407,27 @@ def build_exploit_monitors(
 
     for source_id, scenario in scenarios:
         title = str(scenario.get("title") or "")
-        ep = lower_scenario(scenario, severity=_severity_of(scenario, severity))
+        judged = _judge_steps(judge, source_id, scenario)
+        if judged is not None and judged["unknown"]:
+            steps = ", ".join(str(i + 1) for i in judged["unknown"])
+            unlowered.append(UnloweredSource(
+                origin=ORIGIN_EXPLOIT, sourceId=source_id, source=title,
+                reason=(
+                    f"the typed model found no declared event for step(s) {steps}, "
+                    f"so the monitor is not emitted under a guessed event name. "
+                    f"Flagged for the agent to name the event"
+                ),
+                jev=judged["jev"],
+            ))
+            continue
+        kwargs: dict = {}
+        if judged is not None:
+            kwargs["events"] = judged["events"]
+            keys = {k for k in judged["keys"] if k}
+            if len(keys) == 1 and all(judged["keys"]):
+                kwargs["correlate_on"] = (keys.pop(),)
+        ep = lower_scenario(
+            scenario, severity=_severity_of(scenario, severity), **kwargs)
         if ep is None:
             unlowered.append(UnloweredSource(
                 origin=ORIGIN_EXPLOIT, sourceId=source_id, source=title,
@@ -411,6 +442,8 @@ def build_exploit_monitors(
             ep, origin=ORIGIN_EXPLOIT, index=len(patterns) + 1,
             source_id=source_id,
         ))
+        if judged is not None:
+            patterns[-1].jev = judged["jev"]
 
     if not scenarios:
         source = LoweringSource(
@@ -431,6 +464,17 @@ def build_exploit_monitors(
     )
 
 
+def _judge_steps(judge, source_id: str, scenario: dict) -> dict | None:
+    if judge is None:
+        return None
+    from audit_core.exploit_monitor import _event_name, _steps_of
+
+    actions = [a for a, _ in _steps_of(scenario)]
+    if not actions:
+        return None
+    return judge(source_id, actions, [_event_name(a) for a in actions])
+
+
 def run_exploit_monitors(
     exploit_chains: dict | None = None,
     validated_findings: dict | None = None,
@@ -438,11 +482,28 @@ def run_exploit_monitors(
     existing: dict | None = None,
     severity: str = "critical",
     output_dir: Path | None = None,
+    repo: Path | None = None,
+    jev_output_dir: Path | None = None,
 ) -> MonitorPatterns:
-    """Lower the p6 exploits and write ``monitor-patterns.json``. The shell."""
+    """Lower the p6 exploits and write ``monitor-patterns.json``. The shell.
+
+    With ``TYPESAFE_API_KEY`` set and *repo* given, each step's event and
+    correlation key are chosen from the contract's declared events (10.10,
+    decisions under *jev_output_dir*). (#3893)
+    """
     _log("10.7", "lowering p6 exploit scenarios to detection patterns")
+    judge = None
+    if repo is not None:
+        from audit_core import jev
+
+        if jev.enabled():
+            from audit_core.phases.p10_monitoring import jev_p10
+
+            judge = jev_p10.exploit_step_judge(
+                repo, jev_p10.session(jev_output_dir or output_dir))
     result = build_exploit_monitors(
         exploit_chains, validated_findings, existing=existing, severity=severity,
+        judge=judge,
     )
     _report(result, "10.7", ORIGIN_EXPLOIT)
     _write(result.to_dict(), output_dir, "monitor-patterns.json")

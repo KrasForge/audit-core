@@ -130,7 +130,7 @@ reverse-dependency closure, writing `reaudit-delta.json`.
 | `monitor_compile` | 10.8 | Compile those patterns to Forta / OZ Defender / Tenderly configurations, into `compiled-monitors.json` |
 | `monitor_scaffold` | 10B | Emit runnable Forta / OZ Defender / Tenderly / CI scaffolds + the IR runbook under `scaffolds/` |
 | `monitor_finalize` | 10C | Populate ownership, IR, bounty, thresholds. IR-readiness sign-off, then finalizes `monitoring.json` |
-| `reaudit_delta` | none | Diff-aware re-audit: bucket findings vs a baseline. Classify each change (`changeDecisions`: no-op, diff-aware-audit, full-reaudit or re-scope, with the phase to re-enter and the reason), writing `reaudit-delta.json` |
+| `reaudit_delta` | none | Diff-aware re-audit: bucket findings vs a baseline. Classify each change (`changeDecisions`: no-op, diff-aware-audit, full-reaudit or re-scope, with the phase to re-enter and the reason), writing `reaudit-delta.json`. With `TYPESAFE_API_KEY` set, a typed Choice judges each change from its diff hunk beside the rule (the rule stays as `heuristicValue`), and a same-issue Noul pairs renumbered findings and buckets a vanished one as `outOfRescannedScope` / `mergedOrRenamed` instead of `newlyFixed` (#3890, #3895) |
 
 The CLI mirrors these one-to-one: `monitoring-setup`/`ms`, `invariant-monitor`/`inv-monitor`,
 `exploit-monitor`/`exp-monitor`, `monitor-compile`/`mcompile`, `monitor-scaffold`/`mscaf`,

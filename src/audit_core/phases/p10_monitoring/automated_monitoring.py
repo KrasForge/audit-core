@@ -64,9 +64,15 @@ def _derive_monitors(
     remediation: dict,
     fingerprint: dict | None = None,
     report: dict | None = None,
+    judged: dict | None = None,
 ) -> list[Monitor]:
+    """The 10A monitor set. *judged* carries the typed-model answers (10.2 to
+    10.4) computed by :func:`run_monitoring_setup` behind the key; without it
+    every selection below is the keyword / report-order one, unchanged.
+    """
     fingerprint = fingerprint or {}
     report = report or {}
+    judged = judged or {}
     monitors: list[Monitor] = []
 
     def _add(**kw) -> None:
@@ -134,13 +140,16 @@ def _derive_monitors(
 
     # Invariant monitors — only for invariants that are monitorable on-chain
     # (skip off-chain/documentary ones), capped to keep it actionable. Mirrors
-    # build_invariant_coverage so the two never disagree.
-    monitorable_invs = [
-        inv for (_bucket, inv) in _iter_invariant_entries(invariants)
-        if not _is_unmonitorable_offchain(_invariant_text(inv))
-    ]
-    for inv in monitorable_invs[:5]:
-        desc = _invariant_text(inv)
+    # build_invariant_coverage so the two never disagree: both read the one
+    # selection _invariant_selection makes. That selection used to be "the
+    # first five monitorable in bucket order", which let a sixth, more
+    # important invariant go unwatched behind five trivial ones; with the
+    # typed model on it is the five most important, by a Score. (#3884)
+    inv_entries = _iter_invariant_entries(invariants)
+    inv_judged = judged.get("invariants") or {}
+    selected, _offchain = _invariant_selection(inv_entries, inv_judged)
+    for pos in selected:
+        desc = _invariant_text(inv_entries[pos][1])
         _add(
             type="invariant",
             tool="custom-watcher",
@@ -148,12 +157,22 @@ def _derive_monitors(
             threshold="invariant == false",
             severity="critical",
         )
+        recs = (inv_judged.get(pos) or {}).get("records")
+        if recs:
+            monitors[-1].jev = dict(recs)
 
     # Seed from remediation's operational-readiness monitoring recommendations.
     op = remediation.get("operationalReadiness", {}) if isinstance(remediation, dict) else {}
+    # Every event name 9A found became a monitor, ENS resolver events
+    # included (#3461); with the typed model on, an event it confidently calls
+    # irrelevant is not emitted, and the caller records it as skipped. (#3903)
+    events_judged = judged.get("events") or {}
     for rec in (op.get("monitoring", []) or []):
         text = rec if isinstance(rec, str) else rec.get("description", "")
         if text:
+            answer = events_judged.get(text)
+            if answer is not None and _noul_state(answer) == "no":
+                continue
             _add(
                 type="invariant",
                 tool="custom-watcher",
@@ -161,6 +180,8 @@ def _derive_monitors(
                 threshold="",
                 severity="medium",
             )
+            if answer is not None:
+                monitors[-1].jev = {"event": answer.record(heuristicValue=True)}
 
     # Known-finding monitors — each material audit finding is a proven attack
     # vector to watch for a live variant of on-chain. Doc 10.1 lists report.json
@@ -171,6 +192,12 @@ def _derive_monitors(
     # Absent report / findings → no monitors (clean no-op). This is the 10A-side
     # consumption of the threaded report; the 10.4 bounty dedup / triage baseline
     # is seeded separately in 10C (#1252). (#1241)
+    if judged.get("findings") is not None:
+        for kw, rec in _judged_finding_monitors(report, judged["findings"]):
+            _add(**kw)
+            if rec:
+                monitors[-1].jev = rec
+        return monitors
     seen_findings: set[str] = set()
     emitted = 0
     for f in (report.get("findings") or []):
@@ -198,6 +225,104 @@ def _derive_monitors(
         emitted += 1
 
     return monitors
+
+
+def material_findings(report: dict) -> list[tuple[str, dict]]:
+    """``(key, finding)`` for every material finding, deduped, in report order.
+
+    The selection the known-finding loop makes before its cap: material
+    severity, one per id (fallback title).
+    """
+    out: list[tuple[str, dict]] = []
+    seen: set[str] = set()
+    for f in (report.get("findings") or []):
+        if not isinstance(f, dict):
+            continue
+        sev = str(f.get("severity", "") or "").strip().lower()
+        if sev not in _LIVE_VARIANT_SEVERITIES:
+            continue
+        key = str(f.get("id") or "").strip() or str(f.get("title") or "").strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append((key, f))
+    return out
+
+
+def _known_finding_kw(f: dict) -> dict:
+    fid = str(f.get("id") or "").strip()
+    title = str(f.get("title") or "").strip()
+    label = f"{fid} ({title})" if fid and title else (fid or title)
+    return {
+        "type": "known-finding",
+        "tool": "custom-watcher",
+        "trigger": f"live variant of known finding: {label}"[:200],
+        "threshold": "known attack pattern re-observed on-chain",
+        "severity": str(f.get("severity", "") or "").strip().lower(),
+    }
+
+
+def _judged_finding_monitors(report: dict, answers: dict) -> list[tuple[dict, dict]]:
+    """10.4 with the typed model on: filter by observability, order by likelihood.
+
+    The loop used to take material findings in report order until the cap, so
+    a finding whose exploit leaves no on-chain trace held a slot and a likelier
+    variant past the tenth position got none. Now a finding the Noul
+    confidently calls unobservable emits no monitor; the rest are ordered by
+    the live-variant Score (unscored ones after, in report order) and the cap
+    applies to that order. The finding's own severity is copied, never
+    re-judged. (#3885)
+    """
+    ranked: list[tuple[float, int, dict, dict]] = []
+    for pos, (key, f) in enumerate(material_findings(report)):
+        ans = answers.get(key) or {}
+        obs, lik = ans.get("observable"), ans.get("likelihood")
+        if obs is not None and _noul_state(obs) == "no":
+            continue
+        rec: dict = {}
+        if obs is not None:
+            rec["observable"] = obs.record()
+        if lik is not None:
+            rec["likelihood"] = lik.record()
+        score = float(lik.value) if lik is not None else -1.0
+        ranked.append((score, pos, f, rec))
+    ranked.sort(key=lambda t: (-t[0], t[1]))
+    return [(_known_finding_kw(f), rec) for _s, _p, f, rec in ranked[:_FINDING_MONITOR_CAP]]
+
+
+def _noul_state(answer) -> str:
+    from audit_core import jev
+
+    return jev.noul_state(answer)
+
+
+def _invariant_selection(
+    entries: list[tuple[str, object]], judged: dict | None = None,
+) -> tuple[list[int], set[int]]:
+    """``(positions that get a monitor, in emission order, off-chain positions)``.
+
+    Without *judged* this is the rule it has always been: the keyword test
+    decides off-chain, and the first five monitorable invariants in bucket
+    order get a monitor. With it, a confident observability Choice replaces
+    the keyword test for that invariant, and the importance Score orders the
+    candidates before the cap (an unscored candidate sorts after every scored
+    one, in bucket order). (#3884)
+    """
+    judged = judged or {}
+    offchain: set[int] = set()
+    for idx, (_b, inv) in enumerate(entries):
+        oc = (judged.get(idx) or {}).get("offchain")
+        if oc is None:
+            oc = _is_unmonitorable_offchain(_invariant_text(inv))
+        if oc:
+            offchain.add(idx)
+    cands = [i for i in range(len(entries)) if i not in offchain]
+    if judged:
+        def _imp(i: int) -> float:
+            v = (judged.get(i) or {}).get("importance")
+            return -1.0 if v is None else float(v)
+        cands.sort(key=lambda i: -_imp(i))
+    return cands[:5], offchain
 
 
 # ── 10.5  invariant → monitor coverage matrix ──────────────────────────
@@ -262,19 +387,18 @@ def _invariant_text(inv: object) -> str:
     return str(inv)
 
 
-def build_invariant_coverage(invariants: dict, monitors: list) -> InvariantCoverageMatrix:
+def build_invariant_coverage(
+    invariants: dict, monitors: list, judged: dict | None = None,
+) -> InvariantCoverageMatrix:
     """10.5 — map each extracted invariant to its live monitor (or lack thereof)."""
     inv_entries = _iter_invariant_entries(invariants)
     inv_monitors = [m for m in (monitors or []) if _attr(m, "type") == "invariant"]
 
-    # Positions of the invariants that receive an on-chain monitor, mirroring
-    # _derive_monitors (monitorable-only, capped at 5). Pairing by these
-    # positions keeps monitorId assignment correct even when some invariants
-    # are unmonitorable-offchain (which _derive_monitors skips).
-    monitorable_positions = [
-        idx for idx, (_b, inv) in enumerate(inv_entries)
-        if not _is_unmonitorable_offchain(_invariant_text(inv))
-    ][:5]
+    # Positions of the invariants that receive an on-chain monitor, in the
+    # order _derive_monitors emitted them (the same _invariant_selection).
+    # Pairing by these positions keeps monitorId assignment correct even when
+    # some invariants are unmonitorable-offchain (which _derive_monitors skips).
+    monitorable_positions, offchain = _invariant_selection(inv_entries, judged)
     pos_to_monitor = dict(zip(monitorable_positions, inv_monitors, strict=False))
 
     entries: list[InvariantCoverage] = []
@@ -285,7 +409,10 @@ def build_invariant_coverage(invariants: dict, monitors: list) -> InvariantCover
             inv_id = str(inv["id"])
 
         cov = InvariantCoverage(invariantId=inv_id, description=desc, bucket=bucket)
-        if _is_unmonitorable_offchain(desc):
+        recs = ((judged or {}).get(idx) or {}).get("records")
+        if recs:
+            cov.jev = dict(recs)
+        if idx in offchain:
             cov.status = "unmonitorable-offchain"
             cov.reason = "no on-chain-evaluable signal (off-chain / documentary concern)"
         elif idx in pos_to_monitor:
@@ -443,8 +570,16 @@ def _escalation_rank(name: str) -> int:
     return 1  # operator / keeper / relayer / other privileged roles
 
 
-def build_escalation_tree(actors: dict) -> list[str]:
-    """Derive an ordered escalation chain from privileged actors (low → high trust)."""
+def build_escalation_tree(
+    actors: dict, classes: dict[str, int] | None = None,
+) -> list[str]:
+    """Derive an ordered escalation chain from privileged actors (low → high trust).
+
+    *classes* maps an actor name to its rank from the typed escalation Choice
+    (10.6); an actor it does not name keeps the name-substring rank, which
+    ranked a powerless ``guardian`` above an ``operator`` holding the upgrade
+    key. (#3888)
+    """
     actor_list = actors.get("actors", []) if isinstance(actors, dict) else []
     if not actor_list:
         return ["on-call", "security-lead", "protocol-multisig"]
@@ -464,7 +599,7 @@ def build_escalation_tree(actors: dict) -> list[str]:
         if not name or name.lower() in seen:
             continue
         seen.add(name.lower())
-        rank = _escalation_rank(name)
+        rank = (classes or {}).get(name) or _escalation_rank(name)
         if rank == 3:
             has_multisig = True
         roles.append((rank, name))
@@ -707,16 +842,36 @@ def run_monitoring_setup(
 
     mon = Monitoring()
 
+    # The typed-decision answers (#3722), asked only with TYPESAFE_API_KEY set.
+    # Off, ``judged`` is empty and every selection below is the keyword /
+    # report-order one it has always been, byte for byte.
+    judged, sess = _ask_monitor_questions(
+        repo, actors, value_flow, invariants, remediation, report, output_dir,
+    )
+
     # 10.2 — Live monitoring plan.
     mon.monitoringPlan = MonitoringPlan(
         monitors=_derive_monitors(
             actors, value_flow, invariants, remediation, fingerprint, report,
+            judged=judged,
         ),
     )
+    if sess is not None:
+        from audit_core.phases.p10_monitoring import jev_p10
+
+        # 10.1 — severity from the actor's powers, the flow and TVL, where it
+        # was one literal per monitor type. (#3883)
+        jev_p10.score_monitor_severity(
+            repo, mon.monitoringPlan.monitors, actors, value_flow,
+            _resolve_tvl(scope, report), sess,
+        )
+        skipped = _skipped_records(judged)
+        if skipped:
+            mon.monitoringPlan.jev = skipped
 
     # 10.5 — invariant → monitor coverage matrix.
     mon.invariantCoverage = build_invariant_coverage(
-        invariants, mon.monitoringPlan.monitors,
+        invariants, mon.monitoringPlan.monitors, judged.get("invariants"),
     )
 
     # 10.5 — close the finding→PoC→invariant→monitor loop: read each report
@@ -736,12 +891,20 @@ def run_monitoring_setup(
     # 10.1 — Incident-response skeleton (seed from operational readiness).
     op = remediation.get("operationalReadiness", {}) if isinstance(remediation, dict) else {}
     pause_exists, pause_paths = detect_pause_paths(repo, remediation)
+    ir_jev: dict = {}
+    classes: dict[str, int] | None = None
+    if sess is not None:
+        pause_exists, pause_paths, classes, ir_jev = _ask_incident_questions(
+            repo, actors, fingerprint, pause_paths, output_dir, sess,
+        )
     mon.incidentResponse = IncidentResponse(
         onChainResponsePlaybook=op.get("emergencyProcedures", ""),
         pausePathExists=pause_exists,
         pausePaths=pause_paths,
-        escalationTree=build_escalation_tree(actors),
+        escalationTree=build_escalation_tree(actors, classes),
     )
+    if ir_jev:
+        mon.incidentResponse.jev = ir_jev
 
     # 10.3 — Continuous / re-audit loop.
     mon.continuousAudit = ContinuousAudit(
@@ -772,6 +935,91 @@ def run_monitoring_setup(
         f"bounty={'active' if active else 'none'}"
     )
     return mon
+
+
+def _ask_monitor_questions(
+    repo: Path, actors: dict, value_flow: dict, invariants: dict,
+    remediation: dict, report: dict, output_dir: Path | None,
+):
+    """``(judged, session)``: the 10.2 to 10.4 answers, or ``({}, None)`` keyless."""
+    from audit_core import jev
+
+    if not jev.enabled():
+        return {}, None
+    from audit_core.phases.p10_monitoring import jev_p10
+
+    sess = jev_p10.session(output_dir)
+    entries = _iter_invariant_entries(invariants)
+    op = remediation.get("operationalReadiness", {}) if isinstance(remediation, dict) else {}
+    events = [r if isinstance(r, str) else r.get("description", "")
+              for r in (op.get("monitoring", []) or [])
+              if isinstance(r, (str, dict))]
+    judged: dict = {
+        "invariants": jev_p10.judge_invariants(
+            repo, entries, value_flow, sess,
+            [_is_unmonitorable_offchain(_invariant_text(inv)) for _b, inv in entries]),
+        "events": jev_p10.judge_events(repo, [e for e in events if e], value_flow, sess),
+        "findings": jev_p10.judge_findings(repo, material_findings(report), sess),
+    }
+    return judged, sess
+
+
+def _skipped_records(judged: dict) -> dict:
+    """The events (10.3) and findings (10.4) the typed model kept out of the plan."""
+    out: dict = {}
+    events = {name: a.record(heuristicValue=True)
+              for name, a in (judged.get("events") or {}).items()
+              if _noul_state(a) == "no"}
+    if events:
+        out["skippedEvents"] = events
+    findings = {key: ans["observable"].record(heuristicValue=True)
+                for key, ans in (judged.get("findings") or {}).items()
+                if ans.get("observable") is not None
+                and _noul_state(ans["observable"]) == "no"}
+    if findings:
+        out["skippedFindings"] = findings
+    return out
+
+
+def _ask_incident_questions(
+    repo: Path, actors: dict, fingerprint: dict, heuristic_paths: list[str],
+    output_dir: Path | None, sess,
+):
+    """10.5 pause coverage, 10.6 escalation class, 10.8 runbook applicability.
+
+    Returns ``(pause exists, pause paths, actor ranks, incidentResponse.jev)``.
+    Each answer that did not come back leaves its heuristic value standing.
+    """
+    from audit_core import jev
+    from audit_core.phases.p10_monitoring import jev_p10
+
+    note = "remediation.operationalReadiness.emergencyProcedures"
+    rec: dict = {}
+    exists, paths = bool(heuristic_paths), list(heuristic_paths)
+    pause = jev_p10.judge_pause(repo, sess)
+    if pause:
+        # The regex read a Pausable import as a pause path even with withdraw
+        # unguarded, and a vendored pause counted too. (#3886)
+        exists, paths, rec["pausePaths"] = jev_p10.pause_paths(pause, heuristic_paths, note)
+
+    classes: dict[str, int] = {}
+    esc = jev_p10.judge_escalation(repo, actors, sess)
+    if esc:
+        rec["escalation"] = {}
+        for name, a in esc.items():
+            label = jev.choice_label(a)
+            if label in jev_p10.ESCALATION_CLASSES:
+                classes[name] = jev_p10.ESCALATION_CLASSES[label]
+            rec["escalation"][name] = a.record(
+                heuristicValue=_escalation_rank(name), label=label)
+
+    # The pause, upgrade and rescue runbooks were emitted for every target,
+    # an immutable one with no pause included. (#3891)
+    runbooks = jev_p10.judge_runbooks(
+        repo, output_dir, str(fingerprint.get("upgradeModel", "") or ""), pause, sess)
+    if runbooks:
+        rec["runbooks"] = jev_p10.runbook_records(runbooks)
+    return exists, paths, (classes or None), rec
 
 
 # Canonical 10A name; ``run_monitoring_setup`` is kept as a back-compat alias.
