@@ -743,7 +743,48 @@ def review_single_fix(
         if review.newExternalCalls:
             _jev_score_calls(repo, review, prod_diff, output_dir)
         _jev_incomplete_fix(repo, review, finding, triage, files, prod_diff, output_dir)
+        if review.fixInducedFindings:
+            _jev_induced(repo, review, prod_diff, output_dir)
     return review
+
+
+# ── typed-decision model: is a fix-induced hit a real new bug (#3812) ──────
+#
+# #3906 routed every fix-induced and diff-scoped hit into `derive_statuses`, so
+# any regex match on a line the fix added now blocks `fixed`, including a
+# `.call{value: …}` whose return is checked on the next line. With the model on,
+# each hit is asked one Noul over the detector output, the diff and the
+# enclosing function. The record lands on the hit (`fixInducedFindings[].jev`):
+# a "no" keeps the hit in `regressionRiskNotes` and out of the status ladder; a
+# "yes" or an unsure answer leaves it blocking, as it does today.
+
+
+def _jev_induced(
+    repo: Path, review: FixDiffReview, prod_diff: str, output_dir: Path | None,
+) -> None:
+    from audit_core.jev_state import window_state
+    from audit_core.phases.p9_remediation import jev_p9
+
+    rows: list[FixInducedFinding] = []
+    requests = []
+    for i, row in enumerate(review.fixInducedFindings):
+        state = window_state(repo, row.file, row.line, context={
+            "hit": {"detector": row.detector, "source": row.source,
+                    "description": row.description},
+            "diff": prod_diff})
+        if "skippedReason" in state:
+            continue
+        rows.append(row)
+        requests.append((state, {"realBug": jev_p9.REAL_NEW_BUG},
+                         f"{jev_p9.REVIEW}#reviews[findingId={review.findingId}]"
+                         f".fixInducedFindings[{i}]"))
+    if not requests:
+        return
+    for row, r in zip(rows, jev.ask_many(requests, output_dir=output_dir,
+                                          phase=jev_p9.PHASE), strict=True):
+        a = r.get("realBug")
+        if a is not None:
+            row.jev["realBug"] = a.record(heuristicValue=True)
 
 
 # ── typed-decision model: is a candidate site the same bug (#3811) ─────────

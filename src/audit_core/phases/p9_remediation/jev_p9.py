@@ -295,6 +295,16 @@ SAME_ROOT_CAUSE_UNFIXED = Noul(
     false="the site is a different bug, or the fix covers it",
 )
 
+#: 9.11: is a hit the fix's own diff introduced a real new bug.
+REAL_NEW_BUG = Noul(
+    "A detector flagged the line shown, which the fix added. Given the "
+    "detector's output, the diff and the enclosing function, is this a real "
+    "new bug the fix introduced, rather than a pattern match on safe code (a "
+    "checked call, a bounded loop, a trusted callee)?",
+    true="the fix introduced a real bug at this line",
+    false="the flagged line is safe as written",
+)
+
 #: 9.8: the rubric each new external call is scored on. Level 0 is the lowest.
 REENTRANCY_LEVELS: tuple[str, ...] = (
     "none: the call is guarded (nonReentrant or equivalent), or nothing the "

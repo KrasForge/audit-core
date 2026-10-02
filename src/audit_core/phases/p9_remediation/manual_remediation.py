@@ -249,6 +249,11 @@ def _fix_induced_rows(rv: FixDiffReview | None) -> list[tuple[str, str, int]]:
 
     out: list[tuple[str, str, int]] = []
     for row in getattr(rv, "fixInducedFindings", None) or []:
+        # A hit the typed model judged NOT a real bug stays in the notes and
+        # out of the ladder; a "yes" or an unsure answer blocks as before.
+        # (#3812)
+        if _real_bug_state(row) == "no":
+            continue
         try:
             line = int(_field(row, "line") or 0)
         except (TypeError, ValueError):
@@ -256,6 +261,28 @@ def _fix_induced_rows(rv: FixDiffReview | None) -> list[tuple[str, str, int]]:
         out.append((
             str(_field(row, "detector") or ""), str(_field(row, "file") or ""), line,
         ))
+    return out
+
+
+def _real_bug_record(row: object) -> dict | None:
+    rec = (row.get("jev") if isinstance(row, dict) else getattr(row, "jev", None)) or {}
+    got = rec.get("realBug") if isinstance(rec, dict) else None
+    return got if isinstance(got, dict) else None
+
+
+def _real_bug_state(row: object) -> str:
+    from audit_core.phases.p9_remediation.jev_p9 import recorded_noul
+
+    rec = _real_bug_record(row)
+    return "unknown" if rec is None else recorded_noul(rec)
+
+
+def _confirmed_induced(rv: FixDiffReview | None) -> list[dict]:
+    """The model-confirmed fix-induced bugs, as the ladder's ``fixInducedBug`` signal."""
+    out: list[dict] = []
+    for row in getattr(rv, "fixInducedFindings", None) or []:
+        if _real_bug_state(row) == "yes":
+            out.append(dict(_real_bug_record(row) or {}))
     return out
 
 
@@ -422,8 +449,12 @@ def derive_statuses(
         # changing the derived status/verdict. (posture-B fix-review overlay)
         note = _with_rootcause_hint(note, verdicts.get(fid))
 
+        signals: dict = {}
+        confirmed = _confirmed_induced(rv)
+        if confirmed:
+            signals["fixInducedBug"] = confirmed
         statuses.append(RemediationStatus(
-            findingId=fid, status=status, verdict=verdict, note=note,
+            findingId=fid, status=status, verdict=verdict, note=note, jev=signals,
         ))
     return statuses
 

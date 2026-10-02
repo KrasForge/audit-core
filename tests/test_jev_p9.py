@@ -867,3 +867,65 @@ def test_9_10_unrelated_lead_elsewhere_does_not_make_the_fix_partial(keyed, site
     assert rv.incompleteFix is True
     assert "src/Vault.sol:12" not in rv.jev["incompleteFix"]  # the finding's own site
     _assert_resolves({"jev": rv.jev}, out)
+
+
+# ── 9.11 (#3812): a real fix-induced hit reaches the status, a false one does not ──
+
+VAULT_FIX_INDUCES = VAULT_FIXED.replace(
+    """    function deposit() external payable {""",
+    """    function sweep(address to) external {
+        payable(to).call{value: address(this).balance}("");
+    }
+
+    function deposit() external payable {""")
+
+FIXED_SUITE_GREEN = {"fixes": [{"findingId": "F-1", "status": "fix-identified",
+                                "rootCauseAddressed": True, "regressionResult": "pass",
+                                "pocResult": "exploit-neutralised"}]}
+
+
+def _statuses(rv):
+    from audit_core.models import RemediationReview
+    from audit_core.phases.p9_remediation.manual_remediation import derive_statuses
+
+    return derive_statuses(FIXED_SUITE_GREEN, RemediationReview(reviews=[rv]))
+
+
+def test_9_11_keyless_any_induced_hit_blocks_fixed(keyless, gitrepo, tmp_path):
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_FIX_INDUCES}, "F-1 fix")
+    rv = _review(repo, fix, out=tmp_path / "out")
+    assert rv.fixInducedFindings and all(r.jev == {} for r in rv.fixInducedFindings)
+    [st] = _statuses(rv)
+    assert st.status == "partial" and st.jev == {}
+
+
+def test_9_11_confirmed_unchecked_call_does_not_derive_fixed(keyed, gitrepo, tmp_path):
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_FIX_INDUCES}, "F-1 fix")
+    keyed(lambda n, q, s: 0.9 if n == "realBug" else None)
+    out = tmp_path / "out" / "p9_remediation"
+    rv = _review(repo, fix, out=out)
+    [st] = _statuses(rv)
+    assert st.status == "partial" and st.verdict == "reject"
+    assert "unchecked-external-call" in st.note
+    assert st.jev["fixInducedBug"]
+    _assert_resolves({"jev": st.jev}, out)
+
+
+def test_9_11_hit_below_threshold_only_reaches_the_notes(keyed, gitrepo, tmp_path):
+    from audit_core.phases.p9_remediation.semi_automated_remediation import (
+        run_semi_automated_remediation,
+    )
+
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_FIX_INDUCES}, "F-1 fix")
+    keyed(lambda n, q, s: 0.1 if n == "realBug" else None)
+    res = run_semi_automated_remediation(repo, _remediation_for(fix),
+                                         findings={"findings": [FINDING]},
+                                         output_dir=tmp_path / "out")
+    [rv] = res.reviews
+    assert any("fix-induced hazard 'unchecked-external-call'" in n
+               for n in res.regressionRiskNotes)
+    [st] = _statuses(rv)
+    assert st.status == "fixed" and "fixInducedBug" not in st.jev

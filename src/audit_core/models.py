@@ -7775,6 +7775,9 @@ class FixInducedFinding:
     line: int = 0
     source: str = ""
     description: str = ""
+    #: ``{realBug: record}``: whether the model judged this hit a real new bug
+    #: (#3812). A "no" keeps the hit in the notes and out of the status ladder.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7837,6 +7840,9 @@ class RemediationStatus:
     status: str = ""
     verdict: str = ""  # accept | reject
     note: str = ""
+    #: The typed-model signals the status ladder read for this finding: a
+    #: confirmed fix-induced bug (#3812), the root-cause verdict (#3813).
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
