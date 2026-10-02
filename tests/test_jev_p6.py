@@ -601,3 +601,122 @@ def test_degraded_rows_are_not_a_green_run(keyless, tmp_path):
     tasks = _refute(tmp_path, tr)["tasks"]
     green = next(t for t in tasks if t["kind"] == "vacuous-green")
     assert green["context"]["tools"] == ["forge"]
+
+
+# ── 6.12 chain role, edge filter, exclusion; 6.13 rank ─────────────────────
+
+
+def _unrelated(n: int = 4) -> dict:
+    """*n* findings that share one code token and nothing else."""
+    classes = ["access-control", "theft", "oracle-abuse", "dos", "replay", "dilution"]
+    return {"findings": [
+        {"id": f"F{i}", "title": f"Issue {i} in Vault.sharedThing",
+         "classification": classes[i % len(classes)], "severity": "high",
+         "rootCause": f"Vault.sharedThing step{i} unrelated cause{i}",
+         "poc": {"verified": True},
+         "callSequence": [f"vault.sharedThing{i}()", "vault.sharedThing()"]}
+        for i in range(n)]}
+
+
+def _chains(tmp_path, validated):
+    from audit_core.phases.p6_exploit_development.chained_exploit import (
+        run_chained_exploit,
+    )
+
+    out = tmp_path / "audit"
+    out.mkdir(parents=True, exist_ok=True)
+    return run_chained_exploit(copy.deepcopy(validated), output_dir=out)
+
+
+def test_chains_keyless_are_unchanged(keyless, tmp_path):
+    a = _chains(tmp_path, _unrelated())
+    b = _chains(tmp_path, _unrelated())
+    assert "jev" not in _keys(a)
+    assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def test_edge_filter_is_a_strict_subset_and_never_writes_linkage(keyless, tmp_path, monkeypatch):
+    from tests.jev_p2_stub import Fake
+
+    off = _chains(tmp_path, _unrelated())
+    monkeypatch.setenv(jev.API_KEY_ENV, "k")
+    jev.set_transport(Fake(lambda n, q, s: 0.05 if n == "enables" else None))
+    on = _chains(tmp_path, _unrelated())
+    edges = on["jev"]["edges"]
+    asked = {(e["from"], e["to"]) for e in edges}
+    offered = {(e["from"], e["to"]) for e in edges if e["offered"]}
+    # Every token-admitted pair was asked about, and the model removed them.
+    assert len(asked) == 6 and offered < asked
+    assert all(e["decisionId"].startswith("JEV-") for e in edges)
+    assert off["chains"] and not on["chains"]
+    for rec in _decisions(tmp_path).values():
+        assert "linkage" not in rec["consumer"]
+        assert "transition" not in rec["consumer"]
+
+
+def test_validate_rejects_a_decision_consuming_linkage_verified(keyless, tmp_path):
+    from audit_core.validate import validate_audit_output
+
+    root = tmp_path / "audit"
+    root.mkdir(parents=True, exist_ok=True)
+    jev.record_decisions(root, [{
+        "id": "JEV-aaaaaaaaaaaaaaaa", "phase": "p6", "question": "q", "name": "x",
+        "primitive": "noul", "options": [], "levels": [], "answer": 0.9,
+        "probability": 0.9, "probabilities": {}, "confidence": 0.8,
+        "modelVersion": "m", "stateDigest": "d",
+        "consumer": "p6_exploit_development/exploit-chains.json#chains[0].linkage.verified"}])
+    errors = [i for i in validate_audit_output(root)["issues"]
+              if i["severity"] == "error" and "linkage.verified" in i["message"]]
+    assert len(errors) == 1
+
+
+def test_an_assertion_of_the_bug_is_not_excluded_when_the_model_answers(
+        keyless, tmp_path, monkeypatch):
+    from tests.jev_p2_stub import Fake
+
+    # The issue's own example, "irrefutable", does not match `\brefut\w*`
+    # (no word boundary inside the word); "cannot be refuted" does, and says
+    # the opposite of a refutation, which is the defect the Noul is for.
+    validated = _unrelated(2)
+    validated["findings"][0]["title"] = "Drain of Vault.sharedThing that cannot be refuted"
+    off = _chains(tmp_path, validated)
+    assert [n["id"] for n in off["excludedNodes"]] == ["F0"]
+    monkeypatch.setenv(jev.API_KEY_ENV, "k")
+    jev.set_transport(Fake(lambda n, q, s: 0.05 if n == "selfRefuted" else None))
+    on = _chains(tmp_path, validated)
+    assert "F0" not in [n["id"] for n in on["excludedNodes"]]
+    assert on["jev"]["exclusion"]["F0"]["decisionId"].startswith("JEV-")
+
+
+def test_rank_tie_break_never_lifts_over_verified_linkage_or_severity(keyed, tmp_path):
+    from audit_core.exploit_chaining import severity_rank
+
+    keyed(lambda n, q, s: 4.0 if n == "substantiation" and "F3" in json.dumps(s) else (
+        0.0 if n == "substantiation" else None))
+    res = _chains(tmp_path, _unrelated(6))
+    keys = [((c.get("linkage") or {}).get("verified", 0), severity_rank(c["combinedSeverity"]))
+            for c in res["chains"]]
+    assert keys == sorted(keys, reverse=True)
+    for c in res["chains"]:
+        assert c["jev"]["substantiation"]["decisionId"].startswith("JEV-")
+
+
+def test_frontier_detectability_keeps_its_proxy_label(keyed, tmp_path):
+    from audit_core.phases.p6_exploit_development.exploit_frontier import (
+        run_exploit_frontier,
+    )
+
+    keyed(lambda n, q, s: 1.0 if n == "detectability" else None)
+    chains = {"chains": [{"id": "C-1", "title": "price push then drain",
+                          "combinedSeverity": "critical",
+                          "steps": [{"order": 1, "action": "swap", "role": "pivot"}]}]}
+    ledger = {"entries": [{"assumption": "price push then drain",
+                           "attackProfit": 10.0, "attackCost": 1.0, "confidence": "high"}]}
+    root = tmp_path / "audit"
+    res = run_exploit_frontier(chains, ledger, audit_dir=root).to_dict()
+    entry = res["entries"][0]
+    assert entry["detectabilityMeasured"] is False
+    rec = entry["jev"]["detectability"]
+    assert rec["label"].startswith("proxy")
+    assert rec["heuristicValue"] == entry["detectability"]
+    assert rec["decisionId"] in _decisions(tmp_path)

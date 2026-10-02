@@ -6209,7 +6209,8 @@ def _cmd_exploit_frontier(args: argparse.Namespace) -> None:
         "validated-findings.json",
     )
     result = run_exploit_frontier(
-        chains or None, ledger or None, validated or None)
+        chains or None, ledger or None, validated or None,
+        audit_dir=output_dir)
     # p7: #3546 moved the tool to where ranking belongs and its output
     # directory stayed in p6. Its INPUTS stay p6 by design -- p7 ranks what p6
     # measured. (#3548)

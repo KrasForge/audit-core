@@ -5431,6 +5431,11 @@ class ChainStep:
     #: step whose own record says it was never demonstrated reads `unproven`
     #: however it arrived. (#3763)
     provenance: str = "validated"
+    #: Typed-model records for this step (#3860): the ``role`` Choice beside
+    #: the class-table role, and ``enables``, the candidate-edge Noul from the
+    #: previous step. A filter, never a link: ``linkage`` is set only by an
+    #: executed transition (#3696). Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5490,6 +5495,9 @@ class ExploitChain:
     #: sequence. The counter is in `linkage`; this is the verdict a structured
     #: consumer (p7, p8) reads without re-deriving it. (#3761)
     speculative: bool = False
+    #: The 6.13 substantiation Score (#3866), used only to break a tie after
+    #: ``linkage.verified`` and severity. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5499,6 +5507,9 @@ class ExcludedChainNode:
     id: str = ""
     title: str = ""
     reason: str = ""
+    #: The 6.12 self-refutation Noul when the exclusion rested on the text of
+    #: the finding (#3860). Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5525,6 +5536,12 @@ class ExploitChains(_Artefact):
     #: Recorded rather than silently dropped. (#3440)
     excludedNodes: list[ExcludedChainNode] = field(default_factory=list)
     notes: str = ""
+    #: Typed-model records for the chain pool (#3860): ``edges``, every
+    #: token-admitted pair the "A enables B?" Noul was asked about and whether
+    #: it was offered, and ``exclusion``, the nodes a text exclusion would
+    #: have held out that the model read as not refuted. Absent when the model
+    #: did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5968,6 +5985,11 @@ class FrontierEntry:
     confidence: str = "low"
     onFrontier: bool = False
     dominatedBy: list[str] = field(default_factory=list)
+    #: The 6.13 detectability Score (#3866), beside the structural proxy it
+    #: does not replace, and labelled a proxy itself: nothing measures how
+    #: visible an attack is. The frontier is still taken on ``detectability``.
+    #: Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

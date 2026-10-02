@@ -6084,7 +6084,7 @@ async def exploit_frontier(
     # A PoC-proven single-step finding is on the exploit frontier too. (#3546)
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
     result = run_exploit_frontier(
-        chains or None, ledger or None, validated or None)
+        chains or None, ledger or None, validated or None, audit_dir=o)
     return await _write_and_return(
         p7 / "exploit-frontier.json",
         _stamped("exploit_frontier", o, result.to_dict()), ctx)
