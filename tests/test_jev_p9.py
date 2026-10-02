@@ -322,3 +322,73 @@ def test_9_2_rc_0_and_124_never_reach_the_model(keyed, poc_run, tmp_path, rc, ex
     assert reexecute_poc_classified(tmp_path, POC, finding=FINDING,
                                     output_dir=tmp_path) == (expected, {})
     assert fake.calls == []
+
+
+# ── 9.3 (#3763): attribute a regression failure to the fix that caused it ──
+
+FINDING_2 = {
+    "id": "F-2", "title": "Zero-value deposit emits nothing", "severity": "Low",
+    "rootCause": "deposit accepts msg.value == 0", "file": "src/Vault.sol", "line": 8,
+}
+
+SUITE_RED = ("Ran 2 tests for test/Vault.t.sol:VaultTest\n"
+             "[PASS] testDeposit() (gas: 1000)\n"
+             "[FAIL: assertion failed] testWithdraw() (gas: 2000)\n"
+             "Suite result: FAILED. 1 passed; 1 failed; 0 skipped\n")
+
+
+@pytest.fixture
+def two_fixes(gitrepo):
+    repo, _ = gitrepo
+    first = _commit(repo, {"src/Vault.sol": VAULT_FIXED}, "F-1: reorder the debit")
+    second = _commit(repo, {"src/Vault.sol": VAULT_FIXED.replace(
+        "balances[msg.sender] += msg.value;",
+        'require(msg.value > 0, "zero");\n        balances[msg.sender] += msg.value;')},
+        "F-2: reject zero deposits")
+    return repo, first, second
+
+
+def test_9_3_keyless_fans_out_unchanged(keyless, two_fixes, monkeypatch, tmp_path):
+    from audit_core.phases.p9_remediation import automated_remediation as am
+
+    repo, _, _ = two_fixes
+    monkeypatch.setattr(am, "_run_regression_suite", lambda r, skip_tools=False: "fail")
+    out = tmp_path / "out" / "p9_remediation"
+    fixes = am.verify_fixes(repo, {"findings": [FINDING, FINDING_2]}, output_dir=out,
+                            skip_tools=True)
+    assert [v.regressionResult for v in fixes] == ["fail", "fail"]
+    assert all(v.jev == {} for v in fixes)
+
+
+def test_9_3_failure_attaches_only_to_the_fix_it_exercises(keyed, two_fixes, monkeypatch,
+                                                           tmp_path):
+    from audit_core.phases.p9_remediation import automated_remediation as am
+
+    repo, first, second = two_fixes
+    monkeypatch.setattr(am, "_run_regression_suite_output",
+                        lambda r, skip_tools=False: ("fail", SUITE_RED))
+
+    def rule(name, q, state):
+        if name.startswith("caused_"):
+            return 0.9 if state.get("name") == "withdraw" else 0.1
+        return None
+
+    keyed(rule)
+    out = tmp_path / "out" / "p9_remediation"
+    f1, f2 = am.verify_fixes(repo, {"findings": [FINDING, FINDING_2]}, output_dir=out,
+                             skip_tools=True)
+    assert (f1.commitHash, f2.commitHash) == (first, second)
+    # The suite-level result is measured and stays on both.
+    assert f1.regressionResult == f2.regressionResult == "fail"
+    assert set(f1.jev["regressionAttribution"]) == {"testWithdraw"}
+    assert "regressionAttribution" not in f2.jev
+    assert set(f2.jev["regressionNotAttributed"]) == {"testWithdraw"}
+    _assert_resolves({"jev": f1.jev}, out)
+
+
+def test_9_3_failing_test_names_are_parsed():
+    from audit_core.phases.p9_remediation.automated_remediation import failing_tests
+
+    assert failing_tests(SUITE_RED) == ["testWithdraw"]
+    assert failing_tests("[FAIL. Reason: revert] testA() (gas: 1)\n"
+                         "[FAIL: x] testB(uint256) (runs: 3)") == ["testA", "testB"]

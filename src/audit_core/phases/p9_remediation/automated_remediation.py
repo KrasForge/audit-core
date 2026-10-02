@@ -155,10 +155,23 @@ def verify_fixes(
     # suite-wide signal by construction (`--fail-fast` aborts at the first
     # failure), so every finding must see the same value. (#2232)
     if verifications:
-        regression = _run_regression_suite(repo, skip_tools=skip_tools)
+        if jev.enabled():
+            regression, suite_output = _run_regression_suite_output(
+                repo, skip_tools=skip_tools)
+        else:
+            regression, suite_output = _run_regression_suite(
+                repo, skip_tools=skip_tools), ""
         if regression:
             for v in verifications:
                 v.regressionResult = regression
+        # The suite result stays on every finding: it is measured, and a red
+        # suite is red. The model only says which fix each failure belongs
+        # to. (#3763)
+        if regression == "fail" and jev.enabled():
+            by_id = {str(f.get("id", f.get("findingId", ""))): f
+                     for f in finding_list if isinstance(f, dict)}
+            _jev_attribute_regression(repo, verifications, by_id, suite_output,
+                                      output_dir)
 
     # "verified 46 fixes" was the log line for a run where all 46 were
     # `no-fix-found`. Terse mode is on by default, so for an agent-driven run
@@ -758,8 +771,15 @@ def _run_regression_suite(repo: Path, *, skip_tools: bool = False) -> str:
     flaky suite could report a self-inconsistent regression state across
     `fixes[]`. Hoisted so it runs once and fans out. (#2232)
     """
+    return _run_regression_suite_output(repo, skip_tools=skip_tools)[0]
+
+
+def _run_regression_suite_output(
+    repo: Path, *, skip_tools: bool = False,
+) -> tuple[str, str]:
+    """:func:`_run_regression_suite`, plus the suite's output for attribution."""
     if skip_tools or not which("forge") or not (repo / "foundry.toml").exists():
-        return REGRESSION_NOT_RUN
+        return REGRESSION_NOT_RUN, ""
     result = run(["forge", "test", "--fail-fast"], cwd=repo, timeout=180)
     # An un-run suite is not a failing suite. #3530's gate, on this side of the
     # pipeline: a tree with no collectable tests, or one where `forge test` could
@@ -771,11 +791,87 @@ def _run_regression_suite(repo: Path, *, skip_tools: bool = False) -> str:
         executed_test_count,
     )
 
-    executed = executed_test_count(
-        f"{result.stdout or ''}\n{result.stderr or ''}")
+    output = f"{result.stdout or ''}\n{result.stderr or ''}"
+    executed = executed_test_count(output)
     if executed == 0:
-        return REGRESSION_NOT_RUN
-    return "pass" if result.returncode == 0 else "fail"
+        return REGRESSION_NOT_RUN, output
+    return ("pass" if result.returncode == 0 else "fail"), output
+
+
+# ── typed-decision model: which fix a regression failure belongs to (#3763) ──
+#
+# The suite runs once and its one result is copied to every finding (#2232), so
+# one failing test marked every fix as regressing and the fix that genuinely
+# broke it was indistinguishable from the rest. With the model on and the suite
+# red, each fix is asked one Noul per failing test, over the fix diff, the
+# finding and the suite output. A "yes" attaches the failure to that fix
+# (`fixes[].jev.regressionAttribution`); anything else lands under
+# `regressionNotAttributed`. `regressionResult` is not touched.
+
+_FORGE_FAIL_RE = re.compile(r"\[FAIL[^\]]*\]\s+(\w+)\s*\(")
+_SUITE_OUTPUT_TAIL = 6000
+_ATTRIBUTABLE = frozenset({"fix-identified", "fix-referenced"})
+
+
+def failing_tests(output: str) -> list[str]:
+    """The test names forge reported as failing, in order. Pure."""
+    out: list[str] = []
+    for m in _FORGE_FAIL_RE.finditer(output or ""):
+        if m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+def _jev_attribute_regression(
+    repo: Path,
+    verifications: list[FixVerification],
+    findings: dict[str, dict],
+    suite_output: str,
+    output_dir: Path | None,
+) -> None:
+    from audit_core.jev import Noul
+    from audit_core.phases.p9_remediation import jev_p9
+
+    tests = failing_tests(suite_output)
+    if not tests:
+        return
+    questions = {f"caused_{i}": Noul(
+        f"The regression suite fails on `{name}` after the fixes were applied. "
+        f"Is this failure caused by the fix in the state's diff, rather than by "
+        f"another fix or by something that was already broken?",
+        true="this fix's change is what makes the test fail",
+        false="the failure comes from elsewhere") for i, name in enumerate(tests)}
+    tail = suite_output[-_SUITE_OUTPUT_TAIL:]
+    targets: list[FixVerification] = []
+    requests = []
+    for v in verifications:
+        if v.status not in _ATTRIBUTABLE or not v.commitHash:
+            continue
+        diff = jev_p9.production_diff(jev_p9.commit_diff(repo, v.commitHash))
+        if not diff.strip():
+            continue
+        state = jev_p9.locus_state(repo, findings.get(v.findingId), {
+            "diff": diff, "failingTests": tests, "suiteOutputTail": tail})
+        targets.append(v)
+        requests.append((state, questions,
+                         f"{jev_p9.REMEDIATION}#fixes[findingId={v.findingId}]"
+                         f".regressionAttribution"))
+    if not requests:
+        return
+    results = jev.ask_many(requests, output_dir=output_dir, phase=jev_p9.PHASE)
+    for v, r in zip(targets, results, strict=True):
+        caused: dict[str, dict] = {}
+        not_caused: dict[str, dict] = {}
+        for i, name in enumerate(tests):
+            a = r.get(f"caused_{i}")
+            if a is None:
+                continue
+            rec = a.record(heuristicValue=True, test=name)
+            (caused if jev.noul_state(a) == "yes" else not_caused)[name] = rec
+        if caused:
+            v.jev["regressionAttribution"] = caused
+        if not_caused:
+            v.jev["regressionNotAttributed"] = not_caused
 
 
 # ── 9A.2  Deployment Verification ──────────────────────────────────────
