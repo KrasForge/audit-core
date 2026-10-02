@@ -7343,7 +7343,7 @@ async def autofix_patch(
     p9 = o / "p9_remediation"
     report = _upstream(o, "p8_reporting", "report.json")
     result = run_autofix_patch(
-        report or None, gather_sources(r), skip_tools=skip_tools)
+        report or None, gather_sources(r), skip_tools=skip_tools, decisions_dir=p9)
     return await _write_and_return(
         p9 / "autofix-patch.json",
         _stamped("autofix_patch", o, result.to_dict()), ctx)

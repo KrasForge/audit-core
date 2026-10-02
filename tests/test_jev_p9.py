@@ -1016,3 +1016,74 @@ def test_9_12_finalize_reads_the_prefill_from_the_tasks_file(keyed, gitrepo, tmp
     _prepare(repo, fix, out)
     rem = run_manual_remediation(repo, FIXED_SUITE_GREEN, {}, output_dir=out)
     assert [s.status for s in rem.statuses] == ["partial"]
+
+
+# ── 9.13 (#3816): confirm each autofix match is the bug before rewriting ───
+
+AUTH = """pragma solidity ^0.8.20;
+contract Auth {
+    address owner;
+    // never authorise with tx.origin in this contract
+    function f() external {
+        require(tx.origin == owner);
+    }
+}
+"""
+
+AUTH_REPORT = {"findings": [{"id": "F-3", "title": "Phishable tx.origin authorization",
+                             "file": "src/Auth.sol", "rootCause": "f authorises tx.origin"}]}
+
+
+def _comment_rule(name, q, state):
+    target = next(ln for ln in state["snippet"].split("\n")
+                  if ln.startswith(f"{state['line']}: "))
+    return 0.05 if "//" in target else 0.95
+
+
+def test_9_13_keyless_rewrites_every_match(keyless):
+    from audit_core.phases.p9_remediation.autofix_patch import run_autofix_patch
+
+    res = run_autofix_patch(AUTH_REPORT, [("src/Auth.sol", AUTH)], skip_tools=True)
+    [patch] = res.patches
+    # The comment AND the code are rewritten.
+    assert "+    // never authorise with msg.sender" in patch.diff
+    assert "+        require(msg.sender == owner);" in patch.diff
+    assert res.jev == {} and patch.jev == {}
+
+
+def test_9_13_comment_match_is_not_rewritten(keyed, tmp_path):
+    from audit_core.phases.p9_remediation.autofix_patch import (
+        build_autofix_patch,
+        run_autofix_patch,
+    )
+
+    keyed(_comment_rule)
+    res = run_autofix_patch(AUTH_REPORT, [("src/Auth.sol", AUTH)], skip_tools=True,
+                            decisions_dir=tmp_path)
+    [patch] = res.patches
+    assert "+        require(msg.sender == owner);" in patch.diff
+    assert "never authorise with msg.sender" not in patch.diff
+    sites = {s["line"]: s for s in patch.jev["sites"]}
+    assert sites[4]["rewritten"] is False and sites[6]["rewritten"] is True
+    _assert_resolves(res.to_dict(), tmp_path)
+
+    # The patch text for a confirmed site is the rule's own rewrite, byte for byte.
+    only_code = [("src/Auth.sol", AUTH.replace("    // never authorise with tx.origin in this "
+                                               "contract\n", "    //\n"))]
+    plain = build_autofix_patch(AUTH_REPORT, only_code, skip_tools=True)
+    confirmed = build_autofix_patch(AUTH_REPORT, only_code, skip_tools=True,
+                                    site_verdicts={("src/Auth.sol", "tx-origin-to-msg-sender",
+                                                    6): {"probability": 0.95}})
+    assert confirmed.patches[0].diff == plain.patches[0].diff
+
+
+def test_9_13_every_site_rejected_leaves_no_patch_and_says_why(keyed, tmp_path):
+    from audit_core.phases.p9_remediation.autofix_patch import run_autofix_patch
+
+    keyed(lambda n, q, s: 0.05)
+    res = run_autofix_patch(AUTH_REPORT, [("src/Auth.sol", AUTH)], skip_tools=True,
+                            decisions_dir=tmp_path)
+    assert res.patches == []
+    reason = next(u.reason for u in res.unmatchedRules if u.id == "tx-origin-to-msg-sender")
+    assert "judged no match to be the bug" in reason
+    assert len(res.jev["sites"]) == 2

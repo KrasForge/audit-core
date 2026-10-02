@@ -5675,6 +5675,9 @@ class FilePatch:
     rulesApplied: list[str] = field(default_factory=list)
     diff: str = ""
     hunks: int = 0
+    #: ``{sites: [...]}``: the typed model's "is this match the bug?" answer per
+    #: rewrite site in this file, and whether the site was rewritten (#3816).
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5720,6 +5723,9 @@ class AutofixPatch(_Artefact):
     #: stop. (#3543)
     compiled: str = "not-attempted"
     notes: str = ""
+    #: ``{sites: [...]}``: every site the model was asked about, including those
+    #: in files left with no patch because no site was confirmed (#3816).
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 5B.9 — concolic seeds past the coverage wall (#2112) ───────────
