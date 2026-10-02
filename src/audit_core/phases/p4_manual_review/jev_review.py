@@ -38,6 +38,7 @@ from typing import Any
 
 from audit_core import jev, jev_questions, jev_state
 from audit_core.jev import Answer, Choice, JevResult, Noul, Question, Score
+from audit_core.phases.p4_manual_review.lifecycle_review import _ONE_WAY_MARKERS
 
 PHASE = "p4"
 
@@ -1051,8 +1052,9 @@ def judge_lifecycle(repo: Path | None, states: list[dict], candidates: list[str]
         if not transitions:
             continue
         qs: dict[str, Question] = {"hazard": LIFECYCLE_HAZARD, "severity": INVARIANT_SEVERITY}
-        # A one-way `A → B` pseudo-state has no exit by construction (#2368).
-        settled = s["explicit"] or any(m in s["state"] for m in ("→", "->", "=>"))
+        # A one-way transition pseudo-state has no exit by construction
+        # (#2368); the markers are lifecycle_review's own.
+        settled = s["explicit"] or any(m in s["state"] for m in _ONE_WAY_MARKERS)
         p2 = None if settled else _p2_terminal(state_machines, s["state"])
         if not settled and p2 is None:
             qs["terminal"] = jev_questions.terminal_state_question(
