@@ -29,6 +29,25 @@ def changed_files(repo: Path, since: str, until: str | None = None) -> list[str]
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
 
+def file_hunks(
+    repo: Path, since: str, until: str | None, paths: list[str],
+) -> dict[str, str]:
+    """``{path: unified diff text}`` for each of *paths* between the two refs.
+
+    The per-change re-audit classifier (row 10.7, #3890) judges a change from
+    its diff hunk, and ``changed_files`` keeps only the names. A path git
+    cannot diff is absent from the result rather than an empty diff, which
+    would read as "nothing changed".
+    """
+    ref = f"{since}..{until}" if until else since
+    out: dict[str, str] = {}
+    for p in paths:
+        result = run(["git", "diff", "--unified=3", ref, "--", p], cwd=repo)
+        if result.returncode == 0 and result.stdout.strip():
+            out[p] = result.stdout
+    return out
+
+
 class UnresolvableRef(RuntimeError):
     """git could not resolve the diff ref.
 

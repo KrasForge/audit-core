@@ -376,3 +376,126 @@ def test_runbooks_supported_text_unchanged(keyed, repo, tmp_path):
     for kind in ("pause", "upgrade", "rescue"):
         rel = f"scaffolds/incident/{kind}_runbook.md"
         assert (a / rel).read_bytes() == (b / rel).read_bytes()
+
+
+# ── 10.7 per-change re-audit decision (#3890) ──────────────────────────────
+
+COMMENT_HUNK = """\
+--- a/src/Vault.sol
++++ b/src/Vault.sol
+@@ -1,3 +1,3 @@
+-pragma solidity ^0.8.0;
++pragma solidity ^0.8.0; // tidy
+"""
+BODY_HUNK = """\
+--- a/src/Vault.sol
++++ b/src/Vault.sol
+@@ -9,3 +9,3 @@
+     function withdraw(uint256 amount) external {
+-        emit Withdrawn(msg.sender, amount);
++        emit Withdrawn(msg.sender, amount * 2);
+"""
+
+
+def _delta(repo, out, hunk, changes=None, **kw):
+    from audit_core.reaudit_delta import run_reaudit_delta
+
+    return run_reaudit_delta(
+        [{"id": "F-1", "status": "open", "file": "src/Vault.sol"}],
+        [{"id": "F-1", "status": "open"}],
+        changed_files=["src/Vault.sol"], sources={"src/Vault.sol": VAULT},
+        changes=changes, in_scope=["src/Vault.sol"], repo=repo,
+        hunks={"src/Vault.sol": hunk}, output_dir=out / "p10_monitoring", **kw)
+
+
+def test_change_classifier_keyless_unchanged(keyless, repo, tmp_path):
+    from audit_core.reaudit_delta import run_reaudit_delta
+
+    plain = run_reaudit_delta([], [], changed_files=["src/Vault.sol"],
+                              sources={"src/Vault.sol": VAULT}, in_scope=["src/Vault.sol"])
+    with_inputs = _delta(repo, tmp_path / "o", BODY_HUNK)
+    assert with_inputs["changeDecisions"] == plain["changeDecisions"]
+    assert "jev" not in _keys(with_inputs)
+
+
+def test_change_classifier_from_the_diff(keyed, repo, tmp_path):
+    def rule(name, q, state):
+        diff = state.get("diff", "")
+        if name == "action":
+            return ("no-op", 0.9) if "// tidy" in diff else ("diff-aware-audit", 0.9)
+        if name == "reAuditPhase":
+            return ("4", 0.9)
+        return None
+
+    keyed(rule)
+    comment = _delta(repo, tmp_path / "a", COMMENT_HUNK)["changeDecisions"][0]
+    assert comment["action"] == "no-op" and comment["reAuditPhase"] == ""
+    assert comment["jev"]["action"]["heuristicValue"] == "diff-aware-audit"
+    body = _delta(repo, tmp_path / "b", BODY_HUNK)["changeDecisions"][0]
+    assert body["action"] in ("diff-aware-audit", "full-reaudit", "re-scope")
+    assert body["reAuditPhase"] == "4"
+    _ids_resolve({"d": [comment]}, tmp_path / "a")
+
+
+def test_change_classifier_states_carry_the_code(keyed, repo, tmp_path):
+    fake = keyed(lambda n, q, s: ("re-scope", 0.4) if n == "action" else None)
+    d = _delta(repo, tmp_path / "o", BODY_HUNK,
+               changes=[{"change": "upgrade", "kind": "upgrade", "contract": "Vault"}])
+    state = next(c[0] for c in fake.calls if c[0].get("diff"))
+    assert "withdraw" in state["functions"]
+    assert state["baselineFindings"][0]["id"] == "F-1"
+    # Unconfident: the rule's decision stands, the answer is on the record.
+    assert [c["action"] for c in d["changeDecisions"]] == ["re-scope", "diff-aware-audit"]
+    assert all(c["jev"]["action"]["label"] == "unknown" for c in d["changeDecisions"])
+
+
+def test_out_of_scope_change_is_not_asked(keyed, repo, tmp_path):
+    from audit_core.reaudit_delta import run_reaudit_delta
+
+    fake = keyed()
+    d = run_reaudit_delta([], [], changed_files=["src/Other.sol"], in_scope=["src/Vault.sol"],
+                          repo=repo, output_dir=tmp_path / "o")
+    assert d["changeDecisions"][0]["action"] == "no-op"
+    assert fake.calls == []
+
+
+# ── 10.12 re-audit delta pairing (#3895) ───────────────────────────────────
+
+BASE = [{"id": "F-1", "title": "withdraw drains", "status": "open", "file": "src/Vault.sol",
+         "line": 9},
+        {"id": "F-2", "title": "fee rounding", "status": "open", "file": "src/Fee.sol"}]
+CUR = [{"id": "F-7", "title": "withdraw can drain the vault", "status": "open",
+        "file": "src/Vault.sol", "line": 9}]
+
+
+def test_pairing_keyless_is_id_only(keyless, repo, tmp_path):
+    from audit_core.reaudit_delta import diff_findings, run_reaudit_delta
+
+    d = run_reaudit_delta(BASE, CUR, repo=repo, output_dir=tmp_path / "o")
+    assert d["new"] == ["F-7"] and d["newlyFixed"] == ["F-1", "F-2"]
+    assert "outOfRescannedScope" not in d and "jev" not in d
+    rest = {k: v for k, v in d.items() if k not in ("scope", "changeDecisions")}
+    assert rest == diff_findings(BASE, CUR)
+
+
+def test_pairing_and_missing_classification(keyed, repo, tmp_path):
+    from audit_core.reaudit_delta import run_reaudit_delta
+
+    def rule(name, q, state):
+        bid = state["baseline"]["id"]
+        if name.startswith("same_"):
+            return 0.95 if bid == "F-1" else 0.05
+        if name == "missing":
+            return ("out-of-rescanned-scope", 0.9)
+        return None
+
+    keyed(rule)
+    d = run_reaudit_delta(BASE, CUR, changed_files=["src/Vault.sol"],
+                          repo=repo, output_dir=tmp_path / "o")
+    assert "F-7" not in d["new"] and "F-1" not in d["newlyFixed"]
+    assert d["stillOpen"] == ["F-7"]
+    assert d["paired"] == [{"currentId": "F-7", "baselineId": "F-1"}]
+    assert d["outOfRescannedScope"] == ["F-2"] and d["newlyFixed"] == []
+    assert d["jev"]["pairs"]["F-7"]["baselineId"] == "F-1"
+    assert d["jev"]["missing"]["F-2"]["heuristicValue"] == "fixed"
+    _ids_resolve(d, tmp_path / "o")

@@ -164,7 +164,13 @@ def _index(findings: list[dict]) -> dict[str, dict]:
     return out
 
 
-def diff_findings(baseline: list[dict], current: list[dict]) -> dict:
+def diff_findings(
+    baseline: list[dict],
+    current: list[dict],
+    *,
+    pairs: dict[str, str] | None = None,
+    missing: dict[str, str] | None = None,
+) -> dict:
     """Bucket findings into new / changed / still-open / newly-fixed.
 
     Matching is by finding id. For an id present in both runs the transition
@@ -180,9 +186,24 @@ def diff_findings(baseline: list[dict], current: list[dict]) -> dict:
     An id only in the current run is ``new``. A baseline id absent from the
     current run is treated as ``newlyFixed`` when it was open (the re-scan of the
     changed surface no longer reports it) and otherwise carried forward.
+
+    Id-only matching read a renumbered finding as one ``new`` plus one
+    ``newlyFixed``, and counted a finding whose file was never re-scanned as
+    fixed. The typed model (10.12) supplies the two corrections, and nothing
+    else does: *pairs* maps a current id to the baseline id it is the same
+    issue as, and the pair is bucketed as if the ids matched; *missing* maps
+    an unmatched open baseline id to ``out-of-rescanned-scope`` or
+    ``merged-renamed``, which then lands in its own bucket instead of
+    ``newlyFixed``. Without either, the output is exactly the id-only one.
+    (#3895)
     """
     base_idx = _index(baseline)
     cur_idx = _index(current)
+    pairs = {c: b for c, b in (pairs or {}).items() if c in cur_idx and b in base_idx}
+    missing = missing or {}
+    paired_base = set(pairs.values())
+    out_of_scope: list[str] = []
+    merged: list[str] = []
 
     new: list[str] = []
     changed: list[dict] = []
@@ -191,7 +212,7 @@ def diff_findings(baseline: list[dict], current: list[dict]) -> dict:
     carried: list[str] = []
 
     for fid, cur in cur_idx.items():
-        base = base_idx.get(fid)
+        base = base_idx.get(pairs[fid]) if fid in pairs else base_idx.get(fid)
         if base is None:
             new.append(fid)
             continue
@@ -210,10 +231,18 @@ def diff_findings(baseline: list[dict], current: list[dict]) -> dict:
             carried.append(fid)
 
     for fid, base in base_idx.items():
-        if fid in cur_idx:
+        if fid in cur_idx or fid in paired_base:
             continue
         # Present at baseline, gone from the current run.
-        (newly_fixed if _is_open(base) else carried).append(fid)
+        why = missing.get(fid, "fixed")
+        if not _is_open(base):
+            carried.append(fid)
+        elif why == "out-of-rescanned-scope":
+            out_of_scope.append(fid)
+        elif why == "merged-renamed":
+            merged.append(fid)
+        else:
+            newly_fixed.append(fid)
 
     new.sort()
     still_open.sort()
@@ -228,7 +257,7 @@ def diff_findings(baseline: list[dict], current: list[dict]) -> dict:
         "newlyFixed": len(newly_fixed),
         "carriedForward": len(carried),
     }
-    return {
+    out = {
         "counts": counts,
         "new": new,
         "changed": changed,
@@ -236,6 +265,15 @@ def diff_findings(baseline: list[dict], current: list[dict]) -> dict:
         "newlyFixed": newly_fixed,
         "carriedForward": carried,
     }
+    if pairs or missing:
+        out_of_scope.sort()
+        merged.sort()
+        counts["outOfRescannedScope"] = len(out_of_scope)
+        counts["mergedOrRenamed"] = len(merged)
+        out["outOfRescannedScope"] = out_of_scope
+        out["mergedOrRenamed"] = merged
+        out["paired"] = [{"currentId": c, "baselineId": b} for c, b in sorted(pairs.items())]
+    return out
 
 
 # ── per-change re-audit decision ────────────────────────────────────────────
@@ -353,6 +391,10 @@ def run_reaudit_delta(
     sources: dict[str, str] | None = None,
     changes: list[dict] | None = None,
     in_scope: list[str] | None = None,
+    repo: object = None,
+    hunks: dict[str, str] | None = None,
+    invariants: dict | None = None,
+    output_dir: object = None,
 ) -> dict:
     """Assemble the ``reaudit-delta.json`` artefact.
 
@@ -366,6 +408,12 @@ def run_reaudit_delta(
     supplies (``{"change", "kind", "contract"|"file"}``). *in_scope* is the
     engagement's ``scope.inScope`` list; without it no change is called
     ``no-op``. (#3909)
+
+    *repo*, *hunks* (changed file to its ``git diff`` text), *invariants* and
+    *output_dir* feed the typed-decision consumers, which run only with
+    ``TYPESAFE_API_KEY`` set: 10.7 classifies each change from its diff and the
+    code it touches (#3890), 10.12 pairs renumbered findings and says why a
+    baseline finding vanished (#3895). Without the key they are unused.
     """
     changed = list(changed_files or [])
     scope: dict = {
@@ -384,10 +432,65 @@ def run_reaudit_delta(
         *[c for c in (changes or []) if isinstance(c, dict)],
         *({"change": f, "kind": "code-change", "file": f} for f in sorted(changed)),
     ]
-    decisions = [
-        _strip_empty_jev(asdict(classify_change(c, in_scope=in_scope, sources=sources)))
-        for c in all_changes
-    ]
+    decided = [classify_change(c, in_scope=in_scope, sources=sources) for c in all_changes]
 
-    delta = diff_findings(baseline_findings, current_findings)
-    return {"scope": scope, "changeDecisions": decisions, **delta}
+    from audit_core import jev
+
+    pairs: dict[str, str] | None = None
+    missing: dict[str, str] | None = None
+    records: dict = {}
+    if jev.enabled():
+        from audit_core.phases.p10_monitoring import jev_p10
+
+        sess = jev_p10.session(output_dir)
+        # The rule's decision is the fallback the model's answer sits beside;
+        # a change the scope rule called no-op is a scope fact, not asked.
+        jev_p10.classify_changes(
+            repo, all_changes, decided, hunks=hunks, baseline=baseline_findings,
+            invariants=invariants, sess=sess)
+        base_idx, cur_idx = _index(baseline_findings), _index(current_findings)
+        gone = [(b, f) for b, f in base_idx.items() if b not in cur_idx and _is_open(f)]
+        new = [(c, f) for c, f in cur_idx.items() if c not in base_idx]
+        if gone:
+            pairs, missing, records = jev_p10.pair_findings(
+                repo, gone, new, scope["reAuditScope"], list(cur_idx), sess)
+
+    decisions = [_strip_empty_jev(asdict(d)) for d in decided]
+    delta = diff_findings(baseline_findings, current_findings, pairs=pairs, missing=missing)
+    out = {"scope": scope, "changeDecisions": decisions, **delta}
+    if records:
+        out["jev"] = records
+    return out
+
+
+def reaudit_jev_inputs(
+    repo: object, output_dir: object, since: str | None, until: str | None,
+    changed: list[str],
+) -> dict:
+    """The typed-decision kwargs of :func:`run_reaudit_delta` (10.7, 10.12).
+
+    One helper for the CLI and the MCP tool, so the two read the same inputs.
+    Empty without ``TYPESAFE_API_KEY``: no diff is read and the call is the
+    one it was before the model existed. (#3890, #3895)
+    """
+    import json
+    from pathlib import Path
+
+    from audit_core import jev
+
+    if not jev.enabled():
+        return {}
+    from audit_core.gitdiff import file_hunks
+
+    out = Path(str(output_dir))
+    try:
+        invariants = json.loads(
+            (out / "p2_threat_modeling" / "invariants.json").read_text(errors="replace"))
+    except (OSError, ValueError):
+        invariants = None
+    return {
+        "repo": repo,
+        "hunks": file_hunks(Path(str(repo)), since, until, changed) if since and changed else {},
+        "invariants": invariants if isinstance(invariants, dict) else None,
+        "output_dir": out / "p10_monitoring",
+    }
