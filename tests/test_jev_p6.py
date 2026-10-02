@@ -514,3 +514,90 @@ def test_apply_fills_blank_fields_with_their_records_and_never_clobbers(keyed, t
     assert by_id["CAND-001"]["jev"]["invariantViolated"]["decisionId"].startswith("JEV-")
     assert by_id["CAND-002"]["invariantViolated"] == "invariant_feeBounded"
     assert "jev" not in by_id["CAND-002"]
+
+
+# ── 6.11 refutation ────────────────────────────────────────────────────────
+
+TRIAGED_611 = {"findings": [
+    {"id": "F-001", "title": "fee bound", "severity": "high",
+     "notes": "the fee cap is not documented anywhere"},
+    {"id": "F-002", "title": "rounding dust", "severity": "high",
+     "justification": "intended behaviour: dust stays in the vault"},
+]}
+
+VALIDATED_611 = {"findings": [{"id": "CAND-001", "sourceId": "F-002",
+                               "poc": {"verified": True}}],
+                 "discarded": []}
+
+
+def _refute(tmp_path, test_results=None):
+    from audit_core.phases.p6_exploit_development.refutation_proposals import (
+        prepare_refutation_tasks,
+    )
+
+    return prepare_refutation_tasks(
+        VALIDATED_611, TRIAGED_611, test_results or {}, output_dir=_out(tmp_path),
+        repo=_repo(tmp_path))
+
+
+def _611_rule(name, q, state):
+    text = json.dumps(state)
+    if name == "argument":
+        return 0.05 if "not documented" in text else 0.95
+    if name == "refuted":
+        return 0.9
+    if name == "proposedSeverity":
+        return 3.0
+    return None
+
+
+def test_refutation_keyless_keeps_the_marker_pass(keyless, tmp_path):
+    tasks = _refute(tmp_path)["tasks"]
+    # "not documented" contains the marker "documented": today's behaviour.
+    assert {t["conclusionId"] for t in tasks} == {"F-001", "F-002"}
+    assert "jev" not in _keys(tasks)
+
+
+def test_not_documented_is_not_a_candidate_when_the_model_answers(keyed, tmp_path):
+    keyed(_611_rule)
+    tasks = {t["conclusionId"]: t for t in _refute(tmp_path)["tasks"]}
+    assert "F-001" not in tasks
+    benign = tasks["F-002"]
+    assert benign["kind"] == "benign-argument"
+    assert benign["jev"]["candidate"]["heuristicValue"] == "intended behaviour"
+
+
+def test_passing_poc_is_never_prescored_refuted(keyed, tmp_path):
+    fake = keyed(_611_rule)
+    tasks = {t["conclusionId"]: t for t in _refute(tmp_path)["tasks"]}
+    # F-002 is the source of a poc-verified finding.
+    assert "refuted" not in tasks["F-002"]["jev"]
+    assert tasks["F-002"]["jev"]["proposedSeverity"]["decisionId"].startswith("JEV-")
+    assert all("refuted" not in qs for st, qs in fake.calls if '"F-002"' in json.dumps(st)
+               and "conclusion" in st)
+
+
+def test_a_prescore_without_rationale_is_a_reopen_signal_only(keyless, tmp_path):
+    from audit_core.phases.p6_exploit_development.refutation_proposals import (
+        apply_refutation_verdicts,
+    )
+
+    rec = {"decisionId": "JEV-0000000000000000", "primitive": "noul",
+           "answer": 0.9, "probability": 0.9}
+    out = apply_refutation_verdicts(
+        [{"conclusionId": "F-001", "refuted": True, "jev": {"refuted": rec}},
+         {"conclusionId": "F-003", "refuted": True, "rationale": "the cap is unchecked"}],
+        output_dir=_out(tmp_path))
+    assert [v["conclusionId"] for v in out["verdicts"]] == ["F-003"]
+    assert out["jev"]["reopenSignals"][0]["conclusionId"] == "F-001"
+
+
+def test_degraded_rows_are_not_a_green_run(keyless, tmp_path):
+    tr = {"testRuns": [{"tool": "echidna", "result": "skipped", "degraded": True}],
+          "violations": []}
+    tasks = _refute(tmp_path, tr)["tasks"]
+    assert "vacuous-green" not in {t["kind"] for t in tasks}
+    tr["testRuns"].append({"tool": "forge", "result": "pass"})
+    tasks = _refute(tmp_path, tr)["tasks"]
+    green = next(t for t in tasks if t["kind"] == "vacuous-green")
+    assert green["context"]["tools"] == ["forge"]

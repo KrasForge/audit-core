@@ -6419,6 +6419,12 @@ class RefutationTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: Typed-model pre-scores (6.11, #3854): why the task exists when the
+    #: model chose it (``candidate``, beside the marker that would have), the
+    #: ``refuted`` Noul and the ``proposedSeverity`` Score. A pre-score only:
+    #: ``rationale`` and ``attackPath`` stay the agent's, and a typed verdict
+    #: with no rationale never closes anything. Absent when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6436,6 +6442,10 @@ class RefutationApplyResult(_Artefact):
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
     notes: str = ""
+    #: ``reopenSignals``: typed pre-scored verdicts that arrived with no
+    #: ``rationale``, so they were not applied and are surfaced as re-open
+    #: signals for the auditor instead (6.11, #3854). Absent when none arrived.
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 7A — Automated Severity Prep ───────────────────────────────────
