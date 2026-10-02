@@ -318,7 +318,10 @@ def _model_top_keys(cls: type) -> set[str]:
     """Extract top-level field names from a dataclass."""
     if not dataclasses.is_dataclass(cls):
         return set()
-    return {f.name for f in dataclasses.fields(cls)}
+    # ``jev`` is written only beside a typed-model answer and dropped when
+    # empty, so a keyless artifact, and so a template, never carries it.
+    # (#3711, #3742)
+    return {f.name for f in dataclasses.fields(cls)} - {"jev"}
 
 
 def _inner_type(tp: type) -> type | None:
@@ -343,6 +346,8 @@ def _model_keys_recursive(cls: type, prefix: str = "", _seen: set | None = None)
     _seen = _seen | {cls}
     hints = typing.get_type_hints(cls)
     for f in dataclasses.fields(cls):
+        if f.name == "jev":
+            continue  # never in a keyless artifact; see _model_top_keys
         full = f"{prefix}.{f.name}" if prefix else f.name
         keys.add(full)
         tp = hints.get(f.name, f.type)
@@ -386,7 +391,25 @@ def _example_paths(d: dict, prefix: str = "") -> set[str]:
 # Model key paths deliberately left undeclared in their template. Every entry
 # needs a reason — an omission recorded here is a decision; anything else is
 # drift and fails `test_template_documents_every_model_field`. (#2202, #2220)
-_UNDECLARED_OK: dict[tuple[str, str], set[str]] = {}
+_UNDECLARED_OK: dict[tuple[str, str], set[str]] = {
+    # Typed-decision model fields (#3717). A run without TYPESAFE_API_KEY
+    # never writes them: `jev` is dropped while empty by `_Artefact.to_dict`,
+    # and `triageClass` / `proposedFindingId` by
+    # `DynamicAnalysisResults.to_dict`. Putting them in the golden template
+    # with empty values would document a key no keyless artifact carries.
+    ("p5_dynamic_analysis", "test-results.json"): {
+        "testRuns.jev", "testRuns.triageClass", "violations.jev",
+        "violations.proposedFindingId", "violations.triageClass"},
+    ("p5_dynamic_analysis", "gas-dos.json"): {"hotspots.jev"},
+    ("p5_dynamic_analysis", "invariants-consolidated.json"): {"invariants.jev"},
+    ("p5_dynamic_analysis", "mutation-results.json"): {"survivors.jev"},
+    ("p5_dynamic_analysis", "reference-differential.json"): {"divergences.jev"},
+    # The 6.5 red-team answer (#3824): `ExploitValidation.to_dict` drops the
+    # three keys from a check the model did not answer.
+    ("p6_exploit_development", "exploit-validation.json"): {
+        "redTeamChecklists.checks.answer", "redTeamChecklists.checks.decisionId",
+        "redTeamChecklists.checks.probability"},
+}
 
 # Artefact-level template keys that no model declares. Each needs a reason.
 #

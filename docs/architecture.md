@@ -8,7 +8,7 @@ module map, the artifact flow, and the data model.
 
 ## The reasoning-layer boundary
 
-**The framework makes no LLM API calls.** It is the tooling and data layer: it
+**The framework makes no generative-model calls.** It is the tooling and data layer: it
 runs analyzers, writes typed artifacts to disk, and exposes tools that sequence
 those steps. An LLM agent (Claude Code, driving the MCP server) is the
 *reasoning* layer. It decides which tool to run next, reads the artifact each one
@@ -16,7 +16,7 @@ produces, interprets findings, forms hypotheses, and writes the prose. This
 separation is deliberate and load-bearing:
 
 - The pipeline is deterministic and inspectable. The same inputs and
-  installed tools give the same artifacts, independent of any model.
+  installed tools give the same artifacts, independent of any generative model.
 - The agent's context is the scarce resource, so the framework is built to spend
   it well. Phase gating, terse returns and the source skeleton (see
   [tool-surface.md](tool-surface.md)) all exist to keep the agent lean.
@@ -25,6 +25,20 @@ separation is deliberate and load-bearing:
   `prepare_*` tool emits a task list, the agent fills it in, and an `apply_*`
   tool folds the decisions back with an audit trail. The framework never guesses
   those. It scaffolds the decision and records the answer.
+
+The boundary is about *generation*, not about models as such. A non-generative
+model, one that returns a typed label, score or probability over state the
+framework supplies (a classifier, or a typed-decision model such as TypeSafe's
+Jev), is an external tool like Slither or Halmos and is wired the same way:
+opt-in behind an API-key env var, reported by `tools_report`, skipped with a
+`skippedReason` when the key is absent, and every answer recorded with the
+question, the probability and the model version. Its output ranks and
+pre-scores. It is never a finding on its own, and an `apply_*` tool never lets
+it clobber an auditor's or the agent's decision. Two consequences follow. A run
+that used such a model is no longer reproducible bit-for-bit from the installed
+tools alone, so it records the model in `coverageLimitations`. And it sends
+target source to a third party, which matters on a private engagement, so the
+tool stays off until the key is set.
 
 ## The engine + packs model
 
@@ -66,7 +80,7 @@ Two mechanisms keep them from drifting:
 - **`_SCAN_SPECS` (cli) and `_SCAN_TOOL_SPECS` (mcp)** are twin tables registering
   the `*-scan` and `*_scan` detectors, guarded by
   `tests/test_cli_mcp_scan_parity.py`. `tests/test_readme_counts.py` holds the
-  `265 CLI subcommands` / `266 MCP tools` headline counts to the live surface.
+  `266 CLI subcommands` / `267 MCP tools` headline counts to the live surface.
 
 ```
         CLI  (cli.py, 248 core subcmds)        MCP  (mcp_server.py, 249 tools)
@@ -87,7 +101,7 @@ Engine core (`src/audit_core/`):
 
 | Module | Responsibility |
 |---|---|
-| `cli.py` | The argparse front-end (`build_parser`, `_SCAN_SPECS`, `_register_language_packs`); 265 core subcommands |
+| `cli.py` | The argparse front-end (`build_parser`, `_SCAN_SPECS`, `_register_language_packs`); 266 core subcommands |
 | `mcp_server.py` | The FastMCP front-end; 239 tools, `audit://` resources, phase gating, terse returns, `_SCAN_TOOL_SPECS` |
 | `mcp_phases.py` | Tags each tool into a group (`p0`..`p10`, `core`, `p3-scan:*`) and computes the visible set for `set_phase` |
 | `phase_inputs.py` | Declarative producer-to-consumer contract per phase; the single input resolver both front-ends use |

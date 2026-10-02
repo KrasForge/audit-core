@@ -111,6 +111,21 @@ _CATEGORIES: tuple[Category, ...] = (
 
 CATEGORIES: dict[str, Category] = {c.id: c for c in _CATEGORIES}
 
+#: Pack category → the p3 ``circom_scan`` shape id it is reported under in
+#: ``static-analysis.json``. The p3 ids follow the house `<domain>-<shape>`
+#: convention every other ``*_scan`` detector uses; the pack ids are the
+#: category names `pack_bridge` resolves titles from. One table so the shape
+#: vocabulary is defined once — #3706's acceptance — and a check added to the
+#: pack without a row here is not silently surfaced in p3 under an invented id.
+#: (#3705)
+SCAN_SHAPES: dict[str, str] = {
+    "under-constrained": "circom-unconstrained-assignment",
+    "assert-not-constraint": "circom-assert-not-constraint",
+    "range-check-missing": "circom-missing-range-check",
+    "unconstrained-division": "circom-unconstrained-division",
+    "public-signal-binding": "circom-public-signal-unconstrained",
+}
+
 
 def ids() -> list[str]:
     """Every category id, in declaration order."""

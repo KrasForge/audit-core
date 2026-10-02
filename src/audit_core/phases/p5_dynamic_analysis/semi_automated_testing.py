@@ -2236,10 +2236,22 @@ def triage_invariants(
     test_prep: dict,
     invariants_json: dict,
     threat_model: dict,
+    *,
+    repo: Path | None = None,
+    output_dir: Path | None = None,
 ) -> list[TriagedInvariant]:
-    """5B.4 — Classify all candidate invariants for testing."""
+    """5B.4 — Classify all candidate invariants for testing.
+
+    The verdict and the lane are the heuristics they always were. With the
+    typed-decision model on, each test-worthy row also carries a
+    test-worthiness probability, a lane Choice, and a paraphrase proposal
+    (:func:`_jev_triage`); *repo* and *output_dir* are only read for that.
+    """
     triaged: list[TriagedInvariant] = []
     seen_properties: set[str] = set()
+    #: index into `triaged` -> what the model is asked with. Test-worthy rows
+    #: only: an exact duplicate folds without a model call. (#3725)
+    metas: dict[int, dict] = {}
 
     # 5A discovered invariants
     for inv in test_prep.get("discoveredInvariants") or []:
@@ -2260,6 +2272,9 @@ def triage_invariants(
             )
             continue
         seen_properties.add(norm)
+        metas[len(triaged)] = {
+            "category": inv.get("category", ""), "origin": inv.get("source", ""),
+            "contract": str(inv.get("contract") or "")}
         triaged.append(
             TriagedInvariant(
                 property=prop,
@@ -2289,6 +2304,9 @@ def triage_invariants(
                 )
                 continue
             seen_properties.add(norm)
+            metas[len(triaged)] = {
+                "category": category, "origin": "p2 invariants.json",
+                "contract": str(inv.get("contract") or "")}
             triaged.append(
                 TriagedInvariant(
                     property=desc,
@@ -2311,6 +2329,8 @@ def triage_invariants(
         if norm in seen_properties:
             continue
         seen_properties.add(norm)
+        metas[len(triaged)] = {"category": "hypothesis", "origin": "threat model",
+                               "contract": ""}
         triaged.append(
             TriagedInvariant(
                 property=prop,
@@ -2320,12 +2340,131 @@ def triage_invariants(
             )
         )
 
+    _jev_triage(triaged, metas, repo=repo, output_dir=output_dir)
+
     _log(
         f"triaged {len(triaged)} invariants: "
         f"{sum(1 for t in triaged if t.verdict == 'test-worthy')} test-worthy, "
         f"{sum(1 for t in triaged if t.verdict == 'duplicate')} duplicate"
     )
     return triaged
+
+
+# ── 5B.4 typed-decision pass (#3725, #3728) ─────────────────────────────────
+
+#: The four 5C lanes `_assign_testing_lane` chooses between.
+_TESTING_LANES: dict[str, str] = {
+    "5C.3": "Foundry stateful invariant test: an accounting, solvency or "
+            "safety predicate checked after every call",
+    "5C.5": "deep stateful fuzzing: a multi-step, economic, lifecycle or "
+            "temporal property that needs long call sequences",
+    "5C.7": "formal verification: a bounded mathematical or range property "
+            "a prover can decide",
+    "5C.8": "adversarial harness: an authorization or access-control property "
+            "tested by calling as an unprivileged actor",
+}
+
+_CHECKABLE = (
+    "Is this sentence a checkable state predicate over the contract's state: "
+    "a condition a test could assert after any call, using values the "
+    "contract stores or exposes? A design goal, an assumption about the "
+    "environment, or a description of an attack is not.")
+
+_LANE = (
+    "Which testing lane fits this invariant best? Choose by what it would "
+    "take to falsify it, not by its category label.")
+
+_PARAPHRASE = (
+    "Does this invariant state the same property as one of the earlier "
+    "invariants listed, in different words? Pick that invariant, or none.")
+
+#: Earlier rows offered as paraphrase candidates. A Choice carries at most 255
+#: labels; the nearest earlier rows are the likeliest restatements.
+_MAX_PARAPHRASE_CANDIDATES = 60
+_WORKSPACE = "p5_dynamic_analysis/test-workspace.json#triagedInvariants"
+
+
+def _jev_triage(
+    triaged: list[TriagedInvariant],
+    metas: dict[int, dict],
+    *,
+    repo: Path | None,
+    output_dir: Path | None,
+) -> None:
+    """Put the typed answers beside each test-worthy row, in place. (#3725, #3728)
+
+    One request per row carries every question about it: is it a checkable
+    state predicate (a probability beside the verdict, which is NOT changed),
+    which lane (fills ``assignedTo`` only when confident, with the lookup kept
+    as ``heuristicValue``), and which earlier row it paraphrases (a
+    ``duplicateOf`` proposal: the row is kept, never deleted). Off: no-op.
+    """
+    from audit_core import jev
+    from audit_core.jev import Choice, Noul
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    if not jev.enabled() or not metas:
+        return
+    contracts = {m["contract"] for m in metas.values() if m.get("contract")}
+    skeletons: dict[str, str] = {}
+    if repo is not None and contracts:
+        from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+        sources = gather_sources(Path(repo))
+        skeletons = {c: jev_p5.contract_skeleton(sources, c) for c in contracts}
+
+    order = sorted(metas)
+    requests = []
+    for pos, idx in enumerate(order):
+        row, meta = triaged[idx], metas[idx]
+        earlier = [
+            j for j in order[:pos]
+            if not (meta.get("contract") and metas[j].get("contract")
+                    and metas[j]["contract"] != meta["contract"])
+        ][-_MAX_PARAPHRASE_CANDIDATES:]
+        qs: dict = {
+            "testWorthy": Noul(_CHECKABLE, true="a checkable state predicate",
+                               false="not a predicate a test can assert"),
+            "lane": Choice.of(_LANE, _TESTING_LANES),
+        }
+        if earlier:
+            options = {f"T{j}": triaged[j].property[:300] for j in earlier}
+            options["none"] = "it states a property none of them states"
+            qs["duplicateOf"] = Choice.of(_PARAPHRASE, options)
+        state = {
+            "invariant": row.property, "source": meta.get("origin", ""),
+            "category": meta.get("category", ""),
+        }
+        if meta.get("contract"):
+            state["contract"] = meta["contract"]
+            state["contract_context"] = skeletons.get(meta["contract"], "")
+        requests.append((state, qs, f"{_WORKSPACE}[{idx}]"))
+    results = jev_p5.ask_rows(requests, output_dir=output_dir)
+
+    for idx, res in zip(order, results, strict=True):
+        if not res:
+            continue
+        row = triaged[idx]
+        rec = dict(row.jev)
+        a = res.get("testWorthy")
+        if a is not None:
+            rec["testWorthy"] = a.record(state=jev.noul_state(a),
+                                         heuristicValue=row.verdict)
+        lane = res.get("lane")
+        if lane is not None:
+            heuristic = row.assignedTo
+            label = jev.choice_label(lane)
+            if label in _TESTING_LANES:
+                row.assignedTo = label
+            rec["lane"] = lane.record(heuristicValue=heuristic)
+        dup = res.get("duplicateOf")
+        if dup is not None:
+            label = jev.choice_label(dup)
+            extra = {}
+            if label.startswith("T") and label[1:].isdigit():
+                extra["proposedProperty"] = triaged[int(label[1:])].property
+            rec["duplicateOf"] = dup.record(**extra)
+        row.jev = rec
 
 
 # ── 5B.5  Result Aggregation ────────────────────────────────────────────
@@ -2451,6 +2590,56 @@ def _invariant_match_key(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", stripped.lower())
 
 
+#: A Choice carries at most 255 labels; one is ``none``.
+_MAX_RUN_CANDIDATES = 254
+
+_RUN_MATCH = (
+    "Which of the listed test or harness runs checks this invariant? The run "
+    "names are function names (invariant_x, check_x, echidna_x); the "
+    "invariant is prose. Pick the run that asserts this property, or none.")
+
+
+def _jev_match_runs(
+    untested: list[str], run_names: list[str], *, output_dir: Path | None,
+) -> list[dict]:
+    """Pair each key-unmatched invariant with a run by Choice. (#3779)
+
+    ``_invariant_match_key`` pairs prose with a harness name only when both
+    reduce to the same token, so any rename between the two left the
+    invariant counted untested. One Choice per such invariant over the decided
+    runs' names plus ``none``. A confident run name is a match; ``none`` or a
+    low-confidence answer leaves the invariant untested. Every answer is
+    returned as a row with its record, matched or not. Off, or with no run to
+    choose from: ``[]``, and nothing is asked.
+    """
+    from audit_core import jev
+    from audit_core.jev import Choice
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    if not jev.enabled() or not untested or not run_names:
+        return []
+    if len(run_names) > _MAX_RUN_CANDIDATES:
+        return []
+    options: dict[str, str | None] = dict.fromkeys(run_names)
+    options["none"] = "no listed run checks this invariant"
+    question = {"run": Choice.of(_RUN_MATCH, options)}
+    results = jev_p5.ask_rows(
+        [({"invariant": text, "runs": run_names}, question,
+          f"p5_dynamic_analysis/test-workspace.json#aggregatedResults.untestedInvariants[{i}]")
+         for i, text in enumerate(untested)],
+        output_dir=output_dir)
+    out: list[dict] = []
+    for text, res in zip(untested, results, strict=True):
+        a = res.get("run") if res else None
+        if a is None:
+            continue
+        label = jev.choice_label(a)
+        matched = label in options and label != "none"
+        out.append({"invariant": text, "run": label if matched else "",
+                    "matched": matched, **a.record()})
+    return out
+
+
 def aggregate_results(
     output_dir: Path | None,
     test_prep: dict,
@@ -2492,6 +2681,8 @@ def aggregate_results(
         if Path(path).name not in _OWN_CONFIG_BASENAMES
     ]
     tested_keys: set[str] = set()
+    #: The decided runs' own names, for the typed match below. (#3779)
+    tested_names: list[str] = []
     run_coverages: list[float] = []
 
     for path, fmt in detected:
@@ -2512,6 +2703,8 @@ def aggregate_results(
                 key = _invariant_match_key(r.property)
                 if key and r.result != "inconclusive":
                     tested_keys.add(key)
+                    if r.property not in tested_names:
+                        tested_names.append(r.property)
                 # The #1810 percentage guard was applied only inside
                 # `_baseline_coverage_pct`, never on the run side, so a
                 # `SuiteRun.coverage` string embedding a *count*
@@ -2532,13 +2725,21 @@ def aggregate_results(
     # (#1128). ``discoveredInvariants`` already carries every seeded source
     # (template + LLM), so all are considered here.
     discovered = test_prep.get("discoveredInvariants") or []
-    untested_count = 0
+    untested_texts: list[str] = []
     for inv in discovered:
         if isinstance(inv, dict):
-            key = _invariant_match_key(inv.get("property", "") or "")
+            text = inv.get("property", "") or ""
+            key = _invariant_match_key(text)
             if key and key not in tested_keys:
-                untested_count += 1
-    agg["untestedInvariants"] = untested_count
+                untested_texts.append(text)
+    # The exact key stays first and needs no model call. What it misses (a
+    # harness renamed away from the prose) is offered to the typed match, and
+    # only a confident pairing leaves the count. (#3779)
+    matches = _jev_match_runs(untested_texts, tested_names, output_dir=output_dir)
+    agg["untestedInvariants"] = len(untested_texts) - sum(
+        1 for m in matches if m["matched"])
+    if matches:
+        agg["jev"] = {"invariantRunMatches": matches}
 
     _log(
         f"aggregated {agg['totalCampaigns']} campaigns, "
@@ -2651,7 +2852,8 @@ def run_semi_automated_testing(
 
     # 5B.4
     _log("── 5B.4 Invariant Triage ──")
-    triaged = triage_invariants(test_prep, invariants_json, threat_model)
+    triaged = triage_invariants(test_prep, invariants_json, threat_model,
+                                repo=repo, output_dir=output_dir)
 
     # 5B.5
     _log("── 5B.5 Result Aggregation ──")

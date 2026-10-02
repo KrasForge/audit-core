@@ -23,11 +23,13 @@ import re
 from pathlib import Path
 from typing import NamedTuple
 
+from audit_core import jev as jev_mod
 from audit_core.models import EntrypointSweep, SurfaceConsequence, SurfaceSweep
 from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 from audit_core.phases.p3_automated_triage._solparse import line_of as _line_of
 from audit_core.phases.p3_automated_triage._solparse import strip_noncode
 from audit_core.runner import log
+from audit_core.source_bodies import match_brace
 
 PHASE = "4-surface-sweep"
 
@@ -197,15 +199,7 @@ def _func_bodies(text: str):
         semi = text.find(";", m.end() - 1)
         if brace == -1 or (semi != -1 and semi < brace):
             continue
-        depth, j = 0, brace
-        while j < len(text):
-            if text[j] == "{":
-                depth += 1
-            elif text[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            j += 1
+        j = match_brace(text, brace)
         yield _Func(
             name=m.group("special") if special else m.group("name"),
             params=m.group("sparams") if special else m.group("params"),
@@ -450,6 +444,244 @@ def _callee_consequences(
     return out
 
 
+# ── typed-model labels and rank (#3907, #3908) ──────────────────────────────
+#
+# Every label above is a regex: a sink kind from `_CONSEQUENCES`, a critical
+# write only when the variable is NAMED like owner / fee / balance, and
+# privilege from a guard spelling (#2459, #2460, #2482). With the model on,
+# each entrypoint is asked about from its own body, modifiers and callees:
+# privileged?, attacker-controlled?, a sink-kind Choice per consequence
+# statement, a "security-critical?" Noul per state write the name gate did not
+# admit, and one exposure Score that orders the sweep. All entrypoints of a
+# file go in one request. A confident answer replaces the regex label and the
+# regex label stays beside it as `heuristicValue`; an unsure one keeps it.
+
+#: The seven consequence kinds, as the sink-kind Choice offers them.
+SINK_KINDS: dict[str, str] = {
+    "external-call": "hands control to another contract",
+    "value-transfer": "moves tokens or ETH",
+    "mint-burn": "changes token supply or balances by mint or burn",
+    "delegatecall": "runs external code in this contract's context",
+    "selfdestruct": "can destroy the contract",
+    "state-write": "writes security-critical state",
+    _GUARD_KIND: "checks the caller's authority",
+}
+
+#: Exposure levels for the rank Score (#3908), lowest first. The four buckets
+#: map onto levels 4..1, so a missing Score sorts where its bucket always did.
+EXPOSURE_LEVELS: tuple[str, ...] = (
+    "none: nothing of value or privilege reachable",
+    "low: state an unprivileged caller can change, no value",
+    "moderate: value moves, behind a sound guard or bounded by the caller's own balance",
+    "high: an unprivileged caller steers value movement or a privileged setting",
+    "critical: an unprivileged caller can move others' value or seize a privilege",
+)
+_BUCKET_LEVEL = (4.0, 3.0, 2.0, 1.0)
+
+#: At most this many statements per entrypoint are asked about; past it the
+#: rest keep their regex label.
+_MAX_STATEMENTS = 24
+
+_ASSIGN_RE = re.compile(r"(?<![.\w])([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*(?:=(?!=)|\+=|-=)")
+_LOCAL_DECL_RE = re.compile(
+    r"\b[\w.]+(?:\[\])?\s+(?:memory\s+|storage\s+|calldata\s+)?([A-Za-z_]\w*)\s*[=;]")
+
+
+def _bucket(attacker: bool, multi: bool) -> int:
+    if attacker and multi:
+        return 0
+    if multi:
+        return 1
+    return 2 if attacker else 3
+
+
+def _order_key(bucket: int, jev_rec: dict) -> tuple[float, int]:
+    """Sort key: the exposure Score when answered, else the bucket's level."""
+    rank = (jev_rec or {}).get("rank") if isinstance(jev_rec, dict) else None
+    try:
+        level = float(rank["answer"]) if isinstance(rank, dict) else _BUCKET_LEVEL[bucket]
+    except (KeyError, TypeError, ValueError):
+        level = _BUCKET_LEVEL[bucket]
+    return -level, bucket
+
+
+def _neutral_writes(
+    body: str, base_line: int, pnames: list[str],
+) -> list[tuple[int, str, str]]:
+    """State writes the name-gated `_CRITICAL_WRITE_RE` did not admit.
+
+    ``(line, variable, snippet)`` for every assignment whose target is not a
+    parameter, a local declared in the body, or already a critical-write hit.
+    These are the candidates the "security-critical?" Noul is asked about.
+    """
+    locals_ = {m.group(1) for m in _LOCAL_DECL_RE.finditer(body)} | {p for p in pnames if p}
+    gated = {m.start() for m in _CRITICAL_WRITE_RE.finditer(body)}
+    out: list[tuple[int, str, str]] = []
+    seen: set[str] = set()
+    for m in _ASSIGN_RE.finditer(body):
+        name = m.group(1)
+        if m.start() in gated or name in locals_ or name in seen:
+            continue
+        seen.add(name)
+        out.append((base_line + body.count("\n", 0, m.start()), name,
+                    body[m.start():m.start() + 60].splitlines()[0].strip()))
+    return out
+
+
+def _callee_texts(fn: _Func, text: str, bodies: dict[str, _Func]) -> dict[str, str]:
+    """The same-file helpers *fn* reaches, to ``_CALLEE_DEPTH``, as source."""
+    out: dict[str, str] = {}
+    frontier = [(fn, 0)]
+    while frontier:
+        current, level = frontier.pop()
+        if level >= _CALLEE_DEPTH:
+            continue
+        for m in _INTERNAL_CALL_RE.finditer(current.body):
+            callee = bodies.get(m.group(1))
+            if callee is None or callee.name == fn.name or callee.name in out:
+                continue
+            out[callee.name] = text[callee.decl_pos:callee.brace_pos] + callee.body
+            frontier.append((callee, level + 1))
+    return out
+
+
+def _entrypoint_questions(i: int, n_cons: int, n_writes: int) -> dict:
+    from audit_core.jev import Choice, Noul, Score
+
+    k = f"e{i}"
+    qs: dict = {
+        f"{k}_privileged": Noul(
+            f"Is entrypoint {k} privileged: can only an owner, a role holder or "
+            f"another specific trusted caller reach its effects? A check on the "
+            f"caller's own record, or a pause check, is not privilege."),
+        f"{k}_attackerControlled": Noul(
+            f"Can an unprivileged caller of entrypoint {k} choose the receiver, "
+            f"the amount or another input that steers its effects?"),
+        f"{k}_rank": Score(
+            f"How much value or privilege does entrypoint {k} expose to an "
+            f"unprivileged caller?", EXPOSURE_LEVELS),
+    }
+    for j in range(n_cons):
+        qs[f"{k}_c{j}_kind"] = Choice.of(
+            f"Statement {k}.c{j}: which kind of security-relevant consequence "
+            f"is it?", {**SINK_KINDS, "unknown": "none of these, or unclear"})
+    for j in range(n_writes):
+        qs[f"{k}_w{j}_critical"] = Noul(
+            f"State write {k}.w{j}: is this write security-critical (authority, "
+            f"value, accounting, pricing or a limit an attacker would want to "
+            f"change), whatever the variable is named?")
+    return qs
+
+
+def _jev_label_entrypoints(
+    repo: Path,
+    entrypoints: list[EntrypointSweep],
+    labelled: list[tuple[int, str, str, _Func, dict[str, _Func], list[str]]],
+    output_dir: Path | None,
+) -> None:
+    """Ask the per-file requests and apply the answers in place. (#3907, #3908)"""
+    from audit_core import jev
+    from audit_core.jev_state import function_state
+
+    if not jev.enabled() or not labelled:
+        return
+    by_file: dict[str, list[tuple[int, str, _Func, dict[str, _Func], list[str]]]] = {}
+    for idx, path, text, fn, bodies, pnames in labelled:
+        by_file.setdefault(path, []).append((idx, text, fn, bodies, pnames))
+
+    reqs: list[tuple[dict, dict, dict]] = []
+    plans: list[list[tuple[int, list[SurfaceConsequence], list[tuple[int, str, str]]]]] = []
+    for path, rows in by_file.items():
+        contexts: dict[str, str] = {}
+        state_rows: list[dict] = []
+        questions: dict = {}
+        consumers: dict[str, str] = {}
+        plan: list[tuple[int, list[SurfaceConsequence], list[tuple[int, str, str]]]] = []
+        for i, (idx, text, fn, bodies, pnames) in enumerate(rows):
+            ep = entrypoints[idx]
+            if ep.contract and ep.contract not in contexts:
+                ctx = function_state(repo, path, ep.line)
+                contexts[ep.contract] = str(ctx.get("contract_context") or "")
+            cons = ep.consequences[:_MAX_STATEMENTS]
+            writes = _neutral_writes(
+                fn.body, _line_of(text, fn.brace_pos), pnames)[:_MAX_STATEMENTS]
+            k = f"e{i}"
+            state_rows.append({
+                "key": k, "contract": ep.contract, "function": ep.function,
+                "line": ep.line,
+                "source": text[fn.decl_pos:fn.brace_pos] + fn.body,
+                "callees": _callee_texts(fn, text, bodies),
+                "statements": [{"key": f"{k}.c{j}", "line": c.line, "snippet": c.snippet}
+                               for j, c in enumerate(cons)],
+                "stateWrites": [{"key": f"{k}.w{j}", "line": ln, "variable": var,
+                                 "snippet": snip}
+                                for j, (ln, var, snip) in enumerate(writes)],
+            })
+            base = f"p4_manual_review/surface-sweep.json#entrypoints[{ep.contract}.{ep.function}]"
+            for name, q in _entrypoint_questions(i, len(cons), len(writes)).items():
+                questions[name] = q
+                consumers[name] = f"{base}.{name.split('_', 1)[1]}"
+            plan.append((idx, cons, writes))
+        reqs.append(({"file": path, "contracts": contexts, "entrypoints": state_rows},
+                     questions, consumers))
+        plans.append(plan)
+
+    results = jev.ask_many(reqs, output_dir=output_dir, phase="p4")
+    for plan, res in zip(plans, results, strict=True):
+        if not res:
+            continue
+        for i, (idx, cons, writes) in enumerate(plan):
+            _apply_entrypoint(entrypoints[idx], f"e{i}", res, cons, writes)
+
+
+def _apply_entrypoint(
+    ep: EntrypointSweep, k: str, res: jev_mod.JevResult,
+    cons: list[SurfaceConsequence], writes: list[tuple[int, str, str]],
+) -> None:
+    """Fold one entrypoint's answers into its row. Pure over its arguments."""
+    from audit_core import jev
+
+    get = res.get
+    record: dict = {}
+    old_bucket = _bucket(ep.attackerControlled, ep.multiConsequence)
+    for attr in ("privileged", "attackerControlled"):
+        a = get(f"{k}_{attr}")
+        if a is None:
+            continue
+        old = bool(getattr(ep, attr))
+        state = jev.noul_state(a)
+        record[attr] = a.record(state=state, heuristicValue=old)
+        if state != "unknown":
+            setattr(ep, attr, state == "yes")
+    for j, c in enumerate(cons):
+        a = get(f"{k}_c{j}_kind")
+        if a is None:
+            continue
+        label = jev.choice_label(a)
+        c.jev = {"kind": a.record(heuristicValue=c.kind)}
+        if label in SINK_KINDS:
+            c.kind = label
+    added = False
+    for j, (line, var, snippet) in enumerate(writes):
+        a = get(f"{k}_w{j}_critical")
+        if a is None or jev.noul_state(a) != "yes":
+            continue
+        added = True
+        ep.consequences.append(SurfaceConsequence(
+            kind="state-write", line=line, snippet=snippet,
+            note=f"writes state '{var}', which the typed model judged security-critical",
+            jev={"critical": a.record(state="yes", heuristicValue=False)},
+        ))
+    if added:
+        ep.consequences.sort(key=lambda c: c.line)
+    # Relabelled or added sinks can change how many distinct kinds there are.
+    ep.multiConsequence = len({c.kind for c in ep.consequences if c.kind != _GUARD_KIND}) > 1
+    r = get(f"{k}_rank")
+    if r is not None:
+        record["rank"] = r.record(heuristicValue=old_bucket)
+    ep.jev = record
+
+
 def run_surface_sweep(
     repo: Path,
     *,
@@ -470,6 +702,9 @@ def run_surface_sweep(
         _log(scope_note)
 
     entrypoints: list[EntrypointSweep] = []
+    # What the typed-model pass needs per entrypoint: (index, file, stripped
+    # text, the function, its file's internal bodies, its parameter names).
+    labelled: list[tuple[int, str, str, _Func, dict[str, _Func], list[str]]] = []
     considered = 0
     for path, raw in sources or ():
         if not isinstance(raw, str):
@@ -525,6 +760,7 @@ def run_surface_sweep(
             attacker_controlled = (
                 (bool(pnames) or fn.special) and not privileged
             )
+            labelled.append((len(entrypoints), path, text, fn, internal_bodies, pnames))
             entrypoints.append(EntrypointSweep(
                 contract=_contract_at(text, fn.decl_pos),
                 function=fn.name,
@@ -538,15 +774,16 @@ def run_surface_sweep(
                 multiConsequence=len({c.kind for c in sinks}) > 1,
             ))
 
+    # With the typed model on, label each entrypoint from its body (#3907) and
+    # score its exposure (#3908). Off, this returns without reading anything.
+    _jev_label_entrypoints(repo, entrypoints, labelled, output_dir)
+
     # Rank: attacker-controlled multi-consequence entrypoints first — those are
     # where a flagship finding most likely left a second consequence unreviewed.
-    entrypoints.sort(
-        key=lambda e: (
-            0 if (e.attackerControlled and e.multiConsequence) else
-            1 if e.multiConsequence else
-            2 if e.attackerControlled else 3
-        )
-    )
+    # A typed exposure Score orders inside and across those buckets when one
+    # was answered; without one the key is the bucket alone. (#3908)
+    entrypoints.sort(key=lambda e: _order_key(_bucket(
+        e.attackerControlled, e.multiConsequence), e.jev))
     multi = sum(1 for e in entrypoints if e.multiConsequence)
     note = (
         f"{len(entrypoints)} of {considered} external/public function(s) "
@@ -611,19 +848,19 @@ def _table(headers: tuple[str, ...], rows: list[list[str]]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _rank(e: dict) -> int:
+def _rank(e: dict) -> tuple[float, int]:
     """The artifact's own ranking, re-applied to a loaded dict.
 
     ``run_surface_sweep`` already sorts, but a renderer is handed whatever JSON
     it is given — a re-serialised or hand-edited artifact must still put the
     attacker-controlled multi-consequence entrypoints at the top, because that
-    ordering *is* the signal. (#2484)
+    ordering *is* the signal. (#2484) A recorded exposure Score is re-applied
+    the same way. (#3908)
     """
-    if e.get("attackerControlled") and e.get("multiConsequence"):
-        return 0
-    if e.get("multiConsequence"):
-        return 1
-    return 2 if e.get("attackerControlled") else 3
+    jev_rec = e.get("jev")
+    return _order_key(
+        _bucket(bool(e.get("attackerControlled")), bool(e.get("multiConsequence"))),
+        jev_rec if isinstance(jev_rec, dict) else {})
 
 
 def render_markdown(d: dict) -> str:

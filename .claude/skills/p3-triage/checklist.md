@@ -72,7 +72,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `viz_arch_extraction` — Phase 3.1.4 — Visualization & architecture extraction → visualizations.json.
 - [ ] `vrf_scan` — Phase 3.1.14a: Chainlink VRF integration misuse (unauthenticated fulfillRandomWords callback not gated to the coordinator / not inheriting VRFConsumerBaseV2; requestId not bound to a tracked request).
 
-## External binaries this phase invokes (26)
+## External binaries this phase invokes (27)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
@@ -103,4 +103,5 @@ An entry marked **only when** carries a *target-side* precondition: it is **N/A*
 - [ ] `solc` (solc SMTChecker) — install: `pipx install solc-select && solc-select install <the version the target's pragma pins>`
 - [ ] `solhint` (Solhint) — install: `npm install -g solhint   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `surya` (Surya) — install: `npm install -g surya   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `typesafe` (Jev) — install: `pip install audit-core[jev]`
 - [ ] `wake` (Wake) — install: `pipx install eth-wake   (or bash scripts/install-audit-toolchains.sh)`

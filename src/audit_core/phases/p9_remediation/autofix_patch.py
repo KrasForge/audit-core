@@ -142,13 +142,69 @@ def rules_for(file_name: str, findings: dict[str, list[str]]) -> list:
     ]
 
 
+#: One place a rule would rewrite: ``(path, rule id, 1-based line, matched text)``.
+SiteKey = tuple[str, str, int]
+
+
+def candidate_sites(
+    report: dict | None, sources: list[tuple[str, str]] | None,
+) -> list[tuple[str, str, int, str]]:
+    """Every site a justified rule would rewrite, in application order. Pure.
+
+    Rules apply in sequence and each rewrite stays on its line, so a site's
+    line is stable across the sequence; a later rule sees the earlier rules'
+    output, exactly as :func:`build_autofix_patch` applies them. (#3816)
+    """
+    findings = findings_by_file(report)
+    out: list[tuple[str, str, int, str]] = []
+    for path, text in sources or []:
+        if not isinstance(text, str):
+            continue
+        current = text
+        for rule in rules_for(Path(path).name, findings):
+            for m in rule._compiled().finditer(current):
+                out.append((path, rule.id, current.count("\n", 0, m.start()) + 1, m.group(0)))
+            current, _ = apply_rule(rule, current)
+    return out
+
+
+def _apply_rule_except(rule, source: str, skip_lines: set[int]):
+    """:func:`audit_core.autofix.apply_rule`, leaving the matches on *skip_lines*."""
+    pat = rule._compiled()
+    made = []
+    out: list[str] = []
+    pos = 0
+    for m in pat.finditer(source):
+        line = source.count("\n", 0, m.start()) + 1
+        if line in skip_lines:
+            continue
+        out.append(source[pos:m.start()])
+        out.append(rule._expand(m))
+        pos = m.end()
+        made.append(line)
+    out.append(source[pos:])
+    return "".join(out), made
+
+
+def _site_rejected(record: dict | None) -> bool:
+    from audit_core.phases.p9_remediation.jev_p9 import recorded_noul
+
+    return record is not None and recorded_noul(record) == "no"
+
+
 def build_autofix_patch(
     report: dict | None,
     sources: list[tuple[str, str]] | None = None,
     *,
     skip_tools: bool = False,
+    site_verdicts: dict[SiteKey, dict] | None = None,
 ) -> AutofixPatch:
-    """The whole ``autofix-patch.json`` payload. Pure."""
+    """The whole ``autofix-patch.json`` payload. Pure.
+
+    *site_verdicts* (``{(path, rule id, line): record}``, the typed model's
+    "is this match the bug?" answers, #3816) leaves a site the model answered
+    "no" unrewritten. ``None`` is today's path exactly.
+    """
     findings = findings_by_file(report)
     if not findings:
         return AutofixPatch(
@@ -172,6 +228,8 @@ def build_autofix_patch(
     engine = "" if skip_tools else next((e for e in ENGINES if which(e)), "")
     patches: list[FilePatch] = []
     fired: set[str] = set()
+    rejected_all: set[str] = set()
+    all_sites: list[dict] = []
     for path, text in (sources or []):
         if not isinstance(text, str):
             continue
@@ -181,11 +239,27 @@ def build_autofix_patch(
             continue
         current = text
         applied: list[str] = []
+        file_sites: list[dict] = []
         for rule in rules:
-            current, made = apply_rule(rule, current)
+            if site_verdicts is None:
+                current, made = apply_rule(rule, current)
+            else:
+                lines = {ln for (p, rid, ln) in site_verdicts
+                         if p == path and rid == rule.id}
+                skip = {ln for ln in lines
+                        if _site_rejected(site_verdicts.get((path, rule.id, ln)))}
+                for ln in sorted(lines):
+                    rec = site_verdicts[(path, rule.id, ln)]
+                    file_sites.append({"rule": rule.id, "line": ln,
+                                       "rewritten": ln not in skip, **rec})
+                current, made = _apply_rule_except(rule, current, skip)
+                if lines and not made:
+                    rejected_all.add(rule.id)
             if made:
                 applied.append(rule.id)
                 fired.add(rule.id)
+        if file_sites:
+            all_sites.extend({"file": path, **s} for s in file_sites)
         if current == text:
             continue
         diff = "".join(difflib.unified_diff(
@@ -195,6 +269,7 @@ def build_autofix_patch(
         patches.append(FilePatch(
             file=path, rulesApplied=applied, diff=diff,
             hunks=diff.count("\n@@ "),
+            jev={"sites": file_sites} if file_sites else {},
         ))
 
     unmatched = [
@@ -202,6 +277,10 @@ def build_autofix_patch(
             id=rule.id,
             description=rule.description,
             reason=(
+                "a finding justified this rule and the source had the shape, but "
+                "the typed model judged no match to be the bug (a comment, or a "
+                "call already checked), so no site was rewritten"
+                if rule.id in rejected_all else
                 "a finding justified this rule but the source did not have the "
                 "shape it rewrites"
                 if any(rule in rules_for(n, findings) for n in findings) else
@@ -256,7 +335,96 @@ def build_autofix_patch(
             "remediation-check"
             + (f". DEPENDENCY GAP: {gap}" if gap else "")
         ),
+        jev={"sites": all_sites} if all_sites else {},
     )
+
+
+# ── typed-decision model: is this match the bug (#3816) ────────────────────
+#
+# A rule fires on a substring, and the docstring above admits the match lands
+# in comments and on sends already checked one line down. With the model on,
+# every site a justified rule would rewrite is asked one Noul over the site's
+# neighbourhood and enclosing function, the findings on that file and the
+# rule's description. A "no" leaves the site unrewritten; a "yes" or an unsure
+# answer rewrites it exactly as before. The rewrite text is the rule's, never
+# the model's.
+
+_SITE_RADIUS = 10
+
+
+def _finding_rows_by_file(report: dict | None) -> dict[str, list[dict]]:
+    from audit_core.phases.p9_remediation.jev_p9 import finding_record
+
+    out: dict[str, list[dict]] = {}
+    for key in ("findings", "fixes"):
+        for row in _rows(report, key):
+            location = next(
+                (str(row[k]) for k in _LOCATION_KEYS if str(row.get(k) or "").strip()), "")
+            name = Path(re.split(r"[:#]", location)[0]).name if location else ""
+            if name:
+                out.setdefault(name, []).append(finding_record(row))
+    return out
+
+
+def _site_state(text: str, line: int, path: str, findings: list[dict], rule) -> dict:
+    from audit_core.source_bodies import function_at_line
+
+    lines = text.split("\n")
+    lo, hi = max(1, line - _SITE_RADIUS), min(len(lines), line + _SITE_RADIUS)
+    state: dict = {
+        "file": path, "line": line,
+        "snippet": "\n".join(f"{i}: {lines[i - 1]}" for i in range(lo, hi + 1)),
+        "rule": {"id": rule.id, "description": rule.description,
+                 "match": rule.match, "rewrite": rule.rewrite},
+        "findings": findings[:8],
+    }
+    loc = function_at_line(text, line)
+    if loc is not None:
+        state["function"] = text[loc[1]:loc[3] + 1]
+    return state
+
+
+def ask_site_verdicts(
+    report: dict | None,
+    sources: list[tuple[str, str]] | None,
+    *,
+    output_dir: Path | None = None,
+) -> dict[SiteKey, dict] | None:
+    """The model's answer per rewrite site, or ``None`` with the model off."""
+    from audit_core import jev
+    from audit_core.jev import Noul
+    from audit_core.phases.p9_remediation import jev_p9
+
+    if not jev.enabled():
+        return None
+    rules = {r.id: r for r in STDLIB}
+    texts = {p: t for p, t in (sources or []) if isinstance(t, str)}
+    findings = _finding_rows_by_file(report)
+    keys: list[SiteKey] = []
+    requests = []
+    for path, rule_id, line, matched in candidate_sites(report, sources):
+        rule = rules[rule_id]
+        state = _site_state(texts[path], line, path, findings.get(Path(path).name, []), rule)
+        q = Noul(
+            f"The rule `{rule.id}` ({rule.description}) matches `{matched}` on line "
+            f"{line}. Is this match the bug a reported finding describes, in live "
+            f"code that the rewrite would fix? A match inside a comment, or a call "
+            f"whose result is already checked, is not.",
+            true="rewriting this site fixes a reported bug",
+            false="this site is not the bug; rewriting it changes nothing that matters")
+        keys.append((path, rule_id, line))
+        requests.append((state, {"isBug": q},
+                         f"{jev_p9.P9}/autofix-patch.json#patches[file={path}]"
+                         f".sites[{rule_id}:{line}]"))
+    if not requests:
+        return None
+    out: dict[SiteKey, dict] = {}
+    for key, r in zip(keys, jev.ask_many(requests, output_dir=output_dir,
+                                         phase=jev_p9.PHASE), strict=True):
+        a = r.get("isBug")
+        if a is not None:
+            out[key] = a.record(heuristicValue=True)
+    return out or None
 
 
 def run_autofix_patch(
@@ -265,10 +433,17 @@ def run_autofix_patch(
     *,
     skip_tools: bool = False,
     output_dir: Path | None = None,
+    decisions_dir: Path | None = None,
 ) -> AutofixPatch:
-    """Emit the mechanical patches and write the artefact. The shell."""
+    """Emit the mechanical patches and write the artefact. The shell.
+
+    *decisions_dir* is where the typed-model answers are recorded when the
+    model is on (the p9 directory); it defaults to *output_dir*. (#3816)
+    """
     _log("deriving mechanical remediation patches from the reported findings")
-    result = build_autofix_patch(report, sources, skip_tools=skip_tools)
+    verdicts = ask_site_verdicts(report, sources, output_dir=decisions_dir or output_dir)
+    result = build_autofix_patch(report, sources, skip_tools=skip_tools,
+                                 site_verdicts=verdicts)
     if result.status == "skipped":
         _log(f"skipped: {result.skippedReason}")
     else:

@@ -16,6 +16,7 @@ import os
 import re
 from pathlib import Path
 
+from audit_core import jev
 from audit_core.models import (
     DocumentationReadiness,
     Intake,
@@ -471,8 +472,15 @@ def _roe_gate_state(terms: dict | None) -> tuple[bool, bool, str]:
 
 def compute_readiness(
     repo: Path, scope: dict, terms: dict | None,
+    *, doc_answers: dict[str, tuple[bool, dict, str]] | None = None,
 ) -> DocumentationReadiness:
-    """Score each readiness item and derive the gate + blocking gaps."""
+    """Score each readiness item and derive the gate + blocking gaps.
+
+    *doc_answers* maps a document item (``spec/whitepaper``, ``architecture
+    diagram``, ``threat model``) to ``(passed, jev record, detail suffix)``
+    from the typed-model pass (#3786). ``None``, the keyless default, keeps
+    the name/regex checks exactly as they were.
+    """
     scope = _as_dict(scope)
     fp = _as_str(_as_dict(scope.get("target")).get("framework")).strip().lower()
     threshold = _COMPLEX_INSCOPE_THRESHOLD_BY_FRAMEWORK.get(
@@ -507,8 +515,12 @@ def compute_readiness(
     items: list[ReadinessItem] = []
     blocking: list[str] = []
     for name, passed, blocks, detail in checks:
+        record: dict = {}
+        if doc_answers and name in doc_answers:
+            passed, record, suffix = doc_answers[name]
+            detail = "; ".join(filter(None, [detail, suffix]))
         items.append(ReadinessItem(
-            item=name, passed=passed, blocking=blocks, detail=detail))
+            item=name, passed=passed, blocking=blocks, detail=detail, jev=record))
         if not passed and blocks:
             blocking.append(f"{name}: {detail}")
 
@@ -533,7 +545,16 @@ def run_intake(
     _log("starting client intake / readiness gate")
     intake = Intake()
     intake.questionnaire = build_questionnaire(scope)
-    intake.documentationReadiness = compute_readiness(repo, scope, terms)
+    doc_answers = None
+    if output_dir is not None and jev.enabled():
+        # Name patterns guess what a document is; the model reads it. A logo
+        # stops passing as a diagram (#2862). Off: unchanged. (#3786)
+        doc_answers = jev_doc_checks(repo, scope, output_dir)
+        # Pre-fill three answers for the client to confirm. (#3790)
+        prefill_questionnaire(intake.questionnaire, repo, scope, output_dir,
+                              doc_answers)
+    intake.documentationReadiness = compute_readiness(
+        repo, scope, terms, doc_answers=doc_answers)
 
     dr = intake.documentationReadiness
     _log(
@@ -545,3 +566,245 @@ def run_intake(
         intake.notes = ("readiness gate FAIL: do not start the clock. "
                         "Return the blocking gaps to the client")
     return intake
+
+
+# ── typed-model consumers (Jev): 0.13, 0.14 ────────────────────────────────
+
+DOC_QUESTIONS = {
+    "spec": jev.Noul(
+        "Is this document a specification or whitepaper of the protocol: a "
+        "description of what the contracts must do, their state and rules?"),
+    "diagram": jev.Noul(
+        "Is this an architecture diagram of the protocol (components, calls, "
+        "value or state flows), rather than a logo, a badge, a screenshot or "
+        "an illustration?"),
+    "threatModel": jev.Noul(
+        "Is this a threat model of the protocol: its actors, trust "
+        "assumptions, attacker capabilities and what must not happen?"),
+}
+
+#: The readiness item each document question answers.
+DOC_ITEMS = {"spec": "spec/whitepaper", "diagram": "architecture diagram",
+             "threatModel": "threat model"}
+
+_DOC_TEXT_SUFFIXES = (".md", ".markdown", ".rst", ".adoc", ".txt", ".html", ".tex")
+_DOC_HEAD_CHARS = 2000
+#: Documents asked about per intake. Past this the model is not asked and
+#: the name checks stand.
+_MAX_DOCS = 80
+
+
+def _png_size(path: Path) -> str:
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(24)
+    except OSError:
+        return ""
+    if head[:8] != b"\x89PNG\r\n\x1a\n" or len(head) < 24:
+        return ""
+    return f"{int.from_bytes(head[16:20], 'big')}x{int.from_bytes(head[20:24], 'big')}"
+
+
+def _doc_candidates(repo: Path) -> list[Path]:
+    """Documents the client wrote: text docs at the root or in a docs tree,
+    and every image or diagram source outside vendored and build trees."""
+    out: list[Path] = []
+    for p in _walk_suffix(repo, *_DOC_TEXT_SUFFIXES, *_DIAGRAM_EXT):
+        rel_parts = [x.lower() for x in p.relative_to(repo).parts[:-1]]
+        if p.suffix in _DIAGRAM_EXT or not rel_parts or set(rel_parts) & _DOC_DIRS:
+            out.append(p)
+    return sorted(out)
+
+
+def _image_context(repo: Path, image: Path, texts: list[Path]) -> str:
+    """The markdown lines that embed *image*, its caption in effect."""
+    lines: list[str] = []
+    for md in texts:
+        if md.suffix not in (".md", ".markdown"):
+            continue
+        for line in _read_text_safe(md).splitlines():
+            if image.name in line:
+                lines.append(line.strip()[:300])
+    return "\n".join(lines[:5])
+
+
+def doc_flags_from_states(states: dict[str, dict[str, str]]) -> dict[str, tuple[bool, int]]:
+    """Per question: ``(any document is a confident yes, documents unsure)``.
+
+    Pure. A flag is true only on a confident yes: an unsure answer keeps it
+    false, because a false "present" suppresses a class-36 finding. (#3786)
+    """
+    out: dict[str, tuple[bool, int]] = {}
+    for q in DOC_QUESTIONS:
+        vals = [d.get(q, "unknown") for d in states.values()]
+        out[q] = ("yes" in vals, sum(1 for v in vals if v == "unknown"))
+    return out
+
+
+def jev_doc_checks(repo: Path, scope: dict, output_dir: Path
+                   ) -> dict[str, tuple[bool, dict, str]] | None:
+    """Three Nouls per candidate document, in one request each. (#3786)"""
+    docs = _doc_candidates(repo)
+    if not docs or len(docs) > _MAX_DOCS:
+        return None
+    reqs = []
+    for p in docs:
+        rel = p.relative_to(repo).as_posix()
+        if p.suffix in _DIAGRAM_EXT:
+            state = {"path": rel, "kind": "image", "dimensions": _png_size(p),
+                     "embeddedBy": _image_context(repo, p, docs)}
+        else:
+            state = {"path": rel, "kind": "document",
+                     "head": _read_text_safe(p)[:_DOC_HEAD_CHARS]}
+        reqs.append((state, DOC_QUESTIONS, f"p0_scoping/intake.json#readiness[{rel}]"))
+    results = jev.Session(output_dir, "p0").ask_many(reqs)
+    states: dict[str, dict[str, str]] = {}
+    records: dict[str, dict[str, dict]] = {q: {} for q in DOC_QUESTIONS}
+    for p, r in zip(docs, results, strict=True):
+        if not r:
+            continue
+        rel = p.relative_to(repo).as_posix()
+        states[rel] = {}
+        for q in DOC_QUESTIONS:
+            a = r.get(q)
+            states[rel][q] = jev.noul_state(a)
+            if a is not None:
+                records[q][rel] = a.record(state=states[rel][q])
+    if not states:
+        return None
+    heuristic = {"spec": _has_spec(repo), "diagram": _has_diagram(repo),
+                 "threatModel": _has_threat_model(repo)}
+    out: dict[str, tuple[bool, dict, str]] = {}
+    for q, (flag, unsure) in doc_flags_from_states(states).items():
+        suffix = ""
+        if not flag and unsure:
+            suffix = (f"the typed model was unsure about {unsure} document(s), "
+                      f"so this stays unpassed; confirm by hand")
+        out[DOC_ITEMS[q]] = (flag, {"heuristicValue": heuristic[q],
+                                    "documents": records[q]}, suffix)
+    return out
+
+
+# Pre-fill (#3790). The questionnaire is the CLIENT's: a pre-filled value is
+# marked so a reader can tell it from an answer, and a client answer replaces
+# it (:func:`apply_client_answers`).
+
+_TOKEN_CONTRACT_RE = re.compile(
+    r"function\s+transfer\s*\(|function\s+_transfer\s*\(|\bERC20\b")
+
+
+def _protocol_type_labels(output_dir: Path) -> tuple[list[str], dict] | None:
+    """Row 0.7's answer, re-read through its decision id: every label whose
+    probability clears the Choice bar. No new question is asked."""
+    import json
+
+    try:
+        prof = json.loads((output_dir / "target-profile.json").read_text(errors="replace"))
+    except (OSError, ValueError):
+        return None
+    rec = ((prof.get("jev") or {}).get("protocolType")
+           if isinstance(prof, dict) else None)
+    if not isinstance(rec, dict) or not rec.get("decisionId"):
+        return None
+    for d in jev.load_decisions(output_dir).get("decisions", []):
+        if isinstance(d, dict) and d.get("id") == rec["decisionId"]:
+            probs = d.get("probabilities") or {}
+            labels = sorted((k for k, v in probs.items()
+                             if k != "unknown" and float(v) >= jev.CHOICE_MIN_CONFIDENCE),
+                            key=lambda k: -float(probs[k]))
+            return labels, {"decisionId": rec["decisionId"], "primitive": "choice",
+                            "answer": labels}
+    return None
+
+
+def _non_standard_tokens(repo: Path, scope: dict, output_dir: Path
+                         ) -> tuple[str, dict] | None:
+    from audit_core.jev_questions import NON_STANDARD_TOKEN, source_view
+
+    reqs, rels = [], []
+    for rel in _as_list(_as_dict(scope).get("inScope")):
+        p = _safe_repo_path(repo, rel)
+        if p is None or p.suffix != ".sol" or not p.is_file():
+            continue
+        if not _TOKEN_CONTRACT_RE.search(_read_text_safe(p)):
+            continue
+        view = source_view(repo, rel)
+        if "skippedReason" in view:
+            continue
+        reqs.append((view, {"nonStandardToken": NON_STANDARD_TOKEN},
+                     f"p0_scoping/intake.json#questionnaire.jev.nonStandardTokens[{rel}]"))
+        rels.append(rel)
+    if not reqs:
+        return None
+    states: dict[str, str] = {}
+    records: dict[str, dict] = {}
+    for rel, r in zip(rels, jev.Session(output_dir, "p0").ask_many(reqs), strict=True):
+        a = r.get("nonStandardToken")
+        if a is not None:
+            states[rel] = jev.noul_state(a)
+            records[rel] = a.record(state=states[rel])
+    if not states or len(states) < len(rels):
+        return None
+    yes = sorted(k for k, v in states.items() if v == "yes")
+    if yes:
+        return ", ".join(yes), {"tokens": records}
+    if all(v == "no" for v in states.values()):
+        return "none", {"tokens": records}
+    return None
+
+
+def prefill_questionnaire(
+    questionnaire: dict, repo: Path, scope: dict, output_dir: Path,
+    doc_answers: dict[str, tuple[bool, dict, str]] | None,
+) -> None:
+    """Fill ``protocolTypes``, ``specAvailable`` and ``nonStandardTokens`` when
+    blank, from answers already on record or one shared Noul. In place.
+
+    Each pre-filled field gets ``questionnaire.jev.<field>`` with its decision
+    id(s) and ``prefilled: true``. A field that is not blank is never touched,
+    and an unsure answer leaves the field blank. (#3790)
+    """
+    marks: dict[str, dict] = {}
+    if not questionnaire.get("protocolTypes"):
+        got = _protocol_type_labels(output_dir)
+        if got and got[0]:
+            questionnaire["protocolTypes"] = got[0]
+            marks["protocolTypes"] = {**got[1], "prefilled": True}
+    if not questionnaire.get("specAvailable") and doc_answers:
+        passed, record, _ = doc_answers.get("spec/whitepaper", (False, {}, ""))
+        docs = record.get("documents") or {}
+        states = [r.get("state") for r in docs.values() if isinstance(r, dict)]
+        value = ("partial" if passed
+                 else "none" if states and all(s == "no" for s in states) else "")
+        if value:
+            # A document exists or none does; whether it is complete is the
+            # client's to say, so a present spec pre-fills as "partial".
+            questionnaire["specAvailable"] = value
+            marks["specAvailable"] = {"documents": docs, "prefilled": True}
+    if not questionnaire.get("nonStandardTokens"):
+        tokens = _non_standard_tokens(repo, scope, output_dir)
+        if tokens:
+            questionnaire["nonStandardTokens"] = tokens[0]
+            marks["nonStandardTokens"] = {**tokens[1], "prefilled": True}
+    if marks:
+        questionnaire.setdefault("jev", {}).update(marks)
+
+
+def apply_client_answers(questionnaire: dict, answers: dict) -> dict:
+    """The questionnaire with the client's non-blank *answers* applied. Pure.
+
+    A client answer always replaces a pre-fill and drops its ``prefilled``
+    marker; a blank client value never erases anything. (#3790)
+    """
+    out = dict(questionnaire)
+    marks = dict(out.get("jev") or {})
+    for key, value in (answers or {}).items():
+        if key == "jev" or value in ("", None, [], {}):
+            continue
+        out[key] = value
+        marks.pop(key, None)
+    if marks:
+        out["jev"] = marks
+    else:
+        out.pop("jev", None)
+    return out

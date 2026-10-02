@@ -220,7 +220,13 @@ def schema_report(data: dict[str, Any], model: type) -> SchemaReport:
     if not dataclasses.is_dataclass(model):
         raise TypeError(f"{model!r} is not a dataclass")
     unknown = sorted(_unknown_paths(data, model))
-    missing = sorted(_model_key_paths(model) - _data_key_paths(data))
+    # A ``jev`` field is written only beside a typed-model answer and dropped
+    # when empty (models._Artefact.to_dict), so its absence is the normal
+    # keyless shape, not a producer that forgot a key. (#3711)
+    missing = sorted(
+        k for k in _model_key_paths(model) - _data_key_paths(data)
+        if k.rsplit(".", 1)[-1] != "jev"
+    )
     return SchemaReport(model=model.__name__, unknown_keys=unknown, missing_keys=missing)
 
 

@@ -1038,6 +1038,14 @@ def run_dependency_scan(
     # present-but-null class already guarded for ``target`` above. (#3017)
     scope_deps = scope.get("dependencies") or []
     deps = _build_dependencies(scan_results, scope_deps, _resolved_versions(repo))
+    # Is each import really the dependency it matched? Recorded beside the
+    # match; no dependency is dropped on the answer. (#3857)
+    from audit_core import jev
+
+    if jev.enabled():
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        jev_p1.check_dependency_integrations(repo, deps, output_dir=output_dir)
 
     # Collect OZ imports for raw output
     oz_imports = _collect_oz_imports(scan_results)

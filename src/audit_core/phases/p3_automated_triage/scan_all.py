@@ -83,6 +83,7 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("attested-settlement-scan", "attested_settlement_scan", "scan_findings"),
     ("precompile-crypto-scan", "precompile_crypto_scan", "scan_findings"),
     ("fiat-shamir-scan", "fiat_shamir_scan", "scan_findings"),
+    ("circom-scan", "circom_scan", "scan_findings"),
     ("selfdestruct-scan", "selfdestruct_scan", "scan_findings"),
     ("l2-scan", "l2_scan", "scan_findings"),
     ("accrual-scan", "accrual_scan", "scan_findings"),
@@ -138,6 +139,20 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
 # keeps this NOTE in step with it.
 
 
+#: Passes whose corpus is the target's ZK circuits rather than its Solidity.
+#: :func:`run_findings` hands them only the circuit rows and every other pass
+#: only the rest, so adding circuit text to the gathered corpus cannot reach a
+#: detector whose regexes were written for Solidity (the reason #3703 kept the
+#: circuit enumerator a sibling of ``iter_source_paths``). (#3705)
+_CIRCUIT_PASSES: frozenset[str] = frozenset({"circom-scan"})
+_CIRCUIT_SUFFIXES: tuple[str, ...] = (".circom",)
+
+
+def _is_circuit(row: object) -> bool:
+    return (isinstance(row, (list, tuple)) and len(row) == 2
+            and str(row[0]).endswith(_CIRCUIT_SUFFIXES))
+
+
 def registered_tools() -> list[str]:
     """The run tool names produced by an aggregate scan, in order."""
     return [tool for tool, _mod, _fn in _PASSES]
@@ -153,12 +168,19 @@ def run_findings(
     logged and degrades to an empty run rather than aborting the whole
     aggregate, so the remaining passes still contribute their findings and the
     one-entry-per-pass shape is preserved.
+
+    *sources* may mix Solidity and circuit rows; each pass sees only its own
+    corpus (:data:`_CIRCUIT_PASSES`). A Solidity-only list — every caller
+    before #3705 — reaches the Solidity passes byte-identically.
     """
+    rows = list(sources or [])
+    circuits = [r for r in rows if _is_circuit(r)]
+    solidity = [r for r in rows if not _is_circuit(r)]
     results: list[tuple[str, list[StaticAnalysisFinding]]] = []
     for tool, mod, fn in _PASSES:
         try:
             func = getattr(import_module(_BASE + mod), fn)
-            findings = func(sources)
+            findings = func(circuits if tool in _CIRCUIT_PASSES else solidity)
         except Exception as exc:  # noqa: BLE001 - one bad pass must not sink the rest
             _logger.warning("[scan-all] pass %s failed, skipping: %s", tool, exc)
             findings = []
@@ -187,12 +209,22 @@ def scan_repo(
     spending a pass on code whose output is discarded downstream. Passing no
     scope keeps the previous corpus exactly.
     """
-    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p1_fingerprinting.fork_delta import (
+        gather_circuit_sources,
+        gather_sources,
+    )
     from audit_core.sol_scope import out_of_scope_finding
 
     sources = [
         (rel, text) for rel, text in gather_sources(Path(repo), scope)
         if not out_of_scope_finding(rel, scope)
+    ]
+    # The circuit corpus rides along for the circuit passes only; run_findings
+    # partitions it back out, so no Solidity pass sees a `.circom` row. (#3705)
+    sources += [
+        (rel, text) for rel, text in gather_circuit_sources(Path(repo))
+        if str(rel).endswith(_CIRCUIT_SUFFIXES)
+        and not out_of_scope_finding(rel, scope)
     ]
     return run_findings(sources)
 

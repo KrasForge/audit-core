@@ -1691,7 +1691,8 @@ def _cmd_fork_delta(args: argparse.Namespace) -> None:
     ) or {}
     artefact = run_fork_delta(
         sources, boost, engagement_date=_engagement_date(scope),
-        docs=gather_provenance_docs(repo))
+        docs=gather_provenance_docs(repo),
+        output_dir=output_dir / "p1_fingerprinting")
 
     out_path = output_dir / "p1_fingerprinting" / "fork-delta.json"
     _emit(out_path, artefact, markdown=getattr(args, "markdown", False))
@@ -1733,7 +1734,7 @@ def _load_findings(path: Path) -> list[dict]:
 def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
     from audit_core.gitdiff import UnresolvableRef, changed_files
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.reaudit_delta import run_reaudit_delta
+    from audit_core.reaudit_delta import reaudit_jev_inputs, run_reaudit_delta, scope_in_scope
 
     repo = args.repo.resolve()
     if not repo.is_dir():
@@ -1771,6 +1772,10 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
         baseline_ref=since or str(getattr(args, "baseline", "") or ""),
         changed_files=changed,
         sources=sources,
+        # Without the engagement's scope no change is provably a no-op. (#3909)
+        in_scope=scope_in_scope(
+            _read_json_or_none(output_dir / "p0_scoping" / "scope.json")),
+        **reaudit_jev_inputs(repo, output_dir, since, getattr(args, "until", None), changed),
     )
 
     out_path = output_dir / "p10_monitoring" / "reaudit-delta.json"
@@ -1780,6 +1785,7 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
 def _cmd_dependency_scan(args: argparse.Namespace) -> None:
     from dataclasses import asdict
 
+    from audit_core.models import _strip_empty_jev
     from audit_core.phases.p1_fingerprinting.dependency_scan import (
         run_dependency_scan,
     )
@@ -1831,7 +1837,7 @@ def _cmd_dependency_scan(args: argparse.Namespace) -> None:
             fp_data = json.loads(fp_path.read_text())
         except (json.JSONDecodeError, OSError):
             pass
-    fp_data["dependencies"] = [asdict(d) for d in deps]
+    fp_data["dependencies"] = [_strip_empty_jev(asdict(d)) for d in deps]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
@@ -1839,6 +1845,7 @@ def _cmd_dependency_scan(args: argparse.Namespace) -> None:
 def _cmd_test_scan(args: argparse.Namespace) -> None:
     from dataclasses import asdict
 
+    from audit_core.models import _strip_empty_jev
     from audit_core.phases.p1_fingerprinting.test_scan import run_test_scan
 
     repo = args.repo.resolve()
@@ -1888,7 +1895,7 @@ def _cmd_test_scan(args: argparse.Namespace) -> None:
             fp_data = json.loads(fp_path.read_text())
         except (json.JSONDecodeError, OSError):
             pass
-    fp_data["testScan"] = asdict(ts)
+    fp_data["testScan"] = _strip_empty_jev(asdict(ts))
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
@@ -3052,6 +3059,8 @@ def _cmd_review_allocation(args: argparse.Namespace) -> None:
         triage=triage or None,
         expected_policies=expected_policies or None,
         fingerprint=fingerprint or None,
+        repo=repo,
+        jev_output_dir=output_dir,
     )
     _emit(tm_dir / "review-allocation.json",
           _stamped("review_allocation", output_dir, result.to_dict()),
@@ -3181,7 +3190,10 @@ def _cmd_threat_tooling(args: argparse.Namespace) -> None:
 
 def _cmd_checklist(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.phases.p2_threat_modeling.findings_corpus import build_checklist
+    from audit_core.phases.p2_threat_modeling.findings_corpus import (
+        build_checklist,
+        jev_rank_checklist,
+    )
 
     repo: Path = args.repo.resolve()
     if not repo.is_dir():
@@ -3196,6 +3208,7 @@ def _cmd_checklist(args: argparse.Namespace) -> None:
         "fingerprint.json",
     )
     data = build_checklist(fingerprint, gather_sources(repo))
+    data = jev_rank_checklist(data, fingerprint, repo, output_dir)
     out_path = output_dir / "p2_threat_modeling" / "checklist.json"
     _emit(out_path, data, markdown=getattr(args, "markdown", False))
 
@@ -3810,7 +3823,7 @@ def _cmd_assumption_liveness(args: argparse.Namespace) -> None:
                                  tm_dir / "expected-policies.json") if p.is_file()
             ],
         )
-    result = analyze_assumption_liveness(inp, output_dir=tm_dir)
+    result = analyze_assumption_liveness(inp, output_dir=tm_dir, repo=repo)
     _check_strict(args, result.validationErrors)
 
     out_path = tm_dir / "assumption-liveness.json"
@@ -4170,11 +4183,11 @@ def _cmd_triage_output(args: argparse.Namespace) -> None:
     # `triage.json` is written FIRST and the synthesis is best-effort after it:
     # the queue is the artifact p4 cannot proceed without, and a synthesis that
     # raises on an odd upstream must not take it down. (#3482)
-    _run_phase3_synthesis(output_dir, result.to_dict(), stamp)
+    _run_phase3_synthesis(output_dir, result.to_dict(), stamp, repo=repo)
 
 
 def _run_phase3_synthesis(
-    output_dir: Path, triage: dict, stamp: dict,
+    output_dir: Path, triage: dict, stamp: dict, *, repo: Path | None = None,
 ) -> None:
     """Write ``phase3-synthesis.json`` beside ``triage.json``. (#3482)
 
@@ -4207,6 +4220,7 @@ def _run_phase3_synthesis(
         _read_json_or_none(p1 / "value-flow.json") or {},
         graph_analysis=_read_json_or_none(p1 / "graph-analysis.json"),
         output_dir=p3,
+        repo=repo,
     )
     if INCOMPLETE_KEY in stamp:
         synthesis[INCOMPLETE_KEY] = stamp[INCOMPLETE_KEY]
@@ -4245,6 +4259,7 @@ def _cmd_fp_classification(args: argparse.Namespace) -> None:
         triage, fingerprint, actors,
         threat_model=threat_model,
         output_dir=triage_dir,
+        repo=repo,
     )
 
     triage_path = triage_dir / "triage.json"
@@ -4343,7 +4358,7 @@ def _cmd_triage_workflow(args: argparse.Namespace) -> None:
     )
     result = run_triage_workflow(
         static_analysis, threat_model, fingerprint, attack_surface,
-        output_dir=triage_dir, scope=scope,
+        output_dir=triage_dir, scope=scope, repo=repo,
     )
 
     triage_path = triage_dir / "triage.json"
@@ -4369,7 +4384,12 @@ def _cmd_correlate(args: argparse.Namespace) -> None:
         args.threat_model, output_dir / "p2_threat_modeling" / "threat-model.json",
         None, "threat-model.json",
     )
-    result = run_correlation(static_analysis or None, threat_model or None)
+    # The triage rows carry the true-positive answer (row 3.8) the ruleset
+    # reads as a per-finding fact; absent, or with the model off, nothing
+    # changes. (#3822)
+    triage_rows = _load_json(None, triage_dir / "triage.json", None, "triage.json")
+    result = run_correlation(static_analysis or None, threat_model or None,
+                             triage=triage_rows or None)
     _emit(triage_dir / "correlation.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
@@ -5076,6 +5096,7 @@ def _cmd_derive_invariants(args: argparse.Namespace) -> None:
         writes_by_function=writes,
         sample_provenance=supply.to_dict(),
         changed_surface=changed,
+        output_dir=p5_dir,
     )
     _emit(p5_dir / "invariant-derivation.json",
           _stamped("derive_invariants", output_dir, result.to_dict()),
@@ -5273,7 +5294,11 @@ def _cmd_bugbench(args: argparse.Namespace) -> None:
         wanted = {t.strip() for t in args.targets.split(",") if t.strip()}
         runs = {k: v for k, v in runs.items() if k in wanted}
     out_dir = args.output_dir.resolve() if args.output_dir else runs_root
-    result = run_bugbench(gt, runs)
+    thresholds = tuple(
+        float(t) for t in (args.thresholds or "0.3,0.5,0.7").split(",") if t.strip()
+    )
+    result = run_bugbench(gt, runs, probability_field=args.probability_field or None,
+                          thresholds=thresholds)
     _emit(out_dir / "bugbench.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -5746,6 +5771,7 @@ def _cmd_invariant_kill_rate(args: argparse.Namespace) -> None:
             else DEFAULT_MAX_MUTANTS
         ),
         skip_tools=args.skip_tools,
+        output_dir=p5_dir,
     )
     _emit(p5_dir / "invariant-kill-rate.json",
           _stamped("invariant_kill_rate", output_dir, result.to_dict(),
@@ -5910,12 +5936,17 @@ def _cmd_test_results(args: argparse.Namespace) -> None:
     # own summaries onto this same file, and this tool is the natural last call
     # in the phase, so writing its dict wholesale dropped whatever they had
     # already computed. (#3425)
+    from audit_core.dyn_dedupe import same_observation_hints
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
         preserve_sibling_summaries,
     )
 
+    # Merge hints go on the document as written, so the indexes they name are
+    # the indexes a reader sees. A no-op without TYPESAFE_API_KEY. (#3767)
     _emit(tr_path,
-          preserve_sibling_summaries(_read_json_or_none(tr_path), result.to_dict()),
+          same_observation_hints(
+              preserve_sibling_summaries(_read_json_or_none(tr_path), result.to_dict()),
+              output_dir=p5_dir),
           markdown=getattr(args, "markdown", False))
 
 
@@ -6123,6 +6154,7 @@ def _cmd_exploit_chains(args: argparse.Namespace) -> None:
         # atom is a word out of auditor prose. (#3693)
         repo=repo,
         scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"),
+        skip_tools=getattr(args, "skip_tools", False),
     )
 
     out_path = p6_dir / "exploit-chains.json"
@@ -6150,7 +6182,14 @@ def _cmd_optimal_exploit_chains(args: argparse.Namespace) -> None:
     result = run_optimal_exploit_chains(
         validated or None, candidates=candidates or None, max_steps=args.max_steps,
         # Typed atoms come from the target's own identifiers (#3694, #3697).
-        repo=repo, scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"))
+        repo=repo, scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"),
+        # The output dir used to be left out here, so this lane could neither
+        # reuse p3's slither capture nor resolve a PoC that lives under it --
+        # every hop it tried to execute was blocked on "no readable PoC" while
+        # the heuristic lane, given the same tree, could read them. (#3694,
+        # #3696)
+        output_dir=output_dir,
+        skip_tools=getattr(args, "skip_tools", False))
     _emit(p6_dir / "optimal-exploit-chains.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
@@ -6178,7 +6217,8 @@ def _cmd_exploit_frontier(args: argparse.Namespace) -> None:
         "validated-findings.json",
     )
     result = run_exploit_frontier(
-        chains or None, ledger or None, validated or None)
+        chains or None, ledger or None, validated or None,
+        audit_dir=output_dir)
     # p7: #3546 moved the tool to where ranking belongs and its output
     # directory stayed in p6. Its INPUTS stay p6 by design -- p7 ranks what p6
     # measured. (#3548)
@@ -6311,7 +6351,7 @@ def _cmd_known_exploits(args: argparse.Namespace) -> None:
     result = run_known_exploit_matching(
         triage or {}, attack_surface or {}, composability=composability or None,
         value_flow=value_flow or None, graph_analysis_data=graph_analysis or None,
-        output_dir=p3_dir,
+        output_dir=p3_dir, repo=repo,
     )
     _emit(p3_dir / "known-exploit-matches.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
@@ -6439,7 +6479,7 @@ def _cmd_author_fields_prepare(args: argparse.Namespace) -> None:
         None, "test-results.json",
     )
     result = prepare_author_field_tasks(
-        validated or {}, test_results or None, output_dir=p6_dir,
+        validated or {}, test_results or None, output_dir=p6_dir, repo=repo,
     )
     _emit(p6_dir / "author-field-tasks.json", result,
           markdown=getattr(args, "markdown", False))
@@ -6497,6 +6537,10 @@ def _cmd_finding_proposals_prepare(args: argparse.Namespace) -> None:
     result = prepare_finding_proposal_tasks(
         review_prep or {}, review_workspace or {},
         max_tasks=args.max_tasks, output_dir=p4_dir, scope=scope,
+        # Read only by the typed pre-score, which is off without a key. (#3916)
+        repo=repo,
+        threat_model=_read_json_or_none(
+            output_dir / "p2_threat_modeling" / "threat-model.json"),
     )
     _emit(p4_dir / "finding-proposal-tasks.json", result,
           markdown=getattr(args, "markdown", False))
@@ -6519,7 +6563,8 @@ def _cmd_finding_proposals_apply(args: argparse.Namespace) -> None:
     # payload to the phase's own normaliser, which accepts the list, the
     # {"proposals": [...]} wrapper and a single bare proposal. (#2369)
     proposals = _load_required_json(args.proposals, "finding proposals")
-    result = apply_finding_proposals(proposals, output_dir=p4_dir)
+    # *repo* feeds only the typed "same bug?" dedup, off without a key. (#3918)
+    result = apply_finding_proposals(proposals, output_dir=p4_dir, repo=repo)
     _emit(p4_dir / "finding-proposals-applied.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -6543,7 +6588,7 @@ def _cmd_invariant_expressions_prepare(args: argparse.Namespace) -> None:
     target = args.target_type or str(fingerprint.get("primaryContract") or "")
     result = prepare_invariant_expression_tasks(
         invariants or {}, public_members=list(public_members(repo, target)),
-        output_dir=p2_dir,
+        output_dir=p2_dir, repo=repo,
     )
     _emit(p2_dir / "invariant-expression-tasks.json", result,
           markdown=getattr(args, "markdown", False))
@@ -6592,6 +6637,8 @@ def _cmd_untested_invariant_expressions_prepare(args: argparse.Namespace) -> Non
     result = prepare_untested_invariant_expression_tasks(
         untested or {}, public_members=list(public_members(repo, target)),
         output_dir=p4_dir,
+        # Read only by the typed 2.30 triage, off without a key. (#3919)
+        repo=repo,
     )
     _emit(p4_dir / TASKS_FILE, result,
           markdown=getattr(args, "markdown", False))
@@ -6642,7 +6689,7 @@ def _cmd_severity_decisions_prepare(args: argparse.Namespace) -> None:
         or scope.get("platform") or "").strip().lower()
     result = prepare_severity_decision_tasks(
         sp or {}, sc or {}, triaged_findings=tf or None, platform=platform,
-        output_dir=p7_dir)
+        output_dir=p7_dir, repo=repo)
     _emit(p7_dir / "severity-decision-tasks.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -6702,7 +6749,8 @@ def _cmd_refutations_prepare(args: argparse.Namespace) -> None:
                     p4_dir / "lane-convergence.json", None,
                     "lane-convergence.json")
     result = prepare_refutation_tasks(vf or {}, tf or {}, tr or {},
-                                      lane_convergence=lc, output_dir=p6_dir)
+                                      lane_convergence=lc, output_dir=p6_dir,
+                                      repo=repo)
     _emit(p6_dir / "refutation-tasks.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -7570,7 +7618,9 @@ def _cmd_review_prep(args: argparse.Namespace) -> None:
 
 
 def _cmd_async_composition(args: argparse.Namespace) -> None:
+    from audit_core.jev import enabled as jev_enabled
     from audit_core.phases.p4_manual_review.async_composition_review import (
+        ask_boundary_questions,
         run_async_composition_review,
     )
 
@@ -7588,7 +7638,15 @@ def _cmd_async_composition(args: argparse.Namespace) -> None:
     tm = _load_json(
         args.threat_model, p2 / "threat-model.json", None, "threat-model.json",
     )
-    result = run_async_composition_review(atk or None, threat_model=tm or None)
+    # With the typed model on, each boundary is classified from its handler
+    # code; off, this returns {} without reading a file. (#3904)
+    answers = ask_boundary_questions(
+        atk or None, repo=repo,
+        message_catalog=_load_json(
+            None, p2 / "message-catalog.json", None, "message-catalog.json"),
+        output_dir=p4) if jev_enabled() else {}
+    result = run_async_composition_review(
+        atk or None, threat_model=tm or None, jev_answers=answers)
 
     out_path = p4 / "async-composition.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -7612,7 +7670,7 @@ def _cmd_lifecycle_review(args: argparse.Namespace) -> None:
     sm = _read_json_or_none(
         output_dir / "p2_threat_modeling" / "state-machine-analysis.json",
     )
-    result = run_lifecycle_review(atk or None, sm)
+    result = run_lifecycle_review(atk or None, sm, repo=repo, output_dir=p4)
     out_path = p4 / "lifecycle-review.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, result, markdown=getattr(args, "markdown", False))
@@ -7638,6 +7696,7 @@ def _cmd_business_logic_review(args: argparse.Namespace) -> None:
     tm = _load_json(None, p2 / "threat-model.json", None, "threat-model.json")
     result = run_business_logic_review(
         inv or None, recon=recon or None, threat_model=tm or None, repo=repo,
+        output_dir=p4,
     )
     out_path = p4 / "business-logic-review.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -8019,7 +8078,8 @@ def _cmd_autofix_patch(args: argparse.Namespace) -> None:
         args.report, output_dir / "p8_reporting" / "report.json", None, "report.json",
     )
     result = run_autofix_patch(
-        report or None, gather_sources(repo), skip_tools=args.skip_tools)
+        report or None, gather_sources(repo), skip_tools=args.skip_tools,
+        decisions_dir=output_dir / "p9_remediation")
     _emit(output_dir / "p9_remediation" / "autofix-patch.json",
           _stamped("autofix_patch", output_dir, result.to_dict()),
           markdown=getattr(args, "markdown", False))
@@ -8394,6 +8454,7 @@ def _cmd_exploit_monitor(args: argparse.Namespace) -> None:
         chains or None, validated or None,
         existing=existing or None,
         severity=getattr(args, "severity", "critical"),
+        repo=repo, jev_output_dir=p10_dir,
     )
     _emit(p10_dir / "monitor-patterns.json",
           _stamped("exploit_monitor", output_dir, result.to_dict()),
@@ -8449,7 +8510,8 @@ def _cmd_monitor_placement(args: argparse.Namespace) -> None:
     monitoring = _read_json_or_none(p10_dir / "monitoring.json")
     patterns = _read_json_or_none(p10_dir / "monitor-patterns.json")
     result = run_monitor_placement(
-        value_flow or None, monitoring, patterns, budget=args.budget)
+        value_flow or None, monitoring, patterns, budget=args.budget,
+        repo=repo, jev_output_dir=p10_dir)
     _emit(p10_dir / "monitor-placement.json",
           _stamped("monitor_placement", output_dir, result.to_dict()),
           markdown=getattr(args, "markdown", False))
@@ -8457,6 +8519,7 @@ def _cmd_monitor_placement(args: argparse.Namespace) -> None:
 
 def _cmd_monitor_finalize(args: argparse.Namespace) -> None:
     from audit_core.phases.p10_monitoring.manual_monitoring import (
+        monitor_finalize_jev_inputs,
         run_manual_monitoring,
     )
 
@@ -8493,6 +8556,7 @@ def _cmd_monitor_finalize(args: argparse.Namespace) -> None:
         re_audit_scope=getattr(args, "re_audit_scope", None) or "",
         last_diff_reviewed=getattr(args, "last_diff_reviewed", None) or "",
         output_dir=p10_dir,
+        **monitor_finalize_jev_inputs(output_dir, getattr(args, "submissions", None)),
     )
 
     out_path = p10_dir / "monitoring.json"
@@ -8613,7 +8677,9 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.callback_auth_scan', 'callback-auth-scan'),
     ('checkpoint-scan', (), 'Phase 3.1.46a: governance checkpoint binary-search off-by-one + delegation-not-moved-on-transfer. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.checkpoint_scan', 'checkpoint-scan'),
-    ('code-hygiene-scan', (), 'Phase 3.1: code-hygiene class 34: evaluation-order (34.3) + magic-number (34.6) patterns. Writes static-analysis.json',
+    ('circom-scan', (), 'Phase 3.1.75: Circom ZK-circuit constraint shapes, no toolchain needed: a <-- assignment no constraint binds, assert() over a signal standing in for a constraint, an entry-template input reaching a LessThan-family comparator with no range check (or a non-strict Num2Bits(>=254)), a division whose divisor is never constrained non-zero, and a public signal no constraint mentions. Reads the target\'s own *.circom (vendored circomlib excluded). Writes static-analysis.json',
+     'audit_core.phases.p3_automated_triage.circom_scan', 'circom-scan'),
+    ('code-hygiene-scan', (),'Phase 3.1: code-hygiene class 34: evaluation-order (34.3) + magic-number (34.6) patterns. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.code_hygiene_scan', 'code-hygiene-scan'),
     ('codeless-call-scan', (), 'Phase 3.1.57: call to a codeless address ("phantom function"): a low-level call/staticcall that encodes a function invocation and checks its success bool but never verifies the target has code, so a call to an EOA / not-yet-deployed / post-selfdestruct address returns success=true with empty returndata and the require passes against a silent no-op. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.codeless_call_scan', 'codeless-call-scan'),
@@ -11336,6 +11402,17 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
              "runs present). Targets with no run are reported as NOT SCORED, "
              "never as 0%% recall.",
     )
+    p_bb.add_argument(
+        "--probability-field", type=str, default="",
+        help="Dotted path of a per-finding probability (e.g. jev.probability). "
+             "When set, also score the findings a filter at each threshold "
+             "would keep (summary.thresholdSweep). Findings without the field "
+             "are reported unscored, never dropped.",
+    )
+    p_bb.add_argument(
+        "--thresholds", type=str, default="0.3,0.5,0.7",
+        help="Comma-separated thresholds for --probability-field (default 0.3,0.5,0.7)",
+    )
     p_bb.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_bb.add_argument(
         "--output-dir", type=Path, default=None,
@@ -11754,6 +11831,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
+    p_xc.add_argument(
+        "--skip-tools", action="store_true", dest="skip_tools",
+        help="Do not run slither or forge: no write-set refinement, and every "
+             "transition is recorded as not attempted",
+    )
     p_xc.set_defaults(func=_cmd_exploit_chains)
 
     # ── 6.7 optimal-exploit-chains (clingo ASP, #2011) ───────────────────
@@ -11775,6 +11857,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_oxc.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_oxc.add_argument(
+        "--skip-tools", action="store_true", dest="skip_tools",
+        help="Do not run slither or forge: no write-set refinement, and every "
+             "transition is recorded as not attempted",
     )
     p_oxc.set_defaults(func=_cmd_optimal_exploit_chains)
 
@@ -13204,6 +13291,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mfi.add_argument(
         "--last-diff-reviewed", type=str, default=None, dest="last_diff_reviewed",
         help="Commit/diff ref confirming the last reviewed change",
+    )
+    p_mfi.add_argument(
+        "--submissions", type=Path, default=None,
+        help="Bounty submissions (JSON list, or {\"submissions\": [...]}) to rank "
+             "against the report's findings for duplicates; needs TYPESAFE_API_KEY",
     )
     p_mfi.add_argument(
         "--output-dir", type=Path, default=None,

@@ -605,8 +605,11 @@ def _render_intake(d: dict) -> str:
         preferred = ("bountyCompetitionUrl", "githubRepoUrl", "platform",
                      "client", "commit", "protocolTypes", "deploymentTargets",
                      "coreInvariants", "specAvailable", "natspecCoverage")
+        # `jev` is the typed-model provenance of pre-filled answers (#3790), not
+        # a question; a pre-filled answer is marked instead.
+        prefilled = set(_as_dict(q.get("jev")))
         for key in [k for k in preferred if k in q] + \
-                   [k for k in q if k not in preferred]:
+                   [k for k in q if k not in preferred and k != "jev"]:
             val = q[key]
             if isinstance(val, bool):
                 val = "yes" if val else "no"
@@ -614,6 +617,8 @@ def _render_intake(d: dict) -> str:
                 val = ", ".join(str(v) for v in val) or "none"
             elif isinstance(val, dict):
                 val = ", ".join(f"{k}={v}" for k, v in val.items()) or "none"
+            if key in prefilled and val:
+                val = f"{val} (pre-filled by the typed model; confirm)"
             parts.append(_kv(key, val or "none") or f"**{key}:** none")
     parts.append(_notes(d))
     return "\n".join(parts)
@@ -5570,9 +5575,17 @@ def _chain_scorecard_block(d: dict) -> list[str]:
          "pool-restricted"],
         ["Atoms code-grounded",
          f"{card.get('atomsGrounded', False)} "
-         f"({card.get('atomCount', 0)} atoms, "
-         f"{card.get('atomSource', '') or 'none read'})",
+         f"({card.get('atomSource', '') or 'none read'})",
          "true"],
+        # The atoms the FINDINGS carry, against what the same findings carry
+        # as prose. This row used to print the identifier table's size as
+        # "(N atoms)", which could not show whether grounding cut anything.
+        # (#3693)
+        ["Atoms in the pool",
+         f"{card.get('atomCount', 0)} (prose: "
+         f"{card.get('proseAtomCount', 0)}, "
+         f"{card.get('atomReduction', 0)}x fewer)",
+         "> 10x fewer than prose"],
     ]
     cov = card.get("requiresBrokenCoverage") or {}
     if cov:
@@ -6000,6 +6013,18 @@ def _render_reaudit_delta(d: dict) -> str:
             str(counts.get("carriedForward", 0)),
         ]],
     ))
+
+    decisions = [x for x in (d.get("changeDecisions") or []) if isinstance(x, dict)]
+    if decisions:
+        parts.append(_h2(f"Per-Change Decisions ({len(decisions)})"))
+        parts.append(_table(
+            ["Change", "Class", "Action", "Re-enter Phase", "Reason"],
+            [[
+                str(x.get("change", "")), str(x.get("kind", "")),
+                str(x.get("action", "")), str(x.get("reAuditPhase", "") or "n/a"),
+                str(x.get("reason", "")),
+            ] for x in decisions],
+        ))
 
     new = d.get("new", []) or []
     if new:

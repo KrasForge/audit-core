@@ -18,7 +18,8 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from audit_core.models import IntegrationHazard
+from audit_core import jev
+from audit_core.models import IntegrationHazard, _strip_empty_jev
 from audit_core.runner import log
 
 PHASE = "1.2.6"
@@ -488,6 +489,12 @@ def run_integration_packs_scan(
     # ``scan_integrations_and_hazards`` returns the set already severity-ordered,
     # so the cap keeps the criticals rather than evicting them. (#2852)
     integrations, hazards = scan_integrations_and_hazards(repo, scope)
+    # Is each row really the integration, and is its guard at the call site?
+    # Ranks the rows before the cap; removes none. (#3857)
+    if jev.enabled():
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        hazards = jev_p1.rank_integration_hazards(repo, hazards, output_dir=output_dir)
     # ``protocols`` was derived from the hazard list, so a protocol the target
     # demonstrably composes with but happens to use *correctly* — a Uniswap-v3
     # price read through ``observe()``, no callbacks — vanished: the artifact
@@ -501,7 +508,7 @@ def run_integration_packs_scan(
     hazard_protocols = sorted({f"{h.protocol}-{h.version}" for h in hazards})
     emitted = hazards[:_HAZARD_CAP]
     return {
-        "integrationHazards": [asdict(h) for h in emitted],
+        "integrationHazards": [_strip_empty_jev(asdict(h)) for h in emitted],
         "summary": {
             # Counts describe the full hazard set; the array is capped at
             # _HAZARD_CAP. ``returned``/``truncated`` let a consumer reconcile

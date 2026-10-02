@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses. This reference
-  covers the 138 top-level `_Artefact` classes. Open `models.py` for element schemas.
+  covers the 139 top-level `_Artefact` classes. Open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -185,13 +185,14 @@ Protocol category, ERCs, compiler, upgrade model, and the fingerprint families.
 | `chains` | `list[str]` | Target chains |
 | `scope` / `compiler` | `Scope` / `Compiler` | Surface + toolchain |
 | `upgradeModel` | `str` | Proxy/immutable/etc. |
+| `upgradeSurface` | `str` | `detected` / `none-found` / `unknown`, the claim shape p0 uses |
 | `ercsDetected` | `list[str]` | Standards in use |
 | `assemblyUsed` | `bool` | Inline-assembly flag |
 | `dependencies` | `list[Dependency]` | External deps |
 | `metadataFingerprints` / `selectorFingerprints` / `abiFingerprints` / `structuralFingerprints` / `similarityFingerprints` | `list[…]` | Fingerprint families |
 | `compositionModel` | `str` | How contracts compose |
 
-*(+14 more, see `models.py`, incl. `complexityMetrics`, `storagePatterns`, `panicCount`/`unwrapCount` for packs)*
+*(+15 more, see `models.py`, incl. `complexityMetrics`, `storagePatterns`, `panicCount`/`unwrapCount` for packs, and `jev`, the typed-decision answers, absent without `TYPESAFE_API_KEY`)*
 
 ### `actors.json`: `Actors`
 Privileged roles and the authorization model.
@@ -438,7 +439,7 @@ policies are ordered first.
 |---|---|---|
 | `status` | `str` | Run status |
 | `policyCount` / `valueAffectingCount` | `int` | Totals, the second is the p4-priority subset |
-| `policies` | `list[ExpectedPolicy]` | `id`, `source` (`natspec`/`doc`/`comment-todo`), `locus`, `function`, `statement`, `category`, `valueAffecting`, `checkHint` |
+| `policies` | `list[ExpectedPolicy]` | `id`, `source` (`natspec`/`doc`/`comment-todo`), `locus`, `function`, `candidateFunctions` (a `doc` policy's name-overlap candidates, best first; `function` is the first), `statement`, `category`, `valueAffecting`, `checkHint` |
 
 ### `checklist.json`
 Protocol-specific historical-findings checklist (produced by `checklist`, with no
@@ -1065,6 +1066,14 @@ remediation write-up, so a section inside `report.md` is not submittable.
 Verify that fixes on a fix-branch resolve each finding's root cause, introduce no
 regressions, and are upgrade-safe. Treat the fix diff as fresh, unaudited code.
 
+With `TYPESAFE_API_KEY` set, the p9 records also carry `jev` objects: the
+typed-decision answers beside the heuristic they sit next to, each with its
+`decisionId` (`fixes[].jev`, `operationalReadiness.jev`, `knowledgeCaptured.jev`,
+`reviews[].jev`, `fixInducedFindings[].jev`, `statuses[].jev`,
+`mitigationPriority[].jev`, the root-cause tasks and the autofix patches).
+Without the key none of them is written. See
+[jev-integration.md §3.9](jev-integration.md#39-phase-9-remediation).
+
 ### `remediation.json`: `Remediation`
 Terminal remediation artifact: per-fix verification, deployment, readiness, sign-off.
 
@@ -1087,7 +1096,7 @@ Per-finding fix-diff adequacy review (also embedded in `Remediation.review`).
 
 | Field | Type | Notes |
 |---|---|---|
-| `reviews` | `list[FixDiffReview]` | Per-fix diff classification |
+| `reviews` | `list[FixDiffReview]` | Per-fix diff classification. `storageLayoutSafe` is 9A.7's compiler verdict wherever the compiler diffed a contract the fix touches; the "upgradeable and a new declaration" regex only speaks where it did not, so a safe append no longer blocks sign-off (#3809, #3463) |
 | `regressionRiskNotes` | `list[str]` | New-bug risk |
 | `incompleteFixes` | `list[str]` | Symptom-only fixes |
 | `degraded` | `bool` | Diff-tooling flag |
@@ -1144,8 +1153,10 @@ which writes each config as a real file under `scaffolds/`.
 | `deployability` | `list[BackendDeployability]` | Per backend: the credential env var, and the reason a deploy would no-op without it |
 | `notes` | `str` | Roll-up |
 
-*Note: `reaudit-delta.json` (`reaudit_delta`) classifies each on-chain change into a
-re-scope decision. It serialises from an element type, not a top-level `_Artefact`.*
+*Note: `reaudit-delta.json` (`reaudit_delta`) classifies each change into a re-audit
+decision: `changeDecisions` holds one `ChangeDecision` (`change`, `kind`, `action` in
+no-op / diff-aware-audit / full-reaudit / re-scope, `reAuditPhase`, `reason`) per change.
+It serialises from an element type, not a top-level `_Artefact`.*
 
 ---
 
@@ -1172,6 +1183,19 @@ travels through so a cross-phase consumer can join p4, p6, and p7 records.
 |---|---|---|
 | `sourcePhase` | `str` | Where the finding originated |
 | `p4Id` / `candidateId` / `assignedId` | `str` | Per-phase id spaces |
+
+### `jev-decisions.json`: `JevDecisions`
+Written at the audit-output root by `audit_core.jev` whenever the typed-decision model
+(Jev) answers a question, which happens only with `TYPESAFE_API_KEY` set. Every
+answer a consumer uses is recorded here first, and the consuming field carries the
+answer's `decisionId` under a `jev` key beside its value. `validate` reports an id
+with no record as an error. Raw responses are cached under `jev-cache/` (not an
+artifact). See [jev-integration.md](jev-integration.md).
+
+| Field | Type | Notes |
+|---|---|---|
+| `decisions` | `list[JevDecision]` | One per answer: `id`, `phase`, `question`, `name`, `primitive` (`noul` / `choice` / `score`), `options` / `levels`, `answer`, `probability`, `probabilities`, `confidence`, `modelVersion`, `stateDigest`, `consumer` |
+| `modelVersions` | `list[str]` | Every model that served an answer in the run |
 
 ---
 

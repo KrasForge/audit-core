@@ -18,6 +18,10 @@ permissions:
   contents: read
   # Required for upload-sarif to write results into the Security tab.
   security-events: write
+  # upload-sarif reads its own workflow run; on a private repository that
+  # needs `actions: read`, and without it the upload failed with "Resource
+  # not accessible by integration" on every run.
+  actions: read
 
 jobs:
   audit:

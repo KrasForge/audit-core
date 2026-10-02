@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from audit_core import jev
 from audit_core.artifact_io import atomic_write_text
 from audit_core.exploit_chaining import OFF_LADDER_LABELS, canonical_severity
 from audit_core.handshake import (
@@ -36,6 +37,7 @@ from audit_core.models import (
     SeverityDecisionTask,
     SeverityDecisionTasks,
 )
+from audit_core.redact import redact_obj
 from audit_core.runner import log
 
 PHASE = "7C-proposals"
@@ -132,13 +134,42 @@ def _index(source: dict) -> dict[str, dict]:
 #: put the condition in a summary NOTE; the diagnostic has to travel with the
 #: record, because the note is not what the agent reading this task sees.
 #: (#3668)
+#:
+#: "The finding text itself" used to be text the task did not carry: the task
+#: held the title and two all-null sub-dicts, so the grade for exactly the
+#: records with the least upstream evidence was made from a title. The text is
+#: now in ``context.finding``. (#3915)
 _NO_SIGNALS_INSTRUCTIONS = (
     "No 7A prep or 7B calibration signals exist for this record: it reached "
-    "the graded ledger without passing through them, so every context field "
-    "below is null. Grade it from the finding text itself, and state in the "
-    "justification that the calibration signals were unavailable rather than "
-    "that they were weighed."
+    "the graded ledger without passing through them, so the prep and "
+    "calibration context fields below are null. Grade it from the finding text "
+    "in context.finding (description, rootCause, impact, attackScenario, PoC "
+    "status), and state in the justification that the calibration signals were "
+    "unavailable rather than that they were weighed."
 )
+
+#: The ledger fields that make up "the finding text" a grader reads.
+_FINDING_TEXT_KEYS = (
+    "description", "rootCause", "impact", "attackScenario", "poc", "pocRuns",
+)
+
+
+def _finding_block(*rows: dict) -> dict:
+    """The finding's own text for the task, first non-blank value per key.
+
+    The graded ledger row leads; the prep / calibration rows fill a key it
+    leaves blank. Redacted, because the task file is read outside the
+    framework and finding prose can quote an RPC URL or a key. (#3915)
+    """
+    block: dict = {}
+    for key in _FINDING_TEXT_KEYS:
+        value = next(
+            (r.get(key) for r in rows
+             if isinstance(r, dict) and r.get(key) not in (None, "", [], {})),
+            None,
+        )
+        block[key] = value
+    return redact_obj(block)  # type: ignore[return-value]
 
 
 def prepare_severity_decision_tasks(
@@ -148,10 +179,20 @@ def prepare_severity_decision_tasks(
     triaged_findings: dict | None = None,
     platform: str = "",
     output_dir: Path | None = None,
+    repo: Path | None = None,
 ) -> dict:
     """Prepare severity-decision tasks (posture-B *prepare* step). Deterministic,
     no LLM call. Writes ``severity-decision-tasks.json`` when *output_dir* is
     given.
+
+    With the typed model on (row 7.14) each task also carries a pre-score: a
+    Choice over the platform's tiers, asked with the finding text, the code it
+    names and the 7A/7B signals, lands under ``context.preScore`` as
+    ``proposedSeverity`` and ``tierProbabilities``, beside 7C's proposed
+    duplicate when there is one, and the tasks are ordered least certain first
+    so the agent opens the hard ones first. ``apply_severity_decisions`` never
+    reads the pre-score: ``finalSeverity`` is still only the agent's answer.
+    Off, the task file is unchanged. (#3800)
 
     *triaged_findings* is the artefact the *apply* half matches against. The two
     halves read different files -- prepare from severity-prep u
@@ -180,6 +221,7 @@ def prepare_severity_decision_tasks(
             title=str(p.get("title") or c.get("title") or g.get("title") or ""),
             targetFields=["finalSeverity", "justification"],
             context={
+                "finding": _finding_block(g, p, c),
                 "prep": {
                     "typicalSeverity": p.get("typicalSeverity"),
                     "impactCategory": p.get("impactCategory"),
@@ -202,6 +244,10 @@ def prepare_severity_decision_tasks(
                 _INSTRUCTIONS if (p or c) else _NO_SIGNALS_INSTRUCTIONS
             ),
         ))
+
+    if tasks and jev.enabled():
+        tasks = _pre_score(tasks, {**prep, **cal, **graded}, graded, platform,
+                           repo=repo, output_dir=output_dir)
 
     note = (
         f"{len(tasks)} severity decision(s) prepared for the connected agent"
@@ -226,6 +272,48 @@ def prepare_severity_decision_tasks(
         out.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
+
+
+def _pre_score(
+    tasks: list[SeverityDecisionTask],
+    records: dict[str, dict],
+    graded: dict[str, dict],
+    platform: str,
+    *,
+    repo: Path | None,
+    output_dir: Path | None,
+) -> list[SeverityDecisionTask]:
+    """Row 7.14's per-tier pre-score on each task, least certain task first."""
+    from audit_core.phases.p7_severity_triage import jev_p7
+    from audit_core.severity_rubrics import tiers_for
+
+    tiers = [t for t in tiers_for(platform or "default") if t]
+    answers = jev_p7.ask_tiers(
+        [(t.findingId, records.get(t.findingId) or {}, t.context) for t in tasks],
+        tiers, repo=repo, output_dir=output_dir)
+    top: dict[str, float] = {}
+    for t in tasks:
+        pre: dict = {}
+        dup = ((graded.get(t.findingId) or {}).get("jev") or {}).get("proposedDuplicateOf")
+        if isinstance(dup, dict) and dup.get("decisionId"):
+            # 7.12's proposal, carried rather than re-asked: one decision, read
+            # by two steps.
+            t.jev["proposedDuplicateOf"] = dup
+            pre["proposedDuplicateOf"] = dup.get("proposedDuplicateOf", "unknown")
+        res = answers.get(t.findingId)
+        a = res.get("proposedSeverity") if res else None
+        if a is not None:
+            t.jev["proposedSeverity"] = a.record()
+            pre["proposedSeverity"] = jev.choice_label(a)
+            pre["tierProbabilities"] = {k: round(v, 4) for k, v in a.probabilities.items()}
+            top[t.findingId] = max(a.probabilities.values(), default=a.probability)
+        if pre:
+            t.context["preScore"] = pre
+    if not top:
+        return tasks
+    # Least certain first. A task with no pre-score keeps its place after the
+    # scored ones, in its original order (the sort is stable).
+    return sorted(tasks, key=lambda t: top.get(t.findingId, 2.0))
 
 
 #: Wrapper keys a caller plausibly reaches for. Only `proposals` was unwrapped,

@@ -1078,6 +1078,86 @@ def _enrich_from_graph(transitions_raw: list[dict], ga: dict) -> None:
 # ── Orchestrator ───────────────────────────────────────────────────────────
 
 
+# ── typed-model signals (#3868) ────────────────────────────────────────────
+#
+# Three signals this module declines to guess: whether a dead end is a
+# terminal by design (#2549), whether a backward transition is intended, and
+# whether a transition is access-controlled beyond what guard extraction saw.
+# With the model on, one request per machine asks all three. The answers sit
+# beside the risks as `modelSignal` and order them; the set of risks is the
+# same with or without the key.
+
+
+def jev_state_machine_signals(
+    machines: list[StateMachine], risks: list[StateMachineRisk],
+    repo: Path, output_dir: Path | None,
+) -> list[StateMachineRisk]:
+    """*risks* annotated and reordered by typed answers. Unchanged with the model off."""
+    from audit_core import jev
+    from audit_core.jev import Noul
+    from audit_core.jev_questions import bodies, contract_skeleton, terminal_state_question
+
+    if not jev.enabled() or not machines:
+        return risks
+    reqs: list[tuple] = []
+    plans: list[tuple[StateMachine, dict[str, object]]] = []
+    for m, sm in enumerate(machines):
+        fns = sorted({t.function for t in sm.transitions if t.function})
+        qs: dict = {}
+        plan: dict[str, object] = {}
+        for k, dead_end in enumerate(sm.terminalStates):
+            qs[f"term_{k}"] = terminal_state_question(sm.enumName or sm.stateVariable, dead_end)
+            plan[f"term_{k}"] = dead_end
+        for i, r in enumerate(risks):
+            if r.contract != sm.contract or r.function not in fns:
+                continue
+            if r.category == "backward-transition":
+                qs[f"back_{i}"] = Noul(
+                    f"In {sm.contract}, {r.function} moves {sm.enumName or 'the state'} "
+                    f"back from {r.fromState} to {r.toState}. Is this reversal intended "
+                    f"by design?")
+                plan[f"back_{i}"] = r
+            elif r.category == "no-access-control":
+                qs[f"acl_{i}"] = Noul(
+                    f"Is the transition to {r.toState} in {r.function} restricted to a "
+                    f"privileged or specific caller (by a modifier, a role, or an "
+                    f"inline msg.sender check)?")
+                plan[f"acl_{i}"] = r
+        if not qs:
+            continue
+        state: dict = {
+            "machine": {"enum": sm.enumName, "members": sm.enumMembers,
+                        "stateVariable": sm.stateVariable, "contract": sm.contract,
+                        "terminalStates": sm.terminalStates},
+            "contract": contract_skeleton(repo, sm.contract),
+            "functions": bodies(repo, [f"{sm.contract}.{f}" for f in fns]),
+        }
+        reqs.append((state, qs, f"p2_threat_modeling/state-machine-analysis.json#machines[{m}]"))
+        plans.append((sm, plan))
+    benign: dict[int, float] = {}
+    for (sm, plan), res in zip(plans, jev.ask_many(reqs, output_dir=output_dir, phase="p2"),
+                               strict=True):
+        if not res:
+            continue
+        for key, target in plan.items():
+            a = res.get(key)
+            if a is None:
+                continue
+            st = jev.noul_state(a)
+            if key.startswith("term_"):
+                sm.jev.setdefault("terminal", {})[str(target)] = a.record(state=st)
+                continue
+            signal = "intendedReversal" if key.startswith("back_") else "accessControlled"
+            assert isinstance(target, StateMachineRisk)
+            target.jev["modelSignal"] = a.record(state=st, signal=signal)
+            benign[id(target)] = a.probability
+    if not benign:
+        return risks
+    # The likely-benign risks sink; unsignalled ones keep their place ahead
+    # of them, and nothing is removed.
+    return sorted(risks, key=lambda r: benign.get(id(r), 0.0))
+
+
 def run_state_machine_analysis(
     repo: Path,
     *,
@@ -1123,11 +1203,11 @@ def run_state_machine_analysis(
             _log(f"promoted {len(promoted)} non-enum lifecycle(s) into machines")
         return StateMachineReport(
             machines=promoted,
-            risks=[
+            risks=jev_state_machine_signals(promoted, [
                 *_analyze_unguarded_transitions(promoted),
                 *_analyze_missing_transitions(promoted),
                 *_analyze_access_control(promoted),
-            ],
+            ], repo, output_dir),
             diagrams=[_generate_mermaid(sm) for sm in promoted],
             totalTransitionsExtracted=sum(len(m.transitions) for m in promoted),
             nonEnumLifecycles=shapes_only["nonEnumLifecycles"],
@@ -1182,6 +1262,7 @@ def run_state_machine_analysis(
     risks.extend(_analyze_temporal_ordering(machines, transitions_raw))
     risks.extend(_analyze_cross_contract_coupling(machines, transitions_raw))
     _log(f"identified {len(risks)} risks across 6 analyses")
+    risks = jev_state_machine_signals(machines, risks, repo, output_dir)
 
     # Mermaid diagrams
     diagrams = [_generate_mermaid(sm) for sm in machines]

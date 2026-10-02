@@ -16,6 +16,7 @@ correct implementation that produces FEWER chains passes.
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from pathlib import Path
 
 from audit_core.phases.p6_exploit_development.chain_execution import (
@@ -134,6 +135,93 @@ def test_a_finding_with_no_poc_and_no_precondition_is_held_out_of_the_pool():
     assert not pool_exclusion({"id": "X", REQUIRES_BROKEN: ["solvency"]})
 
 
+def test_a_self_contained_marker_is_not_a_precondition():
+    """"none (self-contained)" is the DECISION that a finding needs nothing.
+    It used to qualify a finding for the pool on its own, so a finding with no
+    PoC and no precondition got in by saying it needs nothing, and could then
+    take an enabler slot. It still counts as an authored decision for Stage 3;
+    it is just not a precondition. (#3692, #3695)"""
+    marker_only = {"id": "X", "status": "investigation",
+                   "poc": {"verified": False}, REQUIRES_BROKEN: [SELF_CONTAINED]}
+    assert pool_exclusion(marker_only)
+    assert authored_requires_broken(marker_only)
+
+
+#: A mixed pool for the Stage-0 properties. Every finding below either
+#: qualifies (verified PoC, prose precondition, or an invariant-naming
+#: `requiresBroken`) or plainly does not. The non-qualifying ones share code
+#: tokens with the qualifying ones on purpose: that is how they got stapled on
+#: as enablers on the reported run.
+_STAGE0_POOL = [
+    _ENABLER, _EXTRACTOR, _UNRELATED,
+    {"id": "N-1", "title": "unlock rounding", "classification": "access-control",
+     "severity": "high", "status": "investigation", "poc": {"verified": False},
+     "callSequence": ["unlock(1)"], "impact": "globalLockedAmount drifts"},
+    {"id": "N-2", "title": "lock griefing", "classification": "access-control",
+     "severity": "medium", "status": "investigation",
+     "poc": {"verified": False}, REQUIRES_BROKEN: [SELF_CONTAINED],
+     "callSequence": ["lock(attacker, 1)"], "impact": "balances skew"},
+    {"id": "T-1", "title": "typed enabler", "classification": "access-control",
+     "severity": "medium", "status": "investigation",
+     "poc": {"verified": False}, REQUIRES_BROKEN: ["noDoubleMintInOneBlock"],
+     "callSequence": ["unlock(5)"], "impact": "ratio collapses"},
+]
+
+
+def _qualifies(node: dict) -> bool:
+    poc = node.get("poc") or {}
+    return bool(poc.get("verified")) or bool(node.get("preconditions")) or bool(
+        invariant_atoms(node)[1])
+
+
+def test_no_unqualified_finding_ever_occupies_an_enabler_slot(tmp_path):
+    """STAGE 0 MECHANICAL ACCEPTANCE: a finding with no precondition and no
+    verified PoC never occupies an enabler slot. Stated as a property over
+    every chain both lanes emit, on both substrates, rather than as a chain
+    that has to appear: a run that emits NO chains passes. (#3692)"""
+    by_id = {n["id"]: n for n in _STAGE0_POOL}
+    findings = {"findings": _STAGE0_POOL}
+    runs = [
+        run_chained_exploit(findings, repo=_target(tmp_path), output_dir=tmp_path),
+        run_chained_exploit(findings),
+    ]
+    chains = [c for r in runs for c in r["chains"]]
+    for result in (run_optimal_exploit_chains(findings, repo=_target(tmp_path)),
+                   run_optimal_exploit_chains(findings)):
+        chains += [asdict(c) for c in result.chains]   # empty without clingo
+    for chain in chains:
+        for step in chain["steps"]:
+            if step["role"] == "enabler":
+                assert _qualifies(by_id[step["findingId"]]), (
+                    f"{step['findingId']} took an enabler slot with neither a "
+                    f"verified PoC nor a precondition")
+    for res in runs:
+        held = {e["id"] for e in res["excludedNodes"]}
+        assert {"N-1", "N-2"} <= held
+        assert "T-1" not in held
+
+
+def test_no_chain_is_graded_above_its_max_member_without_a_verified_hop(tmp_path):
+    """STAGE 0 MECHANICAL ACCEPTANCE, the other half, over both lanes: a chain
+    whose severity exceeds its most severe member must have EVERY transition
+    executed and held. Nothing here executes, so no chain may exceed it.
+    (#3692)"""
+    from audit_core.exploit_chaining import severity_rank
+    by_id = {n["id"]: n for n in _STAGE0_POOL}
+    findings = {"findings": _STAGE0_POOL}
+    chains = run_chained_exploit(
+        findings, repo=_target(tmp_path), output_dir=tmp_path)["chains"]
+    chains += [asdict(c) for c in run_optimal_exploit_chains(
+        findings, repo=_target(tmp_path)).chains]
+    for chain in chains:
+        top = max(severity_rank(by_id[s["findingId"]]["severity"])
+                  for s in chain["steps"])
+        if severity_rank(chain["combinedSeverity"]) > top:
+            lk = chain.get("linkage") or {}
+            assert lk.get("transitions") and (
+                lk.get("verified") == lk.get("transitions"))
+
+
 def test_the_excluded_finding_is_recorded_with_its_reason(tmp_path):
     """Held OUT, not silently dropped: a reader has to be able to see which
     findings were not candidates and why. (#3692)"""
@@ -235,6 +323,88 @@ def test_a_stopword_can_never_be_the_sole_linking_atom():
     assert _state_evidence(
         {"globallockedamount"}, {"globallockedamount"}, grounded=True,
     ) == {"globallockedamount"}
+
+
+#: Findings written the way auditors write them: a sentence or two of narrative
+#: per field, naming a function or two along the way. This is the shape that
+#: produced 1981 prose atoms on the reported run.
+_PROSE_POOL = [
+    {"id": f"P-{i}", "classification": cls, "severity": "high",
+     "poc": {"verified": True}, "callSequence": [call],
+     "title": title, "impact": impact, "preconditions": [pre]}
+    for i, (cls, call, title, impact, pre) in enumerate([
+        ("access-control", "unlock(100)",
+         "Unlock can be called before the lock period has elapsed",
+         "An attacker who front-runs the advertised campaign end can withdraw "
+         "their entire position early, which collapses the burn ratio enough "
+         "that every later minter is priced against stale accounting.",
+         "The attacker must already hold a locked position that is large "
+         "enough to move the ratio materially within a single block."),
+        ("theft", "mintToAddress(attacker)",
+         "Boosted mint reads a ratio the same block can manipulate",
+         "Rewards minted in the same block as an unlock are computed against "
+         "the collapsed ratio, so the recipient receives several times their "
+         "fair allocation, paid out of other depositors' share.",
+         "Some other transaction in the same block must have reduced the "
+         "global locked amount before this mint executes."),
+        ("dos", "lock(attacker, 1)",
+         "Dust locks inflate the per-user bookkeeping without bound",
+         "Repeated one-wei locks grow the attacker's bookkeeping so that any "
+         "operation iterating over it eventually exceeds the block gas limit, "
+         "permanently freezing the affected position for its owner.",
+         "Nothing beyond a funded wallet with enough gas for many small "
+         "transactions spread across several blocks."),
+        ("misconfiguration", "setPaused(true)",
+         "Pause flag can be toggled without any timelock",
+         "An administrator, or anyone who compromises that key, can halt "
+         "withdrawals instantly with no advance notice to depositors, which "
+         "traps funds during exactly the window users would want to exit.",
+         "Control of the administrative key, which the documentation describes "
+         "as a multisig although nothing on-chain enforces that."),
+    ])
+]
+
+
+def test_grounding_cuts_the_pools_atoms_by_more_than_ten_times(tmp_path):
+    """STAGE 1 MECHANICAL ACCEPTANCE: on a target with a normal identifier
+    surface the atom count drops by more than 10x. Measured on the atoms the
+    FINDINGS carry, which is what the reported 1981 -> 90 counts. The card used
+    to report the identifier table's size as `atomCount`, so the ratio could
+    not be read off any run. (#3693)"""
+    from audit_core.phases.p6_exploit_development.chain_substrate import (
+        MIN_ATOM_REDUCTION,
+    )
+    findings = {"findings": _PROSE_POOL}
+    grounded = run_chained_exploit(
+        findings, repo=_target(tmp_path), output_dir=tmp_path)["scorecard"]
+    assert grounded["atomsGrounded"] is True
+    assert grounded["atomCount"] > 0, "grounding must not empty the pool"
+    assert grounded["proseAtomCount"] > MIN_ATOM_REDUCTION * grounded["atomCount"]
+    assert grounded["atomReduction"] > MIN_ATOM_REDUCTION
+    # The table size is still reported, under a name that says what it is.
+    assert grounded["vocabularySize"] >= grounded["atomCount"]
+    # Ungrounded, the two substrates are one and the same, so the ratio is 1.
+    prose = run_chained_exploit(findings)["scorecard"]
+    assert prose["atomCount"] == prose["proseAtomCount"]
+    assert prose["atomReduction"] == 1.0
+    # The ASP lane reports the same census.
+    asp = run_optimal_exploit_chains(findings, repo=_target(tmp_path))
+    if asp.status != "skipped":
+        assert asp.scorecard["atomCount"] == grounded["atomCount"]
+
+
+def test_every_grounded_pool_atom_is_a_target_identifier_or_invariant(tmp_path):
+    """The fail-closed property, over the pool rather than over one call: every
+    atom a grounded run decides on is a state variable or function the target
+    declares, or a namespaced invariant id. No prose survives. (#3693)"""
+    from audit_core.phases.p6_exploit_development.chained_exploit import (
+        _produced_state,
+        _required_state,
+    )
+    vocab = _vocab(tmp_path)
+    for node in _PROSE_POOL:
+        for atom in _produced_state(node, vocab) | _required_state(node, vocab):
+            assert atom in vocab.atoms or atom.startswith("broken:")
 
 
 # ── Stage 2 (#3694): direction from read/write sets ──────────────────────────
@@ -354,6 +524,223 @@ def test_the_derivation_invents_no_writes(tmp_path):
     for func in vocab.functions:
         _reads, writes = vocab.effects(func)
         assert writes <= vocab.stateVars
+
+
+#: Ten functions, hand-labelled. Covers a plain assignment, compound
+#: assignments, a mapping write, an internal-helper write, `++`, a storage
+#: pointer write, a view, an event whose name case-folds onto a state variable,
+#: a pure overwrite and a `delete`.
+_LEDGER = """
+pragma solidity ^0.8.0;
+contract Ledger {
+    uint256 public totalSupply;
+    uint256 public reserve;
+    uint256 public nonce;
+    address public owner;
+    bool public paused;
+    mapping(address => uint256) public balanceOf;
+    struct Pos { uint256 amount; uint256 since; }
+    mapping(address => Pos) public positions;
+    event Paused(address who);
+
+    function setOwner(address o) external {
+        require(msg.sender == owner, "only owner");
+        owner = o;
+    }
+    function mint(address to, uint256 amt) external {
+        require(!paused, "paused");
+        balanceOf[to] += amt;
+        totalSupply += amt;
+    }
+    function burn(uint256 amt) external { _burn(msg.sender, amt); }
+    function _burn(address from, uint256 amt) internal {
+        balanceOf[from] -= amt;
+        totalSupply -= amt;
+    }
+    function bump() external { nonce++; }
+    function open(uint256 amt) external {
+        Pos storage p = positions[msg.sender];
+        p.amount = amt;
+        p.since = block.timestamp;
+    }
+    function quote(uint256 amt) external view returns (uint256) {
+        return amt * reserve / totalSupply;
+    }
+    function pause() external {
+        paused = true;
+        emit Paused(msg.sender);
+    }
+    function sync() external { reserve = address(this).balance; }
+    function rescue(address to) external {
+        require(msg.sender == owner, "owner = only");
+        delete balanceOf[to];
+    }
+}
+"""
+
+#: The hand-verified truth, from Solidity semantics including effects through
+#: internal calls and storage pointers: function -> (reads, writes).
+_LEDGER_TRUTH = {
+    "setowner": ({"owner"}, {"owner"}),
+    "mint": ({"paused", "balanceof", "totalsupply"}, {"balanceof", "totalsupply"}),
+    "burn": ({"balanceof", "totalsupply"}, {"balanceof", "totalsupply"}),
+    "_burn": ({"balanceof", "totalsupply"}, {"balanceof", "totalsupply"}),
+    "bump": ({"nonce"}, {"nonce"}),
+    "open": ({"positions"}, {"positions"}),
+    "quote": ({"reserve", "totalsupply"}, set()),
+    "pause": (set(), {"paused"}),
+    "sync": (set(), {"reserve"}),
+    "rescue": ({"owner"}, {"balanceof"}),
+}
+
+#: What the SOURCE PARSE is allowed to miss, and nothing else. Both need
+#: dataflow: `burn` acts through `_burn`, `open` writes through `Pos storage p`.
+#: A miss removes an edge, which is the safe direction.
+_LEDGER_PARSE_MISSES = {
+    "burn": ({"balanceof", "totalsupply"}, {"balanceof", "totalsupply"}),
+    "open": (set(), {"positions"}),
+}
+
+
+def _vars_and_auth(rows: dict[str, set[str]], contract: str = "Ledger") -> dict:
+    """A slither `vars-and-auth` JSON payload, in the shape the printer emits:
+    one pretty_table per contract, cells rendered as `str(sorted(list))`."""
+    return {"results": {"printers": [{"elements": [{
+        "type": "pretty_table",
+        "name": {"name": contract, "content": {
+            "fields_names": ["Function", "State variables written",
+                             "Conditions on msg.sender"],
+            "rows": [[fn, str(sorted(w)), "[]"] for fn, w in rows.items()],
+        }},
+    }]}]}}
+
+
+#: What slither's `all_state_variables_written()` reports for the ledger.
+_LEDGER_SLITHER = _vars_and_auth({
+    "setOwner": {"owner"}, "mint": {"balanceOf", "totalSupply"},
+    "burn": {"balanceOf", "totalSupply"},
+    "_burn": {"balanceOf", "totalSupply"}, "bump": {"nonce"},
+    "open": {"positions"}, "quote": set(), "pause": {"paused"},
+    "sync": {"reserve"}, "rescue": {"balanceOf"},
+    "slitherConstructorVariables": {"totalSupply"},
+})
+
+
+def _ledger(tmp_path: Path) -> Path:
+    repo = tmp_path / "ledger"
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    (repo / "src" / "Ledger.sol").write_text(_LEDGER)
+    return repo
+
+
+def test_ten_functions_hand_verified_against_the_derivation(tmp_path):
+    """STAGE 2 MECHANICAL ACCEPTANCE: derived read/write sets hand-verified
+    against ten functions of target source. The parse must claim NO read and NO
+    write the truth lacks, and may miss only the two enumerated dataflow cases.
+    Three false reads were found this way and fixed: the target of a plain
+    assignment (`pause`, `sync`) or a `delete` (`rescue`) counted as read, and
+    `emit Paused(...)` case-folded onto the state variable `paused`. An edge is
+    `writes(A) & reads(B)`, so an invented read manufactures an edge exactly as
+    an invented write does. (#3694)"""
+    vocab = parse_target_vocabulary(_ledger(tmp_path))
+    assert set(_LEDGER_TRUTH) <= vocab.functions
+    for fn, (t_reads, t_writes) in _LEDGER_TRUTH.items():
+        reads, writes = vocab.effects(fn)
+        assert reads <= t_reads, f"{fn}: invented read(s) {set(reads) - t_reads}"
+        assert writes <= t_writes, f"{fn}: invented write(s) {set(writes) - t_writes}"
+        miss_r, miss_w = _LEDGER_PARSE_MISSES.get(fn, (set(), set()))
+        assert t_reads - reads == miss_r, f"{fn}: unexpected read miss"
+        assert t_writes - writes == miss_w, f"{fn}: unexpected write miss"
+
+
+def test_slither_write_sets_close_exactly_the_dataflow_misses(tmp_path):
+    """With slither's `vars-and-auth` table merged, every write in the truth
+    table is found and still nothing is invented. Reads stay the parse's: no
+    slither printer exposes a per-function read set in JSON. (#3694)"""
+    from audit_core.phases.p6_exploit_development.chain_substrate import (
+        merge_slither_effects,
+    )
+    vocab = merge_slither_effects(
+        parse_target_vocabulary(_ledger(tmp_path)), _LEDGER_SLITHER)
+    assert vocab.source.endswith("+slither")
+    assert vocab.slitherEffects.startswith("merged (3 write(s)")  # burn: 2, open: 1
+    for fn, (_t_reads, t_writes) in _LEDGER_TRUTH.items():
+        assert vocab.effects(fn)[1] == t_writes, fn
+    # A slither-synthesised constructor is a declaration, not a function.
+    assert "slitherconstructorvariables" not in vocab.functions
+
+
+def test_the_slither_merge_only_adds_and_only_in_scope(tmp_path):
+    """A refinement, never a second opinion: it cannot delete a parsed write,
+    and a function or variable only slither knows (a dependency the scope
+    excluded) does not enter the vocabulary. Sibling contracts that disagree on
+    a name contribute only what they agree on. (#3694)"""
+    from audit_core.phases.p6_exploit_development.chain_substrate import (
+        merge_slither_effects,
+    )
+    base = parse_target_vocabulary(_ledger(tmp_path))
+    payload = _vars_and_auth({"mint": set(), "externalOnly": {"_balances"},
+                              "bump": {"nonce", "_vendorSlot"}})
+    payload["results"]["printers"][0]["elements"].append(
+        _vars_and_auth({"bump": {"reserve"}}, contract="Sibling")
+        ["results"]["printers"][0]["elements"][0])
+    merged = merge_slither_effects(base, payload)
+    assert merged.effects("mint")[1] == base.effects("mint")[1]
+    assert "externalonly" not in merged.functions
+    assert "_vendorslot" not in merged.stateVars
+    # Ledger.bump says {nonce}, Sibling.bump says {reserve}: they agree on
+    # nothing, so slither adds nothing to `bump`.
+    assert merged.effects("bump")[1] == base.effects("bump")[1]
+
+
+def test_slither_write_effects_reads_the_printer_not_an_imagined_shape():
+    """The old merge looked for `variables_written` keys that no slither
+    printer emits, so it found nothing on every input. (#3694)"""
+    from audit_core.phases.p6_exploit_development.chain_substrate import (
+        slither_write_effects,
+    )
+    assert slither_write_effects(_LEDGER_SLITHER)[("ledger", "burn")] == {
+        "balanceof", "totalsupply"}
+    imagined = {"results": {"functions": [
+        {"name": "burn", "variables_written": ["totalSupply"]}]}}
+    assert slither_write_effects(imagined) == {}
+    assert slither_write_effects(None) == {}
+
+
+def test_the_write_refinement_degrades_and_says_why(tmp_path, monkeypatch):
+    """Graceful degradation: no slither, `--skip-tools`, or no p3 capture each
+    leave the parse in place and record the reason on the scorecard. A p3
+    capture is reused rather than paying for a second ~300 s slither run.
+    (#3694)"""
+    import json
+
+    import audit_core.runner as runner
+    from audit_core.phases.p6_exploit_development.chain_substrate import (
+        _VOCAB_CACHE,
+        ground_vocabulary,
+    )
+    repo = _ledger(tmp_path)
+    out = tmp_path / "out"
+    monkeypatch.setattr(runner, "which", lambda name: False)
+    _VOCAB_CACHE.clear()
+    vocab = ground_vocabulary(repo, output_dir=out)
+    assert vocab.slitherEffects == "not merged: slither not installed"
+    assert ground_vocabulary(repo, output_dir=out, skip_tools=True) \
+        .slitherEffects == "not merged: skipped (--skip-tools)"
+
+    def _boom(*_a, **_k):
+        raise AssertionError("slither must not run when a p3 capture exists")
+    monkeypatch.setattr(runner, "which", lambda name: True)
+    monkeypatch.setattr(runner, "run_slither_json", _boom)
+    (out / "raw").mkdir(parents=True)
+    (out / "raw" / "slither-vars-and-auth.txt").write_text(
+        "stdout\n--- stderr ---\n\n--- json ---\n" + json.dumps(_LEDGER_SLITHER))
+    vocab = ground_vocabulary(repo, output_dir=out)
+    assert vocab.slitherEffects.endswith("reused p3 capture")
+    assert vocab.effects("burn")[1] == {"balanceof", "totalsupply"}
+    res = run_chained_exploit({"findings": [_ENABLER, _EXTRACTOR]},
+                              repo=repo, output_dir=out)
+    assert "reused p3 capture" in res["scorecard"]["writeEffects"]
 
 
 def test_an_edge_forms_only_when_a_write_meets_a_read(tmp_path):
@@ -513,6 +900,63 @@ def test_requires_broken_coverage_measures_the_ninety_percent_criterion():
     assert cov["requiresBrokenAuthored"] == 2
     assert cov["unauthored"] == ["C"]
     assert cov["coverage"] < 0.9
+    assert cov["meetsCriterion"] is False
+
+
+def test_requires_broken_must_name_an_invariant_the_run_actually_breaks(tmp_path):
+    """An id drawn from OUTSIDE the closed vocabulary -- the set of invariants
+    some finding's `invariantViolated` names -- is a precondition no step can
+    supply: nothing in the run breaks it. It used to read exactly like a real
+    precondition. The vocabulary is computed over the WHOLE finding list, so an
+    invariant broken only by a finding the pool held out still counts. (#3695)"""
+    from audit_core.phases.p6_exploit_development.chain_substrate import (
+        invariant_vocabulary,
+    )
+    nodes = [
+        {"id": "A", "poc": {"verified": True}, "invariantViolated": "ratioHolds"},
+        {"id": "B", "poc": {"verified": True},
+         REQUIRES_BROKEN: ["ratioHolds"]},            # in-vocabulary: fine
+        {"id": "C", "poc": {"verified": True},
+         REQUIRES_BROKEN: ["raticHolds"]},            # typo: in no finding
+    ]
+    assert invariant_vocabulary(nodes) == {"ratioholds"}
+    cov = requires_broken_coverage(nodes)
+    assert cov["offVocabulary"] == ["raticholds"]
+    assert cov["vocabularySize"] == 1
+
+
+def test_the_coverage_criterion_gates_publication_on_both_lanes(tmp_path):
+    """STAGE 3 MECHANICAL ACCEPTANCE, as a gate rather than a decoration. Below
+    the 90% threshold, or naming an invariant no finding breaks, the chain set
+    is not publishable -- the requires half of every typed edge is unauthored,
+    so the edges are one-sided. It used to be attached to the card AFTER
+    `publishable` had already been decided. (#3695)"""
+    from audit_core.phases.p6_exploit_development.chain_substrate import (
+        REQUIRES_BROKEN_MIN_COVERAGE,
+    )
+    assert REQUIRES_BROKEN_MIN_COVERAGE == 0.90
+    # Three poc-verified findings touching one shared variable; none decides its
+    # requires side, so coverage is 0.
+    undecided = [{**_ENABLER, "id": f"U-{i}"} for i in range(3)] + [_EXTRACTOR]
+    res = run_chained_exploit(
+        {"findings": undecided}, repo=_target(tmp_path), output_dir=tmp_path)
+    card = res["scorecard"]
+    assert card["requiresBrokenCoverage"]["coverage"] == 0.0
+    assert card["publishable"] is False
+    assert "requiresBroken" in card["notPublishableBecause"]
+    # An off-vocabulary id is named as a blocker too.
+    off = [{**_ENABLER, "id": "E-1", "invariantViolated": "ratioHolds",
+            "poc": {"verified": True}},
+           {**_EXTRACTOR, REQUIRES_BROKEN: ["ratioDoesNotExist"]}]
+    res2 = run_chained_exploit(
+        {"findings": off}, repo=_target(tmp_path), output_dir=tmp_path)
+    assert "no finding breaks" in res2["scorecard"]["notPublishableBecause"]
+    # The ASP lane gates on the same coverage.
+    asp = run_optimal_exploit_chains(
+        {"findings": undecided}, repo=_target(tmp_path))
+    if asp.status not in ("skipped",):
+        assert asp.scorecard["publishable"] is False
+        assert "requiresBroken" in asp.scorecard["notPublishableBecause"]
 
 
 # ── Stage 4 (#3696): execution as ground truth ───────────────────────────────
@@ -569,6 +1013,212 @@ def test_a_missing_forge_is_undecided_never_refuted(tmp_path):
 def test_consecutive_pairs_are_the_hops_of_a_chain():
     assert consecutive_pairs([{"id": "A"}, {"id": "B"}, {"id": "C"}]) == [
         ({"id": "A"}, {"id": "B"}), ({"id": "B"}, {"id": "C"})]
+
+
+# ── Stage 4: the composed-PoC runner (subprocess mocked) ─────────────────────
+
+#: A separable PoC, so `transition_blocker` is cleared and the runner reached.
+def _separable_poc(contract: str) -> str:
+    return (
+        "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.0;\n"
+        'import "forge-std/Test.sol";\n'
+        "contract Helper {}\n"                       # a non-test contract first
+        f"contract {contract} is Test {{\n"
+        f"    function {SEPARABLE_SETUP}() public {{}}\n"
+        f"    function {SEPARABLE_ATTACK}() public {{}}\n"
+        f"    function {SEPARABLE_ASSERT}() public {{}}\n"
+        "}\n"
+    )
+
+
+def _poc_project(tmp_path: Path) -> tuple[dict, dict]:
+    """A Foundry project with two separable PoCs. Returns the two finding dicts."""
+    proj = tmp_path / "poc"
+    (proj / "test").mkdir(parents=True)
+    (proj / "foundry.toml").write_text("[profile.default]\n")
+    (proj / "test" / "A.t.sol").write_text(_separable_poc("ExploitA"))
+    (proj / "test" / "B.t.sol").write_text(_separable_poc("ExploitB"))
+    a = {"id": "F-A", "poc": {"verified": True},
+         "pocPath": str(proj / "test" / "A.t.sol")}
+    b = {"id": "F-B", "poc": {"verified": True},
+         "pocPath": str(proj / "test" / "B.t.sol")}
+    return a, b
+
+
+class _FakeProc:
+    def __init__(self, stdout: str, returncode: int = 0):
+        self.stdout, self.stderr, self.returncode = stdout, "", returncode
+
+
+def _fake_run(stdout: str, returncode: int = 0):
+    """A subprocess runner that records its call and returns fixed output."""
+    calls: list = []
+
+    def run(cmd, cwd=None, timeout=None, **kw):
+        calls.append({"cmd": cmd, "cwd": cwd})
+        return _FakeProc(stdout, returncode)
+
+    run.calls = calls
+    return run
+
+
+def test_poc_test_contract_picks_the_contract_carrying_the_attack():
+    """A PoC file declares helper contracts too; the test contract is the one
+    whose body holds the attack phase, not the first `contract` line. (#3696)"""
+    from audit_core.phases.p6_exploit_development.chain_execution import (
+        poc_test_contract,
+    )
+    assert poc_test_contract(_separable_poc("ExploitA")) == "ExploitA"
+    assert poc_test_contract("contract OnlyHelper {}") == ""
+
+
+def test_forge_verdicts_are_read_per_test_not_per_exit_code():
+    """The control and the composition are separate tests precisely so one exit
+    code does not have to answer for both. (#3696)"""
+    from audit_core.phases.p6_exploit_development.chain_execution import (
+        parse_forge_verdicts,
+    )
+    out = ("[PASS] test_control_B_alone() (gas: 1)\n"
+           "[FAIL. Reason: assertion failed] test_composition_A_then_B() (gas: 2)")
+    assert parse_forge_verdicts(out) == {
+        "test_control_B_alone": "PASS",
+        "test_composition_A_then_B": "FAIL"}
+
+
+def test_a_held_composition_is_verified_by_execution(tmp_path):
+    """control PASS + composition PASS = verified. The one path on which a hop
+    earns the `verified` label by being RUN, not inferred. (#3696)"""
+    from audit_core.phases.p6_exploit_development import chain_execution as ce
+    a, b = _poc_project(tmp_path)
+    run = _fake_run("[PASS] test_control_B_alone() (gas: 1)\n"
+                    "[PASS] test_composition_A_then_B() (gas: 2)\n"
+                    "Suite result: ok. 2 passed; 0 failed", 0)
+    orig = ce.which
+    ce.which = lambda name: True   # forge "present" so the blocker is cleared
+    try:
+        rep = execute_transitions([(a, b)], run=run)
+    finally:
+        ce.which = orig
+    hop = rep.transitions[0]
+    assert hop.status == "verified"
+    assert hop.executed
+    assert run.calls and run.calls[0]["cmd"][0] == "forge"
+    # The composed test is cleaned up, never left in the project tree.
+    assert not list((tmp_path / "poc" / "test").glob("ChainTransition_*"))
+
+
+def test_a_broken_composition_is_refuted_only_when_the_control_holds(tmp_path):
+    """control PASS + composition FAIL = refuted. A real result. (#3696)"""
+    from audit_core.phases.p6_exploit_development import chain_execution as ce
+    a, b = _poc_project(tmp_path)
+    run = _fake_run("[PASS] test_control_B_alone() (gas: 1)\n"
+                    "[FAIL. Reason: assert] test_composition_A_then_B() (gas: 2)", 1)
+    orig = ce.which
+    ce.which = lambda name: True
+    try:
+        hop = execute_transitions([(a, b)], run=run).transitions[0]
+    finally:
+        ce.which = orig
+    assert hop.status == "refuted"
+    assert "does not enable" in hop.reason
+
+
+def test_a_failing_control_is_undecided_never_refuted(tmp_path):
+    """control FAIL = the PoC is simply broken, so the composition measured
+    nothing. The distinction the two separate tests exist to make. (#3696)"""
+    from audit_core.phases.p6_exploit_development import chain_execution as ce
+    a, b = _poc_project(tmp_path)
+    run = _fake_run("[FAIL. Reason: setup] test_control_B_alone() (gas: 1)\n"
+                    "[FAIL. Reason: setup] test_composition_A_then_B() (gas: 2)", 1)
+    orig = ce.which
+    ce.which = lambda name: True
+    try:
+        hop = execute_transitions([(a, b)], run=run).transitions[0]
+    finally:
+        ce.which = orig
+    assert hop.status == "unconstrained"
+    assert not hop.executed
+    assert "on its own" in hop.reason
+
+
+def test_a_compile_failure_is_undecided_never_refuted(tmp_path):
+    """No verdict line for either test means the composed test did not compile,
+    so the hop was NOT measured -- distinct from a test that ran and failed.
+    (#3696)"""
+    from audit_core.phases.p6_exploit_development import chain_execution as ce
+    a, b = _poc_project(tmp_path)
+    run = _fake_run("Compiler run failed:\nError (1234): ...", 1)
+    orig = ce.which
+    ce.which = lambda name: True
+    try:
+        hop = execute_transitions([(a, b)], run=run).transitions[0]
+    finally:
+        ce.which = orig
+    assert hop.status == "unconstrained"
+    assert "did not compile" in hop.reason
+
+
+def test_two_pocs_in_different_projects_cannot_be_composed(tmp_path):
+    """B's attack can only be replayed against the deployment A acted on when
+    both PoCs live in ONE Foundry project. Different projects = undecided, and
+    the runner must not even shell out. (#3696)"""
+    from audit_core.phases.p6_exploit_development import chain_execution as ce
+    a, _b = _poc_project(tmp_path)
+    other = tmp_path / "other"
+    (other / "test").mkdir(parents=True)
+    (other / "foundry.toml").write_text("[profile.default]\n")
+    (other / "test" / "B.t.sol").write_text(_separable_poc("ExploitB"))
+    b = {"id": "F-B", "poc": {"verified": True},
+         "pocPath": str(other / "test" / "B.t.sol")}
+    run = _fake_run("should not be called")
+    orig = ce.which
+    ce.which = lambda name: True
+    try:
+        hop = execute_transitions([(a, b)], run=run).transitions[0]
+    finally:
+        ce.which = orig
+    assert hop.status == "unconstrained"
+    assert "share one Foundry project" in hop.reason
+    assert run.calls == []
+
+
+def test_the_runner_degrades_when_forge_is_absent(tmp_path):
+    """The whole execution lane no-ops to `unconstrained` when forge is not
+    installed, and never shells out. (#3696)"""
+    from audit_core.phases.p6_exploit_development import chain_execution as ce
+    a, b = _poc_project(tmp_path)
+    run = _fake_run("unused")
+    orig = ce.which
+    ce.which = lambda name: False
+    try:
+        hop = execute_transitions([(a, b)], run=run).transitions[0]
+    finally:
+        ce.which = orig
+    assert hop.status == "unconstrained"
+    assert "forge is not installed" in hop.reason
+    assert run.calls == []
+
+
+def test_a_nonseparable_later_poc_blocks_before_the_runner(tmp_path):
+    """A PoC that stands up its own protocol in `setUp` is not replayable, so
+    the hop is blocked with that reason before any forge run. (#3696)"""
+    from audit_core.phases.p6_exploit_development import chain_execution as ce
+    a, _b = _poc_project(tmp_path)
+    proj = tmp_path / "poc"
+    (proj / "test" / "B.t.sol").write_text(
+        "pragma solidity ^0.8.0;\ncontract ExploitB { function setUp() public {} }")
+    b = {"id": "F-B", "poc": {"verified": True},
+         "pocPath": str(proj / "test" / "B.t.sol")}
+    run = _fake_run("unused")
+    orig = ce.which
+    ce.which = lambda name: True
+    try:
+        hop = execute_transitions([(a, b)], run=run).transitions[0]
+    finally:
+        ce.which = orig
+    assert hop.status == "unconstrained"
+    assert SEPARABLE_ATTACK in hop.reason
+    assert run.calls == []
 
 
 # ── Stage 5 (#3697): the ASP lane on typed atoms ─────────────────────────────
@@ -628,6 +1278,23 @@ def test_the_prose_baseline_is_left_exactly_as_it_was(tmp_path):
     provided = set().union(*model.provides) if model.provides else set()
     required = set().union(*model.requires) if model.requires else set()
     assert model.initial == required - provided
+
+
+def test_a_grounded_zero_is_undetermined_not_a_negative_verdict(tmp_path):
+    """Even on typed atoms, 0 admissible transitions is "no chain was
+    EXPRESSIBLE", never "no chain exists". Two findings disjoint on typed atoms
+    (one writes `paused` that nobody reads, one reads `globalLockedAmount` that
+    nobody here writes) must degrade, not return a confident empty. The repair
+    does not turn an honest undetermined into a fabricated verdict. (#3697)"""
+    res = run_optimal_exploit_chains(
+        {"findings": [_UNRELATED, _EXTRACTOR]}, repo=_target(tmp_path))
+    if res.status == "skipped":
+        return  # clingo absent
+    assert res.status == "degraded"
+    assert res.capabilityModel["atomsGrounded"] is True
+    assert res.capabilityModel["admissibleTransitions"] == 0
+    assert "undetermined, not negative" in res.skippedReason
+    assert res.chains == []
 
 
 # ── #3698: the scorecard, and distinct roles for the two lanes ───────────────

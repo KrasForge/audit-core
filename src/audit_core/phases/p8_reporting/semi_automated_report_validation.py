@@ -15,8 +15,11 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
+from audit_core import jev
 from audit_core.models import (
     CompletenessCheck,
     DisputePrep,
@@ -25,6 +28,11 @@ from audit_core.models import (
     PlatformComplianceCheck,
     ReportValidation,
     SectionStyle,
+)
+from audit_core.phases.p8_reporting.jev_p8 import (
+    ask_dispute_categories,
+    ask_prose_checks,
+    decide,
 )
 from audit_core.phases.p8_reporting.platform import (
     is_known_platform,
@@ -74,12 +82,45 @@ _PLACEHOLDER_POC = frozenset({
 })
 
 
-def check_hardening(pre_filled: list[dict]) -> list[HardeningFlag]:
-    """8B.1 — Detect vague root cause, unquantified impact, missing PoC, etc."""
+#: ``{assignedId: {check: Answer}}`` from :func:`jev_p8.ask_prose_checks`.
+JevAnswers = Mapping[str, Mapping[str, Any]]
+
+
+def _judged(rule: bool, answers: Mapping[str, Any], check: str,
+            sink: dict | None = None) -> tuple[bool, dict]:
+    """The rule's verdict, or the typed answer's when it clears the bar. (#3825)
+
+    *sink* collects the record under the check's name, so an answer that
+    CLEARED a rule's flag is on the artefact too: it has no flag to ride on.
+    """
+    if not answers:
+        return rule, {}
+    verdict, rec = decide(rule, answers.get(check))
+    if rec and sink is not None:
+        sink[check] = rec
+    return verdict, rec
+
+
+def check_hardening(
+    pre_filled: list[dict], jev_answers: JevAnswers | None = None,
+    jev_records: dict | None = None,
+) -> list[HardeningFlag]:
+    """8B.1 — Detect vague root cause, unquantified impact, missing PoC, etc.
+
+    The prose-judgement checks (a vague root cause, an unquantified impact, a
+    placeholder PoC, a code link with no line, hedged wording) were a weak-phrase
+    regex AND a word count, or a literal table. With *jev_answers* (the typed
+    model on), each is one Noul over the authored prose, and the rule's verdict
+    rides on the flag as ``heuristicValue``; a low-confidence answer leaves the
+    rule standing. An EMPTY field is a measurement, not a judgement, and is never
+    asked. The flag categories and messages stay the existing templates. (#3825)
+    """
     flags: list[HardeningFlag] = []
 
     for f in pre_filled:
         aid = f.get("assignedId", "")
+        answers = (jev_answers or {}).get(aid) or {}
+        sink = jev_records.setdefault(aid, {}) if (answers and jev_records is not None) else None
 
         # Vague root cause
         rc = (f.get("rootCause") or "").lower().strip()
@@ -91,16 +132,18 @@ def check_hardening(pre_filled: list[dict]) -> list[HardeningFlag]:
                 suggestion="Add a specific root cause referencing the vulnerable code path",
             ))
         else:
-            for pat_re in _VAGUE_ROOT_CAUSE_RES:
-                # Doc 8B.1: vague = empty, <10 words, or a weak phrase.
-                if pat_re.search(rc) and len(rc.split()) < 10:
-                    flags.append(HardeningFlag(
-                        assignedId=aid,
-                        flag=f"Root cause is vague: '{f.get('rootCause', '')}'",
-                        category="vague-root-cause",
-                        suggestion="Specify the exact code path and state transition that causes the issue",
-                    ))
-                    break
+            # Doc 8B.1: vague = empty, <10 words, or a weak phrase.
+            vague = (any(pat_re.search(rc) for pat_re in _VAGUE_ROOT_CAUSE_RES)
+                     and len(rc.split()) < 10)
+            vague, rec = _judged(vague, answers, "vagueRootCause", sink)
+            if vague:
+                flags.append(HardeningFlag(
+                    assignedId=aid,
+                    flag=f"Root cause is vague: '{f.get('rootCause', '')}'",
+                    category="vague-root-cause",
+                    suggestion="Specify the exact code path and state transition that causes the issue",
+                    jev=rec,
+                ))
 
         # Unquantified impact. The currency/unit literals are word-boundary
         # anchored so a substring match can't mask a genuinely unquantified
@@ -108,26 +151,35 @@ def check_hardening(pre_filled: list[dict]) -> list[HardeningFlag]:
         # "token"/"tvl"/"usd" inside longer words (#1784). Digits, "%", and "$"
         # stay bare. ``tokens?`` keeps the common plural.
         impact = (f.get("impact") or "").strip()
-        if impact and not re.search(
-            r"\d|%|\$|\b(?:ETH|tokens?|wei|USD|TVL)\b", impact, re.IGNORECASE,
-        ):
+        unquantified, rec = False, {}
+        if impact:
+            unquantified, rec = _judged(not re.search(
+                r"\d|%|\$|\b(?:ETH|tokens?|wei|USD|TVL)\b", impact, re.IGNORECASE,
+            ), answers, "unquantifiedImpact", sink)
+        if unquantified:
             flags.append(HardeningFlag(
                 assignedId=aid,
                 flag="Impact has no quantified value",
                 category="unquantified-impact",
                 suggestion="Add concrete dollar/token amounts or percentages to quantify the impact",
+                jev=rec,
             ))
 
         # Missing PoC reference — empty or a bare "see attached"/"see test".
         poc_raw = f.get("poc") or ""
         poc = poc_raw if isinstance(poc_raw, str) else str(poc_raw.get("file", "")) if isinstance(poc_raw, dict) else ""
         poc = poc.strip()
-        if not poc or poc.lower().rstrip(".") in _PLACEHOLDER_POC:
+        placeholder, rec = False, {}
+        if poc:
+            placeholder, rec = _judged(
+                poc.lower().rstrip(".") in _PLACEHOLDER_POC, answers, "placeholderPoc", sink)
+        if not poc or placeholder:
             flags.append(HardeningFlag(
                 assignedId=aid,
                 flag="No PoC provided" if not poc else f"PoC is a placeholder: '{poc}'",
                 category="missing-poc",
                 suggestion="Add inline PoC code or reference to test file",
+                jev=rec,
             ))
 
         # Missing code link
@@ -139,27 +191,36 @@ def check_hardening(pre_filled: list[dict]) -> list[HardeningFlag]:
                 category="missing-code-link",
                 suggestion="Add file path and function/line reference",
             ))
-        elif ":" not in code and "/" not in code:
-            flags.append(HardeningFlag(
-                assignedId=aid,
-                flag="Affected code may lack specific line/function reference",
-                category="missing-code-link",
-                suggestion="Include file:line or file:function() format",
-            ))
+        else:
+            vague_link, rec = _judged(
+                ":" not in code and "/" not in code, answers, "vagueCodeLink", sink)
+            if vague_link:
+                flags.append(HardeningFlag(
+                    assignedId=aid,
+                    flag="Affected code may lack specific line/function reference",
+                    category="missing-code-link",
+                    suggestion="Include file:line or file:function() format",
+                    jev=rec,
+                ))
 
         # Ambiguous wording
         title = (f.get("title") or "").lower()
         scenario = (f.get("attackScenario") or "").lower()
         combined = f"{title} {scenario} {impact.lower()}"
-        for pat, pat_re in zip(_AMBIGUOUS_PATTERNS, _AMBIGUOUS_RES, strict=True):
-            if pat_re.search(combined):
-                flags.append(HardeningFlag(
-                    assignedId=aid,
-                    flag=f"Ambiguous wording detected: '{pat}'",
-                    category="ambiguous-wording",
-                    suggestion="Use definitive language: 'the attacker can ...' instead of hedging",
-                ))
-                break
+        hit = next((pat for pat, pat_re in zip(_AMBIGUOUS_PATTERNS, _AMBIGUOUS_RES, strict=True)
+                    if pat_re.search(combined)), "")
+        ambiguous, rec = _judged(bool(hit), answers, "ambiguousWording", sink)
+        if ambiguous:
+            flags.append(HardeningFlag(
+                assignedId=aid,
+                # The rule's quoted phrase when it found one; a model-only flag
+                # has no phrase to quote, and invents none. (#3825)
+                flag=(f"Ambiguous wording detected: '{hit}'" if hit
+                      else "Ambiguous wording detected"),
+                category="ambiguous-wording",
+                suggestion="Use definitive language: 'the attacker can ...' instead of hedging",
+                jev=rec,
+            ))
 
         # Unstated precondition
         scenario_text = (f.get("attackScenario") or "").strip()
@@ -242,12 +303,24 @@ _RATIONALE_MARKERS = [
 ]
 
 
-def detect_packaging_mistakes(pre_filled: list[dict]) -> list[PackagingWarning]:
-    """8B.3 — Detect 7 common packaging mistakes."""
+def detect_packaging_mistakes(
+    pre_filled: list[dict], jev_answers: JevAnswers | None = None,
+    jev_records: dict | None = None,
+) -> list[PackagingWarning]:
+    """8B.3 — Detect 7 common packaging mistakes.
+
+    Same contract as :func:`check_hardening` for *jev_answers*: the judgement
+    checks (missing preconditions, impact inflation, bundled issues, a dangerous
+    recommendation) follow a Noul over the authored prose when it clears the
+    bar, with the rule's verdict as ``heuristicValue``. A word count and an
+    empty field stay measurements. (#3825)
+    """
     warnings: list[PackagingWarning] = []
 
     for f in pre_filled:
         aid = f.get("assignedId", "")
+        answers = (jev_answers or {}).get(aid) or {}
+        sink = jev_records.setdefault(aid, {}) if (answers and jev_records is not None) else None
 
         # 1. Vague root cause (overlap with hardening, but as packaging mistake)
         rc = (f.get("rootCause") or "").strip()
@@ -260,28 +333,34 @@ def detect_packaging_mistakes(pre_filled: list[dict]) -> list[PackagingWarning]:
 
         # 2. Missing preconditions
         scenario = (f.get("attackScenario") or "").strip()
-        if scenario and "precondition" not in scenario.lower() and "require" not in scenario.lower():
-            sev = (f.get("severity") or "").lower()
-            if sev in ("medium", "low"):
+        if scenario and (f.get("severity") or "").lower() in ("medium", "low"):
+            lacking, rec = _judged(
+                "precondition" not in scenario.lower() and "require" not in scenario.lower(),
+                answers, "missingPreconditions", sink)
+            if lacking:
                 warnings.append(PackagingWarning(
                     assignedId=aid,
                     mistake="missing-preconditions",
                     details="Medium/Low finding lacks explicit preconditions in attack scenario",
+                    jev=rec,
                 ))
 
         # 3. Impact inflation
         impact = (f.get("impact") or "").strip().lower()
         sev = (f.get("severity") or "").lower()
-        if sev in ("low", "informational"):
+        if sev in ("low", "informational") and impact:
             inflation_terms = ["all funds", "total loss", "100%", "catastrophic", "critical"]
-            for term in inflation_terms:
-                if term in impact:
-                    warnings.append(PackagingWarning(
-                        assignedId=aid,
-                        mistake="impact-inflation",
-                        details=f"Severity is {sev} but impact claims '{term}'",
-                    ))
-                    break
+            term = next((t for t in inflation_terms if t in impact), "")
+            inflated, rec = _judged(bool(term), answers, "impactInflation", sink)
+            if inflated:
+                warnings.append(PackagingWarning(
+                    assignedId=aid,
+                    mistake="impact-inflation",
+                    details=(f"Severity is {sev} but impact claims '{term}'" if term
+                             else f"Severity is {sev} but the impact claims more "
+                                  f"than that severity supports"),
+                    jev=rec,
+                ))
 
         # 4. No PoC
         poc_raw = f.get("poc") or ""
@@ -298,36 +377,47 @@ def detect_packaging_mistakes(pre_filled: list[dict]) -> list[PackagingWarning]:
 
         # 5. Bundled unrelated issues
         title = (f.get("title") or "").strip()
-        if " and " in title.lower() and title.count(",") >= 2:
+        bundled, rec = _judged(
+            " and " in title.lower() and title.count(",") >= 2, answers, "bundledIssues", sink)
+        if bundled:
             warnings.append(PackagingWarning(
                 assignedId=aid,
                 mistake="bundled-issues",
                 details="Title suggests multiple unrelated issues bundled together",
+                jev=rec,
             ))
 
         # 6. Dangerous recommendation — either removing a control, or blindly
         #    adding a fix without explaining why (doc 8B.3).
-        rec = (f.get("recommendation") or "").lower()
-        removal = next((p for p in _DANGEROUS_RECOMMENDATIONS if p in rec), "")
+        rec_text = (f.get("recommendation") or "").lower()
+        removal = next((p for p in _DANGEROUS_RECOMMENDATIONS if p in rec_text), "")
+        unexplained = "" if removal else next(
+            (p for p in _UNEXPLAINED_FIX_PATTERNS if p in rec_text), "",
+        )
+        if unexplained and any(m in rec_text for m in _RATIONALE_MARKERS):
+            unexplained = ""
         if removal:
+            details = f"Recommendation suggests removing security controls: '{removal}'"
+        elif unexplained:
+            details = (
+                f"Recommendation adds a fix ('{unexplained}') without "
+                "explaining why it is the correct remedy"
+            )
+        else:
+            # Only a model-only flag reaches this template: the rule matched
+            # nothing to quote. (#3825)
+            details = ("Recommendation removes a security control or adds a fix "
+                       "without explaining why it is the correct remedy")
+        dangerous, rec = (_judged(bool(removal or unexplained), answers,
+                                  "dangerousRecommendation", sink)
+                          if rec_text.strip() else (False, {}))
+        if dangerous:
             warnings.append(PackagingWarning(
                 assignedId=aid,
                 mistake="dangerous-recommendation",
-                details=f"Recommendation suggests removing security controls: '{removal}'",
+                details=details,
+                jev=rec,
             ))
-        else:
-            unexplained = next(
-                (p for p in _UNEXPLAINED_FIX_PATTERNS if p in rec), "",
-            )
-            if unexplained and not any(m in rec for m in _RATIONALE_MARKERS):
-                warnings.append(PackagingWarning(
-                    assignedId=aid,
-                    mistake="dangerous-recommendation",
-                    details=(
-                        f"Recommendation adds a fix ('{unexplained}') without "
-                        "explaining why it is the correct remedy"
-                    ),
-                ))
 
         # 7. Missing code links
         code = (f.get("affectedCode") or "").strip()
@@ -749,19 +839,17 @@ def _trigger_matches(trigger: str, text: str) -> bool:
     return pat.search(text) is not None
 
 
-def prepare_dispute_material(
+def _dispute_contexts(
     pre_filled: list[dict],
     triaged_findings: dict,
-    threat_model: dict | None = None,
-    id_map: dict[str, str] | None = None,
-) -> list[DisputePrep]:
-    """8B.5 — Pre-generate counterarguments and rebuttal templates.
+    threat_model: dict | None,
+    id_map: dict[str, str] | None,
+) -> list[tuple[str, str, str, dict]]:
+    """``(assignedId, combined text, relevant threat text, triaged row)`` per finding.
 
-    Each pre-filled finding now carries its upstream ``findingId`` (e.g.
-    ``VF-001``), so the triaged cross-reference joins on it directly (#1281).
-    *id_map* — resolving a report ``assignedId`` (e.g. ``H-01``) back to the
-    triaged finding ``id`` — remains a backward-compatible fallback for legacy
-    pre-filled records that predate the carried id (root cause of #1201).
+    The text the dispute triggers are matched against, and the state the
+    typed dispute questions are asked about, built once so the two cannot see
+    different findings. (#3830)
     """
     # Build lookup from triaged findings keyed by their real id.
     triaged_map: dict[str, dict] = {}
@@ -773,8 +861,7 @@ def prepare_dispute_material(
     id_map = id_map or {}
     tm_entries = _threat_model_entries(threat_model) if threat_model else []
 
-    results: list[DisputePrep] = []
-
+    out: list[tuple[str, str, str, dict]] = []
     for f in pre_filled:
         aid = f.get("assignedId", "")
 
@@ -799,16 +886,51 @@ def prepare_dispute_material(
         combined += " " + (cond or "").lower()
 
         # Include only the threat-model context relevant to THIS finding.
+        rel = ""
         if tm_entries:
             rel = _relevant_threat_text(combined, tm_entries)
             if rel:
                 combined += " " + rel
+        out.append((aid, combined, rel, triaged))
+    return out
 
+
+def prepare_dispute_material(
+    pre_filled: list[dict],
+    triaged_findings: dict,
+    threat_model: dict | None = None,
+    id_map: dict[str, str] | None = None,
+    jev_answers: JevAnswers | None = None,
+) -> list[DisputePrep]:
+    """8B.5 — Pre-generate counterarguments and rebuttal templates.
+
+    Each pre-filled finding now carries its upstream ``findingId`` (e.g.
+    ``VF-001``), so the triaged cross-reference joins on it directly (#1281).
+    *id_map* — resolving a report ``assignedId`` (e.g. ``H-01``) back to the
+    triaged finding ``id`` — remains a backward-compatible fallback for legacy
+    pre-filled records that predate the carried id (root cause of #1201).
+
+    A category is selected by a whole-word trigger, which says the word is
+    present and not that the objection applies. With *jev_answers* (the typed
+    model on, :func:`jev_p8.ask_dispute_categories`), each category follows a
+    Noul "could a judge reasonably dispute this as <category>?" when it clears
+    the bar, with the trigger verdict kept as ``heuristicValue`` on the
+    ``DisputePrep``. The counterargument and rebuttal text stays canned. (#3830)
+    """
+    results: list[DisputePrep] = []
+
+    for aid, combined, _rel, _triaged in _dispute_contexts(
+            pre_filled, triaged_findings, threat_model, id_map):
+        answers = (jev_answers or {}).get(aid) or {}
         counterargs: list[str] = []
         rebuttals: list[str] = []
+        records: dict[str, dict] = {}
 
-        for _pattern_name, info in _DISPUTE_PATTERNS.items():
+        for pattern_name, info in _DISPUTE_PATTERNS.items():
             triggered = any(_trigger_matches(t, combined) for t in info["triggers"])
+            triggered, rec = _judged(triggered, answers, pattern_name)
+            if rec:
+                records[pattern_name] = rec
             if triggered:
                 counterargs.extend(info["counterarguments"])
                 rebuttals.extend(info["rebuttals"])
@@ -832,6 +954,7 @@ def prepare_dispute_material(
             assignedId=aid,
             likelyCounterarguments=unique_counter,
             rebuttalTemplates=unique_rebut,
+            jev={"categories": records} if records else {},
         ))
 
     _log(f"dispute prep generated for {len(results)} findings")
@@ -920,9 +1043,17 @@ def run_semi_automated_report_validation(
 
     pre_filled: list[dict] = _findings_to_validate(report_prep, authored_report)
 
+    # One typed request per finding carrying every prose check 8B.1 and 8B.3
+    # judge, asked only when the model is on. Off, this is None and both
+    # steps run the rules they ran before. (#3825)
+    prose_answers: dict | None = None
+    if jev.enabled():
+        prose_answers = ask_prose_checks(pre_filled, output_dir=output_dir) or None
+
     # 8B.1
     _log("── 8B.1 Report Hardening Checks ──")
-    hardening = check_hardening(pre_filled)
+    prose_records: dict[str, dict] = {}
+    hardening = check_hardening(pre_filled, prose_answers, prose_records)
 
     # 8B.2
     _log("── 8B.2 Finding Completeness Validation ──")
@@ -930,7 +1061,7 @@ def run_semi_automated_report_validation(
 
     # 8B.3
     _log("── 8B.3 Packaging Mistake Detection ──")
-    packaging = detect_packaging_mistakes(pre_filled)
+    packaging = detect_packaging_mistakes(pre_filled, prose_answers, prose_records)
     packaging += check_traceability_pocs(authored_report)
 
     # 8B.4
@@ -945,8 +1076,22 @@ def run_semi_automated_report_validation(
         for m in (report_prep.get("findingIds") or [])
         if isinstance(m, dict) and m.get("assignedId") and m.get("findingId")
     }
+    dispute_answers: dict | None = None
+    if jev.enabled():
+        # The finding, the threat-model entries relevant to it and the platform:
+        # the state a judge's objection depends on. (#3830)
+        platform = resolve_platform(scope)
+        by_aid = {str(f.get("assignedId") or ""): f for f in pre_filled}
+        dispute_answers = ask_dispute_categories(
+            [(aid, {**by_aid.get(aid, {}),
+                    **{k: tri.get(k) for k in ("designVsImpl", "conditions") if tri.get(k)}},
+              rel, platform)
+             for aid, _c, rel, tri in _dispute_contexts(
+                 pre_filled, triaged_findings, threat_model or {}, id_map)],
+            output_dir=output_dir) or None
     disputes = prepare_dispute_material(
         pre_filled, triaged_findings, threat_model or {}, id_map=id_map,
+        jev_answers=dispute_answers,
     )
 
     # 8B.6 — prose coverage. `report.md` is written by 8C, so this measures
@@ -966,6 +1111,11 @@ def run_semi_automated_report_validation(
         _log(f"prose coverage measured across {len(style)} section(s); "
              f"no section stands out against the report's own mean")
 
+    # Every prose-check answer, including those that cleared a rule's flag: a
+    # suppressed flag has no row to carry its record, and an answer that changed
+    # the output must still be on the artefact. (#3825)
+    checks = prose_records
+
     result = ReportValidation(
         hardeningFlags=hardening,
         completenessChecks=completeness,
@@ -973,6 +1123,8 @@ def run_semi_automated_report_validation(
         platformCompliance=compliance,
         disputePrep=disputes,
         styleCoverage=style,
+        jev={"checks": {k: v for k, v in checks.items() if v}}
+        if any(checks.values()) else {},
     )
 
     if output_dir:

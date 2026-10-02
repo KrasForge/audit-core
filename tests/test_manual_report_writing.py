@@ -798,6 +798,34 @@ class TestBuildChainedExploits:
         assert len(build_chained_exploits(payload)) == 1
 
 
+class TestChainScorecardGateSurfaced:
+    """#3698: the scorecard gate is realised in the deliverable. A chain set
+    that did not clear its own quality bar is a coverage fact a report reader
+    must see, not something buried in exploit-chains.json."""
+
+    def test_not_publishable_scorecard_becomes_a_coverage_limitation(self):
+        from audit_core.phases.p8_reporting.manual_report_writing import (
+            chain_publication_limit,
+        )
+        payload = {"chains": [], "scorecard": {
+            "publishable": False,
+            "notPublishableBecause": "40 of 40 transition(s) were never executed",
+        }}
+        line = chain_publication_limit(payload)
+        assert "not published as severity-bearing" in line
+        assert "never executed" in line
+
+    def test_publishable_scorecard_adds_no_limitation(self):
+        from audit_core.phases.p8_reporting.manual_report_writing import (
+            chain_publication_limit,
+        )
+        assert chain_publication_limit(
+            {"scorecard": {"publishable": True}}) == ""
+        # No scorecard at all (an old artefact) is silent, not a false alarm.
+        assert chain_publication_limit({"chains": []}) == ""
+        assert chain_publication_limit(None) == ""
+
+
 # ── 8C hygiene — relativize paths + redact before shipping (#1967) ─────────
 
 

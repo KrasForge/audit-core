@@ -180,8 +180,15 @@ def build_monitor_placement(
     patterns: dict | None = None,
     *,
     budget: int = DEFAULT_BUDGET,
+    adjust=None,
 ) -> MonitorPlacement:
-    """The whole ``monitor-placement.json`` payload. Pure."""
+    """The whole ``monitor-placement.json`` payload. Pure.
+
+    *adjust* ``(candidates, flows)`` may revise each candidate's ``covers`` and
+    ``cost`` before the solver runs: the typed per-pair coverage Noul and the
+    cost-tier Score (10.11) come in through it. The solver itself is never
+    touched, so the chosen set is a function of its inputs alone. (#3894)
+    """
     flows = value_flows(value_flow)
     if not flows:
         return MonitorPlacement(
@@ -198,6 +205,8 @@ def build_monitor_placement(
         )
 
     candidates = candidate_monitors(monitoring, patterns, flows)
+    if candidates and adjust is not None:
+        adjust(candidates, flows)
     if not candidates:
         return MonitorPlacement(
             status="skipped", budget=budget, flows=flows,
@@ -256,11 +265,34 @@ def run_monitor_placement(
     *,
     budget: int = DEFAULT_BUDGET,
     output_dir: Path | None = None,
+    repo: Path | None = None,
+    jev_output_dir: Path | None = None,
 ) -> MonitorPlacement:
-    """Place monitors under *budget* and write the artefact. The shell."""
+    """Place monitors under *budget* and write the artefact. The shell.
+
+    Coverage was a flow-name substring, which undercounted every monitor that
+    described its flow in other words, and cost a per-type proxy. With
+    ``TYPESAFE_API_KEY`` set and *repo* given, a Noul per (monitor, flow) and a
+    cost-tier Score adjust both inputs (decisions recorded under
+    *jev_output_dir*); the name match and the type cost stay beside them as
+    ``heuristicValue``. (#3894)
+    """
     _log(f"placing monitors under a budget of {budget}")
+    adjust = None
+    if repo is not None:
+        from audit_core import jev
+
+        if jev.enabled():
+            from audit_core.phases.p10_monitoring import jev_p10
+
+            rows: dict[str, dict] = {}
+            for r in [*_rows(monitoring, "monitoringPlan", "monitors"),
+                      *_rows(patterns, "patterns")]:
+                rows.setdefault(str(r.get("id") or r.get("name") or ""), r)
+            adjust = jev_p10.placement_adjuster(
+                repo, rows, value_flow or {}, jev_p10.session(jev_output_dir or output_dir))
     result = build_monitor_placement(
-        value_flow, monitoring, patterns, budget=budget)
+        value_flow, monitoring, patterns, budget=budget, adjust=adjust)
     if result.status == "skipped":
         _log(f"skipped: {result.skippedReason}")
     else:

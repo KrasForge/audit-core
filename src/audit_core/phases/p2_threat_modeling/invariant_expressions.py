@@ -198,12 +198,17 @@ def prepare_invariant_expression_tasks(
     *,
     public_members: list[str] | None = None,
     output_dir: Path | None = None,
+    repo: Path | None = None,
 ) -> dict:
     """Prepare invariant-expression tasks (posture-B *prepare* step).
 
     Deterministic, no LLM call. One task per invariant that has no expression;
     an invariant that already carries one is counted, not re-asked. Writes
     ``invariant-expression-tasks.json`` when *output_dir* is given.
+
+    With the typed model on (and *repo* to read contracts from), each task is
+    pre-scored and the predicates are ordered first; see
+    :func:`jev_triage_tasks`. (#3876)
     """
     rows = _rows(invariants)
     members = list(public_members or [])
@@ -251,6 +256,7 @@ def prepare_invariant_expression_tasks(
             ),
         ))
 
+    tasks = jev_triage_tasks(tasks, repo, output_dir)
     note = (
         f"{len(tasks)} invariant(s) need a machine-checkable expression; "
         f"{already} already carry one"
@@ -268,6 +274,58 @@ def prepare_invariant_expression_tasks(
         out.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
+
+
+_MEMBER_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+
+
+def jev_triage_tasks(tasks: list[InvariantExpressionTask], repo: Path | None,
+                     output_dir: Path | None, *,
+                     consumer: str = "p2_threat_modeling/invariant-expression-tasks.json",
+                     phase: str = "p2") -> list[InvariantExpressionTask]:
+    """Pre-score each blank-expression task; order the predicates first. (#3876)
+
+    Triage only: one request per task with a Choice over the encodability
+    labels and a Choice of the contract it concerns. The model never writes an
+    expression, a ``not-encodable`` label never removes a task, and the
+    apply step's never-clobber rule is untouched. Returns *tasks* unchanged
+    with the model off. Row 4.21 runs the same triage over the p4 invariants,
+    naming its own task file as *consumer* (#3919).
+    """
+    from audit_core import jev
+    from audit_core.jev import Choice
+    from audit_core.jev_questions import contract_names, contract_skeleton, encodability_question
+
+    if not jev.enabled() or not tasks:
+        return tasks
+    contracts = contract_names(repo, limit=254)
+    qs: dict = {"encodability": encodability_question()}
+    if contracts:
+        qs["contract"] = Choice.of(
+            "Which contract's state does this invariant concern?", [*contracts, "none"])
+    reqs = []
+    for t in tasks:
+        state: dict = {"invariant": {"description": t.description, "category": t.category,
+                               "locus": t.locus,
+                               "related": t.context.get("related") or []}}
+        skel = contract_skeleton(repo, t.locus)
+        if skel:
+            state["skeleton"] = skel
+        reqs.append((state, qs, f"{consumer}#tasks[{t.invariantId}]"))
+    first: list[InvariantExpressionTask] = []
+    rest: list[InvariantExpressionTask] = []
+    for t, r in zip(tasks, jev.ask_many(reqs, output_dir=output_dir, phase=phase), strict=True):
+        enc = r.get("encodability") if r else None
+        con = r.get("contract") if r else None
+        if enc is not None:
+            t.jev["encodability"] = enc.record()
+        if con is not None:
+            t.jev["contract"] = con.record(heuristicValue=t.locus)
+            label = jev.choice_label(con)
+            if label in contracts:
+                t.jev["members"] = _MEMBER_RE.findall(contract_skeleton(repo, label))[:60]
+        (first if enc is not None and jev.choice_label(enc) == "predicate" else rest).append(t)
+    return first + rest
 
 
 def _no_invariants_note(invariants: object) -> str:
@@ -503,6 +561,7 @@ def apply_invariant_expressions(
         row["expressionLang"] = str(fields.get("expressionLang") or "solidity")
         applied.append({"invariantId": inv_id, "expression": expr})
 
+    _jev_validate_applied(applied, invariants, output_dir)
     notes = (
         f"applied {len(applied)} invariant expression(s)"
         + (f" ({len(inserted)} newly recorded)" if inserted else "")
@@ -564,6 +623,55 @@ def apply_invariant_expressions(
                 and inv_out.parent.is_dir():
             atomic_write_text(inv_out, json.dumps(invariants, indent=2) + "\n")
     return result.to_dict()
+
+
+def _jev_validate_applied(applied: list[dict], invariants: object,
+                          output_dir: Path | None) -> None:
+    """Ask whether each applied expression states its description. (#3828)
+
+    Validator only, and never a rejection: a confident no adds a
+    ``validationWarning`` to the receipt entry, and the expression stays
+    applied, because the never-clobber rule and the author's accountability
+    are the apply step's contract and a model answer does not outrank either.
+    Nothing runs with the model off.
+    """
+    from audit_core import jev
+    from audit_core.jev_questions import expression_question, run_skeleton
+
+    if not applied or not jev.enabled():
+        return
+    rows = {str(r.get("id") or ""): r for r in _rows(invariants)}
+    pairs = [(e, rows[e["invariantId"]]) for e in applied
+             if str(e.get("expression") or "").strip() and e.get("invariantId") in rows]
+    if not pairs:
+        return
+    skeleton = run_skeleton(output_dir)
+    reqs = []
+    chunks = [pairs[i:i + 40] for i in range(0, len(pairs), 40)]
+    for chunk in chunks:
+        state: dict = {"pairs": [{"id": e["invariantId"],
+                            "description": str(row.get("description") or ""),
+                            "expression": e["expression"]} for e, row in chunk]}
+        if skeleton:
+            state["declarations"] = skeleton
+        qs = {f"expr_{i}": expression_question(str(row.get("description") or ""),
+                                               e["expression"])
+              for i, (e, row) in enumerate(chunk)}
+        reqs.append((state, qs, {
+            f"expr_{i}": f"p2_threat_modeling/invariant-expression-apply.json#applied[{e['invariantId']}]"
+            for i, (e, _row) in enumerate(chunk)}))
+    for chunk, r in zip(chunks, jev.ask_many(reqs, output_dir=output_dir, phase="p2"), strict=True):
+        for i, (e, _row) in enumerate(chunk):
+            a = r.get(f"expr_{i}")
+            if a is None:
+                continue
+            verdict = jev.noul_state(a)
+            e["jev"] = {"expressionMatches": a.record(state=verdict)}
+            if verdict == "no":
+                e["validationWarning"] = (
+                    "the typed model reads this expression as not stating the "
+                    "invariant's description. It was applied; review it before "
+                    "a passing check is read as evidence for the description")
 
 
 def _read_json(path: Path) -> dict:

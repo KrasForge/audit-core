@@ -79,6 +79,38 @@ def test_reexecute_poc_missing_test_is_not_runnable() -> None:
         assert reexecute_poc(Path("/tmp"), poc) == "not-runnable"
 
 
+def test_reexecute_poc_evm_panic_revert_is_neutralised() -> None:
+    # #3905: Foundry prints a Solidity Panic(uint256) revert on the failing
+    # test line. That is the exploit reverting on checked arithmetic after the
+    # fix, not a tooling failure.
+    poc = {"command": "forge test --match-test testExploit"}
+    with patch(
+        "audit_core.phases.p9_remediation.automated_remediation.which",
+        return_value=True,
+    ), patch(
+        "audit_core.phases.p9_remediation.automated_remediation.run",
+        return_value=_result(1, stdout=(
+            "[FAIL: panic: arithmetic underflow or overflow (0x11)] "
+            "testExploit() (gas: 41234)")),
+    ):
+        assert reexecute_poc(Path("/tmp"), poc) == "exploit-neutralised"
+
+
+def test_reexecute_poc_rust_tool_panic_is_not_runnable() -> None:
+    # #3905: a panic in the tool itself, with no test result line, is tooling.
+    poc = {"command": "forge test --match-test testExploit"}
+    with patch(
+        "audit_core.phases.p9_remediation.automated_remediation.which",
+        return_value=True,
+    ), patch(
+        "audit_core.phases.p9_remediation.automated_remediation.run",
+        return_value=_result(101, stderr=(
+            "thread 'main' panicked at crates/forge/src/lib.rs:12:5:\n"
+            "called `Option::unwrap()` on a `None` value")),
+    ):
+        assert reexecute_poc(Path("/tmp"), poc) == "not-runnable"
+
+
 def test_reexecute_poc_timeout_is_not_runnable() -> None:
     # #1654: runner.run returns rc 124 on timeout — a PoC that hangs against the
     # patched code never finished, so it must NOT be read as a neutralised

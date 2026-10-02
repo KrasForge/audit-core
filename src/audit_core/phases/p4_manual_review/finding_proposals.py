@@ -31,9 +31,11 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 from pathlib import Path
+from typing import cast
 
 from audit_core.artifact_io import atomic_write_text
 from audit_core.filelock import artifact_lock
+from audit_core.jev import JevResult
 from audit_core.models import (
     Finding,
     FindingProposalApplyResult,
@@ -107,6 +109,8 @@ def prepare_finding_proposal_tasks(
     max_tasks: int = 40,
     output_dir: Path | None = None,
     scope: dict | None = None,
+    repo: Path | None = None,
+    threat_model: dict | None = None,
 ) -> dict:
     """Prepare the Phase-4 finding-proposal tasks (posture-B *prepare* step).
 
@@ -121,6 +125,10 @@ def prepare_finding_proposal_tasks(
     phase addressed to a `make`-generated duplicate that the target's own
     Makefile deletes. Refusing to emit it surfaces the bug at the first task
     rather than the fortieth. (#3521)
+
+    With the typed model on and *repo* given, every task is pre-scored before
+    the cap and its closed-vocabulary fields pre-filled; see
+    :func:`jev_prescore_tasks`. (#3916, #3917)
     """
     tasks: list[FindingProposalTask] = []
     excluded_targets: list[str] = []
@@ -165,8 +173,18 @@ def prepare_finding_proposal_tasks(
             instructions=_INSTRUCTIONS,
         ))
 
-    # Highest-priority leads first; cap so the queue stays actionable.
-    tasks.sort(key=lambda t: t.priority, reverse=True)
+    # Highest-priority leads first; cap so the queue stays actionable. With the
+    # typed model on, a yield Score replaces `priority` for the sort and the
+    # cap, and a confident "not worth a pass" sorts a task to the back, so the
+    # cap cuts it first; `priority` itself is left as it was. (#3916)
+    answers = jev_prescore_tasks(
+        tasks, repo=repo, threat_model=threat_model, output_dir=output_dir)
+    if answers:
+        order = {id(t): i for i, t in enumerate(sorted(
+            tasks, key=lambda t: t.priority, reverse=True))}
+        tasks.sort(key=lambda t: _jev_sort_key(t, order[id(t)]))
+    else:
+        tasks.sort(key=lambda t: t.priority, reverse=True)
     truncated = len(tasks) > max_tasks
     tasks = tasks[:max_tasks]
 
@@ -199,6 +217,182 @@ def prepare_finding_proposal_tasks(
         atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
 
+
+
+# ── typed pre-score and pre-fill (#3916, #3917) ─────────────────────────
+#
+# The tasks were sorted by `priority` and cut at 40, and every checklist task
+# carries priority 0, so the cap kept the first 40 leads and cut the checklist
+# almost wholesale, whatever either one held. With the model on, each task is
+# asked, in ONE request with its code as state, how likely it is to yield a
+# reportable finding (a Score that replaces `priority` for the sort and the
+# cap), whether it is worth an agent's generative pass (a Noul: a confident
+# "no" sorts it to the back), and the closed-vocabulary proposal fields:
+# `kind`, `lane` (the 2.16 lane Choice), `attackObjective`, `riskCluster`,
+# `severity` and the three `needs*` flags. Those land under `jev.prefill` for
+# the agent to confirm or change. `title`, `description` and `hypothesis` are
+# generative and stay the agent's, and the apply step never reads a pre-fill,
+# so an agent's value can never be overwritten by one.
+
+TASK_YIELD_LEVELS: tuple[str, ...] = (
+    "very unlikely: the code has nothing on this axis",
+    "unlikely: the axis applies but the code looks guarded",
+    "possible: the axis applies and the guard is not obvious",
+    "likely: a concrete weakness on this axis is visible",
+    "very likely: the code shows a specific exploitable shape",
+)
+
+SEVERITY_LEVELS: tuple[str, ...] = ("Info", "Low", "Medium", "High", "Critical")
+
+_NEEDS: dict[str, str] = {
+    "needsPoc": "Would a finding here need a Phase-6 proof-of-concept exploit to demonstrate?",
+    "needsFuzz": "Would a finding here need Phase-5 fuzzing to establish?",
+    "needsFormal": "Would a finding here need formal verification to establish?",
+}
+
+
+def _task_questions(objectives: dict[str, str], clusters: list[str]) -> dict:
+    from audit_core.jev import Choice, Noul, Score
+    from audit_core.jev_questions import lane_questions
+
+    qs: dict = {
+        "yield": Score("How likely is this review task to yield a reportable "
+                       "finding?", TASK_YIELD_LEVELS),
+        "worth": Noul("Is this task worth an agent's generative pass: is there "
+                      "a concrete question about this code to answer?"),
+        "kind": Choice.of(
+            "If this task yields anything, is it a finding or only a "
+            "suspicious site to keep?",
+            {"finding": "a plausible, grounded bug",
+             "suspicious-site": "a lead not yet confirmed",
+             "unknown": "the code does not settle it"}),
+        "lane": lane_questions()["primaryLane"],
+        "severity": Score("If this task yields a finding, how severe is it "
+                          "likely to be?", SEVERITY_LEVELS),
+        **{k: Noul(v) for k, v in _NEEDS.items()},
+    }
+    if objectives:
+        qs["attackObjective"] = Choice.of(
+            "Which attack-checklist objective does this task serve?",
+            {**objectives, "0": "none of these"})
+    if clusters:
+        qs["riskCluster"] = Choice.of(
+            "Which threat-model risk cluster would a finding here belong to?",
+            [*clusters, "none"])
+    return qs
+
+
+def _task_state(task: FindingProposalTask, repo: Path, clusters: list[dict]) -> dict:
+    from audit_core.jev_questions import code_state, contract_skeleton
+
+    state: dict = {"task": {"kind": task.kind, "target": task.target,
+                            "objective": task.objective, "context": task.context}}
+    code = code_state(repo, task.target) if task.kind == "lead" else {}
+    if "function" in code:
+        state["code"] = {k: code[k] for k in ("file", "name", "line", "function",
+                                              "contract_context") if k in code}
+    else:
+        skel = contract_skeleton(repo, task.target)
+        if skel:
+            state["code"] = {"contract": task.target, "contract_context": skel}
+    if clusters:
+        state["threatModel"] = {"riskClusters": clusters}
+    return state
+
+
+def jev_prescore_tasks(
+    tasks: list[FindingProposalTask],
+    *,
+    repo: Path | None,
+    threat_model: dict | None = None,
+    output_dir: Path | None = None,
+) -> dict[str, object]:
+    """Pre-score and pre-fill every task in place; ``{taskId: answers}``.
+
+    ``{}`` with the model off or no repo, and then no task is touched.
+    """
+    from audit_core import jev
+
+    if not jev.enabled() or repo is None or not tasks:
+        return {}
+    from audit_core.phases.p4_manual_review.semi_automated_review import _OBJECTIVES
+
+    objectives = {str(i): label for i, label in _OBJECTIVES}
+    clusters = [
+        {"name": str(c.get("name") or ""), "description": str(c.get("description") or "")}
+        for c in ((threat_model or {}).get("riskClusters") or [])
+        if isinstance(c, dict) and str(c.get("name") or "").strip()
+    ][:60]
+    qs = _task_questions(objectives, [c["name"] for c in clusters])
+    states = [_task_state(t, repo, clusters) for t in tasks]
+    reqs = [(s, qs, f"p4_manual_review/finding-proposal-tasks.json#tasks[{t.taskId}]")
+            for t, s in zip(tasks, states, strict=True)]
+    results = jev.ask_many(reqs, output_dir=output_dir, phase="p4")
+    out: dict[str, object] = {}
+    for t, s, r in zip(tasks, states, results, strict=True):
+        if not r:
+            continue
+        out[t.taskId] = r
+        t.jev = _task_record(t, r, objectives)
+        t.jev["state"] = s
+        if t.jev.get("prefill"):
+            t.instructions += (
+                "\n\njev.prefill holds typed pre-filled values for the "
+                "closed-vocabulary fields, each with its probability. Confirm "
+                "or change them; your value always wins, and title, "
+                "description and hypothesis are yours alone.")
+    return out
+
+
+def _task_record(task: FindingProposalTask, r: JevResult,
+                 objectives: dict[str, str]) -> dict:
+    """``{priority, worthAgentPass, prefill}`` for one task's answers. Pure."""
+    from audit_core import jev
+
+    get = r.get
+    rec: dict = {}
+    y = get("yield")
+    if y is not None:
+        rec["priority"] = y.record(heuristicValue=task.priority)
+    w = get("worth")
+    if w is not None:
+        rec["worthAgentPass"] = w.record(state=jev.noul_state(w))
+    prefill: dict = {}
+    for name in ("kind", "lane", "attackObjective", "riskCluster"):
+        a = get(name)
+        if a is None:
+            continue
+        label = jev.choice_label(a)
+        if name == "attackObjective":
+            value: object = int(label) if label in objectives else 0
+        else:
+            value = "" if label in ("unknown", "none") else label
+        prefill[name] = {"value": value, **a.record()}
+    s = get("severity")
+    if s is not None:
+        level = s.level
+        prefill["severity"] = {
+            "value": SEVERITY_LEVELS[level] if 0 <= level < len(SEVERITY_LEVELS) else "",
+            **s.record()}
+    for name in _NEEDS:
+        a = get(name)
+        if a is None:
+            continue
+        state = jev.noul_state(a)
+        prefill[name] = {"value": {"yes": True, "no": False}.get(state, "unknown"),
+                         **a.record(state=state)}
+    if prefill:
+        rec["prefill"] = prefill
+    return rec
+
+
+def _jev_sort_key(task: FindingProposalTask, fallback: int) -> tuple:
+    """Not-worth-a-pass last, then the yield Score, then today's order."""
+    rec = task.jev or {}
+    worth = (rec.get("worthAgentPass") or {}).get("state")
+    pr = rec.get("priority")
+    level = float(pr["answer"]) if isinstance(pr, dict) else None
+    return (worth == "no", 0 if level is not None else 1, -(level or 0.0), fallback)
 
 
 def _is_excluded(target: str, scope: dict | None) -> bool:
@@ -331,10 +525,127 @@ def _append_apply_provenance(
     return payload
 
 
+# ── typed "same bug?" dedup (#3918) ─────────────────────────────────────
+#
+# `_match_proposal_index` matches only on identical (file, line) plus an exact
+# title or description, so a reworded proposal on the same bug, or one cited
+# two lines away, became a second finding. With the model on, each proposal
+# that matched nothing exactly is paired with the existing findings in the
+# same file within SAME_BUG_WINDOW lines, and every pair of a file is asked
+# "same bug?" in one request, with both write-ups and the code as state. A
+# confident yes is treated as the match the exact test missed (so it is then
+# held to the same never-overwrite-a-confirmed-finding rule); anything else
+# keeps the exact verdict, which rides beside every answer as
+# `heuristicValue`. A dedup hint only: it never sets a status or `verified`.
+
+SAME_BUG_WINDOW = 40
+
+
+def jev_same_bug_pairs(
+    proposals_rows: list[dict],
+    findings_rows: list,
+    *,
+    repo: Path | None,
+    output_dir: Path | None = None,
+) -> dict[int, list[tuple[str, object]]]:
+    """``{proposal index: [(finding id, answer)]}`` for the unmatched proposals.
+
+    ``{}`` with the model off, so the keyless apply asks nothing.
+    """
+    from audit_core import jev
+    from audit_core.jev_questions import same_bug_question
+
+    if not jev.enabled():
+        return {}
+    by_file: dict[str, list[tuple[int, dict]]] = {}
+    for pi, p in enumerate(proposals_rows):
+        if _content_skip_reason(p) or p.get("kind") == "suspicious-site":
+            continue
+        file, line = str(p.get("file", "")), _as_int(p.get("line", 0))
+        if _match_proposal_index(findings_rows, file, line, str(p.get("title", "")),
+                                 str(p.get("description", ""))) is not None:
+            continue
+        cands = [
+            e for e in findings_rows
+            if isinstance(e, dict) and str(e.get("id") or "")
+            and str(e.get("file", "")) == file
+            and abs(_as_int(e.get("line", 0)) - line) <= SAME_BUG_WINDOW
+        ]
+        if cands:
+            by_file.setdefault(file, []).append((pi, {"proposal": p, "candidates": cands}))
+    reqs: list[tuple] = []
+    plans: list[list[tuple[int, str, str]]] = []
+    for file, rows in by_file.items():
+        writeups: dict[str, dict] = {}
+        qs: dict = {}
+        consumers: dict[str, str] = {}
+        plan: list[tuple[int, str, str]] = []
+        lines: set[int] = set()
+        for pi, row in rows:
+            p = row["proposal"]
+            pk = f"p{pi}"
+            writeups[pk] = {k: p.get(k) for k in ("title", "description", "hypothesis", "line")}
+            lines.add(_as_int(p.get("line", 0)))
+            for e in row["candidates"]:
+                fid = str(e["id"])
+                fk = f"f_{fid}"
+                writeups.setdefault(fk, {k: e.get(k) for k in (
+                    "title", "description", "hypothesis", "line")})
+                lines.add(_as_int(e.get("line", 0)))
+                name = f"{pk}__{fid}"
+                qs[name] = same_bug_question(pk, fk)
+                consumers[name] = (f"p4_manual_review/finding-proposals-applied.json"
+                                   f"#proposals[{pi}].sameBug[{fid}]")
+                plan.append((pi, fid, name))
+        state: dict = {"file": file, "writeups": writeups}
+        if repo is not None:
+            from audit_core.jev_state import function_state
+
+            code = {}
+            for ln in sorted(lines):
+                st = function_state(repo, file, ln) if ln > 0 else {}
+                if "function" in st and st.get("name") not in code:
+                    code[st["name"]] = st["function"]
+            if code:
+                state["code"] = code
+        reqs.append((state, qs, consumers))
+        plans.append(plan)
+    out: dict[int, list[tuple[str, object]]] = {}
+    for plan, r in zip(plans, jev.ask_many(reqs, output_dir=output_dir, phase="p4"),
+                       strict=True):
+        if not r:
+            continue
+        for pi, fid, name in plan:
+            a = r.get(name)
+            if a is not None:
+                out.setdefault(pi, []).append((fid, a))
+    return out
+
+
+def _typed_match(
+    findings_rows: list, pairs: list[tuple[str, object]],
+) -> tuple[int | None, dict]:
+    """``(index, record)``: the confident same-bug match, and every pair's answer."""
+    from audit_core import jev
+
+    record: dict = {}
+    best: tuple[float, int] | None = None
+    index = {str(e.get("id") or ""): i for i, e in enumerate(findings_rows)
+             if isinstance(e, dict)}
+    for fid, a in pairs:
+        ans = cast("jev.Answer", a)
+        state = jev.noul_state(ans)
+        record[fid] = ans.record(state=state, heuristicValue=False)
+        if state == "yes" and fid in index and (best is None or ans.probability > best[0]):
+            best = (ans.probability, index[fid])
+    return (best[1] if best else None), ({"sameBug": record} if record else {})
+
+
 def apply_finding_proposals(
     proposals: object,
     *,
     output_dir: Path,
+    repo: Path | None = None,
 ) -> dict:
     """Apply agent-proposed findings / sites (posture-B *apply* step).
 
@@ -353,9 +664,19 @@ def apply_finding_proposals(
     proposals_rows = _normalise_proposals(proposals)
     findings_path = output_dir / "findings.json"
 
+    # The typed "same bug?" pairs are asked from a snapshot, before the lock,
+    # so a network call never holds findings.json; the locked merge resolves
+    # them by finding id against the rows it re-reads. (#3918)
+    from audit_core import jev
+
+    same_bug = jev_same_bug_pairs(
+        proposals_rows, list(_load(findings_path).get("findings") or []),
+        repo=repo, output_dir=output_dir) if jev.enabled() else {}
+
     with artifact_lock(findings_path):
         return _apply_finding_proposals_locked(
             proposals_rows, output_dir=output_dir, findings_path=findings_path,
+            same_bug=same_bug,
         )
 
 
@@ -364,6 +685,7 @@ def _apply_finding_proposals_locked(
     *,
     output_dir: Path,
     findings_path: Path,
+    same_bug: dict[int, list[tuple[str, object]]] | None = None,
 ) -> dict:
     """The load → merge → save body of :func:`apply_finding_proposals`.
 
@@ -385,7 +707,7 @@ def _apply_finding_proposals_locked(
     sites_by_key: dict[tuple, dict] = {}
     skipped: list[dict] = []
 
-    for p in proposals_rows:
+    for pi, p in enumerate(proposals_rows):
         # Content-check every proposal, not just a lone bare dict: the sentinel
         # guard used to live only in `_normalise_proposals`, so a "nothing found"
         # row arriving inside a list — the MCP tool's declared parameter type —
@@ -430,11 +752,17 @@ def _apply_finding_proposals_locked(
         # "proposed", including the blank model default that a rich human finding
         # may carry — a sparse proposal must not replace it). (#1924)
         idx = _match_proposal_index(findings_rows, file, line, title, description)
+        match_jev: dict = {}
+        if idx is None and (same_bug or {}).get(pi):
+            # The exact test missed; a confident typed "same bug" stands in for
+            # it, and every pair asked is recorded beside the miss. (#3918)
+            idx, match_jev = _typed_match(findings_rows, same_bug[pi])  # type: ignore[index]
         if idx is not None and str(findings_rows[idx].get("status", "")) != _STATUS_PROPOSED:
             skipped.append({
                 "title": title, "file": file, "line": line,
                 "reason": f"confirmed finding exists "
                           f"(status={findings_rows[idx].get('status', '')})",
+                **({"jev": match_jev} if match_jev else {}),
             })
             continue
 
@@ -459,7 +787,8 @@ def _apply_finding_proposals_locked(
             needsFormal=bool(p.get("needsFormal", False)),
         ))
         findings_rows = _upsert_raw(findings_rows, fields, idx)
-        added_by_id[fid] = {"id": fid, "title": title, "file": file, "line": line}
+        added_by_id[fid] = {"id": fid, "title": title, "file": file, "line": line,
+                            **({"jev": match_jev} if match_jev else {})}
 
     _save(findings_path, {**raw, "findings": findings_rows, "notes": raw.get("notes", "")})
 

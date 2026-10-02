@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from audit_core.jev import Score
 from audit_core.models import ReviewQueueEntry, ThreatModel, TraceSpec
 from audit_core.runner import log, run, save_raw, which
 
@@ -479,6 +480,91 @@ def _boost_by_complexity(
     return queue
 
 
+# ── typed-decision model: one priority Score per entry point (#3792, #3798) ──
+#
+# The tier above is a substring walk over the function NAME (previews were
+# queued critical, #2552; a selector's hex spelled "fee", #3221), and the
+# untested / DoS / complexity drivers are integer boosts stacked on it in an
+# order nobody measured. Phase 4 runs this queue verbatim. With the model on,
+# each entry that resolves to an in-scope function is asked one Score over its
+# signature, body and contract skeleton, the p1 category, and the drivers
+# (untested, complexity, DoS vectors in its file) as facts in the same state,
+# so one answer covers the entry and its drivers. The level sets the priority
+# tier when it clears the bar and the expected level orders the queue within a
+# tier; ties and unanswered entries keep the heuristic order. The keyword tier
+# after the boosts is kept beside it as heuristicValue. No boost constant is
+# carried into the model's answer.
+
+_PRIORITY_LEVELS: tuple[str, ...] = ("low", "medium", "high", "critical")
+_LEVEL_TO_PRIORITY: dict[str, int] = {"critical": 1, "high": 2, "medium": 3, "low": 3}
+
+_PRIORITY_QUESTION = {"priority": Score(
+    "How urgently should a security reviewer read this entry point? Weigh what "
+    "its body can do to funds, accounting and access, and the drivers given "
+    "(untested, complex, DoS-exposed); a pure view or preview with no state "
+    "change is rarely urgent.",
+    _PRIORITY_LEVELS)}
+
+
+def _jev_prioritise(
+    queue: list[ReviewQueueEntry],
+    repo: Path,
+    *,
+    fingerprint: dict,
+    scope: dict | None,
+    untested: list[str],
+    complexity: dict[str, int],
+    output_dir: Path | None,
+) -> list[ReviewQueueEntry]:
+    """Score each function entry and re-order. Returns *queue* untouched when off."""
+    from audit_core import jev
+
+    if not queue or not jev.enabled():
+        return queue
+    from audit_core.jev_state import function_state
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    dos = [e.entryPoint for e in queue if e.accessControl == "dos-vector"]
+    untested_set = set(untested)
+    requests = []
+    asked: list[ReviewQueueEntry] = []
+    for e in queue:
+        if e.accessControl in ("risk-cluster", "dos-vector") or "/" in e.entryPoint:
+            continue
+        ref = jev_p2.find_function(repo, e.entryPoint, scope)
+        if ref is None:
+            continue
+        drivers = {
+            "untested": e.entryPoint in untested_set or e.accessControl == "untested",
+            "complexity": _best_complexity_match(e.entryPoint.lower(), complexity),
+            "dosVectorsInFile": [d for d in dos if ref.file in d][:5],
+        }
+        state = function_state(repo, ref.file, ref.name, context={
+            "entryPoint": e.entryPoint, "accessControl": e.accessControl,
+            "category": fingerprint.get("category", ""), "drivers": drivers})
+        if "skippedReason" in state:
+            continue
+        requests.append((state, _PRIORITY_QUESTION,
+                         f"{jev_p2.THREAT_MODEL}#reviewQueue[{e.entryPoint}]"))
+        asked.append(e)
+    results = jev_p2.session(output_dir).ask_many(requests)
+    value: dict[int, float] = {}
+    for e, r in zip(asked, results, strict=True):
+        a = r.get("priority") if r else None
+        if a is None:
+            continue
+        e.jev = {"priority": a.record(heuristicValue=e.priority)}
+        label = jev_p2.score_label(a, _PRIORITY_LEVELS)
+        if label:
+            e.priority = _LEVEL_TO_PRIORITY[label]
+        value[id(e)] = float(a.value)
+    if not value:
+        return queue
+    order = {id(e): i for i, e in enumerate(queue)}
+    return sorted(queue, key=lambda e: (e.priority, -value.get(id(e), float("-inf")),
+                                        order[id(e)]))
+
+
 # ── trace-spec generation ──────────────────────────────────────────────────
 
 _FLOW_TEMPLATES: dict[str, dict] = {
@@ -626,11 +712,18 @@ def run_review_planning(
     trace_specs = _generate_trace_specs(entry_points, actors)
 
     # Complexity-driven prioritisation
+    complexity: dict[str, int] = {}
     if not skip_tools:
         tool_dir = output_dir / "review-tools" if output_dir else repo / "review-tools"
         tool_dir.mkdir(parents=True, exist_ok=True)
         complexity = _run_solidity_metrics(repo, tool_dir)
         review_queue = _boost_by_complexity(review_queue, complexity)
+
+    # With the model on, one Score per function entry replaces the tier +
+    # boost stack for ordering; the stack's result is kept as heuristicValue.
+    review_queue = _jev_prioritise(
+        review_queue, repo, fingerprint=fingerprint, scope=scope,
+        untested=untested, complexity=complexity, output_dir=output_dir)
 
     _log(f"review queue: {len(review_queue)} entries, traces: {len(trace_specs)}")
 

@@ -80,6 +80,7 @@ from audit_core.models import (
     IncentiveSimResults,
     IncentiveStrategy,
     SuiteRun,
+    drop_empty_model_keys,
 )
 from audit_core.phases.p5_dynamic_analysis.equilibrium import solve_game
 
@@ -885,14 +886,16 @@ def fold_into_test_results(existing: dict | None, result: dict) -> dict:
         seq = " -> ".join(
             f"{st.get('actor', '')}:{st.get('action', '')}"
             for st in s.get("trace", []) or [])
-        runs.append(asdict(SuiteRun(
+        # The row dataclass gained model-only keys (#3750); a keyless row must
+        # not carry them empty. (#3754)
+        runs.append(drop_empty_model_keys(asdict(SuiteRun(
             method="adversarial", tool="incentive-simulation",
             target=result.get("protocolType", ""), property=s.get("bugClass", ""),
             result="candidate", counterexample=seq,
             notes=(f"[lane: incentive-simulation] {s.get('title', '')}: honest "
                    f"{s.get('honestPayoff')} vs adversarial "
                    f"{s.get('adversarialPayoff')} (delta {s.get('profitDelta')}); "
-                   f"{s.get('assumption', '')}"))))
+                   f"{s.get('assumption', '')}")))))
     data["testRuns"] = runs
     # A tool that decided nothing must leave a NAMED trace, and `degraded`
     # must follow: zero runs is by definition a degraded result, and

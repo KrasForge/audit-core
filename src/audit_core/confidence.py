@@ -47,6 +47,14 @@ from audit_core.models import CalibratedConfidence
 DETECTION_WEIGHT = 0.40
 VALIDATION_WEIGHT = 0.40
 ECONOMIC_WEIGHT = 0.20
+#: Weight of the Jev "is this a real, exploitable bug?" answer (row 7.15). It
+#: ships at 0, which keeps the term out of the mean exactly like an
+#: unobserved phase, because the band it moves drives the low-confidence cap,
+#: the C4/CodeHawks QA demotion, the Sherlock invalid verdict and the Cantina
+#: likelihood axis. A guessed weight would change final tiers on every
+#: platform. It is set from a bugbench measurement (threshold, recall and FP
+#: budget recorded beside it), not before. (#3808)
+JEV_WEIGHT = 0.0
 
 # A phase counts as an *independent strong corroboration* at/above this score.
 STRONG_THRESHOLD = 0.70
@@ -294,6 +302,7 @@ def compute_confidence(
     reproduced: bool = False,
     p5_ran: bool = False,
     override: float | str | None = None,
+    jev_p: float | None = None,
 ) -> CalibratedConfidence:
     """Calibrated confidence for one finding, compounding across phases.
 
@@ -307,6 +316,11 @@ def compute_confidence(
 
     Degrades gracefully: a missing phase is dropped from the mean, never
     scored as zero, so the model uses whatever evidence is available.
+
+    ``jev_p`` is the typed model's probability that the finding is a real,
+    exploitable bug (row 7.15). It joins the mean as one more observed phase
+    only while :data:`JEV_WEIGHT` is above 0; absent, it changes nothing,
+    value and rationale both. (#3808)
     """
     detection = _detection_score(finding)
     validation, val_obs = _validation_score(
@@ -320,6 +334,11 @@ def compute_confidence(
         parts.append((validation, VALIDATION_WEIGHT))
     if econ_obs:
         parts.append((economic, ECONOMIC_WEIGHT))
+    # Read at call time, so a measured weight is one constant to change.
+    jev_weight = JEV_WEIGHT
+    jev_obs = jev_p is not None and jev_weight > 0
+    if jev_obs:
+        parts.append((max(0.0, min(1.0, float(jev_p))), jev_weight))  # type: ignore[arg-type]
 
     total_w = sum(w for _, w in parts)
     log_sum = sum(w * math.log(max(s, 1e-6)) for s, w in parts)
@@ -342,6 +361,12 @@ def compute_confidence(
         rationale.append(f"economic={economic:.2f}")
     else:
         rationale.append("economic=unobserved (no p6 economics)")
+    if jev_obs:
+        rationale.append(f"jev={float(jev_p):.2f}")  # type: ignore[arg-type]
+    elif jev_p is not None:
+        rationale.append(
+            f"jev=unobserved (answered {float(jev_p):.2f}, but JEV_WEIGHT is 0 "
+            f"until bugbench measures it)")
     if bonus:
         rationale.append(f"+{bonus:.2f} corroboration ({strong} strong phases)")
 

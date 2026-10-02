@@ -9,7 +9,21 @@ class _Artefact:
     """Mixin: dataclasses inherit a standard asdict-based to_dict()."""
 
     def to_dict(self) -> dict:
-        return asdict(self)  # type: ignore[call-overload]
+        d = asdict(self)  # type: ignore[call-overload]
+        # A record carries a ``jev`` object only beside a typed-model answer
+        # (audit_core.jev). An empty one is dropped, so a run without
+        # TYPESAFE_API_KEY writes the same bytes it wrote before the model
+        # existed. (#3711)
+        return _strip_empty_jev(d)
+
+
+def _strip_empty_jev(obj):
+    if isinstance(obj, dict):
+        return {k: _strip_empty_jev(v) for k, v in obj.items() if not (k == "jev" and not v)}
+    if isinstance(obj, list):
+        return [_strip_empty_jev(v) for v in obj]
+    return obj
+
 
 # ── Degradation provenance (cross-phase) ───────────────────────────────────
 # "empty ≠ clean" made a first-class guarantee (#1290). Distinct from the
@@ -89,6 +103,9 @@ class ScopeActor:
     name: str = ""
     trustLevel: str = ""
     powers: list[str] = field(default_factory=list)
+    #: The p1 actor trust answer this ``trustLevel`` was seeded from (#3795).
+    #: Empty, and so absent, when the model is off or the auditor set it.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -104,6 +121,9 @@ class PreviousAuditEntry:
     date: str = ""
     url: str = ""
     reportPath: str = ""
+    #: Typed-model provenance: is this an audit report, and which firm (#3732,
+    #: #3736). Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -114,6 +134,9 @@ class KnownIssueEntry:
     status: str = ""  # acknowledged | fixed | wontfix | mitigated
     source: str = ""  # file path or URL where the issue was documented
     note: str = ""
+    #: Typed-model provenance: the known-issue Noul (#3745), or the severity and
+    #: status Choices of a prior-report row (#3739). Empty when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -173,6 +196,11 @@ class ScopeArtefact(_Artefact):
     degraded: bool = False
     completeness: float = 1.0
     notes: str = ""
+    #: Typed-model provenance (``audit_core.jev``): the per-file in-scope answer
+    #: (#3730), the per-family upgrade answer (#3726), the seeded assumptions
+    #: (#3795), each with its decision id and the heuristic value it sits
+    #: beside. Empty, and so absent from scope.json, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 0M — targets.json (multi-target / monorepo engagement) ───────────
@@ -271,6 +299,9 @@ class DependencyScopeReconciliation:
     currentScope: str = ""  # in-scope | out-of-scope | unlisted
     recommendation: str = ""  # include | exclude | review
     reason: str = ""
+    #: Typed-model provenance: the include / exclude / review Choice and its
+    #: reason label (#3781). Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -320,6 +351,10 @@ class VendoredDep:
     path: str = ""
     locallyModified: bool = False
     diffSummary: str | None = None
+    #: Typed-model advisory: does the diff change a security property of the
+    #: library (#3772)? Never replaces ``locallyModified``, which is measured.
+    #: Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -392,6 +427,10 @@ class TargetProfile(_Artefact):
     #: "unknown", the same way ``Invariants.coverageLimitation`` does. (#3407)
     coverageLimitation: str = ""
     notes: str = ""
+    #: Typed-model provenance: the protocol-type Choice (#3751) and the
+    #: per-contract zk / math Noul (#3756), each beside the regex value.
+    #: Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 0.5 — effort-estimate.json ───────────────────────────────────────
@@ -407,6 +446,9 @@ class EffortSegment:
     auditorDays: float = 0.0
     # signals that drove the multiplier (e.g. "inline-assembly", "cross-chain")
     factors: list[str] = field(default_factory=list)
+    #: Typed-model provenance: the complexity Score (#3768) beside the keyword
+    #: tier and multiplier. Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -448,6 +490,10 @@ class ContractInstance:
     # shared state. The cross-instance invariants (#1977) reason over this: a
     # conservation invariant sums an independent-storage field across instances.
     storageIndependent: bool = True
+    #: Typed-model provenance of an offline ``kind`` pre-classification
+    #: (#3776). Only ever written where no on-chain probe measured the address,
+    #: and the RPC lead stays. Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -673,6 +719,10 @@ class ReadinessItem:
     passed: bool = False
     blocking: bool = False
     detail: str = ""
+    #: Typed-model provenance for the three document checks (#3786): the
+    #: per-document answers and the name/regex verdict as heuristicValue.
+    #: Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1003,6 +1053,11 @@ class Dependency:
     #: math all come from. `_read_lib_package` already read this; it went to a
     #: raw text file instead of the artefact. (#3564)
     resolved: str = ""
+    #: Typed-decision answers: ``isIntegration`` per file, whether the import
+    #: really is this dependency rather than a same-named local interface
+    #: (#2821). Never removes a dependency. Absent without
+    #: ``TYPESAFE_API_KEY``. (#3857)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1037,6 +1092,11 @@ class SuiteScan:
     #: "no tests exist" and "tests exist and cannot run" are different findings
     #: with different remediation, and this used to be a log line. (#3563)
     coverageLimitation: str = ""
+    #: Typed-decision answers: the categories a test BODY exercises, added to
+    #: ``categoriesTested`` with their decision ids, and the name-matched set
+    #: as ``heuristicValue``. Never removes a category. Absent without
+    #: ``TYPESAFE_API_KEY``. (#3878)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1063,6 +1123,11 @@ class IntegrationHazard:
     guardFound: bool = False
     risk: str = ""  # critical | high | medium | low
     note: str = ""
+    #: Typed-decision answers: ``isIntegration`` (is this really the
+    #: protocol), ``guardPresent`` (beside ``guardFound``) and ``guardObserved``
+    #: when the guard is present above the bar. Ranks the row, never removes
+    #: it. Absent without ``TYPESAFE_API_KEY``. (#3857)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1080,6 +1145,13 @@ class Fingerprint(_Artefact):
     scope: Scope = field(default_factory=Scope)
     compiler: Compiler = field(default_factory=Compiler)
     upgradeModel: str = ""
+    #: The same three-state claim as ``scope.upgradeSurface``: ``detected``,
+    #: ``none-found`` (source was scanned and no upgrade surface matched) or
+    #: ``unknown`` (nothing to scan, or the typed answer was unsure). An empty
+    #: ``upgradeModel`` alone read as "not upgradeable", the one claim a
+    #: pattern scan is not entitled to make, and p1 had no field to say less.
+    #: (#3412, #3823)
+    upgradeSurface: str = ""
     #: The largest in-scope contract — the one a harness, a spec scaffold or a
     #: member lookup binds to by default. FIVE readers (`prepare_invariant_
     #: expressions`, `design_model_check`, `two_instance_harness`,
@@ -1151,6 +1223,11 @@ class Fingerprint(_Artefact):
     storagePatterns: dict = field(default_factory=dict)
     panicCount: int = 0
     unwrapCount: int = 0
+    #: Typed-decision answers beside the heuristic values they sit next to,
+    #: keyed by the field they fed (``scope``, ``category``, ``ercsDetected``,
+    #: ``upgradeModel``, ``compositionModel``). Empty, and so absent from the
+    #: artifact, on a run without ``TYPESAFE_API_KEY``. (#3713)
+    jev: dict = field(default_factory=dict)
 
 
 # ── actors.json ─────────────────────────────────────────────────────────────
@@ -1171,6 +1248,10 @@ class Actor:
     timelocked: bool = False
     timelockDelay: str = ""
     type: str = ""
+    #: Typed-decision answers: ``powers`` (which actor holds each power) and
+    #: ``trustLevel``, each beside the heuristic value. Absent without
+    #: ``TYPESAFE_API_KEY``. (#3831, #3835)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1190,6 +1271,12 @@ class Actors(_Artefact):
     #: Why `missingAuthFunctions` is not a measurement, when it is not. Empty on
     #: a run where the pass genuinely executed. (#3561)
     coverageLimitation: str = ""
+    #: Typed-decision answers beside the listed functions:
+    #: ``missingAuthFunctions`` / ``unprotectedSetters`` map each listed
+    #: function to the probability an unprivileged caller reaches its state
+    #: write. A ranking signal: nothing is dropped from either list. Absent
+    #: without ``TYPESAFE_API_KEY``. (#3840)
+    jev: dict = field(default_factory=dict)
 
 
 # ── value-flow.json ─────────────────────────────────────────────────────────
@@ -1320,6 +1407,11 @@ class TokenCompatibilityCheck:
     safe: bool = False
     pattern: str = ""
     status: str = "unknown"
+    #: The typed answer that decided an ``unknown`` row, with ``heuristicValue``
+    #: ``"unknown"`` beside it. Only an ``unknown`` row is ever asked, and an
+    #: unsure answer leaves it ``unknown``. Absent without
+    #: ``TYPESAFE_API_KEY``. (#3846)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1420,6 +1512,11 @@ class ValueFlow(_Artefact):
     approvalExposure: list[ApprovalExposureEntry] = field(default_factory=list)
     permit2Usage: list[Permit2Entry] = field(default_factory=list)
     signatureSemantics: SignatureSemantics = field(default_factory=SignatureSemantics)
+    #: Typed-decision answers per value-moving function (``functions``: custody
+    #: role, rounding direction, MEV vectors) and for the target-level
+    #: ``accountingModel``, each beside the helper-name value it sits next to.
+    #: Absent without ``TYPESAFE_API_KEY``. (#3852)
+    jev: dict = field(default_factory=dict)
 
 
 # ── value-flow-completeness.json ────────────────────────────────────────────
@@ -1449,6 +1546,10 @@ class NegativeSpaceFinding:
     confidence: str = "low"
     intentSuppressed: bool = False   # a policy marks this an intentional sink
     rationale: str = ""
+    #: The typed answer to "is this sink intended to be non-recoverable?", the
+    #: bar it had to clear, and the keyword verdict as ``heuristicValue``.
+    #: Absent without ``TYPESAFE_API_KEY``. (#3875)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1543,6 +1644,10 @@ class AttackSurfaceEntry:
     #: only a path the Phase-2 flow-spec matcher had nothing to bind to and
     #: produced empty call chains. Function names, never paths (#1766). (#3311)
     entryFunctions: list[str] = field(default_factory=list)
+    #: Typed-decision answers: a risk Score per entry function, the file's
+    #: ordering ``score`` and the size proxy as ``heuristicValue``. Ordering
+    #: only. Absent without ``TYPESAFE_API_KEY``. (#3870)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2252,6 +2357,10 @@ class TrustBoundary:
     validation: str = ""
     assumptions: list[str] = field(default_factory=list)
     riskLevel: str = ""
+    #: Typed-model answers beside the template / risk they fed, keyed by the
+    #: actor that implied the boundary. Empty (and dropped) with the model off.
+    #: (#3741)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2260,6 +2369,12 @@ class EnvironmentAssumption:
     enforcedInCode: bool = False
     enforcementLocation: str = ""
     breakageConsequence: str = ""
+    #: Typed-model answers about this assumption. ``enforcedInCode`` stays a
+    #: bool because every consumer reads it as one (a truthy ``"unknown"``
+    #: would read as enforced); the model's three-state answer, ``yes`` /
+    #: ``no`` / ``unknown``, rides here as ``jev.enforcedInCode.state`` beside
+    #: the regex answer. Empty with the model off. (#3744, #3749)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2268,6 +2383,9 @@ class RiskCluster:
     description: str = ""
     risks: list[str] = field(default_factory=list)
     relatedBoundaries: list[str] = field(default_factory=list)
+    #: The typed-model answer that matched (or kept) this cluster, beside the
+    #: keyword match as ``heuristicValue``. Empty with the model off. (#3743)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2285,6 +2403,9 @@ class ReviewQueueEntry:
     externalCalls: list[str] = field(default_factory=list)
     accessControl: str = ""
     crossFunctionDeps: list[str] = field(default_factory=list)
+    #: The typed-model priority Score beside the keyword tier + boost stack
+    #: (``heuristicValue``). Empty with the model off. (#3792, #3798)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2327,6 +2448,10 @@ class PrivilegeMatrixEntry:
     canSteal: bool = False
     canFreeze: bool = False
     canBrick: bool = False
+    #: The typed answers behind the three flags, each with its decision id and
+    #: the keyword flag as ``heuristicValue``. Absent when the model is off.
+    #: (#3844)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2343,6 +2468,13 @@ class Hypothesis:
     weakestActor: str = ""
     profitability: str = ""
     feasibility: str = ""
+    #: Typed-model answers for the test strategy, weakest actor, profitability
+    #: and flash-loanability, beside the keyword ladders. Empty with the model
+    #: off. (#3778)
+    #: ``applicability`` (does this hypothesis apply to this target, a Noul
+    #: that orders the list) and the test-strategy Choice, with decision ids.
+    #: Absent, not zero, when the model is off. (#3848)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2355,6 +2487,10 @@ class AttackTreeNode:
     mitigated: bool = False
     mitigatedBy: str = ""  # name of the trust-boundary defense that mitigates this leaf
     children: list[AttackTreeNode] = field(default_factory=list)
+    #: Typed-model answers for a leaf's feasibility and mitigation, beside the
+    #: template prior / word-overlap answer. Empty with the model off.
+    #: (#3770, #3775)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2363,6 +2499,9 @@ class AttackTree:
     id: str = ""
     protocolType: str = ""
     root: AttackTreeNode = field(default_factory=AttackTreeNode)
+    #: The upstream typed-model decision that selected this template, beside
+    #: the keyword selection. Empty with the model off. (#3762)
+    jev: dict = field(default_factory=dict)
 
 
 # ── attack-scenarios.json (ASP cut-set enumeration, #2013) ───────────────
@@ -2605,6 +2744,10 @@ class AllocatedLocus:
     #: Why the risk weight is what it is, one phrase per contribution. An
     #: unexplained weight is a number the reviewer cannot argue with.
     drivers: list[str] = field(default_factory=list)
+    #: The typed-model answers that routed this locus and scored it, each with
+    #: its decision id and the keyword answer as ``heuristicValue``. Empty, and
+    #: so absent from the artifact, when the model is off. (#3802, #3810)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2687,6 +2830,10 @@ class ExternalStateDependency:
     multiBlockProtected: bool = False
     risk: str = ""
     note: str = ""
+    #: Typed-model answers for the type, temporal window, validation and
+    #: risk, each beside the regex value as ``heuristicValue``. Empty with the
+    #: model off. (#3746)
+    jev: dict = field(default_factory=dict)
 
 
 # ── adversary-hypotheses.json (Phase 2.1.7) ─────────────────────────────────
@@ -2718,6 +2865,9 @@ class AdversaryHypothesis:
     rationale: str = ""
     confidence: str = "candidate"
     source: str = ""                     # "" deterministic | "llm"
+    #: The typed-model answers per precondition that set ``plausibility``,
+    #: beside the formula value. Empty with the model off. (#3787)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2755,6 +2905,11 @@ class ThreatModel(_Artefact):
     #: (#3313)
     substance: dict = field(default_factory=dict)
     notes: str = ""
+    #: Typed-model records that belong to no single row, keyed by the producer
+    #: concern (``filteredDependencies``, ``suppressedAssumptions``): what the
+    #: model kept OUT of a list, with the decision id that did it, so nothing is
+    #: dropped silently. Empty, and so absent, with the model off. (#3742)
+    jev: dict = field(default_factory=dict)
 
 
 # ── invariants.json ────────────────────────────────────────────────────────
@@ -2788,6 +2943,12 @@ class InvariantEntry:
     # every downstream consumer can now tell reconstructed intent from
     # boilerplate. (#3410)
     origin: str = ""
+    #: Typed-model answers about this entry: whether its template applies to
+    #: this target (#3815), whether its actor is corroborated and its power is
+    #: a member and how risky (#3821), whether its expression states its
+    #: description (#3828). Each carries a decision id; empty, and so absent,
+    #: when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2801,6 +2962,10 @@ class Invariants(_Artefact):
     #: complete set; mythril's target cap already records its own limit this
     #: way. (#3313)
     coverageLimitation: str = ""
+    #: The typed-model template gate (#3815): every template block's answer,
+    #: the blocks it rejected (restorable by hand), and the powers the 25-cap
+    #: cut with their risk Score (#3821). Absent when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 # ── invariants-consolidated.json ────────────────────────────────────────────
@@ -2841,6 +3006,9 @@ class ConsolidatedInvariant:
     #: A ready-made regression test — the fix must make this one pass.
     witness: str = ""
     machineCheckable: bool = False
+    #: Typed-model answers: the in-tier ``priority`` Score and any
+    #: ``sameProperty`` merge proposals (#3731). Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2895,6 +3063,10 @@ class ReferenceDivergence:
     note: str = ""
     #: A concrete argument tuple that reproduces the divergence: a p6 PoC seed.
     pocSeed: str = ""
+    #: The typed-model ``credits`` answer from the function body, with the
+    #: name-based classification as its heuristicValue (#3784). The measured
+    #: values above are never touched by it. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3114,6 +3286,11 @@ class ExpectedPolicy:
     # file:line, or a bare function name when the source is project-level prose.
     locus: str = ""
     function: str = ""       # the function the policy governs, when identifiable
+    #: For a ``doc`` policy, the declared functions whose names overlap the
+    #: sentence, best first; ``function`` is the first. A doc policy used to
+    #: carry no function at all, so ``policy_targets`` could never route it to
+    #: the spec-conformance lane. (#3911)
+    candidateFunctions: list[str] = field(default_factory=list)
     statement: str = ""      # the intended behaviour, in the authors' own words
     # reward-basis | loss-allocation | fee-routing | access-intent | behavioral —
     # the first three (and any statement naming value) are value-affecting, where a
@@ -3122,6 +3299,11 @@ class ExpectedPolicy:
     category: str = "behavioral"
     valueAffecting: bool = False
     checkHint: str = ""      # what the reviewer should verify against the code
+    #: Typed-model answers about a doc sentence: is it a policy, its category,
+    #: whether it is value-affecting, and which function implements it, each
+    #: with its decision id and the heuristic value beside it. Absent when the
+    #: model is off. (#3832)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3372,6 +3554,10 @@ class StaticAnalysis(_Artefact):
     #: ``{excluded segment: count}`` behind that tally, so a future analyzer
     #: that reintroduces a leak shows up as a number rather than as silence.
     outOfScopeDropReasons: dict = field(default_factory=dict)
+    #: Typed-model provenance: the per-file in-scope answers the drop filter
+    #: read (row 3.3) and the protocol-category answers that activated custom
+    #: rule categories (row 3.2). Empty when the model was not asked. (#3715)
+    jev: dict = field(default_factory=dict)
 
 
 # ── correlation.json (declarative triage promotion, #1987/#2018) ─────────────
@@ -3384,9 +3570,17 @@ class CorrelationEntry:
     decision: str = ""                             # promote | needs-review | blocked
     detector: str = ""
     file: str = ""
+    #: The finding's line. ``apply_correlation`` joins a verdict to its triage
+    #: row on ``(detector, file, line)``, and without this field every verdict
+    #: was keyed at line 0, so none reached the row it was computed for and a
+    #: ``blocked`` verdict suppressed nothing. (#3900)
+    line: int = 0
     # Why-provenance: the leaf facts (e.g. ``always_promote_detector("...")``,
     # ``threat_review_lane("Vault.sol")``) the correlation rules fired on.
     why: list[str] = field(default_factory=list)
+    #: The true-positive answer (row 3.14) that fed the ruleset, beside the
+    #: file-stem-only verdict. Empty when no answer was on record. (#3822)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3607,6 +3801,10 @@ class SpecDriftItem:
     actual: str = ""
     severity: str = ""
     location: str = ""
+    #: The typed answer behind ``actual`` (honoured / violated / n/a /
+    #: unknown) when the typed model wrote this entry. A lead for the
+    #: spec-conformance lane, not a finding. (#3863)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3687,6 +3885,11 @@ class ConfirmedLead:
     correlationGroup: str = ""
     llmReasoning: str = ""
     tool: str = ""   # reporting tool, for independent-corroboration checks (#1051)
+    #: Typed-model provenance (``audit_core.jev``): the true-positive answer
+    #: (row 3.8) and every other p3 answer that fed this row, each beside the
+    #: heuristic value it sits next to. Empty, and so absent from the artifact,
+    #: when the model was not asked. (#3715)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3704,6 +3907,11 @@ class SuspiciousItem:
     correlationGroup: str = ""
     llmReasoning: str = ""
     tool: str = ""   # reporting tool, for independent-corroboration checks (#1051)
+    #: Typed-model provenance (``audit_core.jev``): the true-positive answer
+    #: (row 3.8) and every other p3 answer that fed this row, each beside the
+    #: heuristic value it sits next to. Empty, and so absent from the artifact,
+    #: when the model was not asked. (#3715)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3713,6 +3921,9 @@ class DismissedItem:
     line: int = 0
     dismissalReason: str = ""
     llmReasoning: str = ""
+    #: Typed-model provenance for the dismissal (rows 3.6, 3.8, 3.12, 3.13).
+    #: Empty when the model was not asked. (#3715)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3752,6 +3963,9 @@ class KnownExploitMatch:
     confidence: str = ""  # high | medium | low
     reference: str = ""
     notes: str = ""
+    #: The precondition / match-strength answers (row 3.18) beside the
+    #: hit-count confidence. Empty when the model was not asked. (#3843)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3775,11 +3989,16 @@ class AsyncReviewItem:
     # request | pending | claim | settle | callback | unknown — `_phase_fallback`
     # may also substitute a named upstream lifecycle state for `unknown`. (#2479)
     lifecyclePhase: str = ""
-    # reentrancy | ordering | stale-read | double-claim
+    # reentrancy | ordering | stale-read | double-claim (and, only from a
+    # typed-model answer, replay) (#3904)
     hazard: str = ""
     invariant: str = ""           # what must hold across the async gap
     reviewerPrompt: str = ""
     severity: str = "medium"
+    #: The typed per-boundary answers behind ``hazard`` / ``lifecyclePhase`` /
+    #: ``severity``, each with its decision id and the template value as
+    #: ``heuristicValue``. Absent when the model is off. (#3904)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3808,6 +4027,10 @@ class LifecycleReviewItem:
     invariant: str = ""
     reviewerPrompt: str = ""
     severity: str = "medium"
+    #: Typed answers for the terminal flag, hazard, severity and invariant
+    #: pick, each beside the stem / overlap value it sits beside. Absent when
+    #: the model is off. (#3901)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3829,6 +4052,11 @@ class SpecConformanceItem:
     enforcedAt: list[str] = field(default_factory=list)
     reviewerPrompt: str = ""
     severity: str = "medium"
+    #: Typed answers: per flow layer, whether the body enforces each spec item
+    #: (#3896); per documented invariant, its status and severity (#3899).
+    #: Each beside the token-presence or constant value. Absent when the model
+    #: is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3974,6 +4202,11 @@ class TriagedInvariant:
     source: str = ""
     verdict: str = "test-worthy"
     assignedTo: str = ""
+    #: Typed-model answers beside the heuristic verdict and lane: the
+    #: test-worthiness probability and a paraphrase ``duplicateOf`` proposal
+    #: (#3725), the lane Choice with its ``heuristicValue`` (#3728). Empty, and
+    #: absent from the artifact, when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4028,6 +4261,12 @@ class SuiteRun:
     # carries through to the derived Violation (#1270); read by p7 reproduction
     # detection (testRuns[].findingId). Empty for untagged/tool-native output.
     findingId: str = ""
+    #: The typed-model counterexample class of a ``fail`` run (#3754): one of
+    #: ``jev_p5.TRIAGE_CLASSES`` or ``unknown``. ``result`` stays what forge
+    #: measured; this sits beside it. Empty, and absent from the artifact, when
+    #: the model did not run.
+    triageClass: str = ""
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4038,6 +4277,31 @@ class Violation:
     counterexample: str = ""
     severity: str = ""
     findingId: str = ""
+    #: Counterexample triage (#3750): breach, harness artefact, unreachable
+    #: precondition, wrong assertion, or fee/donation sink, or ``unknown`` below
+    #: the confidence bar. One more signal beside ``severity``, never a change
+    #: to it. Empty, and absent from the artifact, when the model did not run.
+    triageClass: str = ""
+    #: The finding this violation most likely restates (#3773): a PROPOSAL for
+    #: the agent to apply. It never sets ``dynamicallyConfirmed`` and never
+    #: stops the ``DYN-NNN`` entry being created.
+    proposedFindingId: str = ""
+    jev: dict = field(default_factory=dict)
+
+
+#: Row keys a keyless run never writes. Declared on the row dataclasses so the
+#: model has one shape, and dropped from the artifact while empty so a run
+#: without TYPESAFE_API_KEY writes the bytes it wrote before they existed.
+#: (#3750, #3773)
+_MODEL_ONLY_ROW_KEYS = ("triageClass", "proposedFindingId")
+
+
+def drop_empty_model_keys(row: dict) -> dict:
+    """*row* without an empty model-only key (and without an empty ``jev``)."""
+    return {
+        k: v for k, v in row.items()
+        if not ((k in _MODEL_ONLY_ROW_KEYS or k == "jev") and not v)
+    }
 
 
 @dataclass
@@ -4081,6 +4345,15 @@ class DynamicAnalysisResults(_Artefact):
     #: the caller's own. (#3597, #3562)
     undecidedLanes: list[dict] = field(default_factory=list)
 
+    def to_dict(self) -> dict:
+        d = _Artefact.to_dict(self)
+        for key in ("testRuns", "violations"):
+            rows = d.get(key)
+            if isinstance(rows, list):
+                d[key] = [drop_empty_model_keys(r) if isinstance(r, dict) else r
+                          for r in rows]
+        return d
+
 
 # ── Phase 5 — Invariant/harness derivation (invariant-derivation.json) ──────
 #
@@ -4107,6 +4380,10 @@ class DerivedInvariant:
     # as e.g. ``is_erc4626("Vault")`` — so "why did this invariant fire here?" is
     # inspectable, not a templated assertion string.
     preconditions: list[str] = field(default_factory=list)
+    #: The typed-model ``fuzzPriority`` Score that ordered this candidate, with
+    #: the template ``severity`` as its heuristicValue (#3734). Absent when the
+    #: model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4329,6 +4606,10 @@ class MutationSurvivor:
     operator: str = ""
     snippet: str = ""
     reason: str = ""
+    #: The typed model's ``equivalent`` Noul: is the mutant semantically the
+    #: original (#3794)? The row stays a survivor either way. Absent when the
+    #: model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4447,6 +4728,10 @@ class DischargeCrossCheck:
     mutantsKilled: int = 0
     divergence: bool = False
     note: str = ""
+    #: The typed model's proposed ``cause`` of a divergence (#3794): a proposal
+    #: for the human the flag is for, never a resolution of it. Absent when the
+    #: model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4504,6 +4789,11 @@ class GasHotspot:
     snippet: str = ""
     severity: str = "medium"
     rationale: str = ""
+    #: Typed-model ``growable`` / ``recoverable`` Nouls and the ``severity``
+    #: Score that ordered this hotspot, with the fixed regex grade as its
+    #: heuristicValue (#3789). ``severity`` above is never changed by them.
+    #: Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4796,6 +5086,10 @@ class EconomicsTemplate:
     flashLoanAvailable: bool = False
     tvlContext: str = ""
     notes: str = ""
+    #: The typed-model flash-loan answer (6.4, #3817) beside the substring
+    #: guess it replaced, or the note that an operator's explicit value vetoed
+    #: the model. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4829,6 +5123,10 @@ class ExploitCandidate:
     convergence: int = 0
     foundByLanes: list[str] = field(default_factory=list)
     needsRefutation: bool = False
+    #: Typed-model answers for this candidate (6.1 class, 6.2 actor and
+    #: privilege, 6.3 PoC-worthiness), each beside the keyword value it sits
+    #: over as ``heuristicValue``. Absent when the model did not run. (#3718)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4857,6 +5155,17 @@ class RedTeamCheck:
     question: str = ""
     category: str = ""
     relevant: bool = True
+    #: The typed-model answer to this check (6.5, #3824): ``yes`` (the
+    #: check's concern applies to this finding), ``no``, or ``unknown`` below
+    #: the confidence bar. The checklist was a prompt nothing answered, so it
+    #: was never a recorded result. A diagnostic for the agent and for 6B.5's
+    #: signals: it never changes a pocRun or ``poc.verified``, and
+    #: ``redTeamReason`` stays the agent's prose. ``probability`` and
+    #: ``decisionId`` travel with it. All three are absent from the artefact
+    #: when the model did not answer (:meth:`ExploitValidation.to_dict`).
+    answer: str = ""
+    probability: float = 0.0
+    decisionId: str = ""
 
 
 @dataclass
@@ -4888,6 +5197,10 @@ class IncentiveScreen:
     repeatable: str = ""
     scalesWithTvl: str = ""
     notes: str = ""
+    #: The typed-model repeatability answer (6.6, #3829) beside the label
+    #: rule it replaced. ``profitable`` is never a model question. Absent
+    #: when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4898,6 +5211,12 @@ class ValidatedCandidate:
     confidenceSignals: int = 0
     classificationValidated: bool = False
     notes: str = ""
+    #: The typed-model triage signal (6.7, #3833): the "is a runnable exploit
+    #: likely to demonstrate this?" Noul listed among the signals, and the
+    #: verdict-order Score. Recorded beside the count, never folded into it:
+    #: the weight stays at zero until bugbench has measured it. Absent when
+    #: the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4970,6 +5289,25 @@ class ExploitValidation(_Artefact):
         default_factory=list
     )
 
+    def to_dict(self) -> dict:
+        d = _Artefact.to_dict(self)
+        # The 6.5 answer fields exist only beside a model answer, so a run
+        # without TYPESAFE_API_KEY writes the checklist bytes it always did.
+        # (#3824)
+        for cl in d.get("redTeamChecklists") or []:
+            if isinstance(cl, dict):
+                cl["checks"] = [
+                    {k: v for k, v in c.items()
+                     if c.get("answer") or k not in _RED_TEAM_ANSWER_KEYS}
+                    if isinstance(c, dict) else c
+                    for c in cl.get("checks") or []
+                ]
+        return d
+
+
+#: RedTeamCheck keys a keyless run never writes. (#3824)
+_RED_TEAM_ANSWER_KEYS = ("answer", "probability", "decisionId")
+
 
 # ── Phase 6C — Manual Exploit Development ────────────────────────────────
 
@@ -5030,6 +5368,9 @@ class FindingEconomics:
     #: it. (#3492)
     outcome: str = ""
     notes: str = ""
+    #: The typed-model outcome answer (6.9, #3841), written only when
+    #: ``outcome`` was blank. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5075,6 +5416,12 @@ class ValidatedFinding:
     requiredActor: str = ""
     actorTrustLevel: str = ""
     privilegeFlag: str = ""
+    #: Typed-model answers about this finding: the 6.8 "runnable exploit
+    #: genuinely N/A?" pre-score and its reason class (#3838), and the 6.10
+    #: author-field records an apply carried in (#3847). Never a status: the
+    #: N/A branch is still decided by a documented reason. Absent when the
+    #: model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5084,6 +5431,10 @@ class DiscardedCandidate:
     reason: str = ""
     sourcePhase: str = ""
     sourceId: str = ""
+    #: The 6.8 N/A pre-score for a discarded candidate (#3838): a candidate
+    #: the model reads as genuinely N/A is a graduation the agent may want to
+    #: document, never one the model makes. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5117,6 +5468,11 @@ class ChainStep:
     #: step whose own record says it was never demonstrated reads `unproven`
     #: however it arrived. (#3763)
     provenance: str = "validated"
+    #: Typed-model records for this step (#3860): the ``role`` Choice beside
+    #: the class-table role, and ``enables``, the candidate-edge Noul from the
+    #: previous step. A filter, never a link: ``linkage`` is set only by an
+    #: executed transition (#3696). Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5176,6 +5532,9 @@ class ExploitChain:
     #: sequence. The counter is in `linkage`; this is the verdict a structured
     #: consumer (p7, p8) reads without re-deriving it. (#3761)
     speculative: bool = False
+    #: The 6.13 substantiation Score (#3866), used only to break a tie after
+    #: ``linkage.verified`` and severity. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5185,6 +5544,9 @@ class ExcludedChainNode:
     id: str = ""
     title: str = ""
     reason: str = ""
+    #: The 6.12 self-refutation Noul when the exclusion rested on the text of
+    #: the finding (#3860). Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5211,6 +5573,12 @@ class ExploitChains(_Artefact):
     #: Recorded rather than silently dropped. (#3440)
     excludedNodes: list[ExcludedChainNode] = field(default_factory=list)
     notes: str = ""
+    #: Typed-model records for the chain pool (#3860): ``edges``, every
+    #: token-admitted pair the "A enables B?" Noul was asked about and whether
+    #: it was offered, and ``exclusion``, the nodes a text exclusion would
+    #: have held out that the model read as not refuted. Absent when the model
+    #: did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5334,6 +5702,10 @@ class ProfitabilityLedger(_Artefact):
     estimatorsRun: list[str] = field(default_factory=list)
     coverageLimitations: list[str] = field(default_factory=list)
     notes: str = ""
+    #: The 6.14 trusted-set Noul (#3872), advisory beside the keyword
+    #: detection. Never a row, a margin or a flag: the ledger's rows are the
+    #: same with and without it. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 3.2.7 — the monotonicity domain (#3101) ────────────────────────
@@ -5422,6 +5794,9 @@ class FilePatch:
     rulesApplied: list[str] = field(default_factory=list)
     diff: str = ""
     hunks: int = 0
+    #: ``{sites: [...]}``: the typed model's "is this match the bug?" answer per
+    #: rewrite site in this file, and whether the site was rewritten (#3816).
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5467,6 +5842,9 @@ class AutofixPatch(_Artefact):
     #: stop. (#3543)
     compiled: str = "not-attempted"
     notes: str = ""
+    #: ``{sites: [...]}``: every site the model was asked about, including those
+    #: in files left with no patch because no site was confirmed (#3816).
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 5B.9 — concolic seeds past the coverage wall (#2112) ───────────
@@ -5585,6 +5963,9 @@ class MonitorCandidate:
     #: budget without meeting the word that says the prices are estimated.
     costMeasured: bool = False
     covers: list[str] = field(default_factory=list)
+    #: Typed-decision answers (row 10.11, flow coverage per pair and the cost tier) beside the value they fed; absent
+    #: without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3894)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5654,6 +6035,11 @@ class FrontierEntry:
     confidence: str = "low"
     onFrontier: bool = False
     dominatedBy: list[str] = field(default_factory=list)
+    #: The 6.13 detectability Score (#3866), beside the structural proxy it
+    #: does not replace, and labelled a proxy itself: nothing measures how
+    #: visible an attack is. The frontier is still taken on ``detectability``.
+    #: Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5773,6 +6159,11 @@ class EconomicAttackPaths(_Artefact):
     profitableCount: int = 0
     maxSeverity: str = "info"
     unit: str = "USD"
+    #: The 6.14 per-capability Noul (#3872): for each capability the
+    #: extraction detected, whether the attacker gains it, beside
+    #: ``heuristicValue: true``. Advisory: it removes no capability and
+    #: re-sizes no path. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
     patternsConsidered: list[str] = field(default_factory=list)
     coverageLimitations: list[str] = field(default_factory=list)
     notes: str = ""
@@ -5843,6 +6234,11 @@ class AuthorFieldTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: The typed-model proposal for ``invariantViolated`` / ``requiresBroken``
+    #: (6.10, #3847) under ``proposal``, with a decision record per answer.
+    #: A proposal, never a value: it reaches the finding only through
+    #: ``apply_author_field_proposals``. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5911,6 +6307,11 @@ class InvariantExpressionTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: The typed pre-score: ``encodability`` (predicate / scenario /
+    #: not-encodable), ``contract`` and the candidate ``members`` it concerns,
+    #: with decision ids. Triage only; nothing here is an expression. Absent
+    #: when the model is off. (#3876)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5954,6 +6355,10 @@ class SeverityDecisionTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: Typed-model answers beside the values they fed, with the heuristic
+    #: value each one sits beside. Empty, and dropped by ``to_dict``, when
+    #: the model is off. (#3719)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6054,6 +6459,9 @@ class RootCauseVerdictTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: ``{rootCauseVerdict: record}``: the typed model's pre-filled verdict for
+    #: the agent to confirm (#3813). Never written into the agent's overlay.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6095,6 +6503,12 @@ class RefutationTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: Typed-model pre-scores (6.11, #3854): why the task exists when the
+    #: model chose it (``candidate``, beside the marker that would have), the
+    #: ``refuted`` Noul and the ``proposedSeverity`` Score. A pre-score only:
+    #: ``rationale`` and ``attackPath`` stay the agent's, and a typed verdict
+    #: with no rationale never closes anything. Absent when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6112,6 +6526,10 @@ class RefutationApplyResult(_Artefact):
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
     notes: str = ""
+    #: ``reopenSignals``: typed pre-scored verdicts that arrived with no
+    #: ``rationale``, so they were not applied and are surfaced as re-open
+    #: signals for the auditor instead (6.11, #3854). Absent when none arrived.
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 7A — Automated Severity Prep ───────────────────────────────────
@@ -6214,6 +6632,10 @@ class SeverityPrepFinding:
     # (#1301). Trailing-optional; attached by 7A.3 once the phase signals are
     # available, and ranked / review-flagged by the report.
     confidence: CalibratedConfidence = field(default_factory=CalibratedConfidence)
+    #: Typed-model answers beside the values they fed, with the heuristic
+    #: value each one sits beside. Empty, and dropped by ``to_dict``, when
+    #: the model is off. (#3719)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6307,6 +6729,10 @@ class SeverityCalibrationFinding:
     # Immunefi TVL→payout band (doc 7.3.1), populated only for immunefi scopes
     # when a funds-at-risk magnitude is known; empty otherwise. (#1189)
     immunefiPayout: ImmunefiPayoutBand = field(default_factory=ImmunefiPayoutBand)
+    #: Typed-model answers beside the values they fed, with the heuristic
+    #: value each one sits beside. Empty, and dropped by ``to_dict``, when
+    #: the model is off. (#3719)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6407,6 +6833,10 @@ class TriagedFinding:
     # finding | property-violation | property-held | scaffold-artifact | duplicate
     #: The record this one duplicates, when ``recordKind == "duplicate"``. (#3534)
     duplicateOf: str = ""
+    #: Typed-model answers beside the values they fed, with the heuristic
+    #: value each one sits beside. Empty, and dropped by ``to_dict``, when
+    #: the model is off. (#3719)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6610,6 +7040,11 @@ class ReportPrep(_Artefact):
     #: numbered informationals. They are excluded, and the exclusion is recorded
     #: here rather than being a silent drop. (#3613, and #2198 for the p6 half)
     excludedRecords: list[ExcludedRecord] = field(default_factory=list)
+    #: Typed-decision answers behind the 8A.5 presort: per finding id, the
+    #: QA-class Noul, the duplicate-of Choice and the within-tier Score, each
+    #: beside the regex / similarity / title verdict it sits next to. Presort
+    #: signals only. Absent without ``TYPESAFE_API_KEY``. (#3820)
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 8B — Semi-Automated Report Validation ─────────────────────────
@@ -6621,6 +7056,9 @@ class HardeningFlag:
     flag: str = ""
     category: str = ""
     suggestion: str = ""
+    #: Typed-decision answer behind this flag, beside the rule's verdict
+    #: (``heuristicValue``). Absent without ``TYPESAFE_API_KEY``. (#3825)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6635,6 +7073,9 @@ class PackagingWarning:
     assignedId: str = ""
     mistake: str = ""
     details: str = ""
+    #: Typed-decision answer behind this flag, beside the rule's verdict
+    #: (``heuristicValue``). Absent without ``TYPESAFE_API_KEY``. (#3825)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6649,6 +7090,10 @@ class DisputePrep:
     assignedId: str = ""
     likelyCounterarguments: list[str] = field(default_factory=list)
     rebuttalTemplates: list[str] = field(default_factory=list)
+    #: Typed-decision answers per dispute category ("could a judge reasonably
+    #: dispute this as <category>?"), each beside the whole-word trigger verdict
+    #: (``heuristicValue``). Absent without ``TYPESAFE_API_KEY``. (#3830)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6685,6 +7130,10 @@ class ReportValidation(_Artefact):
     #: threshold would make the report worse and still not detect a skipped
     #: section. This compares the document against itself. (#3623)
     styleCoverage: list[SectionStyle] = field(default_factory=list)
+    #: Every typed answer to an 8B.1 / 8B.3 prose check, per report id, beside
+    #: the rule's verdict, including the answers that cleared a rule's flag and
+    #: so have no flag to ride on. Absent without ``TYPESAFE_API_KEY``. (#3825)
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 8C — Manual Report Writing ────────────────────────────────────
@@ -6756,6 +7205,10 @@ class ReportFinding:
     #: `poc` text so #3539's dispositive permissionless route survives the
     #: p6 -> p8 copy. (#3671)
     pocVerified: bool = False
+    #: Typed-decision answer behind the fallback ``cwe`` / ``swc`` class, beside
+    #: the keyword hit (``heuristicValue``). Only a finding with no resolvable
+    #: explicit class is ever asked. Absent without ``TYPESAFE_API_KEY``. (#3842)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6833,6 +7286,11 @@ class Report(_Artefact):
     # across the pipeline. Feeds the auto "Coverage & Limitations" section so an
     # empty/partial run reads as "unknown", not "clean". Default = full run. (#1290)
     provenance: RunProvenance = field(default_factory=RunProvenance)
+    #: Typed-decision answers behind the executive summary's risk-theme order:
+    #: one Score per theme, beside the alphabetical order it replaced. The
+    #: summary prose stays the agent's. Absent without ``TYPESAFE_API_KEY``.
+    #: (#3851)
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 4A — Automated Review Prep ─────────────────────────────────────
@@ -6853,6 +7311,10 @@ class AuthEntry:
     function: str = ""
     modifiers: list[str] = field(default_factory=list)
     stateVarsWritten: list[str] = field(default_factory=list)
+    #: ``guardKind`` (a Choice over none / owner-role / pause-only /
+    #: initializer / per-record) and ``reachable`` (row 1.8's shared Noul),
+    #: beside the signature-tail reading. Absent when the model is off. (#3861)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6913,6 +7375,10 @@ class LaneRouting:
     signals: list[str] = field(default_factory=list)
     lanes: list[LaneDecisionEntry] = field(default_factory=list)
     skippedReason: str = ""
+    #: One Noul per lane over the fingerprint (``lanes``), and the substring
+    #: signals as ``heuristicValue``. A confident yes adds a ``model:<lane>``
+    #: signal; nothing removes one. Absent when the model is off. (#3856)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6945,6 +7411,10 @@ class AccountingVar:
     name: str = ""
     varType: str = ""
     role: str = ""
+    #: The role Choice that added a variable the name dictionary does not list,
+    #: with the dictionary's ``""`` as ``heuristicValue``. Absent when the
+    #: model is off. (#3882)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6972,6 +7442,9 @@ class MevSurface:
     line: int = 0
     missingProtection: str = ""
     isValueChanging: bool = False
+    #: The missing-protection Choice beside the window verdict, and row 1.10's
+    #: MEV-vector answers. Absent when the model is off. (#3880)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6982,6 +7455,11 @@ class CoverageGapAgg:
     unresolvedSuspicious: list[str] = field(default_factory=list)
     unguardedStateWriters: list[str] = field(default_factory=list)
     synthesisBlindSpots: list[str] = field(default_factory=list)
+    #: ``clusterCoverage``: per risk cluster the keywords called covered, the
+    #: per-(cluster, finding) Nouls and the verdict they gave (#3877);
+    #: ``openGuards``: guarded writers whose guard kind leaves the write open
+    #: (#3861). Absent when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6999,6 +7477,9 @@ class AttackChecklistItem:
     objectiveLabel: str = ""
     relevant: bool = False
     notes: str = ""
+    #: The objective Noul for this contract, beside the keyword-map verdict.
+    #: Absent when the model is off. (#3873)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7030,6 +7511,10 @@ class CrossContractAccountingFlow:
     conservationStatus: str = ""  # "verified" | "unverified" | "suspicious"
     risk: str = ""
     note: str = ""
+    #: Pass-1 status Choice and risk Score beside the presence-test values;
+    #: the Score orders the flows and never rewrites ``risk``. Absent when the
+    #: model is off. (#3889)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7051,6 +7536,9 @@ class CallbackAccountingHazard:
     contract: str = ""
     risk: str = ""
     note: str = ""
+    #: ``staleRead``: is the variable read in the callback window before its
+    #: update. Absent when the model is off. (#3889)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7064,6 +7552,11 @@ class CrossContractAccountingReport(_Artefact):
     totalFlowsAnalyzed: int = 0
     suspiciousFlows: int = 0
     notes: str = ""
+    #: ``suppressedCallbackHazards``: the pass-5 hazards a confident "read only
+    #: after the update" answer kept out of ``callbackHazards``, each with its
+    #: decision id, so none is dropped silently. Absent when the model is off.
+    #: (#3889)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7102,6 +7595,11 @@ class FindingProposalTask(_Artefact):
     priority: int = 0
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: The typed pre-score (``priority`` Score, ``worthAgentPass`` Noul) and the
+    #: ``prefill`` of the closed-vocabulary proposal fields, each with its
+    #: decision id; ``state`` is the code the model read. The agent's values
+    #: always win. Absent when the model is off. (#3916, #3917)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7158,6 +7656,10 @@ class SurfaceConsequence:
     line: int = 0
     snippet: str = ""
     note: str = ""
+    #: The typed sink-kind answer (or, for a write the name-gated regex missed,
+    #: the "security-critical write" answer), with the regex label as
+    #: ``heuristicValue``. Absent when the model is off. (#3907)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7174,6 +7676,10 @@ class EntrypointSweep:
     # true when >1 distinct consequence — the "enumerate them all" signal that a
     # single flagship finding would otherwise leave the rest of unreviewed.
     multiConsequence: bool = False
+    #: The typed ``privileged`` / ``attackerControlled`` answers and the
+    #: exposure ``rank`` Score, each beside the regex or bucket value as
+    #: ``heuristicValue``. Absent when the model is off. (#3907, #3908)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7412,6 +7918,10 @@ class FixVerification:
     #: agree. (#3681)
     storageLayoutSafe: bool | None = None
     notes: str = ""
+    #: Typed-model answers beside the commit match, the PoC classification and
+    #: the regression attribution (#3757, #3761, #3763). Empty, and dropped,
+    #: when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7461,6 +7971,9 @@ class OperationalReadiness:
     emergencyProcedures: str = ""
     monitoring: list[str] = field(default_factory=list)
     notes: str = ""
+    #: Per-contract typed-model answers, ``{emergencyStop|keyControl: {contract:
+    #: record}}``, beside the text-presence result (#3764). Read by 10.5.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7471,6 +7984,9 @@ class KnowledgeCaptured:
     flowTemplates: list[str] = field(default_factory=list)
     adversarialMocks: list[str] = field(default_factory=list)
     postEngagementReview: str = ""
+    #: ``{bugClass: {findingId: record}}``: each captured finding's class from
+    #: a closed taxonomy, beside the verbatim title (#3765).
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7495,6 +8011,24 @@ class ScannerHealth:
 
 
 @dataclass
+class FixInducedFinding:
+    """One hazard a fix diff introduced, located on a line the diff added.
+
+    ``source`` is ``pattern`` (the 9B.4 regex re-scan) or ``rescan`` (the 9B.6
+    detector run scoped to the diff). (#3906)
+    """
+
+    detector: str = ""
+    file: str = ""
+    line: int = 0
+    source: str = ""
+    description: str = ""
+    #: ``{realBug: record}``: whether the model judged this hit a real new bug
+    #: (#3812). A "no" keeps the hit in the notes and out of the status ladder.
+    jev: dict = field(default_factory=dict)
+
+
+@dataclass
 class FixDiffReview:
     findingId: str = ""
     # guard-added | logic-rewrite | access-tightened | removal | unknown
@@ -7516,11 +8050,20 @@ class FixDiffReview:
     fixInducedHits: list[str] = field(default_factory=list)
     # 9B.6 — findings from a real detector run scoped to the fix diff's added lines
     diffScopedFindings: list[str] = field(default_factory=list)
+    #: Both re-scans above as structured rows (file, line, detector). The two
+    #: string lists only ever reached ``regressionRiskNotes`` as prose, so a fix
+    #: that introduced a new reentrancy or unchecked call was still reported
+    #: ``fixed``: a regression the framework itself detected could not block
+    #: sign-off. ``derive_statuses`` reads this list. (#3906)
+    fixInducedFindings: list[FixInducedFinding] = field(default_factory=list)
     #: fix | mitigation | unknown. Defaulted to `fix` for every finding on a run
     #: where nothing was read, which `derive_statuses` then consults. Only
     #: promoted off `unknown` when a diff was actually read. (#3463)
     classification: str = "unknown"
     notes: str = ""
+    #: Typed-model answers about this fix (#3766 to #3813), each beside the
+    #: heuristic value it sits next to. Empty, and dropped, with the model off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7545,6 +8088,9 @@ class RemediationStatus:
     status: str = ""
     verdict: str = ""  # accept | reject
     note: str = ""
+    #: The typed-model signals the status ladder read for this finding: a
+    #: confirmed fix-induced bug (#3812), the root-cause verdict (#3813).
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8106,6 +8652,10 @@ class MessageEdge:
     peerAuthenticated: bool = False  # trusted-remote / peer check present
     failable: bool = True           # message can fail / be retried
     notes: str = ""
+    #: The typed per-edge answers behind the four delivery flags and the
+    #: handler pairing, each with its decision id and the protocol-wide flag
+    #: as ``heuristicValue``. Absent when the model is off. (#3858)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8146,6 +8696,10 @@ class CrossInstanceInvariant:
     coversExamples: list[str] = field(default_factory=list)
     confidence: str = ""     # "" = deterministic template
     tested: bool = False     # is there a harness that checks it?
+    #: The typed ledger / backing binding, with decision ids and the
+    #: positional pick as ``heuristicValue``. Absent when the model is off.
+    #: (#3862)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8243,6 +8797,10 @@ class AssumptionLedgerRow:
     status: str = "unverified"  # verified | unverified | contradicted
     source: str = ""
     notes: str = ""
+    #: The typed Choice behind each ledger column, with its decision id and
+    #: the keyword-ladder value as ``heuristicValue``. Absent when the model
+    #: is off. (#3871)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8386,6 +8944,11 @@ class StateMachineRisk:
     fromState: str = ""
     toState: str = ""
     description: str = ""
+    #: ``modelSignal``: the typed answer to the signal this risk cannot
+    #: decide on its own (is a backward transition intended, is a transition
+    #: access-controlled), with its decision id. It orders the risks and never
+    #: removes one. Absent when the model is off. (#3868)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8410,6 +8973,11 @@ class StateMachine:
     #: Detecting a lifecycle and not emitting it as a machine is equivalent to
     #: not detecting it. (#3411)
     shape: str = ""
+    #: ``terminal``: per dead-end state, the typed answer to "is this a
+    #: terminal state by design?" (the signal #2549 withholds), with its
+    #: decision id. Read by the p4 lifecycle review. Absent when the model is
+    #: off. (#3868)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8543,6 +9111,11 @@ class GovernanceAttackCostReport(_Artefact):
     cheapestAttackCostUsd: str = ""
     defenses: list[str] = field(default_factory=list)
     notes: str = ""
+    #: Typed-model answers (6.14, #3872): ``governanceToken``, the "votes can
+    #: execute?" Noul beside the keyword reading, and ``paramUnits``, the unit
+    #: basis of each extracted parameter beside the magnitude guess. Absent
+    #: when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 # ── Economic Modeling — MEV Extraction Profitability ─────────────────
@@ -8764,6 +9337,9 @@ class Monitor:
     # when the monitor guards no traced finding. (#1284)
     findingId: str = ""
     sourceId: str = ""
+    #: Typed-decision answers (row 10.1 severity, 10.2 importance, 10.3 event, 10.4 finding, 10.9 tier) beside the value they fed; absent
+    #: without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3883, #3884, #3903, #3885, #3892)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8772,6 +9348,9 @@ class MonitoringPlan:
     onCallRotation: str = ""
     coverageSource: str = "remediation.operationalReadiness.monitoring"
     monitors: list[Monitor] = field(default_factory=list)
+    #: Typed-decision answers (row 10.3 and 10.4: the events and findings not emitted, with their answers) beside the value they fed; absent
+    #: without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3903, #3885)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8786,13 +9365,42 @@ class IncidentResponse:
     pausePathExists: bool = False
     pausePaths: list[str] = field(default_factory=list)
     responsePlaybooks: list[str] = field(default_factory=list)
+    #: Typed-decision answers (row 10.5 pause coverage, 10.6 escalation class, 10.8 runbook applicability) beside the value they fed; absent
+    #: without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3886, #3888, #3891)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
 class DiffTrigger:
-    trigger: str = ""  # upgrade | new-deployment | param-change | dependency-bump
+    # upgrade | new-deployment | param-change | dependency-bump | code-change
+    trigger: str = ""
     action: str = ""  # re-scope | diff-aware-audit | full-reaudit | no-op
     reAuditPhase: str = ""
+
+
+@dataclass
+class ChangeDecision:
+    """One change's re-audit decision in ``reaudit-delta.json``. (#3909)
+
+    The p10 docs described a per-change classifier (no-op / diff-aware audit /
+    re-scope) that did not exist: the only decision table was the static
+    ``DiffTrigger`` list, every row ``re-scope``, so the answer was always the
+    most expensive one and there was no field for a classifier to fill.
+    ``reaudit_delta.classify_change`` writes this record by a deterministic rule;
+    a reviewer (row 10.7) may override it with a reason.
+    """
+
+    change: str = ""
+    #: upgrade | new-deployment | param-change | dependency-bump | code-change
+    kind: str = ""
+    #: no-op | diff-aware-audit | full-reaudit | re-scope
+    action: str = ""
+    #: The phase the re-audit re-enters ("" for no-op).
+    reAuditPhase: str = ""
+    reason: str = ""
+    #: Typed-decision answers (row 10.7, the per-change action and re-entry phase) beside the value they fed; absent
+    #: without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3890)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8837,6 +9445,9 @@ class BugBounty:
     triageSLA: TriageSLA = field(default_factory=TriageSLA)
     dedupSource: str = "report.json + remediation.json"
     submissionsTriaged: list[str] = field(default_factory=list)
+    #: Typed-decision answers (row 10.13, the submission dedup ranking) beside the value they fed; absent
+    #: without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3898)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8848,6 +9459,9 @@ class InvariantCoverage:
     status: str = ""
     monitorId: str = ""
     reason: str = ""
+    #: Typed-decision answers (row 10.2, observability and importance) beside the value they fed; absent
+    #: without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3884)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8984,6 +9598,9 @@ class MonitorPattern:
     #: ``monitor_dsl.pattern_from_dict`` when the compiler reads it back.
     body: dict = field(default_factory=dict)
     provenance: dict = field(default_factory=dict)
+    #: Typed-decision answers (row 10.10, the event and correlation key per step) beside the value they fed; absent
+    #: without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3893)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8999,6 +9616,9 @@ class UnloweredSource:
     sourceId: str = ""
     source: str = ""      # the invariant expression / scenario title
     reason: str = ""
+    #: The typed answers that flagged an exploit step for the agent (10.10);
+    #: absent without TYPESAFE_API_KEY. (#3893)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -9099,3 +9719,50 @@ class Monitoring(_Artefact):
     # traced finding resolves to a live monitor. (#1286)
     findingTraceability: list[TraceLink] = field(default_factory=list)
     status: str = "monitoring-active"  # monitoring-active | incident-open | re-audit-triggered | decommissioned
+
+
+# ── Typed-decision model record (Jev) — jev-decisions.json ─────────────────
+# Every answer the typed-decision model gives is on the record, and the field it
+# fed carries the decision id under a ``jev`` key, so a model-filled value is
+# never indistinguishable from a heuristic one. ``validate`` checks every id
+# resolves. Written by :func:`audit_core.jev.record_decisions`. (#3855)
+
+
+@dataclass
+class JevDecision:
+    """One typed answer: the question, the answer, and what it fed."""
+
+    #: ``JEV-<16 hex>``, deterministic over (state, question, consumer), so a
+    #: re-run replaces its own record instead of duplicating it.
+    id: str = ""
+    phase: str = ""
+    #: The question as asked (its instructions) and its name in the request.
+    question: str = ""
+    name: str = ""
+    #: ``noul`` | ``choice`` | ``score``
+    primitive: str = ""
+    #: The Choice labels, or the Score rubric levels from the lowest.
+    options: list[str] = field(default_factory=list)
+    levels: list[str] = field(default_factory=list)
+    #: The Noul probability, the Choice label, or the Score's expected level.
+    answer: object = None
+    #: The Noul probability, the chosen label's probability, or the most likely
+    #: Score level's probability.
+    probability: float = 0.0
+    #: The full distribution: per label (Choice), per level (Score), or
+    #: ``true``/``false`` (Noul).
+    probabilities: dict = field(default_factory=dict)
+    confidence: float = 0.0
+    #: The model that served the answer, as the API reported it.
+    modelVersion: str = ""
+    #: sha256 over the redacted state that was sent.
+    stateDigest: str = ""
+    #: ``<artifact path>#<field path>`` the answer fed. Empty means nothing
+    #: consumed it, which ``validate`` reports.
+    consumer: str = ""
+
+
+@dataclass
+class JevDecisions(_Artefact):
+    decisions: list[JevDecision] = field(default_factory=list)
+    modelVersions: list[str] = field(default_factory=list)

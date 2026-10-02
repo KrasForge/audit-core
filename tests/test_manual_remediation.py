@@ -389,3 +389,71 @@ class TestAReviewWithNoDiffAssertsNothing:
                         "rootCauseAddressed": True}]},
             rv)
         assert statuses[0].verdict != "reject"
+
+
+# ── #3906: a hazard the fix introduced blocks `fixed` ────────────────────
+
+_INDUCED_DIFF = """\
+diff --git a/src/Vault.sol b/src/Vault.sol
+--- a/src/Vault.sol
++++ b/src/Vault.sol
+@@ -8,3 +8,5 @@
+ contract Vault {
+     function pull(address t) external {
++        (bool ok, ) = t.call{value: 1}("");
++        require(ok);
+     }
+"""
+
+
+def _fixed_remediation() -> dict:
+    return {"fixes": [
+        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True,
+         "commitHash": "abc123"},
+    ]}
+
+
+def test_fix_induced_hit_is_structured_and_blocks_fixed(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from audit_core.models import RemediationReview
+    from audit_core.phases.p9_remediation import semi_automated_remediation as sar
+
+    with patch.object(sar, "_fix_diff", return_value=_INDUCED_DIFF):
+        review = sar.review_single_fix(
+            tmp_path, _fixed_remediation()["fixes"][0], {}, {}, skip_tools=True,
+        )
+    rows = [(r.detector, r.file, r.line) for r in review.fixInducedFindings]
+    assert rows == [("unchecked-external-call", "src/Vault.sol", 10)]
+    assert review.fixInducedHits == ["unchecked-external-call"]
+
+    statuses = derive_statuses(
+        _fixed_remediation(), RemediationReview(reviews=[review]),
+    )
+    assert statuses[0].status == "partial"
+    assert statuses[0].verdict == "reject"
+    assert "unchecked-external-call at src/Vault.sol:10" in statuses[0].note
+
+
+def test_fix_induced_rows_read_back_from_json_still_block_fixed() -> None:
+    from audit_core.phases.p9_remediation.manual_remediation import (
+        _review_from_dict,
+    )
+    review = _review_from_dict({"reviews": [{
+        "findingId": "H-01", "classification": "fix",
+        "fixInducedFindings": [{"detector": "reentrancy-eth",
+                                "file": "src/Vault.sol", "line": 12,
+                                "source": "rescan"}],
+    }]})
+    statuses = derive_statuses(_fixed_remediation(), review)
+    assert statuses[0].status == "partial"
+
+
+def test_empty_fix_induced_rescan_leaves_status_fixed() -> None:
+    from audit_core.models import FixDiffReview, RemediationReview
+    review = RemediationReview(reviews=[
+        FixDiffReview(findingId="H-01", classification="fix"),
+    ])
+    statuses = derive_statuses(_fixed_remediation(), review)
+    assert statuses[0].status == "fixed"
+    assert statuses[0].verdict == "accept"

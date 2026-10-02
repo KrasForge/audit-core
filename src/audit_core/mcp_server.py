@@ -1211,6 +1211,7 @@ async def fork_delta(
         gather_sources(r), boost_files_from_artefacts(o),
         engagement_date=_engagement_date(scope),
         docs=gather_provenance_docs(r),
+        output_dir=p1,
     )
     return await _write_and_return(p1 / "fork-delta.json", artefact, ctx)
 
@@ -1269,6 +1270,7 @@ async def dependency_scan(
     ctx: Context | None = None,
 ) -> dict:
     """Phase 1.2.4 — External dependencies, lifecycle risks, coverage gaps."""
+    from audit_core.models import _strip_empty_jev
     from audit_core.phases.p1_fingerprinting.dependency_scan import (
         run_dependency_scan,
     )
@@ -1282,7 +1284,7 @@ async def dependency_scan(
         r, scope, fp, prov, output_dir=p1, skip_tools=skip_tools,
     )
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    existing_fp["dependencies"] = [asdict(d) for d in result]
+    existing_fp["dependencies"] = [_strip_empty_jev(asdict(d)) for d in result]
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
@@ -1294,6 +1296,7 @@ async def test_scan(
     ctx: Context | None = None,
 ) -> dict:
     """Phase 1.2.5 — Existing test suite analysis, coverage baseline."""
+    from audit_core.models import _strip_empty_jev
     from audit_core.phases.p1_fingerprinting.test_scan import run_test_scan
 
     r, o = _resolve(repo, output_dir)
@@ -1303,7 +1306,7 @@ async def test_scan(
     env = _upstream(o, "p1_fingerprinting", "environment.json")
     result = run_test_scan(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    existing_fp["testScan"] = asdict(result)
+    existing_fp["testScan"] = _strip_empty_jev(asdict(result))
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
@@ -2092,7 +2095,7 @@ async def review_allocation(
         run_review_allocation,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p2 = o / "p2_threat_modeling"
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     triage = _upstream(o, "p3_automated_triage", "triage.json")
@@ -2102,7 +2105,7 @@ async def review_allocation(
     result = run_review_allocation(
         tm or None, budget_hours=budget_hours, triage=triage or None,
         expected_policies=expected_policies or None,
-        fingerprint=fingerprint or None)
+        fingerprint=fingerprint or None, repo=r, jev_output_dir=o)
     return await _write_and_return(
         p2 / "review-allocation.json",
         _stamped("review_allocation", o, result.to_dict()), ctx)
@@ -2347,11 +2350,14 @@ async def checklist(
     to inspect so nothing well-known is missed.
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.phases.p2_threat_modeling.findings_corpus import build_checklist
+    from audit_core.phases.p2_threat_modeling.findings_corpus import (
+        build_checklist,
+        jev_rank_checklist,
+    )
 
     r, o = _resolve(repo, output_dir)
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    data = build_checklist(fp, gather_sources(r))
+    data = jev_rank_checklist(build_checklist(fp, gather_sources(r)), fp, r, o)
     return await _write_and_return(
         o / "p2_threat_modeling" / "checklist.json", data, ctx)
 
@@ -2694,7 +2700,7 @@ async def assumption_liveness_analysis(
         feeAssumptions=_split(fee_assumptions),
         priorPhaseArtifacts=artefacts,
     )
-    result = analyze_assumption_liveness(inp, output_dir=p2)
+    result = analyze_assumption_liveness(inp, output_dir=p2, repo=r)
     return await _write_and_return(p2 / "assumption-liveness.json", result.to_dict(), ctx)
 
 
@@ -2930,10 +2936,10 @@ async def circomspect_analysis(
 
     Trail of Bits' Circom linter: unconstrained and under-constrained signals,
     non-strict ``Num2Bits`` (field aliasing), unconstrained ``LessThan`` and
-    division. This is the only pass in the pipeline that reads circuit
-    CONSTRAINTS — ``precompile_crypto_scan`` and ``fiat_shamir_scan`` read the
-    Solidity verifier, and ``zk_provenance`` compiles the circuit only to diff
-    its verifying key. Degrades to a recorded ``skipped`` run when the binary is
+    division. With ``circom_scan`` (its toolchain-free floor) it is one of the
+    two passes that read circuit CONSTRAINTS — ``precompile_crypto_scan`` and
+    ``fiat_shamir_scan`` read the Solidity verifier, and ``zk_provenance``
+    compiles the circuit only to diff its verifying key. Degrades to a recorded ``skipped`` run when the binary is
     absent or the target ships no ``*.circom``, never to a silent zero. (#3704)
     """
     from audit_core.phases.p3_automated_triage.circomspect_analysis import (
@@ -3061,7 +3067,7 @@ async def fp_classification(
         run_fp_classification,
     )
 
-    _r, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p3 = o / "p3_automated_triage"
     result = run_fp_classification(
         _upstream(o, "p3_automated_triage", "triage.json"),
@@ -3069,6 +3075,7 @@ async def fp_classification(
         _upstream(o, "p1_fingerprinting", "actors.json"),
         threat_model=_upstream(o, "p2_threat_modeling", "threat-model.json"),
         output_dir=p3,
+        repo=r,
     )
     return await _write_and_return(p3 / "triage.json", result.to_dict(), ctx)
 
@@ -3085,7 +3092,7 @@ async def triage_output(
         run_triage_output,
     )
 
-    _r, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p3 = o / "p3_automated_triage"
     result = run_triage_output(
         _upstream(o, "p3_automated_triage", "triage.json"),
@@ -3111,7 +3118,7 @@ async def triage_output(
         _upstream(o, "p2_threat_modeling", "invariants.json"),
         _upstream(o, "p1_fingerprinting", "value-flow.json"),
         graph_analysis=_upstream(o, "p1_fingerprinting", "graph-analysis.json"),
-        output_dir=p3)
+        output_dir=p3, repo=r)
     # The gate stamp is carried onto the synthesis too, which is what keeps
     # this fix from being worse than the bug it closes: an unstamped synthesis
     # built on absent upstreams ships `reviewPriorityQueue: []`,
@@ -3274,6 +3281,8 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'Phase 3.1.49: crypto-precompile / on-chain-verifier missing guards (BN254 0x06/0x07/0x08 unchecked success flag / pairing not required == 1 / point not on-curve, BLS12-381 EIP-2537 subgroup check missing, P-256 RIP-7212 low-s / pubkey not validated, WebAuthn challenge not bound, ZK proof with no nullifier / public input not context-bound). The soundness half (correct pairing equation / Fiat-Shamir / trusted setup) stays 4.19 review.'),
     ('fiat_shamir_scan', 'audit_core.phases.p3_automated_triage.fiat_shamir_scan',
      'Phase 3.1.50: Fiat-Shamir transcript-completeness (taxonomy 16.7, the "Frozen Heart" class). For a PLONK / Halo2 / Nova / Bulletproofs verifier, enumerate the values the challenge transcript should absorb (all public inputs + every prover commitment / round message) and flag any not absorbed before its challenge is drawn (fiat-shamir-incomplete-transcript). When the transcript can\'t be statically reconstructed, emit a fiat-shamir-review-checklist (absorbed-vs-expected) for 4.19 / 5.12 expert review rather than a false pass. Groth16 has no Fiat-Shamir transform, so there is no finding. Maps to zk-proof-forgery.'),
+    ('circom_scan', 'audit_core.phases.p3_automated_triage.circom_scan',
+     'Phase 3.1.75: Circom ZK-circuit constraint shapes, toolchain-free (the floor under circomspect_analysis, which needs a Rust toolchain). Reads the target\'s own *.circom (vendored / test / mock circuits excluded) and flags: circom-unconstrained-assignment (a <-- target no ===/<== in its template mentions), circom-assert-not-constraint (assert() over a signal binds the witness generator, not the proof), circom-missing-range-check (an entry-template input wired into LessThan/GreaterThan with no Num2Bits bound, or Num2Bits(>=254) without AliasCheck), circom-unconstrained-division (a constrained quotient whose divisor nothing proves non-zero), circom-public-signal-unconstrained (a component-main public signal no constraint mentions). The circomlib primitives produce no finding. A target with no circuit records a skipped run, not a clean one.'),
     ('selfdestruct_scan', 'audit_core.phases.p3_automated_triage.selfdestruct_scan',
      'Phase 3.1.51: EIP-6780 SELFDESTRUCT semantics. After Dencun, SELFDESTRUCT only deletes code/storage when it runs in the same transaction as contract creation; otherwise it just forwards the ETH balance. Flags a source-level selfdestruct/suicide reachable outside a constructor and tiers it: selfdestruct-removal-reliance (kill-switch / state-reset that no longer disables the contract or wipes storage), selfdestruct-redeploy-reliance (CREATE2 destroy-then-redeploy-different-code, now broken), and deprecated-selfdestruct (still forwards balance but no longer removes the contract). Constructor-time self-destruction is EIP-6780-safe and not flagged. Source-level companion to the bytecode metamorphic detector.'),
     ('l2_scan', 'audit_core.phases.p3_automated_triage.l2_scan',
@@ -3578,7 +3587,7 @@ async def triage_workflow(
     # scope.json outranks the test/mock path guess. (#3514)
     triage_result = run_triage_workflow(
         sa, tm, fp, atk, output_dir=p3,
-        scope=_upstream(o, "p0_scoping", "scope.json"),
+        scope=_upstream(o, "p0_scoping", "scope.json"), repo=r,
     )
     triage_dict = triage_result.to_dict()
 
@@ -3591,7 +3600,7 @@ async def triage_workflow(
 
     # 3.2.3 — FP classification (context-aware dismissals)
     triage_result = run_fp_classification(
-        triage_dict, fp, act, threat_model=tm, output_dir=p3,
+        triage_dict, fp, act, threat_model=tm, output_dir=p3, repo=r,
     )
     triage_dict = triage_result.to_dict()
 
@@ -3628,7 +3637,8 @@ async def correlate(
     p3 = o / "p3_automated_triage"
     sa = _upstream(o, "p3_automated_triage", "static-analysis.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
-    result = run_correlation(sa or None, tm or None)
+    result = run_correlation(sa or None, tm or None,
+                             triage=_upstream(o, "p3_automated_triage", "triage.json") or None)
     return await _write_and_return(p3 / "correlation.json", result.to_dict(), ctx)
 
 
@@ -3796,7 +3806,7 @@ async def known_exploit_matching(
     ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
     result = run_known_exploit_matching(
         triage, atk, composability=comp, value_flow=vf,
-        graph_analysis_data=ga, output_dir=p3,
+        graph_analysis_data=ga, output_dir=p3, repo=r,
     )
     return await _write_and_return(
         p3 / "known-exploit-matches.json", result.to_dict(), ctx,
@@ -3959,7 +3969,9 @@ async def async_composition(
     hold across the async gap, and a reviewer prompt. Writes
     p4_manual_review/async-composition.json.
     """
+    from audit_core.jev import enabled as jev_enabled
     from audit_core.phases.p4_manual_review.async_composition_review import (
+        ask_boundary_questions,
         run_async_composition_review,
     )
 
@@ -3967,7 +3979,13 @@ async def async_composition(
     p4 = o / "p4_manual_review"
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
-    result = run_async_composition_review(atk or None, threat_model=tm or None)
+    # Typed per-boundary classification; {} with the model off. (#3904)
+    answers = ask_boundary_questions(
+        atk or None, repo=r,
+        message_catalog=_upstream(o, "p2_threat_modeling", "message-catalog.json"),
+        output_dir=p4) if jev_enabled() else {}
+    result = run_async_composition_review(
+        atk or None, threat_model=tm or None, jev_answers=answers)
     return await _write_and_return(p4 / "async-composition.json", result, ctx)
 
 
@@ -3994,7 +4012,7 @@ async def lifecycle_review(
     # Non-enum lifecycles never reach attack-surface.lifecycle, so without this
     # the lane reports "nothing to review" on a contract that has one. (#3309)
     sm = _upstream(o, "p2_threat_modeling", "state-machine-analysis.json")
-    result = run_lifecycle_review(atk or None, sm or None)
+    result = run_lifecycle_review(atk or None, sm or None, repo=r, output_dir=p4)
     return await _write_and_return(p4 / "lifecycle-review.json", result, ctx)
 
 
@@ -4023,6 +4041,7 @@ async def business_logic_review(
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     result = run_business_logic_review(
         inv or None, recon=recon or None, threat_model=tm or None, repo=r,
+        output_dir=p4,
     )
     return await _write_and_return(p4 / "business-logic-review.json", result, ctx)
 
@@ -4600,6 +4619,8 @@ async def bugbench(
     runs: str,
     targets: str = "",
     output_dir: str | None = None,
+    probability_field: str = "",
+    thresholds: str = "0.3,0.5,0.7",
     ctx: Context | None = None,
 ) -> dict:
     """Score completed runs against a corpus of REAL labelled bugs.
@@ -4622,6 +4643,11 @@ async def bugbench(
 
     `ground_truth` is a directory of <target>.json files; `runs` is a directory
     holding one audit-output tree per target, named after the target.
+
+    `probability_field` (a dotted path such as `jev.probability`) adds a
+    threshold sweep: the same scores for the findings a filter at each of
+    `thresholds` would keep, so a probability is measured before it is
+    trusted. Findings without the field are unscored, never dropped.
     """
     from audit_core.bugbench import run_bugbench
 
@@ -4632,7 +4658,9 @@ async def bugbench(
         wanted = {t.strip() for t in targets.split(",") if t.strip()}
         run_map = {k: v for k, v in run_map.items() if k in wanted}
     out = Path(output_dir).expanduser().resolve() if output_dir else runs_root
-    result = run_bugbench(gt, run_map)
+    taus = tuple(float(t) for t in (thresholds or "").split(",") if t.strip())
+    result = run_bugbench(gt, run_map, probability_field=probability_field or None,
+                          thresholds=taus or (0.3, 0.5, 0.7))
     return await _write_and_return(out / "bugbench.json", result, ctx)
 
 
@@ -5036,6 +5064,7 @@ async def derive_invariants(
         writes_by_function=writes,
         sample_provenance=supply.to_dict(),
         changed_surface=changed,
+        output_dir=p5,
     )
     return await _write_and_return(
         p5 / "invariant-derivation.json",
@@ -5641,6 +5670,7 @@ async def invariant_kill_rate(
             o, "p5_dynamic_analysis", "invariant-discharge.json") or None,
         max_mutants=max_mutants,
         skip_tools=skip_tools,
+        output_dir=p5,
     )
     return await _write_and_return(
         p5 / "invariant-kill-rate.json",
@@ -5820,9 +5850,14 @@ async def test_results(
         scope=scope or None,
         skip_tools=skip_tools,
     )
+    from audit_core.dyn_dedupe import same_observation_hints
+
+    # Merge hints go on the document as written (#3767); a no-op without the key.
     return await _write_and_return(
         p5 / "test-results.json",
-        preserve_sibling_summaries(prior_results, result.to_dict()), ctx)
+        same_observation_hints(
+            preserve_sibling_summaries(prior_results, result.to_dict()), output_dir=p5),
+        ctx)
 
 
 # ── Phase 6 Tools ──────────────────────────────────────────────────────
@@ -6060,7 +6095,7 @@ async def exploit_frontier(
     # A PoC-proven single-step finding is on the exploit frontier too. (#3546)
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
     result = run_exploit_frontier(
-        chains or None, ledger or None, validated or None)
+        chains or None, ledger or None, validated or None, audit_dir=o)
     return await _write_and_return(
         p7 / "exploit-frontier.json",
         _stamped("exploit_frontier", o, result.to_dict()), ctx)
@@ -6198,7 +6233,8 @@ async def prepare_author_fields(
     p6 = o / "p6_exploit_development"
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
     test_results = _upstream(o, "p5_dynamic_analysis", "test-results.json")
-    result = prepare_author_field_tasks(validated, test_results, output_dir=p6)
+    result = prepare_author_field_tasks(
+        validated, test_results, output_dir=p6, repo=r)
     return await _write_and_return(p6 / "author-field-tasks.json", result, ctx)
 
 
@@ -6274,6 +6310,9 @@ async def prepare_finding_proposals(
         prep, workspace, max_tasks=max_tasks, output_dir=p4,
         # Validate the anchors this step inherits. (#3521)
         scope=_upstream(o, "p0_scoping", "scope.json"),
+        # Read only by the typed pre-score, which is off without a key. (#3916)
+        repo=r,
+        threat_model=_upstream(o, "p2_threat_modeling", "threat-model.json"),
     )
     return await _write_and_return(p4 / "finding-proposal-tasks.json", result, ctx)
 
@@ -6309,7 +6348,8 @@ async def apply_finding_proposals(
 
     r, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
-    result = _apply_fp(proposals, output_dir=p4)
+    # *repo* feeds only the typed "same bug?" dedup, off without a key. (#3918)
+    result = _apply_fp(proposals, output_dir=p4, repo=r)
     return await _write_and_return(
         p4 / "finding-proposals-applied.json", result, ctx
     )
@@ -6345,6 +6385,7 @@ async def prepare_invariant_expressions(
     target = str(fingerprint.get("primaryContract") or "")
     result = prepare_invariant_expression_tasks(
         invariants, public_members=list(public_members(r, target)), output_dir=p2,
+        repo=r,
     )
     return await _write_and_return(
         p2 / "invariant-expression-tasks.json", result, ctx
@@ -6428,6 +6469,8 @@ async def prepare_untested_invariant_expressions(
     target = target_type or str(fingerprint.get("primaryContract") or "")
     result = prepare_untested_invariant_expression_tasks(
         untested, public_members=list(public_members(r, target)), output_dir=p4,
+        # Read only by the typed 2.30 triage, off without a key. (#3919)
+        repo=r,
     )
     return await _write_and_return(p4 / TASKS_FILE, result, ctx)
 
@@ -6501,7 +6544,8 @@ async def prepare_severity_decisions(
         ((scope or {}).get("engagement") or {}).get("platform")
         or (scope or {}).get("platform") or "").strip().lower()
     result = prepare_severity_decision_tasks(
-        sp, sc, triaged_findings=tf or None, platform=platform, output_dir=p7)
+        sp, sc, triaged_findings=tf or None, platform=platform, output_dir=p7,
+        repo=r)
     return await _write_and_return(p7 / "severity-decision-tasks.json", result, ctx)
 
 
@@ -6704,7 +6748,7 @@ async def prepare_refutations(
     tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     lc = _upstream(o, "p4_manual_review", "lane-convergence.json")
     result = prepare_refutation_tasks(
-        vf, tf, tr, lane_convergence=lc, output_dir=p6)
+        vf, tf, tr, lane_convergence=lc, output_dir=p6, repo=r)
     return await _write_and_return(p6 / "refutation-tasks.json", result, ctx)
 
 
@@ -6740,6 +6784,7 @@ async def exploit_chains(
     repo: str,
     output_dir: str | None = None,
     framework: str = "foundry",
+    skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 6.7 — Chained / multi-step exploit construction.
@@ -6777,6 +6822,7 @@ async def exploit_chains(
         # The target tree is what makes an edge falsifiable: without it every
         # atom is a word out of auditor prose. (#3693)
         repo=r, scope=_upstream(o, "p0_scoping", "scope.json"),
+        skip_tools=skip_tools,
     )
     return await _write_and_return(p6 / "exploit-chains.json", result, ctx)
 
@@ -6786,6 +6832,7 @@ async def optimal_exploit_chains(
     repo: str,
     output_dir: str | None = None,
     max_steps: int = 6,
+    skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 6.7 — Impact-optimal exploit-chain composition via clingo ASP.
@@ -6809,7 +6856,10 @@ async def optimal_exploit_chains(
     result = run_optimal_exploit_chains(
         validated or None, candidates=candidates or None, max_steps=max_steps,
         # Typed atoms come from the target's own identifiers (#3694, #3697).
-        repo=r, scope=_upstream(o, "p0_scoping", "scope.json"))
+        repo=r, scope=_upstream(o, "p0_scoping", "scope.json"),
+        # Passed so this lane can reuse p3's slither capture and resolve the
+        # PoCs it executes; it was left out, unlike the heuristic lane. (#3696)
+        output_dir=o, skip_tools=skip_tools)
     return await _write_and_return(
         p6 / "optimal-exploit-chains.json", result.to_dict(), ctx)
 
@@ -7312,7 +7362,7 @@ async def autofix_patch(
     p9 = o / "p9_remediation"
     report = _upstream(o, "p8_reporting", "report.json")
     result = run_autofix_patch(
-        report or None, gather_sources(r), skip_tools=skip_tools)
+        report or None, gather_sources(r), skip_tools=skip_tools, decisions_dir=p9)
     return await _write_and_return(
         p9 / "autofix-patch.json",
         _stamped("autofix_patch", o, result.to_dict()), ctx)
@@ -7635,7 +7685,7 @@ async def exploit_monitor(
         run_exploit_monitors,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p10 = o / "p10_monitoring"
     chains = _upstream(o, "p6_exploit_development", "exploit-chains.json")
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
@@ -7643,6 +7693,7 @@ async def exploit_monitor(
     result = run_exploit_monitors(
         chains or None, validated or None,
         existing=existing or None, severity=severity,
+        repo=r, jev_output_dir=p10,
     )
     return await _write_and_return(
         p10 / "monitor-patterns.json",
@@ -7712,13 +7763,14 @@ async def monitor_placement(
         run_monitor_placement,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p10 = o / "p10_monitoring"
     vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
     monitoring = _upstream(o, "p10_monitoring", "monitoring.json")
     patterns = _upstream(o, "p10_monitoring", "monitor-patterns.json")
     result = run_monitor_placement(
-        vf or None, monitoring or None, patterns or None, budget=budget)
+        vf or None, monitoring or None, patterns or None, budget=budget,
+        repo=r, jev_output_dir=p10)
     return await _write_and_return(
         p10 / "monitor-placement.json",
         _stamped("monitor_placement", o, result.to_dict()), ctx)
@@ -7736,10 +7788,16 @@ async def monitor_finalize(
     re_audit_workflow: dict | None = None,
     re_audit_scope: str = "",
     last_diff_reviewed: str = "",
+    submissions: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 10C — Populate ownership, incident response, bug bounty, thresholds → monitoring.json."""
+    """Phase 10C — Populate ownership, incident response, bug bounty, thresholds → monitoring.json.
+
+    ``submissions`` is a JSON file of bounty submissions to rank against the
+    report's findings for duplicates (needs TYPESAFE_API_KEY).
+    """
     from audit_core.phases.p10_monitoring.manual_monitoring import (
+        monitor_finalize_jev_inputs,
         run_manual_monitoring,
     )
 
@@ -7757,6 +7815,7 @@ async def monitor_finalize(
         re_audit_scope=re_audit_scope,
         last_diff_reviewed=last_diff_reviewed,
         output_dir=p10,
+        **monitor_finalize_jev_inputs(o, submissions),
     )
     return await _write_and_return(p10 / "monitoring.json", result.to_dict(), ctx)
 
@@ -7818,7 +7877,7 @@ async def reaudit_delta(
     """
     from audit_core.gitdiff import UnresolvableRef, changed_files
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.reaudit_delta import run_reaudit_delta
+    from audit_core.reaudit_delta import reaudit_jev_inputs, run_reaudit_delta, scope_in_scope
 
     r, o = _resolve(repo, output_dir)
     baseline_findings = _load_findings(Path(baseline).resolve())
@@ -7843,6 +7902,9 @@ async def reaudit_delta(
         baseline_ref=since or str(baseline or ""),
         changed_files=changed,
         sources=sources,
+        # Without the engagement's scope no change is provably a no-op. (#3909)
+        in_scope=scope_in_scope(_load_json_file(o / "p0_scoping" / "scope.json")),
+        **reaudit_jev_inputs(r, o, since, until, changed),
     )
     out_path = o / "p10_monitoring" / "reaudit-delta.json"
     return await _write_and_return(out_path, artefact, ctx)
@@ -8161,6 +8223,19 @@ def read_artifact(artifact: str) -> str:
 
 
 # ── External MCP Servers ────────────────────────────────────────────────
+
+#: Keyed external APIs audit-core calls from its own code, not MCP servers, so
+#: they are not in ``list_external_servers`` (which lists servers to connect).
+#: ``check_external_server_env`` reads them so ``/doctor`` can say whether the
+#: key is set. The typed-decision model sends target source to TypeSafe and is
+#: off until its key is set. (#3865)
+_EXTERNAL_KEYED_APIS: list[dict] = [
+    {
+        "name": "jev",
+        "envVars": ["TYPESAFE_API_KEY"],
+        "description": "TypeSafe Jev typed-decision model (audit_core.jev).",
+    },
+]
 
 _EXTERNAL_SERVERS: list[dict] = [
     # Tier 1
@@ -8969,17 +9044,19 @@ def check_external_server_env(name: str | None = None) -> dict:
     """Check which external MCP servers have their required env vars set.
 
     Returns readiness status for each server. Pass a server name to check
-    only that server, or omit to check all.
+    only that server, or omit to check all. Also covers the keyed external
+    APIs audit-core calls itself (``jev``), which are not MCP servers.
     """
     import os
 
     results: dict[str, dict] = {}
-    servers = _EXTERNAL_SERVERS
+    known = _EXTERNAL_SERVERS + _EXTERNAL_KEYED_APIS
+    servers = known
     if name:
-        servers = [s for s in _EXTERNAL_SERVERS if s["name"] == name]
+        servers = [s for s in known if s["name"] == name]
         if not servers:
             return {"error": f"unknown server: {name}",
-                    "available": [s["name"] for s in _EXTERNAL_SERVERS]}
+                    "available": [s["name"] for s in known]}
 
     for srv in servers:
         env_vars = srv["envVars"]

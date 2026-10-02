@@ -867,9 +867,9 @@ def callee_guarantees(
     * ``derived`` — read off a contract whose guarantee already carries
       structure (a ``preserves`` set, or a bound).
     * ``declared`` — stated by the auditor in
-      ``interface-contract-overrides.json``. audit-core makes no LLM calls, so
-      the agent driving the audit is where a numeric oracle bound or a
-      known-good token guarantee comes from. A declared guarantee is a trust
+      ``interface-contract-overrides.json``. audit-core makes no generative-model
+      calls, so the agent driving the audit is where a numeric oracle bound or
+      a known-good token guarantee comes from. A declared guarantee is a trust
       assumption like any other and is labelled as one; it never sets
       ``verified``.
 

@@ -479,7 +479,8 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     ),
     # OpenAI API keys: the modern prefixed forms (sk-proj- / sk-svcacct- /
     # sk-admin-) and the legacy sk- + long alphanumeric secret. The framework
-    # makes no LLM calls itself, but a target's .env pulled into an artifact can.
+    # makes no generative-model calls itself, but a target's .env pulled into an
+    # artifact can.
     (
         re.compile(r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}"),
         _MASK,

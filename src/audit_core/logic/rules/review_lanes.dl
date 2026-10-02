@@ -28,3 +28,16 @@ lane("access-control") :- signal("access-control").
 lane("spec-conformance") :- signal("spec").
 // Business-logic is the always-on default lane whenever there is code to review.
 lane("business-logic") :- signal("contracts").
+// A typed-model lane answer (one Noul per lane over the fingerprint) routes
+// its own lane, so the why-provenance names the model as the reason. These
+// signals exist only when TYPESAFE_API_KEY is set. (#3856)
+lane("access-control") :- signal("model:access-control").
+lane("accounting") :- signal("model:accounting").
+lane("oracle-pricing") :- signal("model:oracle-pricing").
+lane("reentrancy-composition") :- signal("model:reentrancy-composition").
+lane("upgradeability") :- signal("model:upgradeability").
+lane("cross-chain") :- signal("model:cross-chain").
+lane("mev-ordering") :- signal("model:mev-ordering").
+lane("business-logic") :- signal("model:business-logic").
+lane("spec-conformance") :- signal("model:spec-conformance").
+lane("account-abstraction") :- signal("model:account-abstraction").
