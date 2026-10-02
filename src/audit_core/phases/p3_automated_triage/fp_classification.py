@@ -706,6 +706,7 @@ def run_fp_classification(
     environment: dict | None = None,
     scope: dict | None = None,
     output_dir: Path | None = None,
+    repo: Path | None = None,
 ) -> Triage:
     """Phase 3.2.3 — false positive classification.
 
@@ -771,6 +772,11 @@ def run_fp_classification(
 
     _log(f"input: {len(confirmed_in)} confirmed, {len(suspicious_in)} suspicious, {len(dismissed_in)} dismissed")
 
+    # ── typed-model answers (rows 3.12, 3.13) ───────────────────────────
+    # Off, `typed` is None and the rules below are the keyword rules alone.
+    typed = _typed_fp_answers(
+        suspicious_in, confirmed_in, trace_specs, flow_specs, repo, output_dir)
+
     # ── classify suspicious items ───────────────────────────────────────
     remaining_suspicious: list[SuspiciousItem] = []
     new_dismissed: list[DismissedItem] = []
@@ -782,6 +788,9 @@ def run_fp_classification(
             new_dismissed.append(DismissedItem(
                 detector=s.detector, file=s.file, line=s.line,
                 dismissalReason="Finding in test/mock file",
+                # Carried, so the row's typed-model provenance (row 3.19)
+                # survives the move. Empty on a keyless run. (#3850)
+                llmReasoning=s.llmReasoning, jev=s.jev,
             ))
             dismissed_count += 1
             continue
@@ -803,16 +812,20 @@ def run_fp_classification(
             new_dismissed.append(DismissedItem(
                 detector=s.detector, file=s.file, line=s.line,
                 dismissalReason=fp_reason,
+                llmReasoning=s.llmReasoning, jev=s.jev,
             ))
             dismissed_count += 1
             continue
 
         # 3. Context-aware FP rules
         ctx_reason = classify_context_fp(s.detector, s.file, s_text, context)
+        if typed is not None:
+            ctx_reason = typed.context(s, ctx_reason)
         if ctx_reason:
             new_dismissed.append(DismissedItem(
                 detector=s.detector, file=s.file, line=s.line,
                 dismissalReason=ctx_reason,
+                llmReasoning=s.llmReasoning, jev=s.jev,
             ))
             dismissed_count += 1
             continue
@@ -821,10 +834,13 @@ def run_fp_classification(
         flow_reason = classify_flow_spec_fp(
             s.detector, s.file, s_text, trace_specs, flow_specs,
         )
+        if typed is not None:
+            flow_reason = typed.flow(s, flow_reason)
         if flow_reason:
             new_dismissed.append(DismissedItem(
                 detector=s.detector, file=s.file, line=s.line,
                 dismissalReason=flow_reason,
+                llmReasoning=s.llmReasoning, jev=s.jev,
             ))
             dismissed_count += 1
             continue
@@ -837,6 +853,8 @@ def run_fp_classification(
 
     for c in confirmed_in:
         ctx_reason = classify_context_fp(c.detector, c.file, _match_text(c), context)
+        if typed is not None:
+            ctx_reason = typed.context(c, ctx_reason)
         if ctx_reason:
             # Only demote if the sole reason was something that's now a FP
             # If it has a risk cluster match, keep it confirmed
@@ -846,6 +864,7 @@ def run_fp_classification(
                 new_dismissed.append(DismissedItem(
                     detector=c.detector, file=c.file, line=c.line,
                     dismissalReason=ctx_reason,
+                    llmReasoning=c.llmReasoning, jev=c.jev,
                 ))
                 demoted_count += 1
         else:
@@ -888,6 +907,63 @@ def run_fp_classification(
     save_raw(output_dir, "phase-3.2.3-summary", "\n".join(summary_lines))
 
     return result
+
+
+class _TypedFp:  # mutable builder: one run's answers, applied row by row
+    """Rows 3.12 and 3.13's answers, keyed by row identity. (#3804, #3814)"""
+
+    def __init__(self, ctx: dict, flow: dict, statements: dict) -> None:
+        self._ctx = ctx
+        self._flow = flow
+        self._statements = statements
+
+    @staticmethod
+    def _note(row, key: str, rec: dict | None, a) -> None:
+        from audit_core.jev_questions import with_llm_reasoning
+        from audit_core.phases.p3_automated_triage.jev_p3 import provenance_line
+
+        if rec is None:
+            return
+        row.jev = {**(row.jev or {}), key: rec}
+        if rec.get("applied") and a is not None:
+            row.llmReasoning = with_llm_reasoning(row.llmReasoning, provenance_line(key, a))
+
+    def context(self, row, heuristic: str | None) -> str | None:
+        from audit_core.phases.p3_automated_triage.jev_p3 import apply_context_fp
+
+        a = self._ctx.get(id(row))
+        verdict, rec = apply_context_fp(row.detector, heuristic, a)
+        self._note(row, "contextFp", rec, a)
+        return verdict
+
+    def flow(self, row, heuristic: str | None) -> str | None:
+        from audit_core.phases.p3_automated_triage.jev_p3 import apply_flow_spec
+
+        verdict, rec, a = apply_flow_spec(heuristic, self._flow.get(id(row), {}), self._statements)
+        self._note(row, "flowSpec", rec, a)
+        return verdict
+
+
+def _typed_fp_answers(suspicious: list, confirmed: list, trace_specs: list, flow_specs: list,
+                      repo: Path | None, output_dir: Path | None) -> _TypedFp | None:
+    """Ask rows 3.12 and 3.13, or ``None`` with the model off or no repo."""
+    from audit_core import jev
+
+    if repo is None or not jev.enabled():
+        return None
+    from audit_core.phases.p3_automated_triage import jev_p3
+
+    desc = jev_p3.descriptions(output_dir)
+    sa = jev_p3.sibling(output_dir, jev_p3.SA)
+    lock_scope = sa.get("reentrancyLockScope") if isinstance(sa, dict) else None
+    rows = [*suspicious, *confirmed]
+    ctx = jev_p3.ask_context_fp(repo, rows, lock_scope=lock_scope,
+                                output_dir=output_dir, desc=desc)
+    statements = jev_p3.spec_statements(trace_specs, flow_specs)
+    flow = jev_p3.ask_flow_spec(repo, suspicious, statements, output_dir=output_dir, desc=desc)
+    return _TypedFp({id(rows[i]): a for i, a in ctx.items()},
+                    {id(suspicious[i]): a for i, a in flow.items()},
+                    dict(statements))
 
 
 def _build_summary(

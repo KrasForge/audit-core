@@ -4257,6 +4257,7 @@ def _cmd_fp_classification(args: argparse.Namespace) -> None:
         triage, fingerprint, actors,
         threat_model=threat_model,
         output_dir=triage_dir,
+        repo=repo,
     )
 
     triage_path = triage_dir / "triage.json"

@@ -854,6 +854,208 @@ def apply_threat_answers(xref: Any, answers: Mapping[str, jev.Answer],
     return records
 
 
+def provenance_line(kind: str, a: jev.Answer) -> str:
+    """The ``llmReasoning`` line for a non-true-positive decision (3.12, 3.13)."""
+    return f"jev:{a.decisionId} {kind} p={a.probability:.4f} model={a.modelVersion}"
+
+
+# ── 3.12: context FP with the body in state ────────────────────────────────
+
+#: Row 3.12's reentrancy question; the access half is row 1.8's
+#: ``jev_questions.UNPRIVILEGED_REACH``, asked with the same wording.
+LOCK_COVERS = Noul(
+    "Is every external call this function makes covered by a reentrancy lock: "
+    "the transient or storage lock described under reentrancyLockScope, applied "
+    "to this function and to every function that shares the state it updates "
+    "after the call?",
+    true="the call is covered by the lock",
+    false="the call is not covered, or the lock does not reach the shared state",
+)
+
+ACCESS_FP_REASON = (
+    "Access control finding on a guarded function: the typed model reads the "
+    "state write as reachable only by a privileged caller (row 1.8)")
+LOCK_FP_REASON = (
+    "Reentrancy finding on a call the declared reentrancy lock covers "
+    "(reentrancyLockScope, read by the typed model)")
+
+
+def context_class(detector: str) -> str:
+    """``access`` / ``reentrancy`` / ``""``: which 3.12 question a detector gets."""
+    from audit_core.phases.p3_automated_triage.fp_classification import (
+        _is_access_control_detector,
+    )
+
+    d = str(detector or "").lower()
+    if "reentran" in d:
+        return "reentrancy"
+    if _is_access_control_detector(d):
+        return "access"
+    return ""
+
+
+def ask_context_fp(
+    repo: Path | str | None, rows: Sequence[Any], *, lock_scope: Mapping | None,
+    output_dir: Path | str | None, desc: Mapping[tuple[str, str, int], str] | None = None,
+) -> dict[int, jev.Answer]:
+    """``row index -> answer`` for every access or reentrancy row. (3.12)
+
+    The state is the flagged function with its contract's skeleton (the shape
+    row 1.8 asks about), the snippet's finding, and for a reentrancy row the
+    ``reentrancyLockScope`` rows static analysis recorded and nothing read.
+    """
+    from audit_core import jev_state
+
+    if not jev.enabled() or repo is None:
+        return {}
+    reqs: list[tuple[dict, dict, str]] = []
+    idx: list[int] = []
+    for i, r in enumerate(rows):
+        cls = context_class(getattr(r, "detector", ""))
+        line = int(getattr(r, "line", 0) or 0)
+        file = str(getattr(r, "file", "") or "")
+        if not cls or line <= 0 or _resolve(repo, file) is None:
+            continue
+        finding = {"detector": r.detector, "line": line,
+                   "description": (desc or {}).get((r.detector, file, line), "")}
+        ctx: dict[str, Any] = {"finding": finding}
+        if cls == "reentrancy":
+            ctx["reentrancyLockScope"] = dict(lock_scope or {})
+        state = jev_state.function_state(repo, file, line, context=ctx)
+        if "skippedReason" in state:
+            continue
+        q = jev_questions.UNPRIVILEGED_REACH if cls == "access" else LOCK_COVERS
+        reqs.append((state, {cls: q}, f"{TRIAGE}#{finding_ref(r)}.jev.contextFp"))
+        idx.append(i)
+    if not reqs:
+        return {}
+    results = jev.Session(output_dir, PHASE).ask_many(reqs)
+    out: dict[int, jev.Answer] = {}
+    for i, res in zip(idx, results, strict=True):
+        for a in (res.answers or {}).values():
+            out[i] = a
+    return out
+
+
+def apply_context_fp(detector: str, heuristic: str | None,
+                     a: jev.Answer | None) -> tuple[str | None, dict | None]:
+    """Row 3.12's verdict for one row, and its record. Pure.
+
+    For an access row the answer is "can an unprivileged caller reach the
+    write?": ``no`` is a false positive, ``yes`` is not. For a reentrancy row
+    it is "is the call covered by the lock?": ``yes`` is a false positive.
+    ``unknown`` keeps the keyword verdict. A keyword verdict from a rule of a
+    different class (an upgrade rule on an access detector) is not the
+    answer's to overturn.
+    """
+    if a is None:
+        return heuristic, None
+    cls = context_class(detector)
+    st = jev.noul_state(a)
+    fp = (st == "no") if cls == "access" else (st == "yes")
+    not_fp = (st == "yes") if cls == "access" else (st == "no")
+    own = bool(heuristic) and str(heuristic).startswith(
+        ("Access control finding", "Reentrancy finding"))
+    if fp:
+        verdict: str | None = ACCESS_FP_REASON if cls == "access" else LOCK_FP_REASON
+    elif not_fp:
+        verdict = None if (own or not heuristic) else heuristic
+    else:
+        verdict = heuristic
+    return verdict, a.record(heuristicValue=heuristic or "", applied=verdict != heuristic)
+
+
+# ── 3.13: is this behaviour accepted by spec statement X ───────────────────
+
+#: Spec statements asked about per finding at most; above it, the ones sharing
+#: the most words with the finding.
+MAX_SPEC_STATEMENTS = 20
+
+
+def spec_statements(trace_specs: Sequence[Mapping], flow_specs: Sequence[Mapping]) -> list[tuple[str, str]]:
+    """``[(id, text)]`` for every documented risk, edge case and precondition."""
+    out: list[tuple[str, str]] = []
+    for ts in trace_specs or []:
+        for risk in ts.get("risks") or []:
+            if risk:
+                out.append((f"sp{len(out)}", f"{ts.get('flow', '')}: accepted risk: {risk}"))
+    for fs in flow_specs or []:
+        for key, label in (("edgeCases", "edge case"), ("preconditions", "precondition")):
+            for text in fs.get(key) or []:
+                if text:
+                    out.append((f"sp{len(out)}", f"{fs.get('flow', '')}: {label}: {text}"))
+    return out
+
+
+def _overlap(a: str, b: str) -> int:
+    ta = {t for t in re.findall(r"\w+", a.lower()) if len(t) > 4}
+    return sum(1 for t in re.findall(r"\w+", b.lower()) if len(t) > 4 and t in ta)
+
+
+def spec_question(key: str, sid: str) -> Noul:
+    """Row 3.13."""
+    return Noul(
+        f"Is the behaviour finding {key} reports explicitly accepted by spec "
+        f"statement {sid} (listed under specStatements), so that it is intended "
+        f"rather than a defect? Answer no if the statement only mentions the "
+        f"same words.",
+        true="explicitly accepted by the spec",
+        false="not accepted by this statement")
+
+
+def ask_flow_spec(
+    repo: Path | str | None, rows: Sequence[Any], statements: Sequence[tuple[str, str]], *,
+    output_dir: Path | str | None, desc: Mapping[tuple[str, str, int], str] | None = None,
+) -> dict[int, dict[str, jev.Answer]]:
+    """``row index -> {statement id: answer}``; all pairs of a file in one request."""
+    if not jev.enabled() or not statements or not rows:
+        return {}
+    texts = dict(statements)
+    batches, keys = row_batches(rows, desc=desc)
+    names: dict[str, tuple[int, str]] = {}
+    for i, r in enumerate(rows):
+        key = keys.get(i)
+        if key is None:
+            continue
+        entry = batches[r.file].entries[key]
+        ranked = sorted(statements, key=lambda st: -_overlap(f"{r.detector} {entry.description}", st[1]))
+        b = batches[r.file]
+        for sid, _text in ranked[:MAX_SPEC_STATEMENTS]:
+            b.extra.setdefault("specStatements", {})[sid] = texts[sid]
+            name = f"spec_{key}_{sid}"
+            b.add(name, spec_question(key, sid), f"{TRIAGE}#{finding_ref(r)}.jev.flowSpec", (key,))
+            names[name] = (i, sid)
+    answers = ask_batches(repo, batches.values(), output_dir=output_dir)
+    out: dict[int, dict[str, jev.Answer]] = {}
+    for name, a in answers.items():
+        if name in names:
+            i, sid = names[name]
+            out.setdefault(i, {})[sid] = a
+    return out
+
+
+def apply_flow_spec(heuristic: str | None, answers: Mapping[str, jev.Answer],
+                    statements: Mapping[str, str]) -> tuple[str | None, dict | None, jev.Answer | None]:
+    """Row 3.13's verdict, its record, and the deciding answer. Pure.
+
+    A ``yes`` for any statement is a false positive; every statement answered
+    ``no`` clears the token verdict (#1850's overflow); otherwise it stands.
+    """
+    if not answers:
+        return heuristic, None, None
+    yes = [(sid, a) for sid, a in answers.items() if jev.noul_state(a) == "yes"]
+    if yes:
+        sid, a = max(yes, key=lambda sa: sa[1].probability)
+        verdict: str | None = (f"Finding describes behaviour spec statement {sid} "
+                               f"accepts (typed model): {statements.get(sid, '')[:80]}")
+    else:
+        sid, a = max(answers.items(), key=lambda sa: sa[1].probability)
+        all_no = all(jev.noul_state(x) == "no" for x in answers.values())
+        verdict = None if all_no else heuristic
+    return verdict, a.record(statement=sid, heuristicValue=heuristic or "",
+                             applied=verdict != heuristic), a
+
+
 def xref_confidence(tp: float | None, pairs: Iterable[jev.Answer]) -> float | None:
     """Row 3.11: the true-positive and strongest pairing probability, combined.
 
