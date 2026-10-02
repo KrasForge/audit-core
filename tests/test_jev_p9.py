@@ -178,6 +178,43 @@ FINDING = {
 }
 
 
+# ── the whole phase, keyless ───────────────────────────────────────────────
+
+
+def test_keyless_phase_9_asks_nothing_and_writes_no_jev(keyless, gitrepo, tmp_path):
+    """9A → tasks → 9B → 9C → autofix with no key: no request, no record, no key."""
+    from audit_core.phases.p9_remediation.autofix_patch import run_autofix_patch
+    from audit_core.phases.p9_remediation.automated_remediation import (
+        run_automated_remediation,
+    )
+    from audit_core.phases.p9_remediation.fix_verdict_proposals import (
+        prepare_rootcause_verdict_tasks,
+    )
+    from audit_core.phases.p9_remediation.manual_remediation import run_manual_remediation
+    from audit_core.phases.p9_remediation.semi_automated_remediation import (
+        run_semi_automated_remediation,
+    )
+
+    repo, _ = gitrepo
+    _commit(repo, {"src/Vault.sol": VAULT_FIX_INDUCES}, "F-1: reorder the debit")
+    out = tmp_path / "out" / "p9_remediation"
+    findings = {"findings": [FINDING]}
+    rem = run_automated_remediation(repo, findings, output_dir=out).to_dict()
+    tasks = prepare_rootcause_verdict_tasks(rem, findings, repo=repo, output_dir=out)
+    review = run_semi_automated_remediation(repo, rem, findings=findings,
+                                            output_dir=out).to_dict()
+    final = run_manual_remediation(repo, rem, review, findings=findings,
+                                   output_dir=out).to_dict()
+    patch = run_autofix_patch(AUTH_REPORT, [("src/Auth.sol", AUTH)], skip_tools=True,
+                              decisions_dir=out).to_dict()
+    for payload in (rem, tasks, review, final, patch):
+        assert '"jev"' not in json.dumps(payload)
+    assert rem["fixes"][0]["status"] == "fix-identified"
+    assert not jev.decisions_path(out).exists()
+    raw = list(out.glob("**/fix-verification*"))
+    assert raw and all('"jev"' not in p.read_text() for p in raw)
+
+
 # ── 9.1 (#3757): match fix commits without the commit message ──────────────
 
 
@@ -485,6 +522,15 @@ TWO_REENTRANCY = {"findings": [
 ]}
 
 
+def test_9_5_taxonomy_is_the_documented_one():
+    import re
+
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "bug-taxonomy.md").read_text()
+    families = re.findall(r"^## \d+\. ", doc, re.MULTILINE)
+    assert len(jev_p9.BUG_CLASSES) == len(families) + 1  # plus "other"
+    assert "unknown" not in jev_p9.BUG_CLASSES
+
+
 def test_9_5_keyless_unchanged(keyless):
     from audit_core.phases.p9_remediation.automated_remediation import capture_knowledge
 
@@ -500,13 +546,13 @@ def test_9_5_same_root_cause_pattern_gets_the_same_class(keyed, tmp_path):
 
     def rule(name, q, state):
         if "external call before" in state["finding"].get("rootCause", ""):
-            return "reentrancy"
-        return ("business-logic", 0.4)
+            return "reentrancy-composition"
+        return ("business-logic-state", 0.4)
 
     keyed(rule)
     kc = capture_knowledge(TWO_REENTRANCY, {}, output_dir=tmp_path)
     classes = kc.jev["bugClass"]
-    assert classes["F-1"]["bugClass"] == classes["F-7"]["bugClass"] == "reentrancy"
+    assert classes["F-1"]["bugClass"] == classes["F-7"]["bugClass"] == "reentrancy-composition"
     assert classes["F-9"]["bugClass"] == "unknown"  # low confidence is not the top option
     assert kc.bugPatterns[0] == "[High] Reentrancy in withdraw"  # the title is untouched
     _assert_resolves({"jev": kc.jev}, tmp_path)

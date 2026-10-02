@@ -191,27 +191,40 @@ POC_OUTCOME = Choice.of(
 # ── 9.5: the bug class a captured finding belongs to ───────────────────────
 
 #: A closed taxonomy, so two findings of one class fold together in the
-#: knowledge base whatever their titles say. ``other`` is a real answer (the
-#: class is not in the list); ``unknown`` is what a low-confidence answer is
-#: recorded as, and is never offered as an option.
+#: knowledge base whatever their titles say. The labels are the 21 families of
+#: ``docs/bug-taxonomy.md``, in its order, so a captured class can be looked up
+#: in the catalogue of how audit-core covers it. ``other`` is a real answer
+#: (the class is not in the list); ``unknown`` is what a low-confidence answer
+#: is recorded as, and is never offered as an option.
 BUG_CLASSES: dict[str, str] = {
-    "reentrancy": "an external call lets the callee re-enter before state is settled",
+    "reentrancy-composition": "re-entering before state settles, or trusting an "
+                              "untrusted callback",
     "access-control": "a privileged action is reachable by a caller who should not have it",
-    "oracle-manipulation": "a price or rate the protocol reads can be moved or is stale",
-    "rounding-precision": "rounding direction or precision loss moves value between parties",
-    "accounting-inconsistency": "two pieces of state that must agree drift apart",
-    "input-validation": "a parameter is accepted without the bound or check it needs",
-    "unchecked-external-call": "the result of a call or token transfer is not checked",
-    "denial-of-service": "a function or funds can be blocked from working",
-    "front-running-mev": "transaction ordering lets someone extract value or grief",
-    "signature-replay": "a signature or message can be reused, forged or misbound",
-    "upgradeability-storage": "a proxy, initializer or storage layout is unsafe",
-    "economic-flash-loan": "the attack is profitable only with borrowed or pooled capital",
-    "token-standard-deviation": "a token's non-standard behaviour breaks an assumption",
-    "cross-chain-messaging": "a cross-domain message is unauthenticated, replayable or lost",
+    "arithmetic-precision": "overflow, rounding direction or precision loss",
+    "accounting-value-math": "share, fee, reward or balance accounting that drifts "
+                             "or can be inflated",
+    "oracle-price-manipulation": "a price or rate the protocol reads can be moved or is stale",
+    "mev-ordering-slippage": "transaction ordering, front-running, missing slippage "
+                             "or deadline bounds",
+    "denial-of-service": "a function or funds can be blocked, or griefed, from working",
+    "low-level-calls-encoding": "an unchecked call or return value, or an encoding "
+                                "or selector collision",
+    "upgradeability-proxies": "a proxy, initializer or storage layout is unsafe",
+    "token-integration": "a token's non-standard ERC-20 family behaviour breaks an "
+                         "assumption",
+    "signatures-replay": "a signature, permit or message can be reused, forged or misbound",
+    "account-abstraction": "an ERC-4337, modular-account or delegated-EOA flaw",
+    "cross-chain-bridges-l2": "a cross-domain message or L2 assumption is "
+                              "unauthenticated, replayable or lost",
+    "cryptography-zk": "a cryptographic, ZK verifier or precompile flaw",
     "governance": "voting, proposal or timelock logic can be captured or bypassed",
-    "arithmetic-overflow": "an integer over- or underflows where it must not",
-    "business-logic": "the code does something other than the protocol's own rules say",
+    "randomness-time": "predictable randomness, or logic that depends on time it "
+                       "should not",
+    "restaking-intents": "a restaking, slashing or intent-settlement flaw",
+    "hooks-amm-transient": "a singleton-AMM hook or transient-storage flaw",
+    "business-logic-state": "the code breaks the protocol's own rules or state machine",
+    "supply-chain-compiler": "a dependency, provenance or compiler problem",
+    "code-hygiene": "informational: dead code, naming, events, documentation",
     "other": "the finding fits none of the classes above",
 }
 
