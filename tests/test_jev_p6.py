@@ -349,3 +349,83 @@ def test_passing_and_not_implemented_runs_keep_their_verdicts(keyed, tmp_path):
     assert validated[0].verdict == "prove-worthy"
     assert runs[1].status == "not-implemented"
     assert all(v.jev["signals"]["provable"]["answer"] < 0.5 for v in validated)
+
+
+# ── 6C: 6.8 N/A pre-score, 6.9 outcome ────────────────────────────────────
+
+PREP_6C = {"candidates": [
+    {"id": "CAND-001", "title": "drain via setFee", "sourceId": "F-001",
+     "suggestedClassification": "theft", "pocScaffoldPath": ""},
+    {"id": "CAND-002", "title": "owner sweep", "sourceId": "F-002",
+     "suggestedClassification": "trust-violation",
+     "pocNotApplicableReason": "trusted-admin power"},
+    {"id": "CAND-003", "title": "proven drain", "sourceId": "F-001",
+     "suggestedClassification": "theft"},
+]}
+
+VALIDATION_6C = {
+    "validatedCandidates": [
+        {"candidateId": "CAND-001", "verdict": "investigate"},
+        {"candidateId": "CAND-002", "verdict": "discard"},
+        {"candidateId": "CAND-003", "verdict": "discard"},
+    ],
+    "incentiveScreens": [
+        {"candidateId": "CAND-001", "profitable": "likely"},
+        {"candidateId": "CAND-002", "profitable": "unknown", "outcome": "transfer"},
+    ],
+    "pocRuns": [{"candidateId": "CAND-003", "status": "passing", "path": "t.sol"}],
+}
+
+
+def _promote(tmp_path):
+    from audit_core.phases.p6_exploit_development.manual_exploit_development import (
+        promote_candidates,
+    )
+
+    return promote_candidates(
+        copy.deepcopy(PREP_6C), copy.deepcopy(VALIDATION_6C), FINDINGS,
+        _repo(tmp_path), output_dir=_out(tmp_path))
+
+
+def test_6c_keyless_has_no_model_keys(keyless, tmp_path):
+    from audit_core.models import ValidatedFindings
+
+    findings, discarded = _promote(tmp_path)
+    assert "jev" not in _keys(ValidatedFindings(findings=findings, discarded=discarded).to_dict())
+
+
+def test_statuses_are_the_keyless_ones_and_na_carries_a_class(keyless, tmp_path, monkeypatch):
+    from tests.jev_p2_stub import Fake
+
+    off, _ = _promote(tmp_path)
+    monkeypatch.setenv(jev.API_KEY_ENV, "k")
+    # The model reads every candidate as N/A: it must not make one so.
+    fake = Fake(lambda n, q, s: 0.99 if n == "notApplicable" else (
+        ("informational", 0.9) if n == "naReasonClass" else (
+            ("destruction", 0.9) if n == "outcome" else None)))
+    jev.set_transport(fake)
+    on, on_discarded = _promote(tmp_path)
+    assert {f.id: f.status for f in on} == {f.id: f.status for f in off}
+    by_id = {f.id: f for f in on}
+    assert by_id["CAND-003"].status == "proven"
+    assert "notApplicable" not in by_id["CAND-003"].jev
+    na = by_id["CAND-002"]
+    assert na.status == "not-applicable"
+    assert na.poc.notApplicableReason == "trusted-admin power"
+    assert na.jev["notApplicable"]["decisionId"].startswith("JEV-")
+    assert na.jev["naReasonClass"]["answer"] == "informational"
+    # The passing PoC was never asked the N/A question at all.
+    for state, qs in fake.calls:
+        if "proven drain" in json.dumps(state):
+            assert "notApplicable" not in qs
+
+
+def test_outcome_fills_only_a_blank(keyed, tmp_path):
+    keyed(lambda n, q, s: ("destruction", 0.9) if n == "outcome" else None)
+    findings, _ = _promote(tmp_path)
+    by_id = {f.id: f for f in findings}
+    filled = by_id["CAND-001"].economics
+    assert filled.outcome == "destruction"
+    assert filled.jev["outcome"]["decisionId"].startswith("JEV-")
+    kept = by_id["CAND-002"].economics
+    assert kept.outcome == "transfer" and "outcome" not in kept.jev

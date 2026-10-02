@@ -5331,6 +5331,9 @@ class FindingEconomics:
     #: it. (#3492)
     outcome: str = ""
     notes: str = ""
+    #: The typed-model outcome answer (6.9, #3841), written only when
+    #: ``outcome`` was blank. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5376,6 +5379,12 @@ class ValidatedFinding:
     requiredActor: str = ""
     actorTrustLevel: str = ""
     privilegeFlag: str = ""
+    #: Typed-model answers about this finding: the 6.8 "runnable exploit
+    #: genuinely N/A?" pre-score and its reason class (#3838), and the 6.10
+    #: author-field records an apply carried in (#3847). Never a status: the
+    #: N/A branch is still decided by a documented reason. Absent when the
+    #: model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5385,6 +5394,10 @@ class DiscardedCandidate:
     reason: str = ""
     sourcePhase: str = ""
     sourceId: str = ""
+    #: The 6.8 N/A pre-score for a discarded candidate (#3838): a candidate
+    #: the model reads as genuinely N/A is a graduation the agent may want to
+    #: document, never one the model makes. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
