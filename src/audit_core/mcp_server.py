@@ -6085,7 +6085,7 @@ async def exploit_frontier(
     # A PoC-proven single-step finding is on the exploit frontier too. (#3546)
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
     result = run_exploit_frontier(
-        chains or None, ledger or None, validated or None)
+        chains or None, ledger or None, validated or None, audit_dir=o)
     return await _write_and_return(
         p7 / "exploit-frontier.json",
         _stamped("exploit_frontier", o, result.to_dict()), ctx)
@@ -6223,7 +6223,8 @@ async def prepare_author_fields(
     p6 = o / "p6_exploit_development"
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
     test_results = _upstream(o, "p5_dynamic_analysis", "test-results.json")
-    result = prepare_author_field_tasks(validated, test_results, output_dir=p6)
+    result = prepare_author_field_tasks(
+        validated, test_results, output_dir=p6, repo=r)
     return await _write_and_return(p6 / "author-field-tasks.json", result, ctx)
 
 
@@ -6731,7 +6732,7 @@ async def prepare_refutations(
     tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     lc = _upstream(o, "p4_manual_review", "lane-convergence.json")
     result = prepare_refutation_tasks(
-        vf, tf, tr, lane_convergence=lc, output_dir=p6)
+        vf, tf, tr, lane_convergence=lc, output_dir=p6, repo=r)
     return await _write_and_return(p6 / "refutation-tasks.json", result, ctx)
 
 

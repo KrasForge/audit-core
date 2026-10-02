@@ -404,6 +404,11 @@ _UNDECLARED_OK: dict[tuple[str, str], set[str]] = {
     ("p5_dynamic_analysis", "invariants-consolidated.json"): {"invariants.jev"},
     ("p5_dynamic_analysis", "mutation-results.json"): {"survivors.jev"},
     ("p5_dynamic_analysis", "reference-differential.json"): {"divergences.jev"},
+    # The 6.5 red-team answer (#3824): `ExploitValidation.to_dict` drops the
+    # three keys from a check the model did not answer.
+    ("p6_exploit_development", "exploit-validation.json"): {
+        "redTeamChecklists.checks.answer", "redTeamChecklists.checks.decisionId",
+        "redTeamChecklists.checks.probability"},
 }
 
 # Artefact-level template keys that no model declares. Each needs a reason.

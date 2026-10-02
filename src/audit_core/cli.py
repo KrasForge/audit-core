@@ -6210,7 +6210,8 @@ def _cmd_exploit_frontier(args: argparse.Namespace) -> None:
         "validated-findings.json",
     )
     result = run_exploit_frontier(
-        chains or None, ledger or None, validated or None)
+        chains or None, ledger or None, validated or None,
+        audit_dir=output_dir)
     # p7: #3546 moved the tool to where ranking belongs and its output
     # directory stayed in p6. Its INPUTS stay p6 by design -- p7 ranks what p6
     # measured. (#3548)
@@ -6471,7 +6472,7 @@ def _cmd_author_fields_prepare(args: argparse.Namespace) -> None:
         None, "test-results.json",
     )
     result = prepare_author_field_tasks(
-        validated or {}, test_results or None, output_dir=p6_dir,
+        validated or {}, test_results or None, output_dir=p6_dir, repo=repo,
     )
     _emit(p6_dir / "author-field-tasks.json", result,
           markdown=getattr(args, "markdown", False))
@@ -6734,7 +6735,8 @@ def _cmd_refutations_prepare(args: argparse.Namespace) -> None:
                     p4_dir / "lane-convergence.json", None,
                     "lane-convergence.json")
     result = prepare_refutation_tasks(vf or {}, tf or {}, tr or {},
-                                      lane_convergence=lc, output_dir=p6_dir)
+                                      lane_convergence=lc, output_dir=p6_dir,
+                                      repo=repo)
     _emit(p6_dir / "refutation-tasks.json", result,
           markdown=getattr(args, "markdown", False))
 

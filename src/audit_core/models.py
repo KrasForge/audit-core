@@ -5058,6 +5058,10 @@ class EconomicsTemplate:
     flashLoanAvailable: bool = False
     tvlContext: str = ""
     notes: str = ""
+    #: The typed-model flash-loan answer (6.4, #3817) beside the substring
+    #: guess it replaced, or the note that an operator's explicit value vetoed
+    #: the model. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5091,6 +5095,10 @@ class ExploitCandidate:
     convergence: int = 0
     foundByLanes: list[str] = field(default_factory=list)
     needsRefutation: bool = False
+    #: Typed-model answers for this candidate (6.1 class, 6.2 actor and
+    #: privilege, 6.3 PoC-worthiness), each beside the keyword value it sits
+    #: over as ``heuristicValue``. Absent when the model did not run. (#3718)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5119,6 +5127,17 @@ class RedTeamCheck:
     question: str = ""
     category: str = ""
     relevant: bool = True
+    #: The typed-model answer to this check (6.5, #3824): ``yes`` (the
+    #: check's concern applies to this finding), ``no``, or ``unknown`` below
+    #: the confidence bar. The checklist was a prompt nothing answered, so it
+    #: was never a recorded result. A diagnostic for the agent and for 6B.5's
+    #: signals: it never changes a pocRun or ``poc.verified``, and
+    #: ``redTeamReason`` stays the agent's prose. ``probability`` and
+    #: ``decisionId`` travel with it. All three are absent from the artefact
+    #: when the model did not answer (:meth:`ExploitValidation.to_dict`).
+    answer: str = ""
+    probability: float = 0.0
+    decisionId: str = ""
 
 
 @dataclass
@@ -5150,6 +5169,10 @@ class IncentiveScreen:
     repeatable: str = ""
     scalesWithTvl: str = ""
     notes: str = ""
+    #: The typed-model repeatability answer (6.6, #3829) beside the label
+    #: rule it replaced. ``profitable`` is never a model question. Absent
+    #: when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5160,6 +5183,12 @@ class ValidatedCandidate:
     confidenceSignals: int = 0
     classificationValidated: bool = False
     notes: str = ""
+    #: The typed-model triage signal (6.7, #3833): the "is a runnable exploit
+    #: likely to demonstrate this?" Noul listed among the signals, and the
+    #: verdict-order Score. Recorded beside the count, never folded into it:
+    #: the weight stays at zero until bugbench has measured it. Absent when
+    #: the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5232,6 +5261,25 @@ class ExploitValidation(_Artefact):
         default_factory=list
     )
 
+    def to_dict(self) -> dict:
+        d = _Artefact.to_dict(self)
+        # The 6.5 answer fields exist only beside a model answer, so a run
+        # without TYPESAFE_API_KEY writes the checklist bytes it always did.
+        # (#3824)
+        for cl in d.get("redTeamChecklists") or []:
+            if isinstance(cl, dict):
+                cl["checks"] = [
+                    {k: v for k, v in c.items()
+                     if c.get("answer") or k not in _RED_TEAM_ANSWER_KEYS}
+                    if isinstance(c, dict) else c
+                    for c in cl.get("checks") or []
+                ]
+        return d
+
+
+#: RedTeamCheck keys a keyless run never writes. (#3824)
+_RED_TEAM_ANSWER_KEYS = ("answer", "probability", "decisionId")
+
 
 # ── Phase 6C — Manual Exploit Development ────────────────────────────────
 
@@ -5292,6 +5340,9 @@ class FindingEconomics:
     #: it. (#3492)
     outcome: str = ""
     notes: str = ""
+    #: The typed-model outcome answer (6.9, #3841), written only when
+    #: ``outcome`` was blank. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5337,6 +5388,12 @@ class ValidatedFinding:
     requiredActor: str = ""
     actorTrustLevel: str = ""
     privilegeFlag: str = ""
+    #: Typed-model answers about this finding: the 6.8 "runnable exploit
+    #: genuinely N/A?" pre-score and its reason class (#3838), and the 6.10
+    #: author-field records an apply carried in (#3847). Never a status: the
+    #: N/A branch is still decided by a documented reason. Absent when the
+    #: model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5346,6 +5403,10 @@ class DiscardedCandidate:
     reason: str = ""
     sourcePhase: str = ""
     sourceId: str = ""
+    #: The 6.8 N/A pre-score for a discarded candidate (#3838): a candidate
+    #: the model reads as genuinely N/A is a graduation the agent may want to
+    #: document, never one the model makes. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5379,6 +5440,11 @@ class ChainStep:
     #: step whose own record says it was never demonstrated reads `unproven`
     #: however it arrived. (#3763)
     provenance: str = "validated"
+    #: Typed-model records for this step (#3860): the ``role`` Choice beside
+    #: the class-table role, and ``enables``, the candidate-edge Noul from the
+    #: previous step. A filter, never a link: ``linkage`` is set only by an
+    #: executed transition (#3696). Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5438,6 +5504,9 @@ class ExploitChain:
     #: sequence. The counter is in `linkage`; this is the verdict a structured
     #: consumer (p7, p8) reads without re-deriving it. (#3761)
     speculative: bool = False
+    #: The 6.13 substantiation Score (#3866), used only to break a tie after
+    #: ``linkage.verified`` and severity. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5447,6 +5516,9 @@ class ExcludedChainNode:
     id: str = ""
     title: str = ""
     reason: str = ""
+    #: The 6.12 self-refutation Noul when the exclusion rested on the text of
+    #: the finding (#3860). Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5473,6 +5545,12 @@ class ExploitChains(_Artefact):
     #: Recorded rather than silently dropped. (#3440)
     excludedNodes: list[ExcludedChainNode] = field(default_factory=list)
     notes: str = ""
+    #: Typed-model records for the chain pool (#3860): ``edges``, every
+    #: token-admitted pair the "A enables B?" Noul was asked about and whether
+    #: it was offered, and ``exclusion``, the nodes a text exclusion would
+    #: have held out that the model read as not refuted. Absent when the model
+    #: did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5596,6 +5674,10 @@ class ProfitabilityLedger(_Artefact):
     estimatorsRun: list[str] = field(default_factory=list)
     coverageLimitations: list[str] = field(default_factory=list)
     notes: str = ""
+    #: The 6.14 trusted-set Noul (#3872), advisory beside the keyword
+    #: detection. Never a row, a margin or a flag: the ledger's rows are the
+    #: same with and without it. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 3.2.7 — the monotonicity domain (#3101) ────────────────────────
@@ -5919,6 +6001,11 @@ class FrontierEntry:
     confidence: str = "low"
     onFrontier: bool = False
     dominatedBy: list[str] = field(default_factory=list)
+    #: The 6.13 detectability Score (#3866), beside the structural proxy it
+    #: does not replace, and labelled a proxy itself: nothing measures how
+    #: visible an attack is. The frontier is still taken on ``detectability``.
+    #: Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6038,6 +6125,11 @@ class EconomicAttackPaths(_Artefact):
     profitableCount: int = 0
     maxSeverity: str = "info"
     unit: str = "USD"
+    #: The 6.14 per-capability Noul (#3872): for each capability the
+    #: extraction detected, whether the attacker gains it, beside
+    #: ``heuristicValue: true``. Advisory: it removes no capability and
+    #: re-sizes no path. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
     patternsConsidered: list[str] = field(default_factory=list)
     coverageLimitations: list[str] = field(default_factory=list)
     notes: str = ""
@@ -6108,6 +6200,11 @@ class AuthorFieldTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: The typed-model proposal for ``invariantViolated`` / ``requiresBroken``
+    #: (6.10, #3847) under ``proposal``, with a decision record per answer.
+    #: A proposal, never a value: it reaches the finding only through
+    #: ``apply_author_field_proposals``. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6369,6 +6466,12 @@ class RefutationTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: Typed-model pre-scores (6.11, #3854): why the task exists when the
+    #: model chose it (``candidate``, beside the marker that would have), the
+    #: ``refuted`` Noul and the ``proposedSeverity`` Score. A pre-score only:
+    #: ``rationale`` and ``attackPath`` stay the agent's, and a typed verdict
+    #: with no rationale never closes anything. Absent when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6386,6 +6489,10 @@ class RefutationApplyResult(_Artefact):
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
     notes: str = ""
+    #: ``reopenSignals``: typed pre-scored verdicts that arrived with no
+    #: ``rationale``, so they were not applied and are surfaced as re-open
+    #: signals for the auditor instead (6.11, #3854). Absent when none arrived.
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 7A — Automated Severity Prep ───────────────────────────────────
@@ -8935,6 +9042,11 @@ class GovernanceAttackCostReport(_Artefact):
     cheapestAttackCostUsd: str = ""
     defenses: list[str] = field(default_factory=list)
     notes: str = ""
+    #: Typed-model answers (6.14, #3872): ``governanceToken``, the "votes can
+    #: execute?" Noul beside the keyword reading, and ``paramUnits``, the unit
+    #: basis of each extracted parameter beside the magnitude guess. Absent
+    #: when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 # ── Economic Modeling — MEV Extraction Profitability ─────────────────
