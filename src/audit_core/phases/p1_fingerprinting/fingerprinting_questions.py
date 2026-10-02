@@ -2558,6 +2558,15 @@ def run_fingerprinting_questions(
     attack_entries = build_attack_surface_summary(
         scans, fingerprint, actors, value_flow,
     )
+    # A Score per entrypoint re-orders the size-ranked top-5; no entry is
+    # added or dropped. Off without the key. (#3870)
+    from audit_core import jev
+
+    if not is_soroban and jev.enabled():
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        attack_entries = jev_p1.rank_attack_surface(
+            repo, attack_entries, scans, actors, value_flow, output_dir=output_dir)
     _log(f"Q20: {len(attack_entries)} attack surface entries")
 
     # Assemble result

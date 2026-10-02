@@ -1053,6 +1053,11 @@ class Dependency:
     #: math all come from. `_read_lib_package` already read this; it went to a
     #: raw text file instead of the artefact. (#3564)
     resolved: str = ""
+    #: Typed-decision answers: ``isIntegration`` per file, whether the import
+    #: really is this dependency rather than a same-named local interface
+    #: (#2821). Never removes a dependency. Absent without
+    #: ``TYPESAFE_API_KEY``. (#3857)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1087,6 +1092,11 @@ class SuiteScan:
     #: "no tests exist" and "tests exist and cannot run" are different findings
     #: with different remediation, and this used to be a log line. (#3563)
     coverageLimitation: str = ""
+    #: Typed-decision answers: the categories a test BODY exercises, added to
+    #: ``categoriesTested`` with their decision ids, and the name-matched set
+    #: as ``heuristicValue``. Never removes a category. Absent without
+    #: ``TYPESAFE_API_KEY``. (#3878)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1113,6 +1123,11 @@ class IntegrationHazard:
     guardFound: bool = False
     risk: str = ""  # critical | high | medium | low
     note: str = ""
+    #: Typed-decision answers: ``isIntegration`` (is this really the
+    #: protocol), ``guardPresent`` (beside ``guardFound``) and ``guardObserved``
+    #: when the guard is present above the bar. Ranks the row, never removes
+    #: it. Absent without ``TYPESAFE_API_KEY``. (#3857)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1130,6 +1145,13 @@ class Fingerprint(_Artefact):
     scope: Scope = field(default_factory=Scope)
     compiler: Compiler = field(default_factory=Compiler)
     upgradeModel: str = ""
+    #: The same three-state claim as ``scope.upgradeSurface``: ``detected``,
+    #: ``none-found`` (source was scanned and no upgrade surface matched) or
+    #: ``unknown`` (nothing to scan, or the typed answer was unsure). An empty
+    #: ``upgradeModel`` alone read as "not upgradeable", the one claim a
+    #: pattern scan is not entitled to make, and p1 had no field to say less.
+    #: (#3412, #3823)
+    upgradeSurface: str = ""
     #: The largest in-scope contract — the one a harness, a spec scaffold or a
     #: member lookup binds to by default. FIVE readers (`prepare_invariant_
     #: expressions`, `design_model_check`, `two_instance_harness`,
@@ -1201,6 +1223,11 @@ class Fingerprint(_Artefact):
     storagePatterns: dict = field(default_factory=dict)
     panicCount: int = 0
     unwrapCount: int = 0
+    #: Typed-decision answers beside the heuristic values they sit next to,
+    #: keyed by the field they fed (``scope``, ``category``, ``ercsDetected``,
+    #: ``upgradeModel``, ``compositionModel``). Empty, and so absent from the
+    #: artifact, on a run without ``TYPESAFE_API_KEY``. (#3713)
+    jev: dict = field(default_factory=dict)
 
 
 # ── actors.json ─────────────────────────────────────────────────────────────
@@ -1221,6 +1248,10 @@ class Actor:
     timelocked: bool = False
     timelockDelay: str = ""
     type: str = ""
+    #: Typed-decision answers: ``powers`` (which actor holds each power) and
+    #: ``trustLevel``, each beside the heuristic value. Absent without
+    #: ``TYPESAFE_API_KEY``. (#3831, #3835)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1240,6 +1271,12 @@ class Actors(_Artefact):
     #: Why `missingAuthFunctions` is not a measurement, when it is not. Empty on
     #: a run where the pass genuinely executed. (#3561)
     coverageLimitation: str = ""
+    #: Typed-decision answers beside the listed functions:
+    #: ``missingAuthFunctions`` / ``unprotectedSetters`` map each listed
+    #: function to the probability an unprivileged caller reaches its state
+    #: write. A ranking signal: nothing is dropped from either list. Absent
+    #: without ``TYPESAFE_API_KEY``. (#3840)
+    jev: dict = field(default_factory=dict)
 
 
 # ── value-flow.json ─────────────────────────────────────────────────────────
@@ -1370,6 +1407,11 @@ class TokenCompatibilityCheck:
     safe: bool = False
     pattern: str = ""
     status: str = "unknown"
+    #: The typed answer that decided an ``unknown`` row, with ``heuristicValue``
+    #: ``"unknown"`` beside it. Only an ``unknown`` row is ever asked, and an
+    #: unsure answer leaves it ``unknown``. Absent without
+    #: ``TYPESAFE_API_KEY``. (#3846)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1470,6 +1512,11 @@ class ValueFlow(_Artefact):
     approvalExposure: list[ApprovalExposureEntry] = field(default_factory=list)
     permit2Usage: list[Permit2Entry] = field(default_factory=list)
     signatureSemantics: SignatureSemantics = field(default_factory=SignatureSemantics)
+    #: Typed-decision answers per value-moving function (``functions``: custody
+    #: role, rounding direction, MEV vectors) and for the target-level
+    #: ``accountingModel``, each beside the helper-name value it sits next to.
+    #: Absent without ``TYPESAFE_API_KEY``. (#3852)
+    jev: dict = field(default_factory=dict)
 
 
 # ── value-flow-completeness.json ────────────────────────────────────────────
@@ -1499,6 +1546,10 @@ class NegativeSpaceFinding:
     confidence: str = "low"
     intentSuppressed: bool = False   # a policy marks this an intentional sink
     rationale: str = ""
+    #: The typed answer to "is this sink intended to be non-recoverable?", the
+    #: bar it had to clear, and the keyword verdict as ``heuristicValue``.
+    #: Absent without ``TYPESAFE_API_KEY``. (#3875)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1593,6 +1644,10 @@ class AttackSurfaceEntry:
     #: only a path the Phase-2 flow-spec matcher had nothing to bind to and
     #: produced empty call chains. Function names, never paths (#1766). (#3311)
     entryFunctions: list[str] = field(default_factory=list)
+    #: Typed-decision answers: a risk Score per entry function, the file's
+    #: ordering ``score`` and the size proxy as ``heuristicValue``. Ordering
+    #: only. Absent without ``TYPESAFE_API_KEY``. (#3870)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3667,6 +3722,10 @@ class SpecDriftItem:
     actual: str = ""
     severity: str = ""
     location: str = ""
+    #: The typed answer behind ``actual`` (honoured / violated / n/a /
+    #: unknown) when the typed model wrote this entry. A lead for the
+    #: spec-conformance lane, not a finding. (#3863)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

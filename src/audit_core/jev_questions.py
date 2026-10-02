@@ -16,10 +16,11 @@ Each section is self-contained and names the rows that share it.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+from audit_core import jev
 from audit_core.jev import CHOICE_MIN_CONFIDENCE, MAX_STATE_CHARS, Choice, Noul
 
 # ── source as state (p0) ───────────────────────────────────────────────────
@@ -126,14 +127,24 @@ UPGRADE_FAMILIES: dict[str, str] = {
 }
 
 
+def upgrade_family_question(family: str) -> Noul:
+    """Row 0.1's per-family Noul. One wording, shared by p0 and p1 (row 1.4)."""
+    return Noul(
+        f"Does this contract implement or depend on {UPGRADE_FAMILIES[family]}? "
+        f"Answer from the code, not from comments or from an import that is "
+        f"never used.")
+
+
 def upgrade_family_questions() -> dict[str, Noul]:
     """One Noul per family, all asked about one contract in one request."""
-    return {
-        fam: Noul(
-            f"Does this contract implement or depend on {desc}? Answer from the "
-            f"code, not from comments or from an import that is never used.")
-        for fam, desc in UPGRADE_FAMILIES.items()
-    }
+    return {fam: upgrade_family_question(fam) for fam in UPGRADE_FAMILIES}
+
+
+#: The upgrade-surface claim values, identical to p0's
+#: ``scope_recon.UPGRADE_SURFACE_*`` constants.
+SURFACE_DETECTED = "detected"
+SURFACE_NONE_FOUND = "none-found"
+SURFACE_UNKNOWN = "unknown"
 
 
 # ── 0.14 / 2.6: non-standard token semantics ───────────────────────────────
@@ -166,3 +177,122 @@ def actor_trust_record(actor: Mapping | None) -> dict | None:
     """The p1 actor answer (``actors.json`` → ``actors[].jev.trustLevel``)."""
     rec = ((actor or {}).get("jev") or {}).get("trustLevel")
     return rec if isinstance(rec, Mapping) and rec.get("decisionId") else None
+
+
+# ── 1.8 / 2.9 / 4.2: can an unprivileged caller reach the state write ──────
+
+#: Row 1.8 of docs/jev-integration.md, read by rows 2.9 (leaf feasibility) and
+#: 4.2 (guarded by what) through the decision id p1 records in actors.json.
+UNPRIVILEGED_REACH = Noul(
+    "Can an unprivileged caller reach the state write in this function body? "
+    "Count a guard wherever it is written: a modifier, an inline check on "
+    "msg.sender, a call to an internal guard helper, a role library, or a "
+    "record keyed on the caller. A pause check is not access control.",
+    true="any caller can reach the state write",
+    false="only a privileged or specific caller can reach the state write",
+)
+
+
+def unprivileged_reach_consumer(listing: str, function: str) -> str:
+    """The consumer row 1.8's answer is recorded under, per listed function."""
+    return f"p1_fingerprinting/actors.json#{listing}.{function}"
+
+
+# ── the shared per-file request (0.1 / 0.2 / 1.1 / 1.4) ────────────────────
+
+#: Where p0 records the two per-file answers. p1 asks with the SAME state,
+#: questions and consumer, so the request cache returns p0's answer and the
+#: decision id is p0's: one decision, read by two phases.
+SCOPE_CONSUMER = "p0_scoping/scope.json#jev"
+
+
+def in_scope_request(repo: Path | str, rel: str) -> tuple[dict, dict, str] | None:
+    """The row 0.2 request for *rel*: ``(state, questions, consumer)``, or None."""
+    view = source_view(repo, rel, skeleton_only=True)
+    if "skippedReason" in view:
+        return None
+    return ({"file": rel, "skeleton": view["skeleton"]},
+            {SCOPE_JEV_KEY: IN_SCOPE_FILE},
+            f"{SCOPE_CONSUMER}.{SCOPE_JEV_KEY}.files[{rel}]")
+
+
+def upgrade_request(repo: Path | str, rel: str) -> tuple[dict, dict, str] | None:
+    """The row 0.1 request for *rel*: ``(state, questions, consumer)``, or None."""
+    view = source_view(repo, rel)
+    if "skippedReason" in view:
+        return None
+    return (view, upgrade_family_questions(),
+            f"{SCOPE_CONSUMER}.upgradeSurface.files[{rel}]")
+
+
+def ask_file_facts(
+    repo: Path | str,
+    rels: Iterable[str],
+    *,
+    output_dir: Path | str | None,
+    phase: str,
+) -> dict[str, jev.JevResult]:
+    """The shared per-file answers for every path in *rels*.
+
+    Each file's result carries ``inScope`` and ``upgrade.<family>``. Off (no
+    key) returns ``{}`` without reading a file. A file whose state could not
+    be assembled is absent from the result, which every consumer reads as "no
+    answer", never as "no".
+    """
+    if not jev.enabled():
+        return {}
+    rels = list(dict.fromkeys(rels))
+    reqs: list[tuple[dict, dict, str]] = []
+    keys: list[tuple[str, str]] = []
+    for rel in rels:
+        for kind, build in (("scope", in_scope_request), ("upgrade", upgrade_request)):
+            req = build(repo, rel)
+            if req is not None:
+                reqs.append(req)
+                keys.append((rel, kind))
+    results = jev.ask_many(reqs, output_dir=output_dir, phase=phase)
+    merged: dict[str, dict[str, jev.Answer]] = {}
+    for (rel, kind), res in zip(keys, results, strict=True):
+        if not res:
+            continue
+        bucket = merged.setdefault(rel, {})
+        for name, a in (res.answers or {}).items():
+            bucket[name if kind == "scope" else f"upgrade.{name}"] = a
+    return {rel: jev.JevResult(ans) for rel, ans in merged.items() if ans}
+
+
+def upgrade_claim(
+    answers: Mapping[str, jev.JevResult],
+) -> tuple[list[str], str, dict[str, Any]]:
+    """``(families, surface, records)`` from the per-file upgrade answers.
+
+    A family is detected when any file answers it ``yes``. The surface is
+    ``none-found`` only when every file answered every family ``no``; any
+    unknown answer with nothing detected is ``unknown``, never the more
+    probable ``none-found``, because "empty is not clean" holds for a model
+    answer too. ``records`` maps family to the decision records that decided
+    it (the ``yes`` files when detected, else every file's answer).
+    """
+    families: list[str] = []
+    records: dict[str, Any] = {}
+    any_unknown = not answers
+    for fam in UPGRADE_FAMILIES:
+        name = f"upgrade.{fam}"
+        yes: dict[str, dict] = {}
+        for rel, res in answers.items():
+            a = res.get(name)
+            state = jev.noul_state(a)
+            if state == "yes" and a is not None:
+                yes[rel] = a.record()
+            elif state == "unknown":
+                any_unknown = True
+        if yes:
+            families.append(fam)
+            records[fam] = yes
+    if families:
+        surface = SURFACE_DETECTED
+    elif any_unknown:
+        surface = SURFACE_UNKNOWN
+    else:
+        surface = SURFACE_NONE_FOUND
+    return families, surface, records

@@ -1691,7 +1691,8 @@ def _cmd_fork_delta(args: argparse.Namespace) -> None:
     ) or {}
     artefact = run_fork_delta(
         sources, boost, engagement_date=_engagement_date(scope),
-        docs=gather_provenance_docs(repo))
+        docs=gather_provenance_docs(repo),
+        output_dir=output_dir / "p1_fingerprinting")
 
     out_path = output_dir / "p1_fingerprinting" / "fork-delta.json"
     _emit(out_path, artefact, markdown=getattr(args, "markdown", False))
@@ -1783,6 +1784,7 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
 def _cmd_dependency_scan(args: argparse.Namespace) -> None:
     from dataclasses import asdict
 
+    from audit_core.models import _strip_empty_jev
     from audit_core.phases.p1_fingerprinting.dependency_scan import (
         run_dependency_scan,
     )
@@ -1834,7 +1836,7 @@ def _cmd_dependency_scan(args: argparse.Namespace) -> None:
             fp_data = json.loads(fp_path.read_text())
         except (json.JSONDecodeError, OSError):
             pass
-    fp_data["dependencies"] = [asdict(d) for d in deps]
+    fp_data["dependencies"] = [_strip_empty_jev(asdict(d)) for d in deps]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
@@ -1842,6 +1844,7 @@ def _cmd_dependency_scan(args: argparse.Namespace) -> None:
 def _cmd_test_scan(args: argparse.Namespace) -> None:
     from dataclasses import asdict
 
+    from audit_core.models import _strip_empty_jev
     from audit_core.phases.p1_fingerprinting.test_scan import run_test_scan
 
     repo = args.repo.resolve()
@@ -1891,7 +1894,7 @@ def _cmd_test_scan(args: argparse.Namespace) -> None:
             fp_data = json.loads(fp_path.read_text())
         except (json.JSONDecodeError, OSError):
             pass
-    fp_data["testScan"] = asdict(ts)
+    fp_data["testScan"] = _strip_empty_jev(asdict(ts))
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 

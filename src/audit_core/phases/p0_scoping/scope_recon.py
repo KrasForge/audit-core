@@ -1525,9 +1525,6 @@ def _detect_upgrade_model(repo: Path) -> str:
 #: directory list stands, said in the notes.
 _JEV_MAX_SCOPE_FILES = 400
 
-_SCOPE_CONSUMER = "p0_scoping/scope.json#jev"
-
-
 def apply_file_scope_answers(
     in_files: list[str], excluded: list[str], states: dict[str, str],
 ) -> tuple[list[str], list[str], list[str]]:
@@ -1576,7 +1573,7 @@ def _jev_file_scope(
     The recon builds scope.json from scratch, so there is no auditor-set entry
     to clobber here; ``scope_signoff`` and a hand edit stay authoritative later.
     """
-    from audit_core.jev_questions import IN_SCOPE_FILE, SCOPE_JEV_KEY, source_view
+    from audit_core.jev_questions import SCOPE_JEV_KEY, in_scope_request
 
     candidates = _jev_scope_candidates(in_files, excluded)
     if not candidates:
@@ -1590,12 +1587,12 @@ def _jev_file_scope(
     selected = set(in_files)
     reqs, asked = [], []
     for rel in candidates:
-        state = source_view(repo, rel, skeleton_only=True)
-        if "skippedReason" in state:
+        # The request is built by the shared module, so p1 (row 1.1) asking
+        # about the same file sends the same request and gets this decision.
+        req = in_scope_request(repo, rel)
+        if req is None:
             continue
-        reqs.append(({"path": rel, "skeleton": state["skeleton"]},
-                     {SCOPE_JEV_KEY: IN_SCOPE_FILE},
-                     f"{_SCOPE_CONSUMER}.{SCOPE_JEV_KEY}.files[{rel}]"))
+        reqs.append(req)
         asked.append(rel)
     results = jev.Session(output_dir, "p0").ask_many(reqs)
     states: dict[str, str] = {}
@@ -1678,7 +1675,7 @@ def _jev_upgrade_surface(scope: ScopeArtefact, repo: Path, output_dir: Path) -> 
     p1's ``UPGRADE_PATTERNS`` (row 1.4) reads ``scope.jev.upgradeSurface``
     rather than running rules of its own.
     """
-    from audit_core.jev_questions import source_view, upgrade_family_questions
+    from audit_core.jev_questions import upgrade_family_questions, upgrade_request
 
     files = [f for f in scope.inScope if f.endswith(".sol")]
     if not files:
@@ -1687,12 +1684,13 @@ def _jev_upgrade_surface(scope: ScopeArtefact, repo: Path, output_dir: Path) -> 
     reqs, asked = [], []
     initializer = False
     for rel in files:
-        state = source_view(repo, rel)
-        if "skippedReason" in state:
+        req = upgrade_request(repo, rel)
+        if req is None:
             continue
+        state = req[0]
         if _INITIALIZER_PATTERN.search(state.get("source") or state.get("skeleton") or ""):
             initializer = True
-        reqs.append((state, questions, f"{_SCOPE_CONSUMER}.upgradeSurface.files[{rel}]"))
+        reqs.append(req)
         asked.append(rel)
     results = jev.Session(output_dir, "p0").ask_many(reqs)
     per_file: dict[str, dict[str, str]] = {}
