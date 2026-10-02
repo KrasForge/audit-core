@@ -720,3 +720,108 @@ def test_frontier_detectability_keeps_its_proxy_label(keyed, tmp_path):
     assert rec["label"].startswith("proxy")
     assert rec["heuristicValue"] == entry["detectability"]
     assert rec["decisionId"] in _decisions(tmp_path)
+
+
+# ── 6.14 governance token, trusted set, capabilities, param units ──────────
+
+LEDGER_VF = {"valueCustody": {"direct": [{"contract": "Vault"}], "external": []}}
+LEDGER_CFG = {
+    "economics": {"custodiedValueUsd": 1_000_000.0, "gasUnits": 200_000},
+    "actors": [{"name": "validator set", "type": "validator"},
+               {"name": "feeOperatorConfig", "type": "config"}],
+}
+
+
+def _ledger(tmp_path):
+    from audit_core.phases.p6_exploit_development.profitability_ledger import (
+        run_profitability_ledger,
+    )
+
+    return run_profitability_ledger(
+        LEDGER_VF, None, copy.deepcopy(LEDGER_CFG), skip_tools=True,
+        output_dir=_out(tmp_path))
+
+
+def test_ledger_rows_are_identical_with_and_without_the_model(keyless, tmp_path, monkeypatch):
+    from tests.jev_p2_stub import Fake
+
+    off = _ledger(tmp_path)
+    assert "jev" not in off
+    monkeypatch.setenv(jev.API_KEY_ENV, "k")
+    jev.set_transport(Fake(lambda n, q, s: 0.02 if n == "trustedSet" else None))
+    on = _ledger(tmp_path)
+    assert on["entries"] == off["entries"]
+    assert (on["flaggedCount"], on["undeterminedCount"]) == \
+        (off["flaggedCount"], off["undeterminedCount"])
+    rec = on["jev"]["trustedSet"]
+    assert rec["heuristicValue"] is True and rec["decisionId"].startswith("JEV-")
+
+
+GOV_FP = {"contracts": ["GovernanceFeeVault"], "category": "vault"}
+
+
+def _gov(tmp_path):
+    from audit_core.phases.p6_exploit_development.economic_modeling import (
+        analyze_governance_attack_cost,
+    )
+
+    repo = tmp_path / "gov"
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    (repo / "src" / "V.sol").write_text(
+        "contract GovernanceFeeVault {\n    uint256 public governanceFee = 50;\n}\n")
+    return analyze_governance_attack_cost(
+        {}, GOV_FP, {}, {}, repo=repo, output_dir=_out(tmp_path))
+
+
+def test_governance_fee_is_not_a_governance_token_when_the_model_answers(
+        keyless, tmp_path, monkeypatch):
+    from tests.jev_p2_stub import Fake
+
+    off = _gov(tmp_path)
+    assert off.vectors and not off.jev  # the keyword "govern" priced three vectors
+    monkeypatch.setenv(jev.API_KEY_ENV, "k")
+    jev.set_transport(Fake(lambda n, q, s: 0.03 if n == "governanceToken" else None))
+    on = _gov(tmp_path)
+    assert on.vectors == []
+    assert on.jev["governanceToken"]["heuristicValue"] is True
+
+
+def test_fee_bps_is_classed_bps_beside_the_magnitude_guess(keyed, tmp_path):
+    from audit_core.phases.p6_exploit_development.protocol_params import (
+        find_named_constants,
+        jev_param_units,
+    )
+
+    keyed(lambda n, q, s: ("bps", 0.9) if n == "unit" else None)
+    src = [("src/Fee.sol", "contract Fee {\n    uint256 public feeBps = 10000;\n"
+                           "    uint256 public protocolFeeBps = 100;\n"
+                           "    function f(uint256 x) external view returns (uint256) {\n"
+                           "        return x * feeBps / 10000;\n    }\n}\n")]
+    params = find_named_constants(src, lambda k: k.endswith("feebps"))
+    before = [(p.identifier, p.fraction, p.basis) for p in params]
+    units = jev_param_units(params, src, output_dir=_out(tmp_path),
+                            consumer="p6_exploit_development/economic-modeling.json#x")
+    assert [(p.identifier, p.fraction, p.basis) for p in params] == before
+    by_ident = {k.split("@")[0]: v for k, v in units.items()}
+    assert by_ident["feeBps"]["answer"] == "bps"
+    assert by_ident["protocolFeeBps"]["answer"] == "bps"
+    assert by_ident["protocolFeeBps"]["heuristicValue"] == "percent"
+
+
+def test_capabilities_are_advisory(keyless, tmp_path, monkeypatch):
+    from audit_core.phases.p6_exploit_development.economic_paths import run_economic_paths
+    from tests.jev_p2_stub import Fake
+
+    vf = {"valueCustody": {"direct": [{"contract": "Vault", "address": "0xabc"}]},
+          "oracleRisks": {"spot": ["getAmountsOut used as a price"]}}
+    econ = {"economics": {"flashLoanCapacityUsd": 50_000_000, "poolDepthUsd": 2_000_000,
+                          "sinkCapacityUsd": 5_000_000, "priceSensitivity": 1.0}}
+    finds = [{"id": "F1", "classification": "oracle-abuse", "title": "spot price"}]
+    off = run_economic_paths(vf, {}, econ, finds, output_dir=_out(tmp_path))
+    assert "jev" not in off
+    monkeypatch.setenv(jev.API_KEY_ENV, "k")
+    jev.set_transport(Fake(lambda n, q, s: 0.02 if n == "gains" else None))
+    on = run_economic_paths(vf, {}, econ, finds, output_dir=_out(tmp_path))
+    assert _strip_model(on) == off
+    caps = on["jev"]["capabilities"]
+    assert {"flash-loan", "price-move", "extract"} <= set(caps)

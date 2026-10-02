@@ -5665,6 +5665,10 @@ class ProfitabilityLedger(_Artefact):
     estimatorsRun: list[str] = field(default_factory=list)
     coverageLimitations: list[str] = field(default_factory=list)
     notes: str = ""
+    #: The 6.14 trusted-set Noul (#3872), advisory beside the keyword
+    #: detection. Never a row, a margin or a flag: the ledger's rows are the
+    #: same with and without it. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 3.2.7 — the monotonicity domain (#3101) ────────────────────────
@@ -6109,6 +6113,11 @@ class EconomicAttackPaths(_Artefact):
     profitableCount: int = 0
     maxSeverity: str = "info"
     unit: str = "USD"
+    #: The 6.14 per-capability Noul (#3872): for each capability the
+    #: extraction detected, whether the attacker gains it, beside
+    #: ``heuristicValue: true``. Advisory: it removes no capability and
+    #: re-sizes no path. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
     patternsConsidered: list[str] = field(default_factory=list)
     coverageLimitations: list[str] = field(default_factory=list)
     notes: str = ""
@@ -8942,6 +8951,11 @@ class GovernanceAttackCostReport(_Artefact):
     cheapestAttackCostUsd: str = ""
     defenses: list[str] = field(default_factory=list)
     notes: str = ""
+    #: Typed-model answers (6.14, #3872): ``governanceToken``, the "votes can
+    #: execute?" Noul beside the keyword reading, and ``paramUnits``, the unit
+    #: basis of each extracted parameter beside the magnitude guess. Absent
+    #: when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 # ── Economic Modeling — MEV Extraction Profitability ─────────────────
