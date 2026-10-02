@@ -53,6 +53,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from typing import cast
 
 from audit_core.artifact_io import atomic_write_text
 from audit_core.runner import log
@@ -1511,6 +1512,13 @@ def run_lane_briefing(
         # A fact the typed model judged false is kept on the record beside its
         # hint-word verdict, never silently dropped. (#3910)
         result.setdefault("jev", {})["suppressedFacts"] = suppressed
+    if jev.enabled():
+        # The read order inside each lane, and the appendix gate. (#3914)
+        result = apply_lead_answers(
+            result,
+            ask_lead_questions(result, repo=repo, known_exploits=known_exploits,
+                               output_dir=output_dir),
+            known_exploits=known_exploits)
     _log(
         f"{result['summary']['factCount']} structural fact(s) produced "
         f"{result['summary']['leadCount']} lead(s) across "
@@ -2036,32 +2044,39 @@ def known_exploit_leads(matches: dict | None) -> tuple[list[dict], list[dict]]:
         if confidence != "high":
             appendix.append(row)
             continue
-        lane = _lane_for(f"{bug_class} {m.get('pattern', '')}", _EXPLOIT_LANE,
-                         "business-logic")
-        leads.append({
-            "lane": lane,
-            "leadId": f"L-prior-{m.get('matchId', '')}",
-            "question": (
-                f"{name} was drained via {bug_class or 'this mechanism'}. The "
-                f"precondition that made it work: {m.get('pattern', '')}. Verify "
-                f"whether that precondition holds here."
-            ),
-            "why": (
-                f"prior art, not a similarity score: {row['protocol']} lost "
-                f"{m.get('lossUsd', 'funds')} to this mechanism, and this target "
-                f"matched on {m.get('matchedArtifact', 'an artifact')}"
-            ),
-            "factKind": "known-exploit",
-            "factIds": [str(m.get("matchId") or "")],
-            "evidence": [{
-                "file": str(m.get("matchedArtifact") or ""),
-                "line": 0,
-                "subject": name,
-                "detail": str(m.get("matchedDetail") or ""),
-                "fragment": str(m.get("reference") or ""),
-            }],
-        })
+        leads.append(_prior_lead(m))
     return leads, appendix
+
+
+def _prior_lead(m: dict) -> dict:
+    """The lane lead one known-exploit match becomes. (#3318)"""
+    name = str(m.get("exploitName") or "")
+    bug_class = str(m.get("bugClass") or "")
+    lane = _lane_for(f"{bug_class} {m.get('pattern', '')}", _EXPLOIT_LANE,
+                     "business-logic")
+    return {
+        "lane": lane,
+        "leadId": f"L-prior-{m.get('matchId', '')}",
+        "question": (
+            f"{name} was drained via {bug_class or 'this mechanism'}. The "
+            f"precondition that made it work: {m.get('pattern', '')}. Verify "
+            f"whether that precondition holds here."
+        ),
+        "why": (
+            f"prior art, not a similarity score: {m.get('protocol') or ''} lost "
+            f"{m.get('lossUsd', 'funds')} to this mechanism, and this target "
+            f"matched on {m.get('matchedArtifact', 'an artifact')}"
+        ),
+        "factKind": "known-exploit",
+        "factIds": [str(m.get("matchId") or "")],
+        "evidence": [{
+            "file": str(m.get("matchedArtifact") or ""),
+            "line": 0,
+            "subject": name,
+            "detail": str(m.get("matchedDetail") or ""),
+            "fragment": str(m.get("reference") or ""),
+        }],
+    }
 
 
 #: Bug-class words in a prior finding's title, mapped to the lane that can
@@ -2915,3 +2930,186 @@ def value_flow_completeness_leads(completeness: dict | None) -> list[dict]:
             }],
         })
     return out
+
+
+# ── typed read order inside a lane (#3914) ──────────────────────────────
+#
+# Inside a lane, leads came in feed order (the order `build_briefing` lists
+# the producers in), and the known-exploit feed was gated on its upstream
+# `confidence == "high"`, so a low-confidence match never reached a lane at
+# all. With the model on, every lead of a lane is asked in one request how
+# early the lane should read it (a Score) and whether it is worth the lane's
+# pass (a Noul), with the lead, its evidence and the code at its locus as
+# state; the lane's appendix rows are asked the same. The Score orders the
+# lane, a confident "not worth it" sorts a lead last (it is never dropped),
+# and a confident "worth it" promotes an appendix row into its lane. The feed
+# position and the gate verdict ride beside each answer as `heuristicValue`.
+# Ordering only: nothing here is a verdict.
+
+LEAD_ORDER_LEVELS: tuple[str, ...] = (
+    "last: generic, or about code with nothing of value at stake",
+    "late: plausible but weakly tied to this code",
+    "middle: a concrete question about code that moves value or authority",
+    "early: a concrete, checkable question at a value-moving or privileged locus",
+    "first: points at the statement a fund-loss or takeover bug would sit on",
+)
+
+#: A lane's request is split past this many characters of lead state.
+_LEAD_CHUNK_CHARS = 80_000
+
+
+def _lead_state(repo: Path | None, key: str, lead: dict) -> dict:
+    from audit_core.jev_state import window_state
+
+    row: dict = {"key": key,
+                 **{k: lead.get(k) for k in ("leadId", "question", "why", "factKind")},
+                 "evidence": list(lead.get("evidence") or [])[:3]}
+    for ev in row["evidence"]:
+        file = str(ev.get("file") or "")
+        try:
+            line = int(ev.get("line") or 0)
+        except (TypeError, ValueError):
+            line = 0
+        if repo is not None and file.endswith(".sol") and line > 0:
+            w = window_state(repo, file, line, radius=8)
+            if "snippet" in w:
+                row["code"] = w["snippet"]
+                break
+    return row
+
+
+def _lead_questions(key: str) -> dict:
+    from audit_core.jev import Noul, Score
+
+    return {
+        f"{key}_worth": Noul(
+            f"Is lead {key} worth the review lane's pass: a concrete question "
+            f"about this target's code that could reveal a real bug?"),
+        f"{key}_order": Score(
+            f"How early should the lane read lead {key}?", LEAD_ORDER_LEVELS),
+    }
+
+
+def _appendix_by_lane(known_exploits: dict | None) -> dict[str, list[dict]]:
+    """The below-gate known-exploit matches, as the leads they would become."""
+    out: dict[str, list[dict]] = {}
+    for m in _as_rows(known_exploits, "matches"):
+        if str(m.get("confidence") or "").strip().lower() == "high":
+            continue
+        lead = _prior_lead(m)
+        out.setdefault(lead.pop("lane"), []).append(lead)
+    return out
+
+
+def ask_lead_questions(
+    briefing: dict,
+    *,
+    repo: Path | None,
+    known_exploits: dict | None = None,
+    output_dir: Path | None = None,
+) -> dict[str, object]:
+    """``{lane: answers}`` for every lane, one request per lane (chunked past
+    :data:`_LEAD_CHUNK_CHARS`). The shell half of #3914; ``{}`` with the model off.
+    """
+    from audit_core import jev
+
+    if not jev.enabled():
+        return {}
+    appendix = _appendix_by_lane(known_exploits)
+    reqs: list[tuple] = []
+    lanes: list[str] = []
+
+    def flush(lane: str, chunk: list[dict], qs: dict, consumers: dict) -> None:
+        if chunk:
+            reqs.append(({"lane": lane, "leads": chunk}, qs, consumers))
+            lanes.append(lane)
+
+    for entry in briefing.get("laneBriefings") or []:
+        lane = str(entry.get("lane") or "")
+        rows = [(f"l{i}", lead) for i, lead in enumerate(entry.get("leads") or [])]
+        rows += [(f"a{j}", lead) for j, lead in enumerate(appendix.get(lane, []))]
+        chunk: list[dict] = []
+        qs: dict = {}
+        consumers: dict[str, str] = {}
+        size = 0
+        for key, lead in rows:
+            st = _lead_state(repo, key, lead)
+            n = len(json.dumps(st, default=str))
+            if chunk and size + n > _LEAD_CHUNK_CHARS:
+                flush(lane, chunk, qs, consumers)
+                chunk, qs, consumers, size = [], {}, {}, 0
+            chunk.append(st)
+            size += n
+            for name, q in _lead_questions(key).items():
+                qs[name] = q
+                consumers[name] = (
+                    f"p4_manual_review/lane-briefing.json#laneBriefings[{lane}]"
+                    f".leads[{lead.get('leadId', key)}].{name.split('_', 1)[1]}")
+        flush(lane, chunk, qs, consumers)
+    results = jev.ask_many(reqs, output_dir=output_dir, phase="p4")
+    merged: dict[str, dict] = {}
+    for lane, r in zip(lanes, results, strict=True):
+        if r:
+            merged.setdefault(lane, {}).update(r.answers or {})
+    return {lane: jev.JevResult(a) for lane, a in merged.items()}
+
+
+def apply_lead_answers(
+    briefing: dict, answers: Mapping[str, object], *,
+    known_exploits: dict | None = None,
+) -> dict:
+    """Order each lane by its answers and promote worth-it appendix rows.
+
+    Pure over its arguments (it edits *briefing* in place and returns it).
+    With no answers, *briefing* comes back untouched.
+    """
+    from audit_core import jev
+
+    if not answers:
+        return briefing
+    appendix = _appendix_by_lane(known_exploits)
+    for entry in briefing.get("laneBriefings") or []:
+        lane = str(entry.get("lane") or "")
+        get = getattr(answers.get(lane), "get", None)
+        if get is None:
+            continue
+        ranked: list[tuple[tuple, dict]] = [
+            (_lead_key(get, f"l{i}", i, lead, in_lane=True), lead)
+            for i, lead in enumerate(entry.get("leads") or [])
+        ]
+        for j, lead in enumerate(appendix.get(lane, [])):
+            if jev.noul_state(get(f"a{j}_worth")) != "yes":
+                continue
+            ranked.append((_lead_key(get, f"a{j}", len(ranked), lead, in_lane=False), lead))
+        ranked.sort(key=lambda kv: kv[0])
+        entry["leads"] = [lead for _, lead in ranked]
+        entry["leadCount"] = len(entry["leads"])
+        if entry["leadCount"]:
+            entry["reason"] = ""
+    lanes = briefing.get("laneBriefings") or []
+    summary = briefing.setdefault("summary", {})
+    summary["lanesBriefed"] = [e["lane"] for e in lanes if e.get("leadCount")]
+    summary["lanesEmpty"] = [e["lane"] for e in lanes if not e.get("leadCount")]
+    summary["leadCount"] = sum(int(e.get("leadCount") or 0) for e in lanes)
+    return briefing
+
+
+def _lead_key(get: Callable[[str], object], key: str, position: int, lead: dict,
+              *, in_lane: bool) -> tuple:
+    """Sort key for one lead; records its answers on the lead."""
+    from audit_core import jev
+
+    worth = cast("jev.Answer | None", get(f"{key}_worth"))
+    order = cast("jev.Answer | None", get(f"{key}_order"))
+    rec: dict = {}
+    worth_state = "unknown"
+    if worth is not None:
+        worth_state = jev.noul_state(worth)
+        rec["worth"] = worth.record(state=worth_state, heuristicValue=in_lane)
+    level: float | None = None
+    if order is not None:
+        level = float(order.value)
+        rec["order"] = order.record(heuristicValue=position if in_lane else "appendix")
+    if rec:
+        lead["jev"] = {**(lead.get("jev") or {}), **rec}
+    return (worth_state == "no", 0 if level is not None else 1, -(level or 0.0), position)

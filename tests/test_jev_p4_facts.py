@@ -96,8 +96,10 @@ def test_model_suppresses_the_false_fact_and_keeps_the_true_one(keyed, tmp_path)
     sup = res["jev"]["suppressedFacts"]
     assert [s["subject"] for s in sup] == ["swapVia() calls router"]
     assert sup[0]["jev"]["fact"]["state"] == "no"
-    # One request per candidate function, every fact kind in it.
-    assert all(len(q) == 10 for _, q in fake.calls)
+    # One request per candidate function, every fact kind in it (the other
+    # requests are the per-lane read-order ones, #3914).
+    fact_calls = [q for s, q in fake.calls if "attacker_controlled_call" in q]
+    assert fact_calls and all(len(q) == 10 for q in fact_calls)
     _ids_resolve(res, out.parent)
 
 
