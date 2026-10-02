@@ -5118,6 +5118,17 @@ class RedTeamCheck:
     question: str = ""
     category: str = ""
     relevant: bool = True
+    #: The typed-model answer to this check (6.5, #3824): ``yes`` (the
+    #: check's concern applies to this finding), ``no``, or ``unknown`` below
+    #: the confidence bar. The checklist was a prompt nothing answered, so it
+    #: was never a recorded result. A diagnostic for the agent and for 6B.5's
+    #: signals: it never changes a pocRun or ``poc.verified``, and
+    #: ``redTeamReason`` stays the agent's prose. ``probability`` and
+    #: ``decisionId`` travel with it. All three are absent from the artefact
+    #: when the model did not answer (:meth:`ExploitValidation.to_dict`).
+    answer: str = ""
+    probability: float = 0.0
+    decisionId: str = ""
 
 
 @dataclass
@@ -5149,6 +5160,10 @@ class IncentiveScreen:
     repeatable: str = ""
     scalesWithTvl: str = ""
     notes: str = ""
+    #: The typed-model repeatability answer (6.6, #3829) beside the label
+    #: rule it replaced. ``profitable`` is never a model question. Absent
+    #: when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5159,6 +5174,12 @@ class ValidatedCandidate:
     confidenceSignals: int = 0
     classificationValidated: bool = False
     notes: str = ""
+    #: The typed-model triage signal (6.7, #3833): the "is a runnable exploit
+    #: likely to demonstrate this?" Noul listed among the signals, and the
+    #: verdict-order Score. Recorded beside the count, never folded into it:
+    #: the weight stays at zero until bugbench has measured it. Absent when
+    #: the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5230,6 +5251,25 @@ class ExploitValidation(_Artefact):
     tenderlySimulations: list[TenderlySimulationResult] = field(
         default_factory=list
     )
+
+    def to_dict(self) -> dict:
+        d = _Artefact.to_dict(self)
+        # The 6.5 answer fields exist only beside a model answer, so a run
+        # without TYPESAFE_API_KEY writes the checklist bytes it always did.
+        # (#3824)
+        for cl in d.get("redTeamChecklists") or []:
+            if isinstance(cl, dict):
+                cl["checks"] = [
+                    {k: v for k, v in c.items()
+                     if c.get("answer") or k not in _RED_TEAM_ANSWER_KEYS}
+                    if isinstance(c, dict) else c
+                    for c in cl.get("checks") or []
+                ]
+        return d
+
+
+#: RedTeamCheck keys a keyless run never writes. (#3824)
+_RED_TEAM_ANSWER_KEYS = ("answer", "probability", "decisionId")
 
 
 # ── Phase 6C — Manual Exploit Development ────────────────────────────────

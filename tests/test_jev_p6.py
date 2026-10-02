@@ -225,3 +225,127 @@ def test_operator_false_vetoes_the_model(keyed, tmp_path):
         rec = c.economicsTemplate.jev["flashLoanAvailable"]
         assert "decisionId" not in rec and rec["vetoedBy"] == "operator"
     assert not any("flashLoanAvailable" in q for _s, q in fake.calls)
+
+
+# ── 6B: 6.5 red-team answers, 6.6 repeatability, 6.7 triage signal ─────────
+
+
+def _prep_dict(tmp_path) -> dict:
+    """A keyless 6A artefact, plus p4 findings.json where 6B looks for code."""
+    import os
+
+    key = os.environ.pop(jev.API_KEY_ENV, None)
+    try:
+        prep = _prep(tmp_path).to_dict()
+    finally:
+        if key is not None:
+            os.environ[jev.API_KEY_ENV] = key
+    p4 = tmp_path / "audit" / "p4_manual_review"
+    p4.mkdir(parents=True, exist_ok=True)
+    (p4 / "findings.json").write_text(json.dumps(FINDINGS))
+    return prep
+
+
+def _validate(tmp_path, prep):
+    from audit_core.phases.p6_exploit_development.semi_automated_validation import (
+        run_semi_automated_validation,
+    )
+
+    return run_semi_automated_validation(
+        _repo(tmp_path), prep, {"assumptions": ["the owner is trusted"]}, SCOPE,
+        output_dir=_out(tmp_path), skip_tools=True)
+
+
+def _6b_rule(name, q, state):
+    if name.startswith("redTeam_"):
+        return 0.9 if "trusted" in q["instructions"] else 0.1
+    if name == "repeatable":
+        return ("one-shot", 0.9)
+    if name == "provable":
+        return 0.8
+    if name == "verdictOrder":
+        return 3.0
+    return None
+
+
+def test_validation_keyless_writes_no_answer_fields(keyless, tmp_path):
+    ev = _validate(tmp_path, _prep_dict(tmp_path)).to_dict()
+    keys = _keys(ev)
+    assert not ({"answer", "probability", "decisionId", "jev"} & keys)
+
+
+def test_every_check_is_answered_and_resolves(keyed, tmp_path):
+    from audit_core.validate import validate_audit_output
+
+    prep = _prep_dict(tmp_path)
+    keyed(_6b_rule)
+    ev = _validate(tmp_path, prep).to_dict()
+    recs = _decisions(tmp_path)
+    for cl in ev["redTeamChecklists"]:
+        for check in cl["checks"]:
+            assert check["answer"] in {"yes", "no", "unknown"}
+            assert recs[check["decisionId"]]["consumer"].startswith(
+                f"p6_exploit_development/exploit-validation.json#"
+                f"redTeamChecklists[{cl['candidateId']}].checks[")
+    report = validate_audit_output(tmp_path / "audit")
+    assert not [i for i in report["issues"]
+                if i["severity"] == "error" and "red-team" in i["message"]]
+
+
+def test_validate_rejects_an_answer_without_a_decision_id(keyless, tmp_path):
+    from audit_core.validate import validate_audit_output
+
+    out = _out(tmp_path)
+    (out / "exploit-validation.json").write_text(json.dumps({"redTeamChecklists": [
+        {"candidateId": "CAND-001", "checks": [
+            {"question": "q", "category": "c", "relevant": True},
+            {"question": "q2", "category": "c", "relevant": True, "answer": "yes"},
+        ]}]}))
+    errors = [i for i in validate_audit_output(tmp_path / "audit")["issues"]
+              if i["severity"] == "error" and "red-team" in i["message"]]
+    assert len(errors) == 1 and errors[0]["path"] == "redTeamChecklists[0].checks[1]"
+
+
+def test_repeatable_carries_a_decision_and_profitable_is_untouched(keyless, tmp_path, monkeypatch):
+    from tests.jev_p2_stub import Fake
+
+    prep = _prep_dict(tmp_path)
+    off = _validate(tmp_path, prep).to_dict()
+    monkeypatch.setenv(jev.API_KEY_ENV, "k")
+    jev.set_transport(Fake(_6b_rule))
+    on = _validate(tmp_path, prep).to_dict()
+    assert [s["profitable"] for s in on["incentiveScreens"]] == \
+        [s["profitable"] for s in off["incentiveScreens"]]
+    for s in on["incentiveScreens"]:
+        assert s["repeatable"] == "unlikely"
+        assert s["jev"]["repeatable"]["repeatClass"] == "one-shot"
+        assert s["jev"]["repeatable"]["decisionId"].startswith("JEV-")
+    # Verdicts and signal counts are the keyless ones; the typed signal is
+    # listed beside them with its decision id.
+    assert [(v["verdict"], v["confidenceSignals"]) for v in on["validatedCandidates"]] == \
+        [(v["verdict"], v["confidenceSignals"]) for v in off["validatedCandidates"]]
+    for v in on["validatedCandidates"]:
+        assert v["jev"]["signals"]["provable"]["decisionId"].startswith("JEV-")
+
+
+def test_passing_and_not_implemented_runs_keep_their_verdicts(keyed, tmp_path):
+    from audit_core.models import CompilationResult, ExploitCandidate, PocRun
+    from audit_core.phases.p6_exploit_development.semi_automated_validation import (
+        jev_triage_signal,
+        triage_candidates,
+    )
+
+    keyed(lambda n, q, s: 0.01 if n == "provable" else (0.0 if n == "verdictOrder" else None))
+    cands = [ExploitCandidate(id="CAND-001", title="a", suggestedClassification="theft",
+                              privilegeFlag="untrusted", pocScaffoldPath="x.t.sol"),
+             ExploitCandidate(id="CAND-002", title="b", pocScaffoldPath="y.t.sol")]
+    runs = [PocRun(candidateId="CAND-001", status="passing"),
+            PocRun(candidateId="CAND-002", status="not-implemented")]
+    comps = [CompilationResult(candidateId="CAND-001", compiled=True, status="compiled")]
+    validated = triage_candidates(cands, [], comps, [], runs)
+    before = [(v.verdict, v.confidenceSignals) for v in validated]
+    jev_triage_signal(cands, [], validated, runs, repo=tmp_path, output_dir=_out(tmp_path))
+    assert [(v.verdict, v.confidenceSignals) for v in validated] == before
+    assert validated[0].verdict == "prove-worthy"
+    assert runs[1].status == "not-implemented"
+    assert all(v.jev["signals"]["provable"]["answer"] < 0.5 for v in validated)

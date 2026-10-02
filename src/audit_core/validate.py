@@ -25,6 +25,7 @@ of crashing three phases downstream.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass
 from importlib import resources
 from pathlib import Path
@@ -961,6 +962,73 @@ def _check_jev_decisions(output_dir: Path) -> list[ValidationIssue]:
     return issues
 
 
+#: Fields that are measured or proved, so no typed-model answer may be their
+#: consumer: a decision record naming one is a model answer written over
+#: evidence. ``linkage.verified`` and the transition counts are set only by an
+#: executed chain transition (#3696); a pocRun status and ``poc.verified`` only
+#: by a PoC run (#3531). (#3860, docs/jev-integration.md §2.5)
+_JEV_FORBIDDEN_CONSUMER_RE = re.compile(
+    r"(?:\blinkage\.(?:verified|refuted|assumed|unconstrained|transitions)\b"
+    r"|\bpoc\.verified\b|\bpocRuns\[[^\]]*\]\.status\b|\bmeasuredDeltas\b)")
+
+
+def _check_jev_p6(output_dir: Path) -> list[ValidationIssue]:
+    """The two Phase 6 typed-model rules ``_check_jev_decisions`` cannot see. (#3718)
+
+    * A red-team check carries its answer as ``answer`` / ``decisionId``
+      fields, not under a ``jev`` key (the issue gives the check its own answer
+      field). An answer with no decision id, or with an id nothing records, is
+      a model-origin claim nothing backs: an **error**. A checklist with no
+      answers at all (the model off) is fine. (#3824)
+    * No decision record may name a measured field as its consumer. (#3860)
+    """
+    import json as _json
+
+    from audit_core.jev import DECISIONS_FILE, load_decisions
+
+    issues: list[ValidationIssue] = []
+    root = Path(output_dir)
+    records = [r for r in load_decisions(root).get("decisions") or []
+               if isinstance(r, dict)]
+    known = {str(r.get("id")) for r in records}
+    for r in records:
+        target = str(r.get("consumer") or "")
+        if _JEV_FORBIDDEN_CONSUMER_RE.search(target):
+            issues.append(ValidationIssue(
+                severity="error", artefact=DECISIONS_FILE, path=str(r.get("id")),
+                message=(f"names {target} as its consumer. That field is measured "
+                         f"or proved (an executed transition, a PoC run), and a "
+                         f"typed-model answer is a ranking signal that must never "
+                         f"write it"),
+            ))
+    rel = "p6_exploit_development/exploit-validation.json"
+    try:
+        ev = _json.loads((root / rel).read_text(errors="replace"))
+    except (OSError, ValueError):
+        return issues
+    for ci, cl in enumerate((ev or {}).get("redTeamChecklists") or []
+                            if isinstance(ev, dict) else []):
+        if not isinstance(cl, dict):
+            continue
+        for ki, check in enumerate(cl.get("checks") or []):
+            if not isinstance(check, dict) or not check.get("answer"):
+                continue
+            did = str(check.get("decisionId") or "")
+            if not did or did not in known:
+                issues.append(ValidationIssue(
+                    severity="error", artefact=rel,
+                    path=f"redTeamChecklists[{ci}].checks[{ki}]",
+                    message=(
+                        "carries a red-team answer with no decision id"
+                        if not did else
+                        f"carries red-team decision id {did}, which has no "
+                        f"record in {DECISIONS_FILE}")
+                    + ". The answer claims a model origin that nothing on "
+                      "record backs",
+                ))
+    return issues
+
+
 def _check_phase_fanout(output_dir: Path) -> list[ValidationIssue]:
     """A phase that ran but recorded no specialist participation. (#3697)
 
@@ -1189,6 +1257,7 @@ def validate_audit_output(output_dir: Path) -> dict:
         + _check_phase_fanout(output_dir)
         + _check_tool_defects(output_dir)
         + _check_jev_decisions(output_dir)
+        + _check_jev_p6(output_dir)
         + _check_claim_contradictions(output_dir)
     )
     for pack_check in (
