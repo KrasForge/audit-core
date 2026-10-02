@@ -903,3 +903,84 @@ def target_skeleton(repo: Path | str | None, output_dir: Path | str | None = Non
             return ""
         parts.append(chunk)
     return "\n".join(parts)
+
+
+# ── Phase 3, the true-positive answer: rows 3.8, read by 3.9, 3.11, 3.14,
+# 3.15, 3.16 and 3.19 (#3715) ───────────────────────────────────────────────
+#
+# The true-positive Noul is asked once, by the p3 triage workflow, about every
+# static-analysis hit, and recorded on the triage row under
+# ``jev.truePositive``. Every later reader (cross-referencing, the correlation
+# ruleset, the review-queue additions, the synthesis queue, and any later phase
+# that reads ``triage.json``) reads that record rather than asking again, so
+# one decision id stands behind every use of the answer.
+
+TRUE_POSITIVE_KEY = "truePositive"
+
+
+def true_positive_question(key: str, detector: str, line: int) -> Noul:
+    """Row 3.8's Noul about the finding the state lists under *key*."""
+    return Noul(
+        f"Finding {key} ({detector or 'a detector'} at line {line}): does the "
+        f"code at that line have the defect the detector reports? Judge from "
+        f"the code in this state, not from the detector's name or the severity "
+        f"it assigned.",
+        true="the reported defect is present in this code",
+        false="the code does not have the reported defect",
+    )
+
+
+def _jev_of(row: Any) -> Mapping:
+    if isinstance(row, Mapping):
+        block = row.get("jev")
+    else:
+        block = getattr(row, "jev", None)
+    return block if isinstance(block, Mapping) else {}
+
+
+def true_positive_record(row: Any) -> dict | None:
+    """The recorded row 3.8 answer on a triage row (dict or dataclass), or None."""
+    rec = _jev_of(row).get(TRUE_POSITIVE_KEY)
+    return dict(rec) if isinstance(rec, Mapping) and rec.get("decisionId") else None
+
+
+def recorded_noul_state(record: Any) -> str:
+    """``yes`` / ``no`` / ``unknown`` from a recorded Noul (an ``Answer.record()``).
+
+    The same thresholds :func:`audit_core.jev.noul_state` applies to a live
+    answer, so a reader of another step's answer cannot read it more boldly.
+    """
+    if not isinstance(record, Mapping) or not record.get("decisionId"):
+        return "unknown"
+    try:
+        p = float(record.get("probability", 0.5))
+    except (TypeError, ValueError):
+        return "unknown"
+    if p >= jev.NOUL_YES:
+        return "yes"
+    if p <= jev.NOUL_NO:
+        return "no"
+    return "unknown"
+
+
+#: The machine-readable form row 3.19 writes into ``llmReasoning``.
+LLM_REASONING_RE = re.compile(r"\bjev:(JEV-[0-9a-f]{16})\b")
+
+
+def llm_reasoning_line(answer: jev.Answer) -> str:
+    """``jev:<id> truePositive p=<p> model=<version>`` for one recorded answer."""
+    return (f"jev:{answer.decisionId} {TRUE_POSITIVE_KEY} "
+            f"p={answer.probability:.4f} model={answer.modelVersion}")
+
+
+def with_llm_reasoning(existing: str, line: str) -> str:
+    """*line* in front of *existing*, never replacing it (the never-clobber rule)."""
+    existing = str(existing or "")
+    if not line or line in existing:
+        return existing
+    return f"{line}; {existing}" if existing else line
+
+
+def strip_llm_reasoning(text: str) -> str:
+    """*text* without the row 3.19 provenance line, for code that reads prose."""
+    return re.sub(r"jev:JEV-[0-9a-f]{16} \S+ p=[0-9.]+ model=\S+(; )?", "", str(text or ""))

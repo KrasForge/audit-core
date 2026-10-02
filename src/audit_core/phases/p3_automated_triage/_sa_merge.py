@@ -211,6 +211,17 @@ def merge_into(
     for key, value in incoming.items():
         if key in ("runs", "degraded", "degradedTools"):
             continue
+        if key == "jev" and isinstance(value, dict) and isinstance(out.get("jev"), dict):
+            # Two producers' typed-model records (3.2's rule categories, 3.3's
+            # scope answers) live side by side; a later producer adds its own
+            # rather than replacing the other's. (#3740, #3748)
+            block = dict(out["jev"])
+            for sub, rows in value.items():
+                prev = block.get(sub)
+                block[sub] = {**prev, **rows} if isinstance(prev, dict) and \
+                    isinstance(rows, dict) else rows
+            out["jev"] = block
+            continue
         if value or key not in out:
             out[key] = value
     out["degraded"] = bool(existing.get("degraded")) or bool(incoming.get("degraded"))
@@ -251,8 +262,15 @@ def drop_out_of_scope_findings(data: dict, scope: dict | None = None) -> dict:
     whose audited contracts live under `test/`, while retaining 863 on the
     generated tree the same scope.json lists as `outOfScope`. (#3514)
     """
+    from audit_core import jev
     from audit_core.sol_scope import out_of_scope_finding
 
+    # p0's per-file "is this audited target code?" answer (row 0.2) replaces
+    # the directory-name guess, read from scope.json under the decision id p0
+    # recorded. Only with the model on and an answer on record; otherwise this
+    # loop is the one it was. (#3748)
+    typed = jev.enabled() and bool((scope or {}).get("jev"))
+    records: dict[str, dict] = {}
     dropped = 0
     reasons: dict[str, int] = {}
     for run in data.get("runs") or []:
@@ -264,6 +282,13 @@ def drop_out_of_scope_findings(data: dict, scope: dict | None = None) -> dict:
                 out_of_scope_finding(finding.get("file", ""), scope)
                 if isinstance(finding, dict) else ""
             )
+            if typed and isinstance(finding, dict):
+                from audit_core.phases.p3_automated_triage.jev_p3 import scope_drop
+
+                path = str(finding.get("file", "") or "")
+                reason, rec = scope_drop(scope, path, reason)
+                if rec is not None:
+                    records[path] = rec
             if reason:
                 dropped += 1
                 reasons[reason] = reasons.get(reason, 0) + 1
@@ -286,6 +311,10 @@ def drop_out_of_scope_findings(data: dict, scope: dict | None = None) -> dict:
     for key, count in reasons.items():
         merged[key] = _as_count(merged.get(key)) + count
     data["outOfScopeDropReasons"] = dict(sorted(merged.items()))
+    if records:
+        block = dict(data.get("jev") or {})
+        block["inScope"] = {**dict(block.get("inScope") or {}), **records}
+        data["jev"] = block
     return data
 
 

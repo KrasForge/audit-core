@@ -3067,7 +3067,7 @@ async def fp_classification(
         run_fp_classification,
     )
 
-    _r, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p3 = o / "p3_automated_triage"
     result = run_fp_classification(
         _upstream(o, "p3_automated_triage", "triage.json"),
@@ -3075,6 +3075,7 @@ async def fp_classification(
         _upstream(o, "p1_fingerprinting", "actors.json"),
         threat_model=_upstream(o, "p2_threat_modeling", "threat-model.json"),
         output_dir=p3,
+        repo=r,
     )
     return await _write_and_return(p3 / "triage.json", result.to_dict(), ctx)
 
@@ -3091,7 +3092,7 @@ async def triage_output(
         run_triage_output,
     )
 
-    _r, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p3 = o / "p3_automated_triage"
     result = run_triage_output(
         _upstream(o, "p3_automated_triage", "triage.json"),
@@ -3117,7 +3118,7 @@ async def triage_output(
         _upstream(o, "p2_threat_modeling", "invariants.json"),
         _upstream(o, "p1_fingerprinting", "value-flow.json"),
         graph_analysis=_upstream(o, "p1_fingerprinting", "graph-analysis.json"),
-        output_dir=p3)
+        output_dir=p3, repo=r)
     # The gate stamp is carried onto the synthesis too, which is what keeps
     # this fix from being worse than the bug it closes: an unstamped synthesis
     # built on absent upstreams ships `reviewPriorityQueue: []`,
@@ -3586,7 +3587,7 @@ async def triage_workflow(
     # scope.json outranks the test/mock path guess. (#3514)
     triage_result = run_triage_workflow(
         sa, tm, fp, atk, output_dir=p3,
-        scope=_upstream(o, "p0_scoping", "scope.json"),
+        scope=_upstream(o, "p0_scoping", "scope.json"), repo=r,
     )
     triage_dict = triage_result.to_dict()
 
@@ -3599,7 +3600,7 @@ async def triage_workflow(
 
     # 3.2.3 — FP classification (context-aware dismissals)
     triage_result = run_fp_classification(
-        triage_dict, fp, act, threat_model=tm, output_dir=p3,
+        triage_dict, fp, act, threat_model=tm, output_dir=p3, repo=r,
     )
     triage_dict = triage_result.to_dict()
 
@@ -3636,7 +3637,8 @@ async def correlate(
     p3 = o / "p3_automated_triage"
     sa = _upstream(o, "p3_automated_triage", "static-analysis.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
-    result = run_correlation(sa or None, tm or None)
+    result = run_correlation(sa or None, tm or None,
+                             triage=_upstream(o, "p3_automated_triage", "triage.json") or None)
     return await _write_and_return(p3 / "correlation.json", result.to_dict(), ctx)
 
 
@@ -3804,7 +3806,7 @@ async def known_exploit_matching(
     ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
     result = run_known_exploit_matching(
         triage, atk, composability=comp, value_flow=vf,
-        graph_analysis_data=ga, output_dir=p3,
+        graph_analysis_data=ga, output_dir=p3, repo=r,
     )
     return await _write_and_return(
         p3 / "known-exploit-matches.json", result.to_dict(), ctx,

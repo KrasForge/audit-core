@@ -4183,11 +4183,11 @@ def _cmd_triage_output(args: argparse.Namespace) -> None:
     # `triage.json` is written FIRST and the synthesis is best-effort after it:
     # the queue is the artifact p4 cannot proceed without, and a synthesis that
     # raises on an odd upstream must not take it down. (#3482)
-    _run_phase3_synthesis(output_dir, result.to_dict(), stamp)
+    _run_phase3_synthesis(output_dir, result.to_dict(), stamp, repo=repo)
 
 
 def _run_phase3_synthesis(
-    output_dir: Path, triage: dict, stamp: dict,
+    output_dir: Path, triage: dict, stamp: dict, *, repo: Path | None = None,
 ) -> None:
     """Write ``phase3-synthesis.json`` beside ``triage.json``. (#3482)
 
@@ -4220,6 +4220,7 @@ def _run_phase3_synthesis(
         _read_json_or_none(p1 / "value-flow.json") or {},
         graph_analysis=_read_json_or_none(p1 / "graph-analysis.json"),
         output_dir=p3,
+        repo=repo,
     )
     if INCOMPLETE_KEY in stamp:
         synthesis[INCOMPLETE_KEY] = stamp[INCOMPLETE_KEY]
@@ -4258,6 +4259,7 @@ def _cmd_fp_classification(args: argparse.Namespace) -> None:
         triage, fingerprint, actors,
         threat_model=threat_model,
         output_dir=triage_dir,
+        repo=repo,
     )
 
     triage_path = triage_dir / "triage.json"
@@ -4356,7 +4358,7 @@ def _cmd_triage_workflow(args: argparse.Namespace) -> None:
     )
     result = run_triage_workflow(
         static_analysis, threat_model, fingerprint, attack_surface,
-        output_dir=triage_dir, scope=scope,
+        output_dir=triage_dir, scope=scope, repo=repo,
     )
 
     triage_path = triage_dir / "triage.json"
@@ -4382,7 +4384,12 @@ def _cmd_correlate(args: argparse.Namespace) -> None:
         args.threat_model, output_dir / "p2_threat_modeling" / "threat-model.json",
         None, "threat-model.json",
     )
-    result = run_correlation(static_analysis or None, threat_model or None)
+    # The triage rows carry the true-positive answer (row 3.8) the ruleset
+    # reads as a per-finding fact; absent, or with the model off, nothing
+    # changes. (#3822)
+    triage_rows = _load_json(None, triage_dir / "triage.json", None, "triage.json")
+    result = run_correlation(static_analysis or None, threat_model or None,
+                             triage=triage_rows or None)
     _emit(triage_dir / "correlation.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
@@ -6344,7 +6351,7 @@ def _cmd_known_exploits(args: argparse.Namespace) -> None:
     result = run_known_exploit_matching(
         triage or {}, attack_surface or {}, composability=composability or None,
         value_flow=value_flow or None, graph_analysis_data=graph_analysis or None,
-        output_dir=p3_dir,
+        output_dir=p3_dir, repo=repo,
     )
     _emit(p3_dir / "known-exploit-matches.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))

@@ -1226,6 +1226,17 @@ def run_coverage_analysis(
 
     # Prioritise
     review_targets = prioritise_review_targets(zero_cov, low_branch, attack_surface, happy_path)
+    # The filename substring ranked an uncovered view in FeeMath.sol above an
+    # uncovered withdraw in a neutrally named file. With the typed model on,
+    # each target's uncovered bodies are scored instead, and the substring
+    # value is kept beside the answer. Off, the list is untouched. (#3839)
+    from audit_core import jev
+
+    if jev.enabled():
+        from audit_core.phases.p3_automated_triage.jev_p3 import score_blind_spots
+
+        review_targets = score_blind_spots(
+            repo, review_targets, zero_cov_functions, output_dir=output_dir)
     _log(f"review targets: {len(review_targets)}")
 
     # Build result

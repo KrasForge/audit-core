@@ -10,9 +10,14 @@ into confirmed leads, suspicious items, and dismissed false positives.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from audit_core.exploit_chaining import SEVERITY_RANK as _CANONICAL_RANK
+from audit_core.jev import enabled as _jev_enabled
+from audit_core.jev import noul_state as _jev_noul_state
+from audit_core.jev_questions import TRUE_POSITIVE_KEY
 from audit_core.models import (
     ConfirmedLead,
     DismissedItem,
@@ -141,9 +146,45 @@ def _severity_rank(severity: str) -> int:
 _LINE_BUCKET = 50
 
 
+#: ``(a, b) -> the recorded same-defect answer`` for two findings, or None. (#3760)
+PairAnswer = Callable[[Any, Any], Any]
+
+
+def _pair_state(pair_answer: PairAnswer | None, a: Any, b: Any) -> tuple[str | None, Any]:
+    """``(yes | no | None, answer)`` for a pair; None is undecided or not asked."""
+    if pair_answer is None:
+        return None, None
+    from audit_core import jev
+
+    ans = pair_answer(a, b)
+    if ans is None:
+        return None, None
+    st = jev.noul_state(ans)
+    return (None if st == "unknown" else st), ans
+
+
+def _note_pair(store: Any, other: Any, ans: Any, heuristic: str) -> None:
+    """Record a same-defect answer on *store* (a finding dict or a row)."""
+    if ans is None:
+        return
+    from audit_core.phases.p3_automated_triage.jev_p3 import finding_ref
+
+    rec = ans.record(other=finding_ref(other), heuristicValue=heuristic)
+    if isinstance(store, dict):
+        bucket = store.setdefault("_jev", {}).setdefault("sameDefect", [])
+    else:
+        block = dict(store.jev or {})
+        bucket = block.setdefault("sameDefect", [])
+        store.jev = block
+    if rec not in bucket:
+        bucket.append(rec)
+
+
 def assign_correlation_groups(
     confirmed: list[ConfirmedLead],
     suspicious: list[SuspiciousItem],
+    *,
+    pair_answer: PairAnswer | None = None,
 ) -> None:
     """Assign ``correlationGroup`` to findings sharing
     ``(normalizedFile, lineBucket, dasp10Category)`` that at least two
@@ -175,10 +216,67 @@ def assign_correlation_groups(
 
     multi_groups = {k for k, tools in group_tools.items() if len(tools) >= 2}
 
+    if pair_answer is not None:
+        _assign_groups_with_answers(all_items, _key, pair_answer)
+        return
+
     for item in all_items:
         key = _key(item)
         if key is not None and key in multi_groups:
             item.correlationGroup = key
+
+
+def _assign_groups_with_answers(items: list, key_of: Callable, pair_answer: PairAnswer) -> None:
+    """Correlation groups where the same-defect answers decide the edges. (#3760)
+
+    The heuristic edge (same file, same 50-line bucket, same category) stands
+    unless the pair was answered ``no``; a pair answered ``yes`` is an edge
+    whatever its bucket, which is what heals a bug sitting on a bucket edge
+    (#1051). A group still needs two distinct tools, so corroboration keeps its
+    meaning. The heuristic verdict is recorded beside each answer.
+    """
+    from audit_core.phases.p3_automated_triage.jev_p3 import PAIR_WINDOW
+
+    parent = list(range(len(items)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(x: int, y: int) -> None:
+        rx, ry = find(x), find(y)
+        if rx != ry:
+            parent[max(rx, ry)] = min(rx, ry)
+
+    keys = [key_of(it) for it in items]
+    for i in range(len(items)):
+        for j in range(i + 1, len(items)):
+            a, b = items[i], items[j]
+            if not a.file or a.file != b.file:
+                continue
+            heuristic_edge = keys[i] is not None and keys[i] == keys[j]
+            if not heuristic_edge and abs(int(a.line) - int(b.line)) > PAIR_WINDOW:
+                continue
+            verdict, ans = _pair_state(pair_answer, a, b)
+            if ans is not None:
+                h = "same-group" if heuristic_edge else "different-group"
+                _note_pair(a, b, ans, h)
+                _note_pair(b, a, ans, h)
+            if verdict == "yes" or (heuristic_edge and verdict != "no"):
+                union(i, j)
+    comps: dict[int, list[int]] = {}
+    for i in range(len(items)):
+        comps.setdefault(find(i), []).append(i)
+    for members in comps.values():
+        if len(members) < 2 or len({items[m].tool for m in members if items[m].tool}) < 2:
+            continue
+        first = min(members, key=lambda m: (int(items[m].line), m))
+        lead = items[first]
+        gid = keys[first] or f"{lead.file}:{int(lead.line) // _LINE_BUCKET}:{lead.category}"
+        for m in members:
+            items[m].correlationGroup = gid
 
 
 # ── flatten & sort ─────────────────────────────────────────────────────────
@@ -223,7 +321,12 @@ def sort_findings(findings: list[dict]) -> list[dict]:
 
 # ── deduplication ──────────────────────────────────────────────────────────
 
-def deduplicate_findings(findings: list[dict]) -> list[dict]:
+def deduplicate_findings(
+    findings: list[dict],
+    *,
+    category_of: Callable[[dict], str] | None = None,
+    pair_answer: PairAnswer | None = None,
+) -> list[dict]:
     """Deduplicate findings by (file, line, DASP-10 category).
 
     One root cause reported by several tools/detectors — Slither ``reentrancy-eth``
@@ -231,21 +334,64 @@ def deduplicate_findings(findings: list[dict]) -> list[dict]:
     (the highest-severity one) rather than surviving as cross-tool duplicates that
     inflate counts. Findings with no DASP-10 category keep their detector in the
     key so unrelated informational findings at the same line are not merged. (#1053)
+
+    *category_of* and *pair_answer* are the typed-model hooks (#3753, #3760):
+    the category the key uses, and the same-defect answer for two hits. A pair
+    answered ``no`` is kept as two findings even when the key collides; a pair
+    answered ``yes`` merges even across keys. Without them this is unchanged.
     """
     seen: dict[tuple[str, int, str], dict] = {}
+    distinct: list[dict] = []
     for f in findings:
-        dasp = classify_dasp10(f.get("detector", ""))
+        if category_of is not None:
+            dasp = category_of(f)
+        else:
+            dasp = classify_dasp10(f.get("detector", ""))
         category = dasp if dasp != "DASP-10: Unknown" else f.get("detector", "")
         key = (f.get("file", ""), f.get("line", 0), category)
         if key in seen:
             existing = seen[key]
-            if _severity_rank(f.get("severity", "")) < _severity_rank(
-                existing.get("severity", "")
-            ):
-                seen[key] = f
+            verdict, ans = _pair_state(pair_answer, f, existing)
+            if verdict == "no":
+                _note_pair(f, existing, ans, "duplicate")
+                distinct.append(f)
+                continue
+            winner, loser = (f, existing) if _severity_rank(f.get("severity", "")) < \
+                _severity_rank(existing.get("severity", "")) else (existing, f)
+            _note_pair(winner, loser, ans, "duplicate")
+            seen[key] = winner
         else:
             seen[key] = f
-    return list(seen.values())
+    kept = list(seen.values()) + distinct
+    if pair_answer is None:
+        return kept
+    return _merge_answered_duplicates(kept, pair_answer)
+
+
+def _merge_answered_duplicates(findings: list[dict], pair_answer: PairAnswer) -> list[dict]:
+    """Merge the pairs answered ``yes`` that the line/category key kept apart."""
+    from audit_core.phases.p3_automated_triage.jev_p3 import PAIR_WINDOW
+
+    dropped: set[int] = set()
+    for i, a in enumerate(findings):
+        if id(a) in dropped:
+            continue
+        for b in findings[i + 1:]:
+            if id(b) in dropped or a.get("file", "") != b.get("file", ""):
+                continue
+            if abs(int(a.get("line", 0) or 0) - int(b.get("line", 0) or 0)) > PAIR_WINDOW:
+                continue
+            verdict, ans = _pair_state(pair_answer, a, b)
+            if verdict != "yes":
+                continue
+            loser = b if _severity_rank(a.get("severity", "")) <= \
+                _severity_rank(b.get("severity", "")) else a
+            winner = a if loser is b else b
+            _note_pair(winner, loser, ans, "distinct")
+            dropped.add(id(loser))
+            if loser is a:
+                break
+    return [f for f in findings if id(f) not in dropped]
 
 
 #: How many lines apart two cross-source findings for the same shape may sit and
@@ -261,7 +407,9 @@ def _source_layer(tool: str) -> str:
         ("semgrep-custom/", "slither-custom/")) else "floor"
 
 
-def collapse_cross_source_duplicates(findings: list[dict]) -> list[dict]:
+def collapse_cross_source_duplicates(
+    findings: list[dict], *, pair_answer: PairAnswer | None = None,
+) -> list[dict]:
     """Collapse a semgrep/slither complement and its Python-floor twin. (#1935)
 
     A single root cause is often reported once by a category-gated semgrep rule
@@ -301,7 +449,15 @@ def collapse_cross_source_duplicates(findings: list[dict]) -> list[dict]:
                 if abs(int(fi.get("line", 0)) - int(fj.get("line", 0))) > \
                         _CROSS_SOURCE_LINE_WINDOW:
                     continue
+                # A pair the typed model answered "different defects" is not
+                # a twin, whatever the shape table says. (#3760)
+                verdict, ans = _pair_state(pair_answer, fi, fj)
+                if verdict == "no":
+                    _note_pair(fi, fj, ans, "duplicate")
+                    _note_pair(fj, fi, ans, "duplicate")
+                    continue
                 loser = _cross_source_loser(fi, fj, authority)
+                _note_pair(fj if loser is fi else fi, loser, ans, "duplicate")
                 dropped.add(id(loser))
                 if loser is fi:
                     break  # fi is gone; move to the next i
@@ -575,6 +731,165 @@ def _is_critical_function(finding: dict, review_queue: list[dict]) -> bool:
     return _matches_review_queue(file_path, _review_queue_tokens(review_queue))
 
 
+# ── typed-model hooks (rows 3.1, 3.4-3.9, 3.19; #3715) ─────────────────────
+#
+# Each hook runs only when `_ask_typed_model` returned answers, which needs the
+# key, the repo and at least one answer. Each one keeps the heuristic verdict
+# beside the answer, and none promotes a row on its own.
+
+_TP = TRUE_POSITIVE_KEY
+
+
+def _index_of(f: Any) -> int | None:
+    i = f.get("_jev_i") if isinstance(f, dict) else None
+    return i if isinstance(i, int) else None
+
+
+def _ask_typed_model(raw: list[dict], scope: dict | None, repo: Path | None,
+                     output_dir: Path | None):
+    """Ask rows 3.1 and 3.4-3.8 about every raw hit, and apply 3.1 and 3.4.
+
+    The severity (3.1) and the DASP category (3.4) are applied here, before
+    sort and dedup, because both are what those steps key on. Each replaces
+    the lookup only when its confidence clears the bar; the lookup value is
+    kept beside it as ``heuristicValue`` and the tool's own label as
+    ``rawSeverity``. Returns ``None`` when there is nothing to apply, so the
+    caller takes today's path.
+    """
+    if repo is None or not _jev_enabled():
+        return None
+    from audit_core.phases.p3_automated_triage.jev_p3 import ask_triage, choice_override
+
+    benign_rules: dict[int, str] = {}
+    for i, f in enumerate(raw):
+        f["_jev_i"] = i
+        parts: list[str] = []
+        if _is_test_file(str(f.get("file", "") or ""), scope):
+            parts.append("a test, mock or script file (its path looks like test code)")
+        reason = _match_fp_rule(f)
+        if reason:
+            parts.append(reason)
+        if parts:
+            benign_rules[i] = "; or ".join(parts)
+    answers = ask_triage(repo, raw, benign_rules=benign_rules, output_dir=output_dir)
+    if not answers.per and not answers.pairs:
+        for f in raw:
+            f.pop("_jev_i", None)
+        return None
+    for i, f in enumerate(raw):
+        sev = answers.get(i, "severity")
+        if sev is not None:
+            heuristic = str(f.get("severity", "") or "")
+            value, rec = choice_override(sev, heuristic)
+            rec["rawSeverity"] = str(f.get("rawSeverity", "") or "")
+            f["severity"] = value
+            f.setdefault("_jev", {})["severity"] = rec
+        cat = answers.get(i, "category")
+        if cat is not None:
+            value, rec = choice_override(cat, classify_dasp10(str(f.get("detector", "") or "")))
+            f["_dasp"] = value
+            f.setdefault("_jev", {})["category"] = rec
+    return answers
+
+
+def _typed_test_dismissal(f: dict, file_path: str, scope: dict | None, benign: Any) -> bool:
+    """Row 3.6, test half: dismiss a test-path hit only on an answer that says so.
+
+    p0's per-file answer (row 0.2) decides first: ``yes`` (target code) keeps
+    the hit, ``no`` dismisses it. Otherwise the benign-pattern answer must be
+    ``yes``. With neither answer the path test stands, as before. The path
+    verdict is kept as ``heuristicValue``. (#3771, #3514)
+    """
+    from audit_core.phases.p3_automated_triage.jev_p3 import scope_answer
+
+    p0_state, p0_rec = scope_answer(scope, file_path)
+    if benign is None and p0_rec is None:
+        return True
+    b_state = _jev_noul_state(benign) if benign is not None else "unknown"
+    if p0_state == "yes":
+        dismiss = False
+    else:
+        dismiss = p0_state == "no" or b_state == "yes"
+    block = f.setdefault("_jev", {})
+    if benign is not None:
+        block["benign"] = benign.record(heuristicValue="test/mock path", applied=not dismiss)
+    if p0_rec is not None:
+        block["inScope"] = {**p0_rec, "heuristicValue": "test/mock path"}
+    return dismiss
+
+
+def _typed_fp_rule(f: dict, fp_reason: str, benign: Any) -> str | None:
+    """Row 3.6, rule half: a matched FP rule dismisses only on a ``yes``. (#3771)"""
+    if benign is None:
+        return fp_reason
+    keep = _jev_noul_state(benign) == "yes"
+    f.setdefault("_jev", {})["benign"] = benign.record(heuristicValue=fp_reason, applied=not keep)
+    return fp_reason if keep else None
+
+
+def _typed_informational(f: dict, style: Any) -> bool:
+    """Row 3.7: the style/gas answer in place of the detector-name substrings.
+
+    A tool's own informational label, and its High/Medium/Critical label, are
+    respected exactly as :func:`_is_informational` respects them; only the
+    rows that function decides from the name are decided by the answer, and
+    an ``unknown`` answer leaves the name test standing. (#3777)
+    """
+    from audit_core.phases.p3_automated_triage.cross_referencing import is_style_or_gas
+
+    sev = str(f.get("severity", "") or "").lower().strip()
+    if sev in ("informational", "info", "optimization"):
+        return True
+    if sev in ("high", "critical", "medium"):
+        return False
+    heuristic = is_style_or_gas(str(f.get("detector") or ""))
+    if style is None:
+        return heuristic
+    st = _jev_noul_state(style)
+    return heuristic if st == "unknown" else st == "yes"
+
+
+def _typed_confidence(s: SuspiciousItem, f: dict | None, answers: Any) -> None:
+    """Row 3.9: fold the true-positive probability into the confidence."""
+    from audit_core.phases.p3_automated_triage.jev_p3 import combine_suspicious_confidence
+
+    i = _index_of(f)
+    if i is None:
+        return
+    tp = answers.get(i, _TP)
+    if tp is None:
+        return
+    heuristic = s.confidence
+    s.confidence = combine_suspicious_confidence(heuristic, tp, answers.get(i, "styleGas"))
+    f.setdefault("_jev", {})["confidence"] = tp.record(heuristicValue=heuristic)
+
+
+def _stamp(row: Any, f: dict | None, bucket: str, answers: Any) -> None:
+    """Rows 3.8 and 3.19: the records and the llmReasoning line on one row."""
+    from audit_core.phases.p3_automated_triage.cross_referencing import is_style_or_gas
+    from audit_core.phases.p3_automated_triage.jev_p3 import stamp_row
+
+    i = _index_of(f)
+    if f is None or i is None:
+        return
+    live = answers.per.get(i, {})
+    recs: dict = {k: v for k, v in (f.get("_jev") or {}).items() if k != "heldBack"}
+    style = live.get("styleGas")
+    if style is not None:
+        recs["styleGas"] = style.record(
+            heuristicValue=is_style_or_gas(str(f.get("detector") or "")))
+    tp = live.get(_TP)
+    if tp is not None:
+        recs[_TP] = tp.record(heuristicValue=bucket, state=_jev_noul_state(tp))
+    pairs = list((row.jev or {}).get("sameDefect") or [])
+    for rec in recs.pop("sameDefect", []):
+        if rec not in pairs:
+            pairs.append(rec)
+    if pairs:
+        recs["sameDefect"] = pairs
+    stamp_row(row, {_TP: tp}, recs)
+
+
 # ── orchestrator ───────────────────────────────────────────────────────────
 
 def run_triage_workflow(
@@ -585,6 +900,7 @@ def run_triage_workflow(
     *,
     output_dir: Path | None = None,
     scope: dict | None = None,
+    repo: Path | None = None,
 ) -> Triage:
     """Phase 3.2.1 — triage workflow.
 
@@ -593,6 +909,10 @@ def run_triage_workflow(
     - **suspicious**: high/medium severity, no clear FP match
     - **dismissed**: matches a known false-positive pattern
     - **extraReviewTargets**: findings in files not on the review queue
+
+    *repo* is the target source. With it, and with the typed model on, every
+    hit is also asked the questions of rows 3.1 and 3.4 to 3.8
+    (:func:`jev_p3.ask_triage`); without either, nothing here changes. (#3715)
 
     Returns a :class:`Triage`.
     """
@@ -609,16 +929,32 @@ def run_triage_workflow(
 
     _log(f"raw findings: {len(raw)}")
 
+    # ── typed-model answers (rows 3.1, 3.4-3.8), asked before dedup ─────
+    # Off, `answers` is None and every hook below is None: the path is the
+    # one this function took before the model existed. (#3715)
+    answers = _ask_typed_model(raw, scope, repo, output_dir)
+    pair_answer = category_of = None
+    if answers is not None:
+        def pair_answer(a, b):  # noqa: E306 - closes over this run's answers
+            ia, ib = _index_of(a), _index_of(b)
+            if ia is None or ib is None:
+                return None
+            return answers.pairs.get(frozenset((ia, ib)))
+
+        def category_of(f):  # noqa: E306
+            return f.get("_dasp") or classify_dasp10(f.get("detector", ""))
+
     sorted_findings = sort_findings(raw)
-    deduped = deduplicate_findings(sorted_findings)
+    deduped = deduplicate_findings(
+        sorted_findings, category_of=category_of, pair_answer=pair_answer)
     # Cross-source collapse: a semgrep/slither complement and its Python-floor
     # twin describe one root cause — merge them so triage counts it once. (#1935)
-    deduped = collapse_cross_source_duplicates(deduped)
+    deduped = collapse_cross_source_duplicates(deduped, pair_answer=pair_answer)
     _log(f"after dedup: {len(deduped)} (removed {len(raw) - len(deduped)} duplicates)")
 
     # ── DASP-10 tag each finding ────────────────────────────────────────
     for f in deduped:
-        f["dasp10"] = classify_dasp10(f.get("detector", ""))
+        f["dasp10"] = f.get("_dasp") or classify_dasp10(f.get("detector", ""))
 
     # ── gather context ──────────────────────────────────────────────────
     risk_clusters = threat_model.get("riskClusters", [])
@@ -642,28 +978,52 @@ def run_triage_workflow(
     # the bundled reason string. (#1846)
     susp_severity_rank: dict[int, int] = {}
 
+    # Typed-model provenance per row: the finding each row came from, and the
+    # heuristic bucket it would have taken, for the records written below.
+    row_finding: dict[int, dict] = {}
+    heuristic_bucket: dict[int, str] = {}
+
+    def _emit(row, f, bucket):  # noqa: E306 - local bookkeeping only
+        if answers is not None:
+            row_finding[id(row)] = f
+            heuristic_bucket[id(row)] = f.get("_jev", {}).get("heldBack") or bucket
+        return row
+
     for f in deduped:
         file_path = f.get("file", "")
+        style_ans = benign_ans = tp_ans = None
+        if answers is not None and _index_of(f) is not None:
+            i = _index_of(f)
+            style_ans = answers.get(i, "styleGas")
+            benign_ans = answers.get(i, "benign")
+            tp_ans = answers.get(i, _TP)
 
         # 1. Dismiss test/mock files
-        if _is_test_file(file_path, scope):
-            dismissed.append(DismissedItem(
+        is_test = _is_test_file(file_path, scope)
+        if is_test and answers is not None:
+            is_test = _typed_test_dismissal(f, file_path, scope, benign_ans)
+        if is_test:
+            dismissed.append(_emit(DismissedItem(
                 detector=f.get("detector", ""),
                 file=file_path,
                 line=f.get("line", 0),
                 dismissalReason="Finding in test/mock file",
-            ))
+            ), f, "dismissed"))
             continue
 
         # 2. Check known FP patterns
         fp_reason = _match_fp_rule(f)
-        if fp_reason and _is_informational(f):
-            dismissed.append(DismissedItem(
+        if fp_reason and answers is not None:
+            fp_reason = _typed_fp_rule(f, fp_reason, benign_ans)
+        informational = _is_informational(f) if answers is None else \
+            _typed_informational(f, style_ans)
+        if fp_reason and informational:
+            dismissed.append(_emit(DismissedItem(
                 detector=f.get("detector", ""),
                 file=file_path,
                 line=f.get("line", 0),
                 dismissalReason=fp_reason,
-            ))
+            ), f, "dismissed"))
             continue
 
         # 3. Check risk cluster match
@@ -679,7 +1039,15 @@ def run_triage_workflow(
         sev_rank = _severity_rank(f.get("severity", ""))
         dasp_category = f.get("dasp10", "")
 
-        if cluster or (is_critical and sev_rank <= 1):
+        promote = bool(cluster or (is_critical and sev_rank <= 1))
+        if promote and tp_ans is not None and _jev_noul_state(tp_ans) == "no":
+            # The promotion signals and the true-positive answer must agree:
+            # a confident "not a bug" holds the heuristic promotion back, and
+            # the row takes the bucket it would take without one. It never
+            # promotes on its own. (#3783)
+            f.setdefault("_jev", {})["heldBack"] = "confirmed"
+            promote = False
+        if promote:
             reason_parts = []
             if cluster:
                 reason_parts.append(f"matches risk cluster '{cluster}'")
@@ -687,7 +1055,7 @@ def run_triage_workflow(
                 reason_parts.append("affects critical function")
             if in_zero_cov:
                 reason_parts.append("in zero-coverage area")
-            confirmed.append(ConfirmedLead(
+            confirmed.append(_emit(ConfirmedLead(
                 detector=f.get("detector", ""),
                 file=file_path,
                 line=f.get("line", 0),
@@ -698,7 +1066,7 @@ def run_triage_workflow(
                 reason="; ".join(reason_parts),
                 category=dasp_category,
                 tool=f.get("tool", ""),
-            ))
+            ), f, "confirmed"))
         elif sev_rank <= 1:
             # High/Medium without cluster match — suspicious
             reason = "high/medium finding"
@@ -713,22 +1081,22 @@ def run_triage_workflow(
                 category=dasp_category,
                 tool=f.get("tool", ""),
             )
-            suspicious.append(item)
+            suspicious.append(_emit(item, f, "suspicious"))
             susp_severity_rank[id(item)] = sev_rank
         elif fp_reason:
-            dismissed.append(DismissedItem(
+            dismissed.append(_emit(DismissedItem(
                 detector=f.get("detector", ""),
                 file=file_path,
                 line=f.get("line", 0),
                 dismissalReason=fp_reason,
-            ))
-        elif _is_informational(f):
-            dismissed.append(DismissedItem(
+            ), f, "dismissed"))
+        elif informational:
+            dismissed.append(_emit(DismissedItem(
                 detector=f.get("detector", ""),
                 file=file_path,
                 line=f.get("line", 0),
                 dismissalReason="Informational/optimization: low priority",
-            ))
+            ), f, "dismissed"))
         else:
             # Low severity, no FP match — suspicious
             reason = "low severity, no clear FP match"
@@ -743,7 +1111,7 @@ def run_triage_workflow(
                 category=dasp_category,
                 tool=f.get("tool", ""),
             )
-            suspicious.append(item)
+            suspicious.append(_emit(item, f, "suspicious"))
             susp_severity_rank[id(item)] = sev_rank
 
         # Track extra review targets — files not on existing review queue.
@@ -766,7 +1134,12 @@ def run_triage_workflow(
         ))
 
     # ── root-cause correlation ──────────────────────────────────────────
-    assign_correlation_groups(confirmed, suspicious)
+    row_pair_answer = None
+    if answers is not None:
+        def row_pair_answer(a, b):  # noqa: E306
+            fa, fb = row_finding.get(id(a)), row_finding.get(id(b))
+            return None if fa is None or fb is None else pair_answer(fa, fb)
+    assign_correlation_groups(confirmed, suspicious, pair_answer=row_pair_answer)
 
     # ── heuristic confidence scoring for suspicious items ───────────────
     # The in-scope list lives at ``fingerprint["scope"]["contracts"]``; reading
@@ -824,6 +1197,12 @@ def run_triage_workflow(
             conf += 0.15
 
         s.confidence = min(conf, 1.0)
+        if answers is not None:
+            _typed_confidence(s, row_finding.get(id(s)), answers)
+
+    if answers is not None:
+        for row in (*confirmed, *suspicious, *dismissed):
+            _stamp(row, row_finding.get(id(row)), heuristic_bucket.get(id(row), ""), answers)
 
     _log(
         f"classified: {len(confirmed)} confirmed, "
