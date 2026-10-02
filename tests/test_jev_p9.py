@@ -579,7 +579,94 @@ def test_9_6_category_does_not_depend_on_regex_order(keyed, gitrepo, monkeypatch
 def test_9_6_unsure_answer_keeps_the_regex_category(keyed, gitrepo, tmp_path):
     repo, _ = gitrepo
     fix = _commit(repo, {"src/Vault.sol": VAULT_FIXED_WITH_PAUSE}, "F-1 fix")
-    keyed(lambda n, q, s: ("logic-rewrite", 0.5) if n == "fixCategory" else ("mixed", 0.5))
+    keyed(lambda n, q, s: {"fixCategory": ("logic-rewrite", 0.5),
+                           "fixKind": ("mixed", 0.5)}.get(n))
     rv = _review(repo, fix, out=tmp_path / "out")
     assert (rv.fixCategory, rv.classification) == ("guard-added", "mitigation")
     assert rv.jev["fixCategory"]["label"] == "unknown"
+
+
+# ── 9.7 (#3769): a suspicious fix by causal path, not by file identity ─────
+
+BASE = """pragma solidity ^0.8.20;
+abstract contract Base {
+    mapping(address => uint256) public balances;
+    function _debit(address who, uint256 amount) internal {
+        balances[who] = balances[who] - amount;
+    }
+}
+"""
+
+CHILD = """pragma solidity ^0.8.20;
+import {Base} from "./Base.sol";
+contract Vault is Base {
+    function withdraw(uint256 amount) external {
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        require(ok);
+        _debit(msg.sender, amount);
+    }
+}
+"""
+
+VAULT_TEST = """pragma solidity ^0.8.20;
+contract VaultTest {
+    function testReentrancyBlocked() public {
+        // exercises the bug
+    }
+}
+"""
+
+CHILD_FINDING = {"id": "F-1", "title": "Reentrancy in withdraw", "severity": "High",
+                 "rootCause": "withdraw sends before it debits", "file": "src/Vault.sol",
+                 "line": 5}
+
+
+@pytest.fixture
+def inherit_repo(gitrepo):
+    repo, _ = gitrepo
+    _commit(repo, {"src/Base.sol": BASE, "src/Vault.sol": CHILD,
+                   "test/Vault.t.sol": VAULT_TEST}, "split base")
+    return repo
+
+
+def _suspicious_rule(name, q, state):
+    if name == "causalPath":
+        return 0.9 if "Base" in state.get("inheritance", {}) else 0.1
+    if name.startswith("deletedTest_"):
+        return 0.9 if "testReentrancyBlocked" in json.dumps(state.get("deletedTests")) else 0.1
+    return None
+
+
+def test_9_7_keyless_flags_a_base_contract_fix(keyless, inherit_repo, tmp_path):
+    fix = _commit(inherit_repo, {"src/Base.sol": BASE.replace(
+        "internal {", "internal {\n        require(balances[who] >= amount);")}, "F-1 fix in base")
+    rv = _review(inherit_repo, fix, finding=CHILD_FINDING, out=tmp_path / "out")
+    assert rv.suspicious is True and rv.jev == {}
+
+
+def test_9_7_base_contract_on_the_causal_path_is_not_suspicious(keyed, inherit_repo, tmp_path):
+    fix = _commit(inherit_repo, {"src/Base.sol": BASE.replace(
+        "internal {", "internal {\n        require(balances[who] >= amount);")}, "F-1 fix in base")
+    fake = keyed(_suspicious_rule)
+    out = tmp_path / "out" / "p9_remediation"
+    rv = _review(inherit_repo, fix, finding=CHILD_FINDING, out=out)
+    assert "Base" in fake.calls[0][0]["inheritance"]
+    assert rv.suspicious is False and rv.suspiciousReasons == []
+    assert rv.jev["suspicious"]["heuristicValue"] is True
+    assert rv.jev["suspicious"]["causalPath"]["heuristicValue"] is False
+    _assert_resolves({"jev": rv.jev}, out)
+
+
+def test_9_7_deleting_the_only_test_of_the_bug_stays_suspicious(keyed, inherit_repo, tmp_path):
+    from audit_core.phases.p9_remediation import semi_automated_remediation as semi
+
+    fix = _commit(inherit_repo, {
+        "src/Vault.sol": CHILD.replace("require(ok);\n        _debit(msg.sender, amount);",
+                                       "_debit(msg.sender, amount);"),
+        "test/Vault.t.sol": "pragma solidity ^0.8.20;\ncontract VaultTest {}\n"},
+        "F-1 fix and drop the test")
+    keyed(_suspicious_rule)
+    rv = _review(inherit_repo, fix, finding=CHILD_FINDING, out=tmp_path / "out")
+    assert rv.suspicious is True
+    assert any(r.startswith(semi._DELETED_TEST_REASON) for r in rv.suspiciousReasons)
+    assert jev_p9.recorded_noul(rv.jev["suspicious"]["deletedTests"]["test/Vault.t.sol"]) == "yes"

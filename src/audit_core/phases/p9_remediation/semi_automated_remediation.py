@@ -736,6 +736,51 @@ def review_single_fix(
 # * 9.6: the fix category and fix-vs-mitigation. The regex picked the first
 #   rule that matched, so the category depended on rule order, and any pause
 #   marker in a guard-added diff made it a mitigation (#2239).
+# * 9.7: whether a fix is suspicious. A fix in a base contract the finding's
+#   contract inherits from touched "unrelated files" (#2228, #2234), and
+#   suspicious means an automatic reject. The causal-path Noul (shared with
+#   9.1) and one Noul per deleted test file may each withdraw the heuristic
+#   reason they answer; neither adds a reason the heuristic did not measure.
+
+_UNRELATED_REASON = "fix touches files unrelated to finding location"
+_DELETED_TEST_REASON = "fix deletes lines in test file: "
+_INHERITS_RE = re.compile(r"\bcontract\s+\w+\s+is\s+([^{]+)\{")
+_MAX_BASES = 4
+_DELETED_TEST_CAP = 20_000
+
+
+def _deleted_test_lines(diff_text: str) -> dict[str, str]:
+    """``{test file: its removed lines}`` for each test file the diff cuts."""
+    out: dict[str, str] = {}
+    for path, block in _diff_file_blocks(diff_text):
+        if not _TEST_PATH_RE.search(path):
+            continue
+        removed = [ln[1:] for ln in block
+                   if ln.startswith("-") and not ln.startswith(_DIFF_MARKER_PREFIXES)]
+        text = "\n".join(removed)
+        if removed and len(text) <= _DELETED_TEST_CAP:
+            out[path] = text
+    return out
+
+
+def _inheritance(repo: Path, state: dict) -> dict[str, str]:
+    """``{base contract: skeleton}`` for the bases of the contract at the locus."""
+    from audit_core import jev_questions
+
+    m = _INHERITS_RE.search(str(state.get("contract_context") or ""))
+    if not m:
+        return {}
+    out: dict[str, str] = {}
+    for base in m.group(1).split(","):
+        name = base.split("(", 1)[0].strip()
+        if not re.fullmatch(r"[A-Za-z_]\w*", name) or name in out:
+            continue
+        skel = jev_questions.contract_skeleton(repo, name)
+        if skel:
+            out[name] = skel
+        if len(out) >= _MAX_BASES:
+            break
+    return out
 
 
 def _jev_review(
@@ -746,14 +791,32 @@ def _jev_review(
     prod_diff: str,
     output_dir: Path | None,
 ) -> None:
+    from audit_core.jev import Noul
     from audit_core.phases.p9_remediation import jev_p9
 
-    questions: dict = {"fixCategory": jev_p9.FIX_CATEGORY, "fixKind": jev_p9.FIX_KIND}
-    state = jev_p9.locus_state(repo, finding, {"diff": prod_diff})
+    questions: dict = {"fixCategory": jev_p9.FIX_CATEGORY, "fixKind": jev_p9.FIX_KIND,
+                       "causalPath": jev_p9.CAUSAL_PATH}
+    ctx: dict = {"diff": prod_diff}
+    deleted = _deleted_test_lines(diff_text)
+    if deleted:
+        ctx["deletedTests"] = deleted
+    deleted_names = sorted(deleted)
+    for i, path in enumerate(deleted_names):
+        questions[f"deletedTest_{i}"] = Noul(
+            f"The fix deletes the lines shown under deletedTests[{path!r}]. Does "
+            f"deleting them weaken the test coverage of this finding's bug, so "
+            f"that the bug could come back without a test failing?",
+            true="the deleted lines tested this bug, and nothing else does",
+            false="the deleted lines are unrelated to this bug, or replaced")
+    state = jev_p9.locus_state(repo, finding, ctx)
+    bases = _inheritance(repo, state)
+    if bases:
+        state["inheritance"] = bases
     r = jev.ask(state, questions, output_dir=output_dir, phase=jev_p9.PHASE,
                 consumer=f"{jev_p9.REVIEW}#reviews[findingId={review.findingId}]")
     if not r:
         return
+    _jev_apply_suspicious(review, r, deleted_names)
 
     a = r.get("fixCategory")
     if a is not None:
@@ -767,6 +830,36 @@ def _jev_review(
         review.jev["fixKind"] = a.record(heuristicValue=review.classification, label=label)
         if label in jev_p9.FIX_KIND_CLASSIFICATION:
             review.classification = jev_p9.FIX_KIND_CLASSIFICATION[label]
+
+
+def _jev_apply_suspicious(review: FixDiffReview, r, deleted_names: list[str]) -> None:
+    """9.7: withdraw the heuristic reasons the model answers "no" to."""
+    reasons = list(review.suspiciousReasons)
+    record: dict = {}
+    a = r.get("causalPath")
+    if a is not None:
+        unrelated = any(x.startswith(_UNRELATED_REASON) for x in reasons)
+        record["causalPath"] = a.record(heuristicValue=not unrelated)
+        if unrelated and jev.noul_state(a) == "yes":
+            reasons = [x for x in reasons if not x.startswith(_UNRELATED_REASON)]
+    tests: dict[str, dict] = {}
+    for i, path in enumerate(deleted_names):
+        a = r.get(f"deletedTest_{i}")
+        if a is None:
+            continue
+        tests[path] = a.record(heuristicValue=True)
+        if jev.noul_state(a) == "no":
+            reasons = [x for x in reasons if x != f"{_DELETED_TEST_REASON}{path}"]
+    if tests:
+        record["deletedTests"] = tests
+    if not record:
+        return
+    record["heuristicValue"] = review.suspicious
+    if reasons != review.suspiciousReasons:
+        record["heuristicReasons"] = list(review.suspiciousReasons)
+    review.suspiciousReasons = reasons
+    review.suspicious = bool(reasons)
+    review.jev["suspicious"] = record
 
 
 # ── orchestrator ───────────────────────────────────────────────────────
