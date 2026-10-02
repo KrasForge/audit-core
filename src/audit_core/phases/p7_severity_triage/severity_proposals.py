@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from audit_core import jev
 from audit_core.artifact_io import atomic_write_text
 from audit_core.exploit_chaining import OFF_LADDER_LABELS, canonical_severity
 from audit_core.handshake import (
@@ -178,10 +179,20 @@ def prepare_severity_decision_tasks(
     triaged_findings: dict | None = None,
     platform: str = "",
     output_dir: Path | None = None,
+    repo: Path | None = None,
 ) -> dict:
     """Prepare severity-decision tasks (posture-B *prepare* step). Deterministic,
     no LLM call. Writes ``severity-decision-tasks.json`` when *output_dir* is
     given.
+
+    With the typed model on (row 7.14) each task also carries a pre-score: a
+    Choice over the platform's tiers, asked with the finding text, the code it
+    names and the 7A/7B signals, lands under ``context.preScore`` as
+    ``proposedSeverity`` and ``tierProbabilities``, beside 7C's proposed
+    duplicate when there is one, and the tasks are ordered least certain first
+    so the agent opens the hard ones first. ``apply_severity_decisions`` never
+    reads the pre-score: ``finalSeverity`` is still only the agent's answer.
+    Off, the task file is unchanged. (#3800)
 
     *triaged_findings* is the artefact the *apply* half matches against. The two
     halves read different files -- prepare from severity-prep u
@@ -234,6 +245,10 @@ def prepare_severity_decision_tasks(
             ),
         ))
 
+    if tasks and jev.enabled():
+        tasks = _pre_score(tasks, {**prep, **cal, **graded}, graded, platform,
+                           repo=repo, output_dir=output_dir)
+
     note = (
         f"{len(tasks)} severity decision(s) prepared for the connected agent"
         if tasks else
@@ -257,6 +272,48 @@ def prepare_severity_decision_tasks(
         out.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
+
+
+def _pre_score(
+    tasks: list[SeverityDecisionTask],
+    records: dict[str, dict],
+    graded: dict[str, dict],
+    platform: str,
+    *,
+    repo: Path | None,
+    output_dir: Path | None,
+) -> list[SeverityDecisionTask]:
+    """Row 7.14's per-tier pre-score on each task, least certain task first."""
+    from audit_core.phases.p7_severity_triage import jev_p7
+    from audit_core.severity_rubrics import tiers_for
+
+    tiers = [t for t in tiers_for(platform or "default") if t]
+    answers = jev_p7.ask_tiers(
+        [(t.findingId, records.get(t.findingId) or {}, t.context) for t in tasks],
+        tiers, repo=repo, output_dir=output_dir)
+    top: dict[str, float] = {}
+    for t in tasks:
+        pre: dict = {}
+        dup = ((graded.get(t.findingId) or {}).get("jev") or {}).get("proposedDuplicateOf")
+        if isinstance(dup, dict) and dup.get("decisionId"):
+            # 7.12's proposal, carried rather than re-asked: one decision, read
+            # by two steps.
+            t.jev["proposedDuplicateOf"] = dup
+            pre["proposedDuplicateOf"] = dup.get("proposedDuplicateOf", "unknown")
+        res = answers.get(t.findingId)
+        a = res.get("proposedSeverity") if res else None
+        if a is not None:
+            t.jev["proposedSeverity"] = a.record()
+            pre["proposedSeverity"] = jev.choice_label(a)
+            pre["tierProbabilities"] = {k: round(v, 4) for k, v in a.probabilities.items()}
+            top[t.findingId] = max(a.probabilities.values(), default=a.probability)
+        if pre:
+            t.context["preScore"] = pre
+    if not top:
+        return tasks
+    # Least certain first. A task with no pre-score keeps its place after the
+    # scored ones, in its original order (the sort is stable).
+    return sorted(tasks, key=lambda t: top.get(t.findingId, 2.0))
 
 
 #: Wrapper keys a caller plausibly reaches for. Only `proposals` was unwrapped,

@@ -6224,6 +6224,10 @@ class SeverityDecisionTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: Typed-model answers beside the values they fed, with the heuristic
+    #: value each one sits beside. Empty, and dropped by ``to_dict``, when
+    #: the model is off. (#3719)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6484,6 +6488,10 @@ class SeverityPrepFinding:
     # (#1301). Trailing-optional; attached by 7A.3 once the phase signals are
     # available, and ranked / review-flagged by the report.
     confidence: CalibratedConfidence = field(default_factory=CalibratedConfidence)
+    #: Typed-model answers beside the values they fed, with the heuristic
+    #: value each one sits beside. Empty, and dropped by ``to_dict``, when
+    #: the model is off. (#3719)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6577,6 +6585,10 @@ class SeverityCalibrationFinding:
     # Immunefi TVL→payout band (doc 7.3.1), populated only for immunefi scopes
     # when a funds-at-risk magnitude is known; empty otherwise. (#1189)
     immunefiPayout: ImmunefiPayoutBand = field(default_factory=ImmunefiPayoutBand)
+    #: Typed-model answers beside the values they fed, with the heuristic
+    #: value each one sits beside. Empty, and dropped by ``to_dict``, when
+    #: the model is off. (#3719)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6677,6 +6689,10 @@ class TriagedFinding:
     # finding | property-violation | property-held | scaffold-artifact | duplicate
     #: The record this one duplicates, when ``recordKind == "duplicate"``. (#3534)
     duplicateOf: str = ""
+    #: Typed-model answers beside the values they fed, with the heuristic
+    #: value each one sits beside. Empty, and dropped by ``to_dict``, when
+    #: the model is off. (#3719)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

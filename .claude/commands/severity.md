@@ -16,6 +16,8 @@ Calibrate Phase 7 severities for the confirmed findings using the **audit-core**
 6. `prepare_severity_decisions` — one severity-decision task per finding (no LLM call), carrying the 7A prep + 7B calibration signals.
 7. `apply_severity_decisions` — write the `finalSeverity` / `justification` you decided onto the triaged records, never clobbering an auditor's already-set value.
 
+> **Typed-decision model (`typesafe`, Jev), opt-in:** with `TYPESAFE_API_KEY` set, steps 1, 2, 5 and 6 also ask the Jev model about each finding's text and code: access level, scope, the triage pre-fill, the threat-model join, chains, condition realism, design-vs-implementation, the calibration-mistake predicates, duration, assumption contradictions and a per-tier pre-score on each decision task. Each answer is a ranking signal recorded beside the heuristic value it replaced (`jev` keys, `jev-decisions.json`); it never sets `finalSeverity`, `duplicateOf` or `recordKind`. Without the key it is skipped and the output is unchanged: reconcile it as skipped.
+
 > **Order matters:** steps 6–7 must run **after** `severity_triage` (step 5). `apply_severity_decisions` matches proposals against the records `severity_triage` writes into `triaged-findings.json`; run before it and every proposal is silently skipped. (#1959)
 
 Read `severity-calibration.json`, `triaged-findings.json`. Report the finding table by calibrated severity (impact × likelihood, with the rationale for anything borderline). Recommend `/report`.

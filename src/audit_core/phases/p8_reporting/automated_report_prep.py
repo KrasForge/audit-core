@@ -1075,7 +1075,14 @@ def run_automated_report_prep(
             "collapse distinct findings"
         )
     else:
-        findings = merge_findings_by_locus(findings)
+        # Row 7.9: with the typed model on, a "same mechanism?" Noul decides
+        # each rooted same-locus pair in place of the token-overlap threshold.
+        # Off, the judge is None and the merge is today's. (#3774)
+        from audit_core.phases.p7_severity_triage.jev_p7 import mechanism_judge
+
+        findings = merge_findings_by_locus(
+            findings, mechanism_judge=mechanism_judge(
+                findings, repo=repo, output_dir=output_dir))
     merge_groups = [
         MergeGroup(
             survivorId=str(f.get("id") or f.get("findingId") or ""),
