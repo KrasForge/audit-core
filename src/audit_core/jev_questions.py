@@ -170,7 +170,7 @@ def in_scope_record(scope: Mapping | None, rel: str) -> dict | None:
     """p0's recorded answer for *rel* (one decision id, shared by p1 and p3)."""
     files = (((scope or {}).get("jev") or {}).get(SCOPE_JEV_KEY) or {}).get("files") or {}
     rec = files.get(rel) if isinstance(files, Mapping) else None
-    return rec if isinstance(rec, Mapping) and rec.get("decisionId") else None
+    return dict(rec) if isinstance(rec, Mapping) and rec.get("decisionId") else None
 
 
 # ── 0.1 / 1.4: upgrade families ────────────────────────────────────────────
@@ -246,7 +246,7 @@ ACTOR_TRUST = Choice.of(
 def actor_trust_record(actor: Mapping | None) -> dict | None:
     """The p1 actor answer (``actors.json`` → ``actors[].jev.trustLevel``)."""
     rec = ((actor or {}).get("jev") or {}).get("trustLevel")
-    return rec if isinstance(rec, Mapping) and rec.get("decisionId") else None
+    return dict(rec) if isinstance(rec, Mapping) and rec.get("decisionId") else None
 
 
 # ── 1.8 / 2.9 / 4.2: can an unprivileged caller reach the state write ──────

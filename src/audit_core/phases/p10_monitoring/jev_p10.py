@@ -28,7 +28,7 @@ phase shares the answer (the pause coverage of 9.4, the same-issue pairing).
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -64,7 +64,8 @@ def _score_level(a: Answer | None, n: int) -> int:
 def value_flow_digest(value_flow: Mapping | None) -> dict:
     """The value-flow facts a monitor question needs: where value rests and leaves."""
     vf = value_flow if isinstance(value_flow, Mapping) else {}
-    vc = vf.get("valueCustody") if isinstance(vf.get("valueCustody"), Mapping) else {}
+    raw_vc = vf.get("valueCustody")
+    vc: Mapping = raw_vc if isinstance(raw_vc, Mapping) else {}
     out: dict[str, Any] = {}
     for key, src in (("ledgers", vc.get("ledgers")), ("custodiedAssets", vc.get("custodiedAssets")),
                      ("feeExtractionPoints", vf.get("feeExtractionPoints"))):
@@ -125,7 +126,7 @@ def score_monitor_severity(repo: Path | str | None, monitors: list, actors: Mapp
     by_name = {str(a.get("name") or ""): a for a in (actors or {}).get("actors") or []
                if isinstance(a, Mapping)}
     vf = value_flow_digest(value_flow)
-    reqs: list[tuple[Any, dict, str]] = []
+    reqs: list[jev.Request] = []
     idx: list[int] = []
     for i, m in enumerate(monitors):
         if m.type not in SEVERITY_SCORED:
@@ -197,7 +198,7 @@ def judge_invariants(repo: Path | str | None, entries: list[tuple[str, object]],
     events = _events_list(repo)
     vf = value_flow_digest(value_flow)
     heur = list(heuristic_offchain)
-    reqs: list[tuple[Any, dict, str]] = []
+    reqs: list[jev.Request] = []
     for idx, (bucket, inv) in enumerate(entries):
         text = inv.get("description", "") if isinstance(inv, Mapping) else str(inv)
         record = dict(inv) if isinstance(inv, Mapping) else {"description": text}
@@ -250,7 +251,7 @@ def judge_events(repo: Path | str | None, names: list[str], value_flow: Mapping,
     """``{event name: answer}`` for each operational-readiness event name."""
     declared = jq.declared_events(repo, limit=400)
     vf = value_flow_digest(value_flow)
-    reqs: list[tuple[Any, dict, str]] = []
+    reqs: list[jev.Request] = []
     keys: list[str] = []
     for n in names:
         state: dict[str, Any] = {
@@ -298,8 +299,8 @@ def finding_code(repo: Path | str | None, f: Mapping) -> dict:
     if not file and ":" in loc:
         file, _, rest = loc.rpartition(":")
         line = rest if rest.isdigit() else line
-    if file and str(line or "").isdigit() and int(line) > 0:
-        s = jev_state.function_state(repo, file, int(line))
+    if file and str(line or "").isdigit() and int(str(line)) > 0:
+        s = jev_state.function_state(repo, file, int(str(line)))
         if "function" in s:
             return {"function": s["function"], "contract": s.get("contract", "")}
     for name in (f.get("function"), f.get("affectedFunction")):
@@ -314,11 +315,11 @@ _FINDING_FIELDS = ("id", "title", "severity", "category", "rootCause", "attackPa
                    "impact", "file", "line", "location", "function")
 
 
-def judge_findings(repo: Path | str | None, findings: list[tuple[str, Mapping]],
+def judge_findings(repo: Path | str | None, findings: Sequence[tuple[str, Mapping]],
                    sess: jev.Session) -> dict[str, dict[str, Answer]]:
     """``{key: {"observable", "likelihood"}}`` per material finding."""
     events = _events_list(repo)
-    reqs: list[tuple[Any, dict, str]] = []
+    reqs: list[jev.Request] = []
     for key, f in findings:
         state: dict[str, Any] = {"finding": {k: f.get(k) for k in _FINDING_FIELDS if f.get(k)},
                                  "events": events}
@@ -345,7 +346,7 @@ def judge_pause(repo: Path | str | None, sess: jev.Session, *, limit: int = 40) 
     """
     if repo is None:
         return {}
-    reqs: list[tuple[Any, dict, str]] = []
+    reqs: list[jev.Request] = []
     rels: list[str] = []
     for rel, text in jq._sources(repo):
         if len(rels) >= limit:
@@ -404,7 +405,7 @@ ESCALATION = Choice.of(
 def judge_escalation(repo: Path | str | None, actors: Mapping,
                      sess: jev.Session) -> dict[str, Answer]:
     """``{actor name: answer}`` for every privileged actor."""
-    reqs: list[tuple[Any, dict, str]] = []
+    reqs: list[jev.Request] = []
     names: list[str] = []
     for a in (actors or {}).get("actors") or []:
         if not isinstance(a, Mapping):
@@ -501,7 +502,7 @@ def pick_threshold_tiers(monitors: list, tiers: Mapping[str, tuple[str, ...]],
     number. An unconfident Score leaves the placeholder for the static default.
     """
     vf = value_flow_digest(value_flow)
-    reqs: list[tuple[Any, dict, str]] = []
+    reqs: list[jev.Request] = []
     idx: list[int] = []
     for i, m in enumerate(monitors):
         options = tiers.get(m.type)
@@ -560,7 +561,7 @@ def exploit_step_judge(repo: Path | str | None, sess: jev.Session):
     """
 
     def judge(source_id: str, steps: list[str], guesses: list[str]) -> dict | None:
-        reqs: list[tuple[Any, dict, str]] = []
+        reqs: list[jev.Request] = []
         idx: list[int] = []
         declared: dict[int, dict[str, str]] = {}
         for i, action in enumerate(steps):
@@ -637,7 +638,7 @@ def placement_adjuster(repo: Path | str | None, rows: Mapping[str, Mapping],
     vf = value_flow_digest(value_flow)
 
     def adjust(candidates: list, flows: list[str]) -> None:
-        reqs: list[tuple[Any, dict, str]] = []
+        reqs: list[jev.Request] = []
         chosen: list[Any] = []
         for c in candidates[:limit]:
             row = rows.get(c.id) or {}
@@ -739,7 +740,7 @@ def classify_changes(repo: Path | str | None, changes: list[dict], decisions: li
     """
     inv_texts = [str(inv.get("description") or "") for _b, inv in
                  _invariant_entries(invariants) if isinstance(inv, Mapping)]
-    reqs: list[tuple[Any, dict, str]] = []
+    reqs: list[jev.Request] = []
     idx: list[int] = []
     for i, (change, d) in enumerate(zip(changes, decisions, strict=True)):
         if d.action == "no-op":
@@ -836,7 +837,7 @@ def pair_findings(repo: Path | str | None, gone: list[tuple[str, dict]],
     baseline finding that pairs is not classified as missing.
     """
     cands = new[:max_new]
-    reqs: list[tuple[Any, dict, str]] = []
+    reqs: list[jev.Request] = []
     for bid, b in gone:
         state = {"baseline": _finding_view(repo, b),
                  "candidates": {cid: _finding_view(repo, c) for cid, c in cands},
@@ -895,7 +896,7 @@ def dedup_submissions(repo: Path | str | None, submissions: list, findings: list
     ids = [str(f.get("id") or f.get("findingId") or f.get("title") or f"F{i + 1}")
            for i, f in enumerate(rows)]
     views = {fid: _finding_view(repo, f) for fid, f in zip(ids, rows, strict=True)}
-    reqs: list[tuple[Any, dict, str]] = []
+    reqs: list[jev.Request] = []
     labels: list[str] = []
     for i, sub in enumerate(submissions):
         if isinstance(sub, Mapping):
@@ -912,7 +913,7 @@ def dedup_submissions(repo: Path | str | None, submissions: list, findings: list
         reqs.append((state, qs, cons))
     out: list[dict] = []
     for label, res in zip(labels, sess.ask_many(reqs), strict=True):
-        pairs = []
+        pairs: list[dict[str, Any]] = []
         for j, fid in enumerate(ids):
             a = res.get(f"dup_{j}")
             if a is not None:

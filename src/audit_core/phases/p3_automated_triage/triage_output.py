@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import fields
 from pathlib import Path
+from typing import Any
 
 from audit_core.models import (
     ConfirmedLead,
@@ -363,12 +364,13 @@ def _typed_priorities(additions: list[dict], files: list[str], triage: Triage) -
     from audit_core.jev_questions import true_positive_record
 
     best: dict[str, dict] = {}
-    for row in (*triage.confirmedLeads, *triage.suspicious):
+    rows: list[Any] = [*triage.confirmedLeads, *triage.suspicious]
+    for row in rows:
         rec = true_positive_record(row)
         if rec is None or not row.file:
             continue
         try:
-            p = float(rec.get("probability"))
+            p = float(rec.get("probability"))  # type: ignore[arg-type]
         except (TypeError, ValueError):
             continue
         if row.file not in best or p > best[row.file]["probability"]:

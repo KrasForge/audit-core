@@ -781,6 +781,8 @@ def _ask_typed_model(raw: list[dict], scope: dict | None, repo: Path | None,
         if sev is not None:
             heuristic = str(f.get("severity", "") or "")
             value, rec = choice_override(sev, heuristic)
+            if rec is None:
+                continue
             rec["rawSeverity"] = str(f.get("rawSeverity", "") or "")
             f["severity"] = value
             f.setdefault("_jev", {})["severity"] = rec
@@ -854,7 +856,7 @@ def _typed_confidence(s: SuspiciousItem, f: dict | None, answers: Any) -> None:
     from audit_core.phases.p3_automated_triage.jev_p3 import combine_suspicious_confidence
 
     i = _index_of(f)
-    if i is None:
+    if i is None or f is None:
         return
     tp = answers.get(i, _TP)
     if tp is None:

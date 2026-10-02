@@ -620,8 +620,8 @@ def run_value_flow_completeness(
     parsed = [(path, text, _func_bodies(text)) for path, text in sources]
 
     sink_records: list[tuple[str, str, str, int, list[str]]] = []
-    for path, text, names in candidates:
-        for name in names:
+    for path, text, cand_names in candidates:
+        for name in cand_names:
             key = f"{path}::{name}"
             if key in seen_keys:
                 continue

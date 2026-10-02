@@ -156,6 +156,11 @@ class Score:
 
 Question = Noul | Choice | Score
 
+#: One ``(state, questions, consumer)`` request for :func:`ask_many`. Typed
+#: loosely on purpose: callers assemble the question dict and the consumer
+#: mapping dynamically, and each element is checked where :func:`ask` uses it.
+Request = tuple[Any, Mapping[str, Any], Any]
+
 
 # ── answers ────────────────────────────────────────────────────────────────
 
@@ -442,7 +447,7 @@ def ask(
 
 
 def ask_many(
-    requests: Iterable[tuple[Any, Mapping[str, Question], str | Mapping[str, str]]],
+    requests: Iterable[Request],
     *,
     output_dir: Path | str | None = None,
     phase: str = "",
@@ -655,7 +660,7 @@ class Session:  # mutable builder: collects skip reasons across one producer run
             self.skipped.append(r.skippedReason)
         return r
 
-    def ask_many(self, requests: Iterable[tuple[Any, Mapping[str, Question], str | Mapping[str, str]]]
+    def ask_many(self, requests: Iterable[Request]
                  ) -> list[JevResult]:
         out = ask_many(requests, output_dir=self.output_dir, phase=self.phase)
         for r in out:

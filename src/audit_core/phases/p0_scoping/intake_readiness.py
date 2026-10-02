@@ -782,10 +782,10 @@ def prefill_questionnaire(
             questionnaire["specAvailable"] = value
             marks["specAvailable"] = {"documents": docs, "prefilled": True}
     if not questionnaire.get("nonStandardTokens"):
-        got = _non_standard_tokens(repo, scope, output_dir)
-        if got:
-            questionnaire["nonStandardTokens"] = got[0]
-            marks["nonStandardTokens"] = {**got[1], "prefilled": True}
+        tokens = _non_standard_tokens(repo, scope, output_dir)
+        if tokens:
+            questionnaire["nonStandardTokens"] = tokens[0]
+            marks["nonStandardTokens"] = {**tokens[1], "prefilled": True}
     if marks:
         questionnaire.setdefault("jev", {}).update(marks)
 

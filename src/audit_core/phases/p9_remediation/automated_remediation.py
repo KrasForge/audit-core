@@ -18,6 +18,7 @@ import json
 import re
 import shlex
 from pathlib import Path
+from typing import Any
 
 from audit_core import jev
 from audit_core.models import (
@@ -695,7 +696,7 @@ def _jev_match_commit(
     from audit_core.phases.p9_remediation import jev_p9
 
     candidates: list[tuple[dict, bool, bool]] = []
-    requests = []
+    requests: list[jev.Request] = []
     for c in fix_commits[:_JEV_MAX_COMMITS]:
         res = run(["git", "diff-tree", "-p", "-w", "--no-commit-id", "-r", c["hash"]],
                   cwd=repo, timeout=15)
@@ -730,7 +731,8 @@ def _jev_match_commit(
         if causal is not None:
             row["causalPath"] = causal.record(heuristicValue=covers)
         rows.append(row)
-        if jev.noul_state(addr) == "yes" and (best is None or addr.probability > best[0]):
+        if addr is not None and jev.noul_state(addr) == "yes" and (
+                best is None or addr.probability > best[0]):
             best = (addr.probability, c, covers, causal, addr)
     if not rows:
         return
@@ -843,7 +845,7 @@ def _jev_attribute_regression(
         false="the failure comes from elsewhere") for i, name in enumerate(tests)}
     tail = suite_output[-_SUITE_OUTPUT_TAIL:]
     targets: list[FixVerification] = []
-    requests = []
+    requests: list[jev.Request] = []
     for v in verifications:
         if v.status not in _ATTRIBUTABLE or not v.commitHash:
             continue
@@ -1333,12 +1335,12 @@ def _jev_readiness(
 
     actors = _actors_summary(output_dir)
     targets: list[tuple[str, str]] = []
-    requests = []
+    requests: list[jev.Request] = []
     for rel, text in texts:
         for name, src in _contract_slices(text):
             if len(targets) >= _JEV_MAX_CONTRACTS:
                 break
-            state = {"contract": name, "file": rel,
+            state: dict[str, Any] = {"contract": name, "file": rel,
                      "skeleton": skeletonize_solidity(src).strip(),
                      "fundMovingFunctions": _fund_moving_bodies(src)}
             if actors:
@@ -1440,7 +1442,7 @@ def _jev_bug_classes(
 
     commit_of = {f.findingId: f.commitHash for f in fixes if f.commitHash}
     ids: list[str] = []
-    requests = []
+    requests: list[jev.Request] = []
     for f in findings.get("findings", []):
         if not isinstance(f, dict):
             continue

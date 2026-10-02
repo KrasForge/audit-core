@@ -408,8 +408,8 @@ def ask_triage(
         names[name] = (-1, f"{i}:{j}")
     answers = ask_batches(repo, batches.values(), output_dir=output_dir)
     for name, a in answers.items():
-        i, kind = names.get(name, (None, ""))
-        if i is None:
+        i, kind = names.get(name, (-2, ""))
+        if i == -2:
             continue
         if i == -1:
             x, y = (int(v) for v in kind.split(":"))
@@ -621,7 +621,7 @@ def tp_probability(row: Any) -> float | None:
     if rec is None:
         return None
     try:
-        return float(rec.get("probability"))
+        return float(rec.get("probability"))  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
 
@@ -1406,6 +1406,7 @@ def xref_confidence(tp: float | None, pairs: Iterable[jev.Answer]) -> float | No
     if tp is None and best is None:
         return None
     if tp is None:
+        assert best is not None
         return _clip(best)
     if best is None:
         return _clip(tp)

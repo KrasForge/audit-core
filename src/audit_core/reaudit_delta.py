@@ -25,7 +25,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict, deque
 from dataclasses import asdict
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from audit_core.models import ChangeDecision, _strip_empty_jev, canonical_finding_id
 
@@ -391,10 +391,10 @@ def run_reaudit_delta(
     sources: dict[str, str] | None = None,
     changes: list[dict] | None = None,
     in_scope: list[str] | None = None,
-    repo: object = None,
+    repo: Path | str | None = None,
     hunks: dict[str, str] | None = None,
     invariants: dict | None = None,
-    output_dir: object = None,
+    output_dir: Path | str | None = None,
 ) -> dict:
     """Assemble the ``reaudit-delta.json`` artefact.
 

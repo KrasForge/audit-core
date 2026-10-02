@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from audit_core import jev, jev_questions, jev_state
-from audit_core.jev import Choice, Noul, Score
+from audit_core.jev import Choice, Noul, Question, Score
 
 PHASE = "p1"
 FP = "p1_fingerprinting/fingerprint.json"
@@ -87,7 +87,8 @@ def reclassify_sol_files(
     for f in asked:
         rel = _rel(repo, f)
         heuristic = "test" if f in test_set else "source"
-        a = answers.get(rel).get("inScope") if rel in answers else None
+        res = answers.get(rel)
+        a = res.get("inScope") if res is not None else None
         if a is not None:
             records[rel] = a.record(heuristicValue=heuristic)
         if heuristic != "test":
@@ -322,12 +323,12 @@ def decide_ercs(
     for (rel, hits), res in zip(meta, results, strict=True):
         for e in patterns:
             a = res.get(f"erc.{e}") if res else None
-            state = jev.noul_state(a)
+            verdict = jev.noul_state(a)
             if a is not None:
                 per_file.setdefault(rel, {})[e] = a.record(heuristicValue=e in hits)
-            if state == "yes" or (state == "unknown" and e in hits):
+            if verdict == "yes" or (verdict == "unknown" and e in hits):
                 found.add(e)
-            if state == "unknown" and e in hits:
+            if verdict == "unknown" and e in hits:
                 unsure.append(f"{e} in {rel}")
     ercs = sorted(found)
     limitation = ""
@@ -838,10 +839,10 @@ def answer_token_compat_unknowns(
             if a is None:
                 continue
             check = getattr(entry, d)
-            state = jev.noul_state(a)
-            if state == "yes":
+            verdict = jev.noul_state(a)
+            if verdict == "yes":
                 check.status, check.safe = "safe", True
-            elif state == "no":
+            elif verdict == "no":
                 check.status, check.safe = "unsafe", False
             check.jev = a.record(heuristicValue="unknown")
     return len(kept)
@@ -961,10 +962,10 @@ def decide_value_flow_roles(
             targets = getattr(vf.mevExposure, listed) if listed else None
             out.setdefault("mev", {})[v] = a.record(
                 heuristicValue=bool(targets is not None and loc in targets))
-            state = jev.noul_state(a)
-            if state == "yes" and targets is not None and loc not in targets:
+            verdict = jev.noul_state(a)
+            if verdict == "yes" and targets is not None and loc not in targets:
                 targets.append(loc)
-            if v == "sandwich" and state != "unknown":
+            if v == "sandwich" and verdict != "unknown":
                 sandwich_answered[loc] = out["mev"][v]
         if out:
             functions[key] = out
@@ -1239,7 +1240,9 @@ def judge_fork_hunks(
 
     if not scored:
         return scored, {}
-    hunks, qs, cons = [], {}, {}
+    hunks: list[dict] = []
+    qs: dict[str, Question] = {}
+    cons: dict[str, str] = {}
     q_class = Choice.of("Which kind of change is hunk {i}?", HUNK_CLASSES)
     for i, s in enumerate(scored):
         h = s.hunk

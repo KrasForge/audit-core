@@ -320,7 +320,8 @@ def order_leads(repo: Path, leads: list[dict], *, output_dir: Path | str | None)
         loc = _lead_locus(repo, lead)
         if loc is not None:
             by_file.setdefault(loc[0], []).append((idx, loc[1]))
-    reqs, plans = [], []
+    reqs: list[jev.Request] = []
+    plans: list[Any] = []
     for rel, members in by_file.items():
         views: dict[str, Any] = {}
         qs: dict[str, Question] = {}
@@ -474,7 +475,8 @@ def judge_cluster_coverage(repo: Path | None, clusters: list[tuple[str, dict, li
     """
     if not jev.enabled() or not clusters:
         return {}
-    reqs, plans = [], []
+    reqs: list[jev.Request] = []
+    plans: list[Any] = []
     for name, cluster, findings in clusters:
         views: dict[str, Any] = {}
         qs: dict[str, Question] = {}
@@ -581,7 +583,8 @@ def judge_mev_surfaces(repo: Path, surfaces: list, value_flow: Mapping | None, *
             texts[rel] = _read(repo, rel)
         return texts[rel]
 
-    reqs, plans = [], []
+    reqs: list[jev.Request] = []
+    plans: list[Any] = []
     for i, s in enumerate(surfaces):
         state = _protection_state(repo, s.file, s.line, text_of(s.file))
         if "skippedReason" in state:
@@ -613,9 +616,9 @@ def judge_mev_surfaces(repo: Path, surfaces: list, value_flow: Mapping | None, *
         if kind == "existing":
             s.jev["missingProtection"] = a.record(label=label,
                                                   heuristicValue=s.missingProtection)
-            vectors = p1.get(f"{s.file}:{s.function}")
-            if vectors:
-                s.jev["mevVectors"] = vectors
+            known = p1.get(f"{s.file}:{s.function}")
+            if known:
+                s.jev["mevVectors"] = known
             if label != "unknown":
                 s.missingProtection = label
             continue
@@ -704,7 +707,8 @@ def classify_accounting_roles(repo: Path, per_file: dict, *,
         _sol_files,
     )
 
-    reqs, plans = [], []
+    reqs: list[jev.Request] = []
+    plans: list[Any] = []
     for sol in _sol_files(repo):
         try:
             rel = str(sol.relative_to(repo))
@@ -840,7 +844,8 @@ def judge_callback_hazards(repo: Path, hazards: list, roles: Mapping[str, Mappin
     by_contract: dict[str, list] = {}
     for h in hazards:
         by_contract.setdefault(h.contract, []).append(h)
-    reqs, plans = [], []
+    reqs: list[jev.Request] = []
+    plans: list[Any] = []
     for contract, hs in by_contract.items():
         source = jev_questions.contract_source(repo, contract)
         if not source:
@@ -1043,7 +1048,8 @@ def judge_lifecycle(repo: Path | None, states: list[dict], candidates: list[str]
     if not jev.enabled() or repo is None or not states:
         return {}
     inv_labels = {f"inv_{k}": text for k, text in enumerate(candidates)}
-    reqs, plans = [], []
+    reqs: list[jev.Request] = []
+    plans: list[Any] = []
     for idx, s in enumerate(states):
         fns = list(dict.fromkeys([*s["entry"], *s["exit"]]))
         if not fns:

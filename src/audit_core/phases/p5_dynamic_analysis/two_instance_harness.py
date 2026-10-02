@@ -22,6 +22,7 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 from audit_core.foundry_env import forge_std_available, target_pragma
 from audit_core.models import TwoInstanceHarness
@@ -665,7 +666,7 @@ def harness_violations(
         counterexample = str(v.get("counterexample") or "")
         if any(m in counterexample.lower() for m in _UNWIRED_MARKERS):
             continue
-        row = {
+        row: dict[str, Any] = {
             "property": prop,
             "invariantIds": asserted,
             "counterexample": counterexample,

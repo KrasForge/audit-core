@@ -261,7 +261,7 @@ def _fix_induced_rows(rv: FixDiffReview | None) -> list[tuple[str, str, int]]:
         if _real_bug_state(row) == "no":
             continue
         try:
-            line = int(_field(row, "line") or 0)
+            line = int(str(_field(row, "line") or 0))
         except (TypeError, ValueError):
             line = 0
         out.append((
