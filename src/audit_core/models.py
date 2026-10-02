@@ -5049,6 +5049,10 @@ class EconomicsTemplate:
     flashLoanAvailable: bool = False
     tvlContext: str = ""
     notes: str = ""
+    #: The typed-model flash-loan answer (6.4, #3817) beside the substring
+    #: guess it replaced, or the note that an operator's explicit value vetoed
+    #: the model. Absent when the model did not run.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5082,6 +5086,10 @@ class ExploitCandidate:
     convergence: int = 0
     foundByLanes: list[str] = field(default_factory=list)
     needsRefutation: bool = False
+    #: Typed-model answers for this candidate (6.1 class, 6.2 actor and
+    #: privilege, 6.3 PoC-worthiness), each beside the keyword value it sits
+    #: over as ``heuristicValue``. Absent when the model did not run. (#3718)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
