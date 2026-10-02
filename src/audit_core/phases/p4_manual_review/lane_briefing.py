@@ -811,8 +811,90 @@ ROUTES: tuple[_Route, ...] = (
 )
 
 
-def route_leads(facts: list[StructuralFact]) -> list[dict]:
+# ── the shared lane-routing answer (#3912) ──────────────────────────────
+#
+# `ROUTES` and `_CONSEQUENCE_LANE` route by fact KIND, so a fact lands in the
+# same lanes whatever function it sits in, and a lane no table row names can
+# never receive one (#3413). Phase 2 already asks, per review locus, one Noul
+# per lane and a Choice of the primary lane (row 2.16) and records the answers
+# on `review-allocation.json`. This reads them, it does not re-ask: a fact or
+# sweep lead whose function has an answer goes to the lanes the model chose,
+# minus the table lanes it confidently ruled out, with the table lanes beside
+# them as `heuristicValue`. A locus with no answer keeps the table.
+
+#: The question a lead routed by the model, not by a table row, carries.
+_MODEL_ROUTE_QUESTION = (
+    "The typed lane routing sends this function to your lane. Read it with "
+    "your lane's lens: what does this {kind} fact let an attacker do here?"
+)
+_MODEL_ROUTE_WHY = (
+    "routed by the Phase 2 per-locus lane answer (row 2.16), not by the "
+    "fixed fact-kind table, which does not route {kind} facts to this lane"
+)
+
+
+def locus_routing(allocation: dict | None) -> dict[str, dict]:
+    """``{name: route}`` from the Phase 2 lane answers. Pure.
+
+    ``route`` holds ``lanes`` (the primary lane, then every confident-yes
+    lane), ``no`` (the confident-no lanes) and ``record`` (the p2 decision
+    records, so this artifact cites the same ids). Keyed by ``Contract.fn``
+    and by the bare function name; a bare name two contracts share is
+    ambiguous and dropped, so it routes by the table.
+    """
+    from audit_core.jev_questions import recorded_label, split_name
+
+    out: dict[str, dict] = {}
+    ambiguous: set[str] = set()
+    for row in _as_rows(allocation, "allocations"):
+        routing = ((row.get("jev") or {}).get("routing")
+                   if isinstance(row.get("jev"), dict) else None)
+        if not isinstance(routing, dict):
+            continue
+        ep = str(row.get("entryPoint") or "")
+        lanes_rec = routing.get("lanes") if isinstance(routing.get("lanes"), dict) else {}
+        yes = [lane for lane, rec in lanes_rec.items()
+               if isinstance(rec, dict) and rec.get("state") == "yes" and lane in ROUTABLE_LANES]
+        no = {lane for lane, rec in lanes_rec.items()
+              if isinstance(rec, dict) and rec.get("state") == "no"}
+        primary = recorded_label(routing.get("primaryLane"))
+        lanes = [primary] if primary in ROUTABLE_LANES and primary not in no else []
+        lanes += [lane for lane in yes if lane not in lanes]
+        if not lanes and not no:
+            continue
+        route = {"lanes": lanes, "no": no, "record": {
+            k: routing[k] for k in ("primaryLane", "lanes") if k in routing}}
+        contract, fn = split_name(ep)
+        if contract:
+            out[f"{contract}.{fn}"] = route
+        if fn in out and out[fn] is not route:
+            ambiguous.add(fn)
+        out.setdefault(fn, route)
+    for fn in ambiguous:
+        out.pop(fn, None)
+    return out
+
+
+def _routed_lanes(table: list[str], route: dict | None) -> list[str]:
+    """The table lanes minus the confident-no ones, plus the model's lanes."""
+    if not route:
+        return table
+    lanes = [lane for lane in table if lane not in route["no"]]
+    lanes += [lane for lane in route["lanes"] if lane not in lanes]
+    return lanes or table
+
+
+def _routing_record(table: list[str], route: dict) -> dict:
+    return {"routing": {**route["record"], "heuristicValue": list(table)}}
+
+
+def route_leads(
+    facts: list[StructuralFact], routing: dict[str, dict] | None = None,
+) -> list[dict]:
     """Group the routed leads by lane. Pure.
+
+    *routing* is :func:`locus_routing`'s map. Without it, or when no fact's
+    function has an answer, this is the fixed-table routing exactly. (#3912)
 
     Returns one entry per lane that has at least one lead. A lane with no facts
     gets no *lead* here, and never a hedged one: a briefing that names state the
@@ -824,6 +906,8 @@ def route_leads(facts: list[StructuralFact]) -> list[dict]:
     an absent entry is what the Phase-4 lead reads as "no matching
     structure". (#3396)
     """
+    if routing and any(f.function in routing for f in facts):
+        return _route_leads_typed(facts, routing)
     by_lane: dict[str, list[dict]] = {}
     for route in ROUTES:
         matched = [f for f in facts if f.kind == route.kind]
@@ -847,6 +931,53 @@ def route_leads(facts: list[StructuralFact]) -> list[dict]:
                 for f in matched[:12]
             ],
         })
+    return [
+        {"lane": lane, "leadCount": len(leads), "leads": leads}
+        for lane, leads in sorted(by_lane.items())
+    ]
+
+
+def _evidence(f: StructuralFact) -> dict:
+    return {"file": f.file, "line": f.line, "subject": f.subject,
+            "detail": f.detail, "fragment": f.fragment}
+
+
+def _route_leads_typed(
+    facts: list[StructuralFact], routing: dict[str, dict],
+) -> list[dict]:
+    """:func:`route_leads` with each fact sent to its locus's answered lanes."""
+    table: dict[str, list[str]] = {}
+    for route in ROUTES:
+        table.setdefault(route.kind, []).append(route.lane)
+    rows: dict[tuple[str, str], _Route] = {(r.lane, r.kind): r for r in ROUTES}
+    groups: dict[tuple[str, str], list[StructuralFact]] = {}
+    for f in facts:
+        if f.kind not in table:
+            continue
+        for lane in _routed_lanes(table[f.kind], routing.get(f.function)):
+            groups.setdefault((lane, f.kind), []).append(f)
+    order = [(r.lane, r.kind) for r in ROUTES]
+    order += sorted(k for k in groups if k not in rows)
+    by_lane: dict[str, list[dict]] = {}
+    for lane, kind in order:
+        matched = groups.get((lane, kind))
+        if not matched:
+            continue
+        row = rows.get((lane, kind))
+        leads = by_lane.setdefault(lane, [])
+        lead: dict = {
+            "leadId": f"L-{lane}-{len(leads) + 1:02d}",
+            "question": row.question if row else _MODEL_ROUTE_QUESTION.format(kind=kind),
+            "why": row.why if row else _MODEL_ROUTE_WHY.format(kind=kind),
+            "factKind": kind,
+            "factIds": [f.id for f in matched[:12]],
+            "evidence": [_evidence(f) for f in matched[:12]],
+        }
+        routed = {f.function: _routing_record(table[kind], routing[f.function])["routing"]
+                  for f in matched[:12] if f.function in routing}
+        if routed:
+            lead["jev"] = {"routing": routed}
+        leads.append(lead)
     return [
         {"lane": lane, "leadCount": len(leads), "leads": leads}
         for lane, leads in sorted(by_lane.items())
@@ -1038,7 +1169,9 @@ def build_briefing(
     key for was simply absent, and the Phase-4 lead's "no lead means no matching
     structure" rule turned that absence into a clean bill of health. (#3396)
     """
-    lanes = route_leads(facts)
+    # The p2 per-locus lane answers, when the allocation carries them. (#3912)
+    routing = locus_routing(allocation)
+    lanes = route_leads(facts, routing)
     kinds: dict[str, int] = {}
     for f in facts:
         kinds[f.kind] = kinds.get(f.kind, 0) + 1
@@ -1062,7 +1195,7 @@ def build_briefing(
     priorfix_leads = incomplete_fix_leads(scope)
 
     wired = [
-        *surface_sweep_leads(surface_sweep),
+        *surface_sweep_leads(surface_sweep, routing),
         *async_boundary_leads(async_composition),
         *adversary_hypothesis_leads(adversary),
         *taint_flow_leads(taint),
@@ -1097,7 +1230,7 @@ def build_briefing(
     lanes = [by_lane[k] for k in sorted(by_lane)]
 
     sources_used = {
-        "surface-sweep": len(surface_sweep_leads(surface_sweep)),
+        "surface-sweep": len(surface_sweep_leads(surface_sweep, routing)),
         "async-composition": len(async_boundary_leads(async_composition)),
         "adversary-hypotheses": len(adversary_hypothesis_leads(adversary)),
         "taint-flows": len(taint_flow_leads(taint)),
@@ -1771,7 +1904,9 @@ def monotonicity_leads(monotonicity: dict | None) -> list[dict]:
     return out
 
 
-def surface_sweep_leads(sweep: dict | None) -> list[dict]:
+def surface_sweep_leads(
+    sweep: dict | None, routing: dict[str, dict] | None = None,
+) -> list[dict]:
     """Per-entrypoint consequence lists as lane leads. (#3316)
 
     ``surface_sweep`` exists because the pipeline finds *one* consequence of an
@@ -1782,6 +1917,8 @@ def surface_sweep_leads(sweep: dict | None) -> list[dict]:
 
     A multi-consequence entrypoint is routed to every lane owning one of its
     sinks, so the "enumerate all of them" instruction reaches each of them.
+    With *routing* (:func:`locus_routing`) the entrypoint's answered lanes
+    adjust that set, the table lanes kept beside them. (#3912)
     """
     out: list[dict] = []
     for ep in _as_rows(sweep, "entrypoints"):
@@ -1790,8 +1927,14 @@ def surface_sweep_leads(sweep: dict | None) -> list[dict]:
             continue  # a single consequence is not the under-enumeration gap
         fn = str(ep.get("function") or "")
         kinds = [str(c.get("kind") or "") for c in consequences]
-        for lane in sorted({_CONSEQUENCE_LANE.get(k, "business-logic") for k in kinds}):
+        table = sorted({_CONSEQUENCE_LANE.get(k, "business-logic") for k in kinds})
+        route = (routing or {}).get(f"{ep.get('contract') or ''}.{fn}") or (
+            routing or {}).get(fn)
+        lanes = _routed_lanes(table, route)
+        for lane in (sorted(lanes) if route else table):
+            lead_jev = _routing_record(table, route) if route else {}
             out.append({
+                **({"jev": lead_jev} if lead_jev else {}),
                 "lane": lane,
                 "leadId": f"L-sweep-{fn}",
                 "question": (
