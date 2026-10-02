@@ -3999,6 +3999,10 @@ class LifecycleReviewItem:
     invariant: str = ""
     reviewerPrompt: str = ""
     severity: str = "medium"
+    #: Typed answers for the terminal flag, hazard, severity and invariant
+    #: pick, each beside the stem / overlap value it sits beside. Absent when
+    #: the model is off. (#3901)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4020,6 +4024,11 @@ class SpecConformanceItem:
     enforcedAt: list[str] = field(default_factory=list)
     reviewerPrompt: str = ""
     severity: str = "medium"
+    #: Typed answers: per flow layer, whether the body enforces each spec item
+    #: (#3896); per documented invariant, its status and severity (#3899).
+    #: Each beside the token-presence or constant value. Absent when the model
+    #: is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7139,6 +7148,10 @@ class AuthEntry:
     function: str = ""
     modifiers: list[str] = field(default_factory=list)
     stateVarsWritten: list[str] = field(default_factory=list)
+    #: ``guardKind`` (a Choice over none / owner-role / pause-only /
+    #: initializer / per-record) and ``reachable`` (row 1.8's shared Noul),
+    #: beside the signature-tail reading. Absent when the model is off. (#3861)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7199,6 +7212,10 @@ class LaneRouting:
     signals: list[str] = field(default_factory=list)
     lanes: list[LaneDecisionEntry] = field(default_factory=list)
     skippedReason: str = ""
+    #: One Noul per lane over the fingerprint (``lanes``), and the substring
+    #: signals as ``heuristicValue``. A confident yes adds a ``model:<lane>``
+    #: signal; nothing removes one. Absent when the model is off. (#3856)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7231,6 +7248,10 @@ class AccountingVar:
     name: str = ""
     varType: str = ""
     role: str = ""
+    #: The role Choice that added a variable the name dictionary does not list,
+    #: with the dictionary's ``""`` as ``heuristicValue``. Absent when the
+    #: model is off. (#3882)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7258,6 +7279,9 @@ class MevSurface:
     line: int = 0
     missingProtection: str = ""
     isValueChanging: bool = False
+    #: The missing-protection Choice beside the window verdict, and row 1.10's
+    #: MEV-vector answers. Absent when the model is off. (#3880)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7268,6 +7292,11 @@ class CoverageGapAgg:
     unresolvedSuspicious: list[str] = field(default_factory=list)
     unguardedStateWriters: list[str] = field(default_factory=list)
     synthesisBlindSpots: list[str] = field(default_factory=list)
+    #: ``clusterCoverage``: per risk cluster the keywords called covered, the
+    #: per-(cluster, finding) Nouls and the verdict they gave (#3877);
+    #: ``openGuards``: guarded writers whose guard kind leaves the write open
+    #: (#3861). Absent when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7285,6 +7314,9 @@ class AttackChecklistItem:
     objectiveLabel: str = ""
     relevant: bool = False
     notes: str = ""
+    #: The objective Noul for this contract, beside the keyword-map verdict.
+    #: Absent when the model is off. (#3873)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7316,6 +7348,10 @@ class CrossContractAccountingFlow:
     conservationStatus: str = ""  # "verified" | "unverified" | "suspicious"
     risk: str = ""
     note: str = ""
+    #: Pass-1 status Choice and risk Score beside the presence-test values;
+    #: the Score orders the flows and never rewrites ``risk``. Absent when the
+    #: model is off. (#3889)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7337,6 +7373,9 @@ class CallbackAccountingHazard:
     contract: str = ""
     risk: str = ""
     note: str = ""
+    #: ``staleRead``: is the variable read in the callback window before its
+    #: update. Absent when the model is off. (#3889)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7350,6 +7389,11 @@ class CrossContractAccountingReport(_Artefact):
     totalFlowsAnalyzed: int = 0
     suspiciousFlows: int = 0
     notes: str = ""
+    #: ``suppressedCallbackHazards``: the pass-5 hazards a confident "read only
+    #: after the update" answer kept out of ``callbackHazards``, each with its
+    #: decision id, so none is dropped silently. Absent when the model is off.
+    #: (#3889)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

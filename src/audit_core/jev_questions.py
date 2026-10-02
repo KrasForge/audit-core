@@ -713,3 +713,69 @@ DOS_RECOVERABLE = Noul(
     true="a recovery path exists in the code",
     false="once stuck, nothing in the code can unstick it",
 )
+
+
+# ── Phase 4, rows 4.1 to 4.11: contract source and the calls a body makes ───
+#
+# The p4 review producers hold a contract name (an attack-checklist row, a
+# cross-contract chain) or a function name and its file. Two questions in that
+# range need more than one function body: the attack-objective Nouls (4.4) read
+# a contract's fund-moving functions, and the MEV-protection and spec-item
+# questions (4.6, 4.9) must see a guard that lives in an internal function the
+# body calls, which a body-only state hides.
+
+_CALL_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+
+#: Words that open a call-shaped token but are never a declared function.
+_NOT_A_CALL = frozenset({
+    "if", "for", "while", "require", "assert", "revert", "return", "returns",
+    "emit", "new", "function", "modifier", "event", "error", "mapping", "keccak256",
+    "abi", "type", "payable", "address", "uint256", "int256", "bytes32", "bool",
+})
+
+
+def contract_source(repo: Path | str | None, contract: str) -> str:
+    """The full text of *contract*'s declaration (bodies included), or ``""``."""
+    if repo is None or not contract:
+        return ""
+    from audit_core.source_bodies import match_brace
+
+    pat = re.compile(
+        rf"\b(?:abstract\s+contract|contract|library)\s+{re.escape(contract)}\b[^{{;]*\{{")
+    for _rel, text in _sources(repo):
+        m = pat.search(text)
+        if m:
+            return text[m.start():match_brace(text, m.end() - 1) + 1]
+    return ""
+
+
+def called_bodies(source: str, body: str, *, limit: int = 6,
+                  budget: int = MAX_STATE_CHARS // 4) -> dict[str, str]:
+    """``{name: body}`` for the functions and modifiers *body* calls that *source* declares.
+
+    A check that sits in an internal helper (``_checkDeadline(deadline)``) is
+    invisible to a question asked about the caller's body alone, and reading
+    its absence as "unprotected" is the false positive rows 4.6 and 4.9 exist
+    to remove. Bounded by *limit* and a character *budget*; the first
+    declaration with a body wins.
+    """
+    from audit_core.source_bodies import function_body_span, match_brace
+
+    out: dict[str, str] = {}
+    used = 0
+    for name in dict.fromkeys(_CALL_RE.findall(body or "")):
+        if len(out) >= limit or name in _NOT_A_CALL:
+            continue
+        span = function_body_span(source, name)
+        if span is not None:
+            text = source[span[0]:span[2] + 1]
+        else:
+            m = re.search(rf"\bmodifier\s+{re.escape(name)}\b[^{{;]*\{{", source)
+            if m is None:
+                continue
+            text = source[m.start():match_brace(source, m.end() - 1) + 1]
+        if text in (body or "") or used + len(text) > budget:
+            continue
+        out[name] = text
+        used += len(text)
+    return out

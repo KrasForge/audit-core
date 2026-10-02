@@ -7643,7 +7643,7 @@ def _cmd_lifecycle_review(args: argparse.Namespace) -> None:
     sm = _read_json_or_none(
         output_dir / "p2_threat_modeling" / "state-machine-analysis.json",
     )
-    result = run_lifecycle_review(atk or None, sm)
+    result = run_lifecycle_review(atk or None, sm, repo=repo, output_dir=p4)
     out_path = p4 / "lifecycle-review.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, result, markdown=getattr(args, "markdown", False))
@@ -7669,6 +7669,7 @@ def _cmd_business_logic_review(args: argparse.Namespace) -> None:
     tm = _load_json(None, p2 / "threat-model.json", None, "threat-model.json")
     result = run_business_logic_review(
         inv or None, recon=recon or None, threat_model=tm or None, repo=repo,
+        output_dir=p4,
     )
     out_path = p4 / "business-logic-review.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
