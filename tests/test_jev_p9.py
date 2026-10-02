@@ -510,3 +510,76 @@ def test_9_5_same_root_cause_pattern_gets_the_same_class(keyed, tmp_path):
     assert classes["F-9"]["bugClass"] == "unknown"  # low confidence is not the top option
     assert kc.bugPatterns[0] == "[High] Reentrancy in withdraw"  # the title is untouched
     _assert_resolves({"jev": kc.jev}, tmp_path)
+
+
+# ── 9.6 (#3766): fix category and fix-vs-mitigation from the diff ──────────
+
+#: The real fix reorders withdraw; an unrelated pause modifier lands on deposit.
+VAULT_FIXED_WITH_PAUSE = VAULT_FIXED.replace(
+    "function deposit() external payable {",
+    "function deposit() external payable whenNotPaused {")
+
+
+def _review(repo, commit, finding=FINDING, out=None, **kw):
+    from audit_core.phases.p9_remediation.semi_automated_remediation import review_single_fix
+
+    return review_single_fix(repo, {"findingId": finding["id"], "commitHash": commit,
+                                    "status": "fix-identified"},
+                             finding, kw.pop("triage", {}), output_dir=out, **kw)
+
+
+def test_9_6_keyless_unchanged(keyless, gitrepo, tmp_path):
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_FIXED_WITH_PAUSE}, "F-1 fix")
+    rv = _review(repo, fix, out=tmp_path / "out" / "p9_remediation")
+    assert (rv.fixCategory, rv.classification) == ("guard-added", "mitigation")
+    assert rv.jev == {}
+
+
+def test_9_6_incidental_pause_is_not_a_compensating_control(keyed, gitrepo, tmp_path):
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_FIXED_WITH_PAUSE}, "F-1 fix")
+
+    def rule(name, q, state):
+        return {"fixCategory": "logic-rewrite", "fixKind": "root-cause-fix"}.get(name)
+
+    keyed(rule)
+    out = tmp_path / "out" / "p9_remediation"
+    rv = _review(repo, fix, out=out)
+    assert rv.fixCategory == "logic-rewrite"
+    assert rv.classification == "fix"
+    assert rv.jev["fixCategory"]["heuristicValue"] == "guard-added"
+    assert rv.jev["fixKind"]["heuristicValue"] == "mitigation"
+    _assert_resolves({"jev": rv.jev}, out)
+
+
+def test_9_6_category_does_not_depend_on_regex_order(keyed, gitrepo, monkeypatch, tmp_path):
+    from audit_core.phases.p9_remediation import semi_automated_remediation as semi
+
+    repo, _ = gitrepo
+    both = VAULT.replace("function withdraw(uint256 amount) external {",
+                         "function withdraw(uint256 amount) external onlyOwner {\n"
+                         "        require(amount > 0);")
+    fix = _commit(repo, {"src/Vault.sol": both}, "F-1 fix")
+    keyed(lambda n, q, s: {"fixCategory": "guard-added"}.get(n))
+    first = _review(repo, fix, out=tmp_path / "a").fixCategory
+
+    original = semi.classify_fix
+
+    def swapped(diff_text):  # guard tested before access: the other rule order
+        added = "\n".join(semi._added_lines(diff_text))
+        return "guard-added" if semi._GUARD_RE.search(added) else original(diff_text)
+
+    monkeypatch.setattr(semi, "classify_fix", swapped)
+    jev_state.reset_memo()
+    second = _review(repo, fix, out=tmp_path / "b").fixCategory
+    assert first == second == "guard-added"
+
+
+def test_9_6_unsure_answer_keeps_the_regex_category(keyed, gitrepo, tmp_path):
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_FIXED_WITH_PAUSE}, "F-1 fix")
+    keyed(lambda n, q, s: ("logic-rewrite", 0.5) if n == "fixCategory" else ("mixed", 0.5))
+    rv = _review(repo, fix, out=tmp_path / "out")
+    assert (rv.fixCategory, rv.classification) == ("guard-added", "mitigation")
+    assert rv.jev["fixCategory"]["label"] == "unknown"

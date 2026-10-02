@@ -220,3 +220,45 @@ BUG_CLASS = Choice.of(
     "the fixed function and the fix diff, not from the finding's title.",
     BUG_CLASSES,
 )
+
+
+# ── 9.6: what kind of fix the diff is ──────────────────────────────────────
+
+FIX_CATEGORIES: dict[str, str] = {
+    "access-tightened": "the fix restricts who may call the vulnerable path",
+    "removal": "the fix deletes the vulnerable code or feature",
+    "guard-added": "the fix adds a check, revert or guard in front of the "
+                   "unchanged logic",
+    "logic-rewrite": "the fix changes what the vulnerable logic computes or the "
+                     "order it runs in",
+    "unknown": "the diff does not show which of these it is",
+}
+
+FIX_CATEGORY = Choice.of(
+    "Which kind of change is this fix, judged against the finding's root cause "
+    "and the fixed function? Weigh what the diff does to the vulnerable path, "
+    "not which keywords appear in it.",
+    FIX_CATEGORIES,
+)
+
+FIX_KINDS: dict[str, str] = {
+    "root-cause-fix": "the change removes the root cause the finding describes",
+    "compensating-control": "the root cause is still there and the change limits "
+                            "the damage (a pause, a cap, a rate limit, a delay)",
+    "mixed": "the change removes the root cause and also adds a compensating "
+             "control",
+}
+
+FIX_KIND = Choice.of(
+    "Does this diff remove the finding's root cause, or does it add a "
+    "compensating control around a root cause that is still there? A pause or "
+    "cap modifier added to some other function is not a control on this "
+    "finding.",
+    FIX_KINDS,
+)
+
+#: ``classification`` vocabulary (fix | mitigation) for each FIX_KINDS label.
+#: ``mixed`` removes the root cause, which is what ``fix`` means here: the
+#: compensating control beside it does not make the fix a mitigation (#2239).
+FIX_KIND_CLASSIFICATION = {"root-cause-fix": "fix", "compensating-control": "mitigation",
+                           "mixed": "fix"}

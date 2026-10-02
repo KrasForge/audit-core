@@ -27,6 +27,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core import jev
 from audit_core.models import FixDiffReview, FixInducedFinding, RemediationReview
 from audit_core.runner import log, run, save_raw
 
@@ -643,8 +644,13 @@ def review_single_fix(
     *,
     upgradeable: bool = False,
     skip_tools: bool = False,
+    output_dir: Path | None = None,
 ) -> FixDiffReview:
-    """Assemble a :class:`FixDiffReview` for one verified fix."""
+    """Assemble a :class:`FixDiffReview` for one verified fix.
+
+    With the typed-decision model on, the heuristic verdicts are then asked of
+    the code in one request per fix (:func:`_jev_review`, #3766 onwards).
+    """
     fid = fix.get("findingId", "")
     review = FixDiffReview(findingId=fid)
 
@@ -713,7 +719,54 @@ def review_single_fix(
             f"nothing about this fix was assessed"
         )
         review.notes = f"{review.notes}; {gap}" if review.notes else gap
+    if files and jev.enabled():
+        _jev_review(repo, review, finding, diff_text, prod_diff, output_dir)
     return review
+
+
+# ── typed-decision model: the per-fix review (#3766 onwards) ───────────────
+#
+# Every 9B verdict above is a regex or a ratio. With the model on, the ones
+# that are about the fix as a whole are asked in ONE request per fix, over the
+# production diff, the finding record and the function at its locus. Each
+# answer lands under `reviews[].jev` beside the heuristic value, and overrides
+# it only when the answer clears its threshold (`jev.choice_label` /
+# `jev.noul_state`); an unsure answer leaves the heuristic standing.
+#
+# * 9.6: the fix category and fix-vs-mitigation. The regex picked the first
+#   rule that matched, so the category depended on rule order, and any pause
+#   marker in a guard-added diff made it a mitigation (#2239).
+
+
+def _jev_review(
+    repo: Path,
+    review: FixDiffReview,
+    finding: dict,
+    diff_text: str,
+    prod_diff: str,
+    output_dir: Path | None,
+) -> None:
+    from audit_core.phases.p9_remediation import jev_p9
+
+    questions: dict = {"fixCategory": jev_p9.FIX_CATEGORY, "fixKind": jev_p9.FIX_KIND}
+    state = jev_p9.locus_state(repo, finding, {"diff": prod_diff})
+    r = jev.ask(state, questions, output_dir=output_dir, phase=jev_p9.PHASE,
+                consumer=f"{jev_p9.REVIEW}#reviews[findingId={review.findingId}]")
+    if not r:
+        return
+
+    a = r.get("fixCategory")
+    if a is not None:
+        label = jev.choice_label(a)
+        review.jev["fixCategory"] = a.record(heuristicValue=review.fixCategory, label=label)
+        if label != "unknown":
+            review.fixCategory = label
+    a = r.get("fixKind")
+    if a is not None:
+        label = jev.choice_label(a)
+        review.jev["fixKind"] = a.record(heuristicValue=review.classification, label=label)
+        if label in jev_p9.FIX_KIND_CLASSIFICATION:
+            review.classification = jev_p9.FIX_KIND_CLASSIFICATION[label]
 
 
 # ── orchestrator ───────────────────────────────────────────────────────
@@ -778,6 +831,7 @@ def run_semi_automated_remediation(
         review = review_single_fix(
             repo, fix, finding, triage,
             upgradeable=upgradeable, skip_tools=skip_tools,
+            output_dir=output_dir,
         )
         result.reviews.append(review)
 

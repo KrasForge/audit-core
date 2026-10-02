@@ -7810,6 +7810,9 @@ class FixDiffReview:
     #: promoted off `unknown` when a diff was actually read. (#3463)
     classification: str = "unknown"
     notes: str = ""
+    #: Typed-model answers about this fix (#3766 to #3813), each beside the
+    #: heuristic value it sits next to. Empty, and dropped, with the model off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
