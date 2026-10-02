@@ -713,3 +713,36 @@ DOS_RECOVERABLE = Noul(
     true="a recovery path exists in the code",
     false="once stuck, nothing in the code can unstick it",
 )
+
+# ── Phase 9, row 9.4 (operational readiness), read by 10.5 ("pause covers the
+# fund paths") (#3721). Asked once per contract in 9A.3 and recorded under
+# remediation.json operationalReadiness.jev; p10 reads the record rather than
+# re-asking. ─────────────────────────────────────────────────────────────────
+
+EMERGENCY_STOP = Noul(
+    "Does this contract have an emergency stop that can actually be exercised: "
+    "a pause, circuit breaker or kill switch that a privileged role can trigger "
+    "AND that the functions moving funds check? The word `pause` in a comment, "
+    "an unused Pausable import, or a pause no fund-moving function checks is "
+    "not one.",
+    true="a privileged role can stop the fund-moving functions",
+    false="nothing in the code can stop the fund-moving functions",
+)
+
+KEY_CONTROL = Noul(
+    "Do this contract's privileged functions sit behind meaningful key control: "
+    "a multisig, a timelock or a governance delay, rather than one externally "
+    "owned key that can act at once?",
+    true="the privileged paths need several keys or a delay",
+    false="one key can call the privileged paths immediately",
+)
+
+READINESS_QUESTIONS = {"emergencyStop": EMERGENCY_STOP, "keyControl": KEY_CONTROL}
+
+
+def readiness_record(remediation: Mapping | None, contract: str, name: str) -> dict | None:
+    """9.4's recorded answer *name* (``emergencyStop`` / ``keyControl``) for *contract*."""
+    op = (remediation or {}).get("operationalReadiness") if isinstance(remediation, Mapping) else None
+    rows = ((op or {}).get("jev") or {}).get(name) if isinstance(op, Mapping) else None
+    rec = rows.get(contract) if isinstance(rows, Mapping) else None
+    return rec if isinstance(rec, dict) else None

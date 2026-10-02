@@ -392,3 +392,82 @@ def test_9_3_failing_test_names_are_parsed():
     assert failing_tests(SUITE_RED) == ["testWithdraw"]
     assert failing_tests("[FAIL. Reason: revert] testA() (gas: 1)\n"
                          "[FAIL: x] testB(uint256) (runs: 3)") == ["testA", "testB"]
+
+
+# ── 9.4 (#3764): operational readiness from the code ───────────────────────
+
+COMMENT_PAUSE = """pragma solidity ^0.8.20;
+contract Treasury {
+    address public owner;
+    // TODO: add pause() before mainnet
+    function withdraw(address to, uint256 amount) external {
+        require(msg.sender == owner);
+        payable(to).transfer(amount);
+    }
+}
+"""
+
+REAL_PAUSE = """pragma solidity ^0.8.20;
+import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
+contract Pool is Pausable {
+    function pause() external { _pause(); }
+    function withdraw(uint256 amount) external whenNotPaused {
+        payable(msg.sender).transfer(amount);
+    }
+}
+"""
+
+
+def _pause_rule(name, q, state):
+    if name == "emergencyStop":
+        bodies = " ".join(state.get("fundMovingFunctions", {}).values())
+        return 0.9 if "whenNotPaused" in bodies else 0.08
+    return None
+
+
+def test_9_4_keyless_unchanged(keyless, tmp_path):
+    from audit_core.phases.p9_remediation.automated_remediation import (
+        assess_operational_readiness,
+    )
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Treasury.sol").write_text(COMMENT_PAUSE)
+    op = assess_operational_readiness(tmp_path, output_dir=tmp_path / "out")
+    assert op.jev == {} and op.multisigDistribution == ""
+    assert "Treasury.sol" in op.emergencyProcedures  # the text-presence result, as today
+
+
+def test_9_4_comment_pause_is_not_an_emergency_stop(keyed, tmp_path):
+    from audit_core.phases.p9_remediation.automated_remediation import (
+        assess_operational_readiness,
+    )
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Treasury.sol").write_text(COMMENT_PAUSE)
+    (tmp_path / "src" / "Pool.sol").write_text(REAL_PAUSE)
+    keyed(_pause_rule)
+    out = tmp_path / "out" / "p9_remediation"
+    op = assess_operational_readiness(tmp_path, output_dir=out)
+    stop = op.jev["emergencyStop"]
+    assert stop["Treasury"]["heuristicValue"] is True  # the comment trips the regex
+    assert jev_p9.recorded_noul(stop["Treasury"]) == "no"
+    assert jev_p9.recorded_noul(stop["Pool"]) == "yes"
+    # The prose stays the scan's; the answers sit beside it.
+    assert "Treasury.sol" in op.emergencyProcedures
+    _assert_resolves({"jev": op.jev}, out)
+
+
+def test_9_4_key_control_fills_blank_multisig_and_is_readable_by_p10(keyed, tmp_path):
+    from audit_core.phases.p9_remediation.automated_remediation import (
+        assess_operational_readiness,
+    )
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Treasury.sol").write_text(COMMENT_PAUSE)
+    keyed(lambda n, q, s: 0.1 if n == "keyControl" else None)
+    op = assess_operational_readiness(tmp_path, output_dir=tmp_path / "out")
+    assert "one key can act at once" in op.multisigDistribution
+    assert "Treasury" in op.multisigDistribution
+    rem = {"operationalReadiness": {"jev": op.jev}}
+    assert jev_questions.readiness_record(rem, "Treasury", "keyControl") == \
+        op.jev["keyControl"]["Treasury"]

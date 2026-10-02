@@ -1160,13 +1160,19 @@ def _check_bytecode_match(
 # ── 9A.3  Operational Readiness ─────────────────────────────────────────
 
 
-def assess_operational_readiness(repo: Path) -> OperationalReadiness:
+def assess_operational_readiness(
+    repo: Path, *, output_dir: Path | None = None,
+) -> OperationalReadiness:
     """9A.3 — Scan for operational readiness indicators.
 
     Takes no ``skip_tools``: the body only globs and regexes source — no
     subprocess, no ``which()`` — so the knob was inert. (Unlike #1275, where
     dropping ``skip_tools`` genuinely defeated the offline-first contract;
     here there is nothing to skip.) (#2239)
+
+    With the typed-decision model on, each in-scope contract is also asked
+    whether it has an exercisable emergency stop and meaningful key control
+    (:func:`_jev_readiness`, #3764).
     """
     op = OperationalReadiness()
 
@@ -1190,6 +1196,7 @@ def assess_operational_readiness(repo: Path) -> OperationalReadiness:
     emergency: list[str] = []
     events: set[str] = set()
     excluded = 0
+    texts: list[tuple[str, str]] = []
 
     for d in source_dirs:
         for sol in sorted(d.rglob("*.sol")):
@@ -1213,6 +1220,7 @@ def assess_operational_readiness(repo: Path) -> OperationalReadiness:
             except OSError:
                 continue
             rel = str(rel_path)
+            texts.append((rel, text))
 
             if patterns["keyManagement"].search(text):
                 key_mgmt.append(rel)
@@ -1238,12 +1246,135 @@ def assess_operational_readiness(repo: Path) -> OperationalReadiness:
             "sources: there is no emergency procedure to exercise"
         )
     op.monitoring = sorted(events)[:20]  # cap at 20 event names
+    if jev.enabled() and texts:
+        _jev_readiness(op, texts, set(key_mgmt), set(emergency), output_dir)
 
     _log(
         f"operational readiness assessed over the in-scope sources "
         f"({scanned} hit, {excluded} vendored/generated file(s) excluded)"
     )
     return op
+
+
+# ── typed-decision model: readiness from the code (#3764) ─────────────────
+#
+# The scan above reads text presence: a `pause` token anywhere is an emergency
+# procedure, including one in a comment on a contract no function of which
+# checks it (#3461), and `multisigDistribution` was never set. With the model
+# on, each in-scope contract is asked two Nouls over its skeleton, its
+# fund-moving function bodies and the p1 actor model. The answers land per
+# contract under `operationalReadiness.jev` beside the text-presence result,
+# and fill `multisigDistribution` only while it is blank. The prose fields and
+# the `monitoring` list are left exactly as the scan wrote them.
+
+_CONTRACT_DECL_RE = re.compile(r"^\s*(?:abstract\s+)?contract\s+(\w+)[^{;]*\{", re.MULTILINE)
+_FN_DECL_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+_MOVES_FUNDS_RE = re.compile(
+    r"\.\s*(?:transfer|transferFrom|safeTransfer|safeTransferFrom|send)\s*\("
+    r"|\.\s*call\s*\{\s*value\s*:")
+_JEV_MAX_CONTRACTS = 40
+_JEV_MAX_FUND_FNS = 8
+
+
+def _actors_summary(output_dir: Path | None) -> list[dict]:
+    root = jev.audit_root(output_dir)
+    if root is None:
+        return []
+    try:
+        data = json.loads((root / "p1_fingerprinting" / "actors.json").read_text())
+    except (OSError, ValueError):
+        return []
+    rows = data.get("actors") if isinstance(data, dict) else data
+    keys = ("name", "role", "type", "trustLevel", "privileges", "functions")
+    return [{k: a[k] for k in keys if a.get(k)} for a in (rows or [])[:30]
+            if isinstance(a, dict)]
+
+
+def _contract_slices(text: str) -> list[tuple[str, str]]:
+    from audit_core.source_bodies import match_brace
+
+    out: list[tuple[str, str]] = []
+    for m in _CONTRACT_DECL_RE.finditer(text):
+        close = match_brace(text, m.end() - 1)
+        if close > m.start():
+            out.append((m.group(1), text[m.start():close + 1]))
+    return out
+
+
+def _fund_moving_bodies(contract_src: str) -> dict[str, str]:
+    from audit_core.source_bodies import function_body_span
+
+    out: dict[str, str] = {}
+    for m in _FN_DECL_RE.finditer(contract_src):
+        name = m.group(1)
+        if name in out:
+            continue
+        span = function_body_span(contract_src, name)
+        if span is None:
+            continue
+        body = contract_src[span[0]:span[2] + 1]
+        if _MOVES_FUNDS_RE.search(body):
+            out[name] = body
+            if len(out) >= _JEV_MAX_FUND_FNS:
+                break
+    return out
+
+
+def _jev_readiness(
+    op: OperationalReadiness,
+    texts: list[tuple[str, str]],
+    key_files: set[str],
+    emergency_files: set[str],
+    output_dir: Path | None,
+) -> None:
+    from audit_core import jev_questions
+    from audit_core.phases.p1_fingerprinting.skeleton import skeletonize_solidity
+    from audit_core.phases.p9_remediation import jev_p9
+
+    actors = _actors_summary(output_dir)
+    targets: list[tuple[str, str]] = []
+    requests = []
+    for rel, text in texts:
+        for name, src in _contract_slices(text):
+            if len(targets) >= _JEV_MAX_CONTRACTS:
+                break
+            state = {"contract": name, "file": rel,
+                     "skeleton": skeletonize_solidity(src).strip(),
+                     "fundMovingFunctions": _fund_moving_bodies(src)}
+            if actors:
+                state["actors"] = actors
+            targets.append((name, rel))
+            requests.append((state, jev_questions.READINESS_QUESTIONS,
+                             f"{jev_p9.REMEDIATION}#operationalReadiness.{name}"))
+    if not requests:
+        return
+    results = jev.ask_many(requests, output_dir=output_dir, phase=jev_p9.PHASE)
+    stop: dict[str, dict] = {}
+    keys: dict[str, dict] = {}
+    for (name, rel), r in zip(targets, results, strict=True):
+        a = r.get("emergencyStop")
+        if a is not None:
+            stop[name] = a.record(heuristicValue=rel in emergency_files)
+        a = r.get("keyControl")
+        if a is not None:
+            keys[name] = a.record(heuristicValue=rel in key_files)
+    if stop:
+        op.jev["emergencyStop"] = stop
+    if keys:
+        op.jev["keyControl"] = keys
+        held = sorted(c for c, rec in keys.items() if jev_p9.recorded_noul(rec) == "yes")
+        single = sorted(c for c, rec in keys.items() if jev_p9.recorded_noul(rec) == "no")
+        if not op.multisigDistribution and (held or single):
+            parts = []
+            if held:
+                parts.append("multisig, timelock or delay on the privileged paths of "
+                             + ", ".join(held))
+            if single:
+                parts.append("one key can act at once on the privileged paths of "
+                             + ", ".join(single))
+            op.multisigDistribution = (
+                "; ".join(parts) + " (typed-model answer, a ranking signal: confirm "
+                "against the deployment before relying on it)")
 
 
 # ── 9A.4  Knowledge Capture ────────────────────────────────────────────
@@ -1485,7 +1616,8 @@ def run_automated_remediation(
     )
 
     # 9A.3
-    rem.operationalReadiness = assess_operational_readiness(repo)
+    rem.operationalReadiness = assess_operational_readiness(
+        repo, output_dir=output_dir)
 
     # 9A.4 — capture knowledge from the same delivered finding set
     rem.knowledgeCaptured = capture_knowledge(

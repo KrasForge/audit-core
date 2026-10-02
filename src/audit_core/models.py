@@ -7723,6 +7723,9 @@ class OperationalReadiness:
     emergencyProcedures: str = ""
     monitoring: list[str] = field(default_factory=list)
     notes: str = ""
+    #: Per-contract typed-model answers, ``{emergencyStop|keyControl: {contract:
+    #: record}}``, beside the text-presence result (#3764). Read by 10.5.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
