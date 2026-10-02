@@ -497,3 +497,97 @@ def test_dispute_state_carries_threat_entries_and_platform(stub, tmp_path):
     call = next(c for c in stub.calls if "privileged-actor" in c[1])
     assert "withdraw settings" in call[0]["threatModel"]
     assert call[0]["platform"] == "code4rena"
+
+
+# ── 8.4 Immunefi readiness (#3837) ──────────────────────────────────────────
+
+
+def _immunefi_finding(**extra) -> dict:
+    f = {"id": "H-01", "findingId": "F-1", "title": "Reentrancy in withdraw drains the vault",
+         "severity": "High",
+         "description": "withdraw calls out before the state write.\n\nThe owner's deposit "
+                        "is drained too.\n\nA reentrant call drains it.",
+         "impact": "An attacker drains all ETH; the admin cannot stop it",
+         "attackScenario": "The attacker re-enters withdraw from its receive hook",
+         "recommendation": "Apply checks-effects-interactions",
+         "affectedCode": "src/Vault.sol:5",
+         "poc": "test/Exploit.t.sol `forge test --mt testExploit`"}
+    f.update(extra)
+    return f
+
+
+def _immunefi(tmp_path, findings):
+    from audit_core.phases.p8_reporting.immunefi_reports import write_immunefi_reports
+
+    repo, out = _workspace(tmp_path)
+    res = write_immunefi_reports({"findings": findings}, out / "p8_reporting", repo=repo)
+    return res, out
+
+
+def test_immunefi_privilege_choice_fills_the_label_with_heuristic_beside(stub, tmp_path):
+    stub.answers = {"requiredPrivilege": "none, permissionless", "escalates": 0.5,
+                    "unverifiedPrecondition": 0.1, "runnablePoc": 0.9, "complexity": "low"}
+    res, out = _immunefi(tmp_path, [_immunefi_finding()])
+    rec = res["jev"]["H-01"]
+    assert rec["requiredPrivilege"]["value"] == "none, permissionless"
+    assert rec["requiredPrivilege"]["heuristicValue"] == "owner / admin"
+    body = (out / "p8_reporting" / res["files"][0]).read_text()
+    assert "Any address can call it" in body
+    assert res["ready"] == 1 and res["needsArgument"] == 0
+    assert set(_all_jev_ids(res)) <= _decision_ids(out)
+    # The state carried the function body, the roles and no private key.
+    state = stub.calls[0][0]
+    assert "function withdraw" in state["function"]
+    assert state["roles"] == ["owner", "user"]
+    q = stub.calls[0][1]["requiredPrivilege"]["criteria"]
+    assert {"owner", "user", "none, permissionless", "conditional"} == set(q)
+
+
+def test_immunefi_low_confidence_never_sets_permissionless(stub, tmp_path):
+    stub.answers = {"requiredPrivilege": ("none, permissionless", 0.5)}
+    res, _ = _immunefi(tmp_path, [_immunefi_finding()])
+    assert res["jev"]["H-01"]["requiredPrivilege"]["value"] == "owner / admin"
+
+
+@pytest.mark.parametrize("extra", [
+    {"access": "privileged"},
+    {"requiredPrivilege": "keeper"},
+])
+def test_recorded_access_outranks_the_model(stub, tmp_path, extra):
+    stub.answers = {"requiredPrivilege": "none, permissionless"}
+    res, out = _immunefi(tmp_path, [_immunefi_finding(**extra)])
+    value = res["jev"]["H-01"]["requiredPrivilege"]["value"]
+    assert not value.startswith("none, permissionless")
+    body = (out / "p8_reporting" / res["files"][0]).read_text()
+    assert "Any address can call it" not in body
+
+
+def test_passing_poc_proving_permissionless_outranks_the_model(stub, tmp_path):
+    stub.answers = {"requiredPrivilege": "owner", "runnablePoc": 0.1}
+    res, out = _immunefi(tmp_path, [_immunefi_finding(pocVerified=True)])
+    rec = res["jev"]["H-01"]
+    assert rec["requiredPrivilege"]["value"] == "none, permissionless"
+    # A measured PoC verdict is never second-guessed by the runnable-PoC Noul.
+    assert rec["runnablePoc"]["value"] is True
+
+
+def test_escalation_unverified_and_complexity_follow_the_answers(stub, tmp_path):
+    stub.answers = {"requiredPrivilege": "owner", "escalates": 0.9,
+                    "unverifiedPrecondition": 0.9, "complexity": "high"}
+    res, out = _immunefi(tmp_path, [_immunefi_finding()])
+    rec = res["jev"]["H-01"]
+    assert rec["escalates"]["value"] is True and rec["escalates"]["heuristicValue"] is False
+    assert rec["unverifiedPrecondition"]["value"] is True
+    assert rec["complexity"]["heuristicValue"] != rec["complexity"]["value"]
+    body = (out / "p8_reporting" / res["files"][0]).read_text()
+    assert "it is in scope because it escapes that role's intended authority" in body
+    assert "High: needs significant capital" in body
+    caveats = " ".join(res["needsArgumentDetail"][0]["caveats"])
+    assert "relies on a precondition the PoC does not set up" in caveats
+
+
+def test_immunefi_keyless_is_unchanged(keyless, tmp_path):
+    res, out = _immunefi(tmp_path, [_immunefi_finding()])
+    assert "jev" not in res
+    body = (out / "p8_reporting" / res["files"][0]).read_text()
+    assert "An attacker must already hold owner / admin." in body

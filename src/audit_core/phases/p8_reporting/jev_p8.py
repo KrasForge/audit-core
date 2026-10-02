@@ -310,3 +310,134 @@ def ask_dispute_categories(
         if r.answers:
             out[aid] = dict(r.answers)
     return out
+
+
+# ── 8.4 Immunefi readiness (#3837) ──────────────────────────────────────────
+
+PERMISSIONLESS = "none, permissionless"
+CONDITIONAL = "conditional"
+
+ESCALATES = Noul(
+    "The attacker in this finding holds a privileged role. Does the attack "
+    "escalate beyond that role's intended power: does it defeat a control, "
+    "bound or delay the role was meant to be held by, rather than use an "
+    "authority the role is trusted with?",
+    true="the attack escapes the role's intended authority",
+    false="the attack uses only authority the role already has",
+)
+
+UNVERIFIED_PRECONDITION = Noul(
+    "Does the write-up rely on a precondition the proof of concept did not "
+    "verify: a state, configuration, external contract behaviour or deployment "
+    "detail it assumes rather than sets up or demonstrates?",
+    true="the write-up rests on an unverified precondition",
+    false="every precondition the write-up relies on is set up or shown",
+)
+
+RUNNABLE_POC = Noul(
+    "Is the attached proof of concept runnable exploit code (a test that sets "
+    "up the state and executes the attack), rather than pseudocode, a step "
+    "list, a scaffold, a stub or a note?",
+    true="runnable exploit code",
+    false="not runnable as attached",
+)
+
+COMPLEXITY = Choice.of(
+    "How complex is this attack to carry out?",
+    {
+        "low": "a single transaction or call any attacker can make, no special "
+               "setup, capital or timing",
+        "medium": "some setup, capital, timing or a sequence of transactions "
+                  "the attacker controls",
+        "high": "significant capital, coordination, or conditions the attacker "
+                "does not control",
+    },
+)
+
+#: The complexity sentence each label renders as. Canned, so no model text
+#: reaches the submission.
+COMPLEXITY_TEXT: dict[str, str] = {
+    "low": "Low: a single transaction any attacker can make, with no special "
+           "setup, capital or timing",
+    "medium": "Medium: needs some setup, capital, timing or a sequence of "
+              "transactions the attacker controls",
+    "high": "High: needs significant capital, coordination, or conditions the "
+            "attacker does not control",
+}
+
+
+def privilege_question(roles: Sequence[str]) -> Choice:
+    options: dict[str, str | None] = {}
+    for r in roles:
+        r = str(r).strip()
+        if r and r not in (PERMISSIONLESS, CONDITIONAL) and len(options) < 250:
+            options[r] = None
+    options[PERMISSIONLESS] = "any address can mount the attack, no role needed"
+    options[CONDITIONAL] = ("no role needed, but the attack depends on a state or "
+                            "configuration the attacker does not control")
+    return Choice.of(
+        "Which role must the attacker already hold to mount this attack? Read "
+        "the function body's access checks and the finding. A role the write-up "
+        "only mentions (a token owner whose deposit is affected, an admin the "
+        "attacker does not need) is not a requirement.",
+        options,
+    )
+
+
+def actor_roles(output_dir: Path | str | None) -> list[str]:
+    """The p1 ``actors.json`` actor names for this run, in file order."""
+    root = jev.audit_root(output_dir)
+    if root is None:
+        return []
+    try:
+        data = json.loads((root / "p1_fingerprinting" / "actors.json").read_text(errors="replace"))
+    except (OSError, ValueError):
+        return []
+    out: list[str] = []
+    for a in (data.get("actors") or []) if isinstance(data, dict) else []:
+        name = str(a.get("name") or "").strip() if isinstance(a, dict) else ""
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def ask_immunefi(
+    rows: Sequence[tuple[str, Mapping, dict | None]],
+    roles: Sequence[str],
+    *,
+    output_dir: Path | str | None,
+) -> dict[str, dict[str, Answer]]:
+    """``{findingId: {requiredPrivilege, escalates, unverifiedPrecondition, runnablePoc, complexity}}``.
+
+    *rows* is ``(finding id, finding, code state or None)``; the code state is
+    :func:`audit_core.jev_state.function_state` for the cited locus when it
+    resolves. The recorded p7 access level rides in the state as a fact, and the
+    caller keeps its precedence: the answer is consulted only when nothing
+    recorded settles the privilege.
+    """
+    qs: dict[str, Question] = {
+        "requiredPrivilege": privilege_question(roles),
+        "escalates": ESCALATES,
+        "unverifiedPrecondition": UNVERIFIED_PRECONDITION,
+        "complexity": COMPLEXITY,
+    }
+    reqs: list[tuple[Any, Mapping[str, Question], str]] = []
+    keys: list[str] = []
+    for fid, f, code in rows:
+        state: dict[str, Any] = dict(code or {})
+        state["finding"] = finding_text(f, (*_TEXT_FIELDS, "poc"))
+        if roles:
+            state["roles"] = list(roles)
+        access = _s(f.get("access") or f.get("accessLevel"))
+        if access:
+            state["recordedAccessLevel"] = access
+        q = dict(qs)
+        if _s(f.get("poc")):
+            q["runnablePoc"] = RUNNABLE_POC
+        reqs.append((state, q, f"{BUG_REPORTS}#jev.{fid}"))
+        keys.append(fid)
+    out: dict[str, dict[str, Answer]] = {}
+    for fid, r in zip(keys, jev.ask_many(reqs, output_dir=output_dir, phase=PHASE), strict=True):
+        if r.answers:
+            out[fid] = dict(r.answers)
+    return out
