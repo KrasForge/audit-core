@@ -6465,6 +6465,8 @@ async def prepare_untested_invariant_expressions(
     target = target_type or str(fingerprint.get("primaryContract") or "")
     result = prepare_untested_invariant_expression_tasks(
         untested, public_members=list(public_members(r, target)), output_dir=p4,
+        # Read only by the typed 2.30 triage, off without a key. (#3919)
+        repo=r,
     )
     return await _write_and_return(p4 / TASKS_FILE, result, ctx)
 

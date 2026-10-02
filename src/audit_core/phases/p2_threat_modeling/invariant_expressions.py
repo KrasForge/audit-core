@@ -280,14 +280,17 @@ _MEMBER_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 
 def jev_triage_tasks(tasks: list[InvariantExpressionTask], repo: Path | None,
-                     output_dir: Path | None) -> list[InvariantExpressionTask]:
+                     output_dir: Path | None, *,
+                     consumer: str = "p2_threat_modeling/invariant-expression-tasks.json",
+                     phase: str = "p2") -> list[InvariantExpressionTask]:
     """Pre-score each blank-expression task; order the predicates first. (#3876)
 
     Triage only: one request per task with a Choice over the encodability
     labels and a Choice of the contract it concerns. The model never writes an
     expression, a ``not-encodable`` label never removes a task, and the
     apply step's never-clobber rule is untouched. Returns *tasks* unchanged
-    with the model off. Row 4.21 reads the same pre-score from the task file.
+    with the model off. Row 4.21 runs the same triage over the p4 invariants,
+    naming its own task file as *consumer* (#3919).
     """
     from audit_core import jev
     from audit_core.jev import Choice
@@ -308,11 +311,10 @@ def jev_triage_tasks(tasks: list[InvariantExpressionTask], repo: Path | None,
         skel = contract_skeleton(repo, t.locus)
         if skel:
             state["skeleton"] = skel
-        reqs.append((state, qs,
-                     f"p2_threat_modeling/invariant-expression-tasks.json#tasks[{t.invariantId}]"))
+        reqs.append((state, qs, f"{consumer}#tasks[{t.invariantId}]"))
     first: list[InvariantExpressionTask] = []
     rest: list[InvariantExpressionTask] = []
-    for t, r in zip(tasks, jev.ask_many(reqs, output_dir=output_dir, phase="p2"), strict=True):
+    for t, r in zip(tasks, jev.ask_many(reqs, output_dir=output_dir, phase=phase), strict=True):
         enc = r.get("encodability") if r else None
         con = r.get("contract") if r else None
         if enc is not None:
