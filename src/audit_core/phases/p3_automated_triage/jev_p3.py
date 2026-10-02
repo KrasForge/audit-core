@@ -472,6 +472,124 @@ def is_directory_guess(reason: str) -> bool:
         and r != "not listed in scope.inScope"
 
 
+#: The drop reason a confident "not target code" answer records. (3.3)
+NOT_TARGET_REASON = "typed model: not audited target code (row 0.2)"
+
+
+def _listed_in_scope(scope: Mapping | None, file: str) -> bool:
+    from audit_core.sol_scope import path_matches_scope_entry, scope_path_needles
+
+    rel = str(file or "").replace("\\", "/")
+    return any(path_matches_scope_entry(n, rel)
+               for n in scope_path_needles((scope or {}).get("inScope")))
+
+
+def scope_drop(scope: Mapping | None, file: str, reason: str) -> tuple[str, dict | None]:
+    """Row 3.3: the drop reason after p0's per-file answer, and its record.
+
+    The engagement's own lists stay authoritative both ways: a file
+    ``scope.outOfScope`` names stays dropped, and a file ``scope.inScope``
+    names is never dropped on the answer. Between them, the answer replaces the
+    directory-name guess: ``yes`` keeps a hit the guess would drop (the audited
+    source under ``test/`` of #3514), ``no`` drops one the guess would keep
+    (#3478). ``unknown`` leaves the guess standing. The guess is recorded as
+    ``heuristicValue`` either way.
+    """
+    state, rec = scope_answer(scope, file)
+    if rec is None:
+        return reason, None
+    new = reason
+    if reason and is_directory_guess(reason) and state == "yes":
+        new = ""
+    elif not reason and state == "no" and not _listed_in_scope(scope, file):
+        new = NOT_TARGET_REASON
+    return new, {**rec, "heuristicValue": reason or "kept", "applied": new != reason}
+
+
+# ── 3.2: custom-rule categories from the protocol-category Nouls (1.2) ──────
+
+#: Which custom rule categories (``custom_pattern_matching.CATEGORY_TRIGGERS``)
+#: each p1 protocol-category bucket (row 1.2) makes worth running. A test holds
+#: the keys to ``jev_questions.PROTOCOL_CATEGORIES`` and the values to the
+#: trigger table.
+BUCKET_RULE_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "vault-erc4626": ("erc4626", "defi-math", "accumulation"),
+    "lending-cdp": ("oracle", "defi-math", "accounting", "flash-loan"),
+    "amm-dex": ("defi-math", "mev-ordering", "accounting", "flash-loan"),
+    "staking-rewards": ("defi-math", "accumulation", "accounting"),
+    "bridge-messaging": ("bridge", "cross-chain"),
+    "governance-timelock": ("emergency", "access-control"),
+    "oracle-adapter": ("oracle",),
+    "account-abstraction": ("signature",),
+    "hooks-plugins": ("read-only-reentrancy", "mev-ordering"),
+    "upgradeable-modular": ("evm-edge", "access-control"),
+}
+
+
+def category_evidence(output_dir: Path | str | None) -> dict[str, dict]:
+    """``bucket -> {probability, decisionId}`` from p1's recorded row 1.2 answers.
+
+    Read from ``jev-decisions.json`` by the question text, the way row 2.8
+    reads them, so this step asks nothing and carries p1's decision ids.
+    """
+    texts = {q.instructions: b for b, q in jev_questions.PROTOCOL_CATEGORY.items()}
+    out: dict[str, dict] = {}
+    for r in jev.load_decisions(output_dir).get("decisions") or []:
+        if not isinstance(r, dict) or r.get("primitive") != "noul":
+            continue
+        bucket = texts.get(str(r.get("question") or ""))
+        if bucket is None:
+            continue
+        try:
+            p = float(r.get("probability") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        cur = out.get(bucket)
+        if cur is None or p > cur["probability"]:
+            out[bucket] = {"probability": round(p, 4), "decisionId": str(r.get("id") or "")}
+    return out
+
+
+def arbitrate_rule_categories(
+    activated: list[dict], evidence: Mapping[str, dict], *, category_only: set[str],
+) -> tuple[list[dict], dict[str, dict]]:
+    """Row 3.2: the categories to run, and a record for each one the answers touched.
+
+    A category is added when a bucket that maps to it answered ``yes``. One the
+    token intersection activated is dropped only when its tokens all came from
+    the fingerprint's category (``category_only``) and every bucket that maps
+    to it answered ``no``: a dependency or ERC token is evidence the answer
+    does not speak to. The intersection verdict is kept as ``heuristicValue``.
+    Pure.
+    """
+    by_cat: dict[str, list[tuple[str, dict]]] = {}
+    for bucket, cats in BUCKET_RULE_CATEGORIES.items():
+        for cat in cats:
+            by_cat.setdefault(cat, []).append((bucket, dict(evidence.get(bucket) or {})))
+    active = {a["category"]: a for a in activated}
+    records: dict[str, dict] = {}
+    for cat, rows in sorted(by_cat.items()):
+        answered = [(b, e) for b, e in rows if e.get("decisionId")]
+        if not answered:
+            continue
+        best_b, best = max(answered, key=lambda be: be[1]["probability"])
+        p = best["probability"]
+        heuristic = cat in active
+        now = heuristic
+        if p >= jev.NOUL_YES and not heuristic:
+            now = True
+            active[cat] = {"category": cat,
+                           "reason": f"typed model: protocol category {best_b} (p={p:.2f})"}
+        elif (heuristic and cat in category_only and len(answered) == len(rows)
+              and p <= jev.NOUL_NO):
+            now = False
+            active.pop(cat, None)
+        records[cat] = {"decisionId": best["decisionId"], "probability": p,
+                        "bucket": best_b, "heuristicValue": heuristic, "active": now}
+    ordered = [active[c] for c in sorted(active)]
+    return ordered, records
+
+
 # ── 3.19: llmReasoning ─────────────────────────────────────────────────────
 
 
