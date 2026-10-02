@@ -55,7 +55,7 @@ _P3_SCAN_DOMAINS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("erc", ("erc20", "erc2771", "erc3009", "erc777", "permit", "vault",
              "token", "xerc20", "tba", "signature", "nft")),
     ("crypto", ("precompile_crypto", "fiat_shamir", "checkpoint", "transient",
-                "blob", "zk", "cross_chain", "hook", "restaking", "intent",
+                "blob", "zk", "circom", "cross_chain", "hook", "restaking", "intent",
                 "attested", "vyper", "code_hygiene", "process_defect",
                 "composability", "integration_packs")),
 )

@@ -1007,9 +1007,13 @@ def run_stellar_cli_check(
 
 # ── attack tree templates ───────────────────────────────────────────────────
 
-def _leaf(goal: str, *, feasibility: str = "", mitigated: bool = False) -> AttackTreeNode:
+def _leaf(
+    goal: str, *, feasibility: str = "", mitigated: bool = False,
+    description: str = "",
+) -> AttackTreeNode:
     return AttackTreeNode(
         goal=goal, type="LEAF", feasibility=feasibility, mitigated=mitigated,
+        description=description,
     )
 
 
@@ -1103,7 +1107,16 @@ _register("upgradeable", "upgrade-exploit", _or("Exploit upgrade", [
 
 # ZK protocol
 _register("zk", "zk-exploit", _or("Break privacy / soundness", [
-    _leaf("Under-constrained circuit (invalid proof accepted)", feasibility="high"),
+    # This leaf was emitted for years with no detector behind it: every ZK pass
+    # read the verifier contract, none the circuit. It now names the two that
+    # read constraints, so the p3 lane it routes to has a tool to run. (#3705)
+    _leaf("Under-constrained circuit (invalid proof accepted)", feasibility="high",
+          description=(
+              "Detected by p3 circom_scan (toolchain-free constraint shapes: "
+              "unconstrained <-- assignment, assert() as a constraint, missing "
+              "range check, unconstrained division, unbound public signal) and "
+              "circomspect_analysis (dataflow, needs circomspect); the circuit "
+              "itself via the circom-* pack.")),
     _leaf("Nullifier reuse (double-spend)", feasibility="high"),
     _leaf("Public inputs leak private data (privacy break)", feasibility="medium"),
     _leaf("Proof replay across contexts (missing domain binding)", feasibility="medium"),

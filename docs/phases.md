@@ -35,8 +35,8 @@ the complete tool and artifact set, the subagent team and the gotchas:
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes no generative-model calls. The agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: 266 MCP tools
-and 265 core CLI subcommands, or 427 with the 12 non-EVM packs, including 73
+sequences the tools and interprets the artifacts. The surface is large: 267 MCP tools
+and 266 core CLI subcommands, or 427 with the 12 non-EVM packs, including 74
 source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
 
 ## Reading conventions
@@ -50,7 +50,7 @@ source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
   phase you are in. The `core` group of control and cross-phase utilities is always on.
   Nothing is ever removed, and a hidden tool is one `set_phase` away. `list_tool_groups`
   shows the groups, and you can also start pre-gated with `--phase p3` or
-  `AUDIT_CORE_MCP_PHASES=p3`. **p3 is the one fat phase.** Its 73 `*_scan` producers
+  `AUDIT_CORE_MCP_PHASES=p3`. **p3 is the one fat phase.** Its 74 `*_scan` producers
   split into `p3-scan:{core,erc,aa,crypto}` sub-groups that you opt into only for a
   targeted single-scanner re-run, and `scan_all` stays visible in plain `p3`. The gating flags, the
 terse-return env vars, and the `.mcp.json` knobs are catalogued in
@@ -271,7 +271,7 @@ p7 can dispute bounty claims later.
 
 ## p3: Automated triage (`p3_automated_triage/`)
 
-**Purpose.** Run the wrapped static analyzers + the 73 source-level `*_scan`
+**Purpose.** Run the wrapped static analyzers + the 74 source-level `*_scan`
 detectors, fold everything into `static-analysis.json`, then dedup / cross-reference /
 FP-classify into a risk-ordered manual-review queue.
 
