@@ -295,6 +295,21 @@ SAME_ROOT_CAUSE_UNFIXED = Noul(
     false="the site is a different bug, or the fix covers it",
 )
 
+#: 9.14: how urgently one entry of the fix order should be applied.
+FIX_PRIORITY = Score(
+    "This entry of the fix order is a guard (or a root-cause fix) and the "
+    "findings it closes. Given those findings' severity, whether the guard's "
+    "precondition holds on this target, and the code at the first finding's "
+    "locus, how urgently should it be applied?",
+    (
+        "defer: closes nothing that matters on this target",
+        "low: closes low-severity or hard-to-reach findings",
+        "medium: closes a medium finding, or a high one behind a hard precondition",
+        "high: closes a reachable high-severity finding",
+        "urgent: closes a reachable critical finding, or several high ones at once",
+    ),
+)
+
 #: 9.12: the root-cause verdict task, pre-filled. The labels are the overlay's
 #: own vocabulary (``fix_verdict_proposals._VALID_VERDICTS``).
 ROOT_CAUSE_VERDICTS: dict[str, str] = {

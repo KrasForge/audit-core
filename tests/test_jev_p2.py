@@ -915,8 +915,11 @@ def test_2_12_model_no_drops_a_join_and_records_it(keyed, repo, tmp_path):
     from audit_core.phases.p2_threat_modeling.mitigation_cutset import remediation_priority
 
     def answer(state, name, q):
+        # Since #3819 every finding is asked about every guard, so the stub
+        # answers per pair: only the reentrancy guard closes H-01.
         fid = state.get("finding", {}).get("id")
-        return noul(0.95) if fid == "H-01" else noul(0.05)
+        reentrancy_guard = "settleAuction" in q.get("instructions", "")
+        return noul(0.95) if fid == "H-01" and reentrancy_guard else noul(0.05)
 
     keyed(answer)
     cut, findings = _cutset_and_findings()

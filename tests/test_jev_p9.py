@@ -1087,3 +1087,87 @@ def test_9_13_every_site_rejected_leaves_no_patch_and_says_why(keyed, tmp_path):
     reason = next(u.reason for u in res.unmatchedRules if u.id == "tx-origin-to-msg-sender")
     assert "judged no match to be the bug" in reason
     assert len(res.jev["sites"]) == 2
+
+
+# ── 9.14 (#3819): guard-closes-finding in the join, and a priority Score ───
+
+
+def _cut_and_findings():
+    from audit_core.phases.p2_threat_modeling.mitigation_cutset import build_cut_set
+    from tests.test_p2_optimizers import _scenarios, _scn
+
+    paths = _scenarios(
+        _scn("SCN-001", ["reentrant settleAuction callback"], "high"),
+        _scn("SCN-002", ["Storage slot collision after upgrade (shifted layout)"]),
+    )
+    findings = {"findings": [
+        {"id": "H-01", "title": "settleAuction is reentrant", "severity": "High",
+         "description": "the callback re-enters settleAuction"},
+        # Shares no significant word with the storage guard, and is closed by it.
+        {"id": "H-03", "title": "Proxy admin overwritten by implementation variable",
+         "severity": "Critical", "description": "implementation declares owner first"},
+    ]}
+    return build_cut_set(paths).to_dict(), findings
+
+
+def _guard_rule(name, q, state):
+    fid = state.get("finding", {}).get("id")
+    text = q.get("instructions", "")
+    if name.startswith("closes:"):
+        if "settleAuction" in text:
+            return 0.1  # shares two tokens with H-01, and the model says no
+        if "Storage slot" in text and fid == "H-03":
+            return 0.9  # shares no token with H-03, and the model says yes
+        return 0.1
+    if name == "priority":
+        return 4.0 if any(f.get("severity") == "Critical" for f in state["findings"]) else 1.0
+    return None
+
+
+def test_9_14_keyless_unchanged(keyless, tmp_path):
+    from audit_core.phases.p2_threat_modeling.mitigation_cutset import remediation_priority
+
+    cut, findings = _cut_and_findings()
+    plain = remediation_priority(cut, findings=findings)
+    assert plain == remediation_priority(cut, findings=findings, repo=tmp_path,
+                                         output_dir=tmp_path / "p9_remediation")
+    assert "jev" not in json.dumps(plain)
+
+
+def test_9_14_model_answer_decides_the_join_not_the_token_overlap(keyed, tmp_path):
+    from audit_core.phases.p2_threat_modeling.mitigation_cutset import remediation_priority
+
+    cut, findings = _cut_and_findings()
+    plain, _ = remediation_priority(cut, findings=findings)
+    assert [r["findingIds"] for r in plain if r.get("source") == "cut-set"] == [["H-01"]]
+    keyed(_guard_rule)
+    out = tmp_path / "audit-output" / "p9_remediation"
+    order, notes = remediation_priority(cut, findings=findings, repo=tmp_path, output_dir=out)
+    cut_rows = [r for r in order if r.get("source") == "cut-set"]
+    [row] = cut_rows
+    assert "Storage slot" in row["guard"] and row["findingIds"] == ["H-03"]
+    assert row["joinConfidence"] == "typed-model"
+    assert row["jev"]["joins"]["H-03"]["heuristicValue"] is False
+    assert "close none of this audit's findings" in notes  # the reentrancy guard
+    _assert_resolves({"rows": order}, out)
+
+
+def test_9_14_every_entry_is_scored_and_ordered_by_the_score(keyed, tmp_path):
+    from audit_core.phases.p2_threat_modeling.mitigation_cutset import remediation_priority
+
+    # No cut set: the findings fallback order is severity-first; the score reorders it.
+    findings = {"findings": [
+        {"id": "M-01", "title": "fee rounding", "severity": "Medium", "rootCause": "rounding"},
+        {"id": "L-01", "title": "missing event", "severity": "Low", "rootCause": "events"},
+    ]}
+    keyed(lambda n, q, s: (3.0 if s["findings"][0]["id"] == "L-01" else 1.0)
+          if n == "priority" else None)
+    order, notes = remediation_priority(None, findings=findings, repo=tmp_path,
+                                        output_dir=tmp_path / "p9_remediation")
+    assert all("priority" in r["jev"] for r in order)
+    assert [r["findingIds"] for r in order] == [["L-01"], ["M-01"]]
+    assert [r["rank"] for r in order] == [1, 2]
+    assert order[0]["jev"]["priority"]["heuristicValue"] == 2  # its severity-first rank
+    scores = [r["jev"]["priority"]["answer"] for r in order]
+    assert scores == sorted(scores, reverse=True)
+    assert "fix-priority score" in notes
