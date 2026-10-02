@@ -984,3 +984,31 @@ def with_llm_reasoning(existing: str, line: str) -> str:
 def strip_llm_reasoning(text: str) -> str:
     """*text* without the row 3.19 provenance line, for code that reads prose."""
     return re.sub(r"jev:JEV-[0-9a-f]{16} \S+ p=[0-9.]+ model=\S+(; )?", "", str(text or ""))
+
+
+# ── Phase 9, row 9.4 (operational readiness), read by 10.5 ("pause covers the
+# fund paths") (#3721). Asked once per contract in 9A.3 and recorded under
+# remediation.json operationalReadiness.jev; p10 reads the record rather than
+# re-asking. ─────────────────────────────────────────────────────────────────
+
+#: Rows 9.4 and 10.5 ask one proposition, so they share one wording: the
+#: Phase 10 pause-coverage Noul above.
+EMERGENCY_STOP = PAUSE_COVERS_FUNDS
+
+KEY_CONTROL = Noul(
+    "Do this contract's privileged functions sit behind meaningful key control: "
+    "a multisig, a timelock or a governance delay, rather than one externally "
+    "owned key that can act at once?",
+    true="the privileged paths need several keys or a delay",
+    false="one key can call the privileged paths immediately",
+)
+
+READINESS_QUESTIONS = {"emergencyStop": EMERGENCY_STOP, "keyControl": KEY_CONTROL}
+
+
+def readiness_record(remediation: Mapping | None, contract: str, name: str) -> dict | None:
+    """9.4's recorded answer *name* (``emergencyStop`` / ``keyControl``) for *contract*."""
+    op = (remediation or {}).get("operationalReadiness") if isinstance(remediation, Mapping) else None
+    rows = ((op or {}).get("jev") or {}).get(name) if isinstance(op, Mapping) else None
+    rec = rows.get(contract) if isinstance(rows, Mapping) else None
+    return rec if isinstance(rec, dict) else None

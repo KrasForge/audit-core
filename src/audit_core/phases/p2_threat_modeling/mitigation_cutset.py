@@ -510,45 +510,53 @@ def _finding_state(repo: Path, row: dict) -> dict:
     return {"finding": record}
 
 
+def _closes_question(guard: str):
+    from audit_core.jev import Noul
+
+    return Noul(
+        f"Does applying this guard close the finding (remove its root "
+        f"cause, not just one symptom)? Guard: {guard}")
+
+
 def _jev_refine_joins(
     kept: list[dict], rows: list[dict], unjoined: list[str],
     repo: Path, output_dir: Path | None,
+    probe: list[dict] | None = None,
 ) -> None:
-    """Check each token join with the model. In place; nothing with it off."""
+    """Check each token join with the model. In place; nothing with it off.
+
+    *probe* (#3819) holds the gated-in guards the token overlap joined to
+    nothing. Every finding is asked about every guard, kept or probed, in one
+    request per finding, so a kept guard can also gain a finding it shares no
+    words with. A token join survives anything but a "no" (#3782); a
+    pair with no token join joins only on a "yes", which is how a guard whose
+    wording shares nothing with the finding it closes is credited at all.
+    """
     from audit_core import jev
-    from audit_core.jev import Noul
 
     if not jev.enabled():
         return
+    probe = list(probe or [])
+    guards = kept + probe
     by_id = {_finding_id(r): r for r in rows if _finding_id(r)}
-    guards_of: dict[str, list[dict]] = {}
-    for fix in kept:
-        for fid in fix["findingIds"]:
-            guards_of.setdefault(fid, []).append(fix)
+    questions = {f"closes:{fix['id'] or fix['guard']}": _closes_question(fix["guard"])
+                 for fix in guards}
     requests = []
     order: list[str] = []
-    for fid, fixes in guards_of.items():
-        row = by_id.get(fid)
-        if row is None:
-            continue
-        questions = {
-            f"closes:{fix['id'] or fix['guard']}": Noul(
-                f"Does applying this guard close the finding (remove its root "
-                f"cause, not just one symptom)? Guard: {fix['guard']}")
-            for fix in fixes
-        }
+    for fid, row in by_id.items():
         requests.append((_finding_state(repo, row), questions,
                          f"{_REMEDIATION}#mitigationPriority[finding={fid}]"))
         order.append(fid)
     session = jev.Session(output_dir=output_dir, phase="p9")
     answers = dict(zip(order, session.ask_many(requests), strict=True))
 
-    for fix in list(kept):
+    for fix in list(guards):
         name = f"closes:{fix['id'] or fix['guard']}"
+        token_ids = list(fix["findingIds"])
         keep: list[tuple[float, int, str]] = []
         joins: dict[str, dict] = {}
         dropped: dict[str, dict] = {}
-        for pos, fid in enumerate(fix["findingIds"]):
+        for pos, fid in enumerate(token_ids):
             r = answers.get(fid)
             a = r.get(name) if r else None
             if a is None:
@@ -559,15 +567,87 @@ def _jev_refine_joins(
                 continue
             joins[fid] = a.record(heuristicValue=True)
             keep.append((a.probability, pos, fid))
+        # 9.14: a pair the token overlap missed joins on a confident "yes".
+        for pos, fid in enumerate(by_id, start=len(token_ids)):
+            if fid in token_ids:
+                continue
+            r = answers.get(fid)
+            a = r.get(name) if r else None
+            if a is not None and jev.noul_state(a) == "yes":
+                joins[fid] = a.record(heuristicValue=False)
+                keep.append((a.probability, pos, fid))
         if not joins and not dropped:
             continue
         keep.sort(key=lambda t: (-t[0], t[1]))
         fix["findingIds"] = [fid for _p, _i, fid in keep]
         fix["findingsClosed"] = len(fix["findingIds"])
         fix["jev"] = {k: v for k, v in (("joins", joins), ("droppedJoins", dropped)) if v}
-        if not fix["findingIds"]:
+        gid = str(fix.get("id") or fix.get("guard"))
+        if any(fix is p for p in probe):
+            if fix["findingIds"]:
+                fix["joinConfidence"] = "typed-model"
+                kept.append(fix)
+                if gid in unjoined:
+                    unjoined.remove(gid)
+        elif not fix["findingIds"]:
             kept.remove(fix)
-            unjoined.append(str(fix.get("id") or fix.get("guard")))
+            unjoined.append(gid)
+
+
+# ── typed-decision model: fix priority as a Score (#3819) ──────────────────
+#
+# The fix order is the cut-set rank (or severity for the findings fallback): an
+# additive order over joins that are themselves a guess. With the model on,
+# each entry is scored once on `jev_p9.FIX_PRIORITY` over the guard, its
+# precondition and the findings it closes (severity included), and the list is
+# ordered by that score for ORDER ONLY: which guards and which findings are on
+# it does not change. The previous rank stays beside the score.
+
+
+def _jev_priority(
+    order: list[dict], rows: list[dict], repo: Path, output_dir: Path | None,
+) -> bool:
+    from audit_core import jev
+    from audit_core.phases.p9_remediation import jev_p9
+
+    by_id = {_finding_id(r): r for r in rows if _finding_id(r)}
+    requests = []
+    for entry in order:
+        closes = [by_id[f] for f in entry.get("findingIds") or [] if f in by_id]
+        state: dict = {
+            "fix": {k: entry.get(k) for k in ("guard", "source", "pathsSevered",
+                                               "topPlausibility", "soleGuardFor")
+                    if entry.get(k) not in (None, "", [])},
+            "findings": [jev_p9.finding_record(f) for f in closes[:8]],
+        }
+        if entry.get("source") == "cut-set":
+            state["fix"]["precondition"] = _guard_precondition(str(entry.get("guard") or ""))
+        if closes:
+            first = _finding_state(repo, closes[0])
+            if "function" in first:
+                state["function"] = first["function"]
+        requests.append((state, {"priority": jev_p9.FIX_PRIORITY},
+                         f"{_REMEDIATION}#mitigationPriority[{entry.get('id')}].priority"))
+    results = jev.ask_many(requests, output_dir=output_dir, phase=jev_p9.PHASE)
+    scored = False
+    for entry, r in zip(order, results, strict=True):
+        a = r.get("priority")
+        if a is not None:
+            entry.setdefault("jev", {})["priority"] = a.record(heuristicValue=entry["rank"])
+            scored = True
+    if not scored:
+        return False
+
+    def key(entry: dict) -> tuple:
+        rec = (entry.get("jev") or {}).get("priority")
+        if isinstance(rec, dict):
+            return (0, -float(rec["answer"]), entry["rank"])
+        return (1, 0.0, entry["rank"])
+
+    order.sort(key=key)
+    for rank, entry in enumerate(order, start=1):
+        entry["rank"] = rank
+    return True
 
 
 def _finding_rows(findings: object) -> list[dict]:
@@ -648,8 +728,38 @@ def remediation_priority(
 ) -> tuple[list[dict], str]:
     """The ranked fix order p9 carries into ``remediation.json``, and why.
 
+    :func:`_remediation_order` builds it; with *repo* given and the
+    typed-decision model on, each entry is then scored for fix priority and
+    the list ordered by that score (:func:`_jev_priority`, #3819).
+    """
+    order, notes = _remediation_order(
+        cut_set, findings=findings, scope=scope, fingerprint=fingerprint,
+        target_profile=target_profile, repo=repo, output_dir=output_dir)
+    if order and repo is not None:
+        from audit_core import jev
+
+        if jev.enabled() and _jev_priority(order, _finding_rows(findings), repo, output_dir):
+            notes = (f"{notes} " if notes else "") + (
+                "The order is by the typed model's fix-priority score, a ranking "
+                "signal; each row keeps its previous rank beside the score.")
+    return order, notes
+
+
+def _remediation_order(
+    cut_set: dict | None,
+    *,
+    findings: object = None,
+    scope: dict | None = None,
+    fingerprint: dict | None = None,
+    target_profile: dict | None = None,
+    repo: Path | None = None,
+    output_dir: Path | None = None,
+) -> tuple[list[dict], str]:
+    """The fix order before any priority score, and why.
+
     With *repo* given and the typed-decision model on, each token join is
-    then checked by the model (:func:`_jev_refine_joins`, #3782).
+    then checked by the model, and a guard the tokens joined to nothing is
+    asked too (:func:`_jev_refine_joins`, #3782, #3819).
 
     Returns ``(rows, notes)``.
 
@@ -682,6 +792,10 @@ def remediation_priority(
     kept: list[dict] = []
     gated: list[str] = []
     unjoined: list[str] = []
+    probe: list[dict] = []
+    from audit_core import jev
+
+    model_on = repo is not None and jev.enabled()
     for fix in cut_set.get("fixes") or []:
         if not isinstance(fix, dict):
             continue
@@ -712,10 +826,7 @@ def remediation_priority(
             if _joins(guard_tokens, _tokens(_finding_text(row)), common)
             and _finding_id(row)
         ]
-        if not joined:
-            unjoined.append(str(fix.get("id") or leaf))
-            continue
-        kept.append({
+        entry = {
             "id": str(fix.get("id") or ""),
             "rank": int(fix.get("rank") or 0),
             "guard": leaf,
@@ -730,10 +841,19 @@ def remediation_priority(
             "pathsSevered": int(fix.get("pathsSevered") or 0),
             "topPlausibility": str(fix.get("topPlausibility") or ""),
             "soleGuardFor": list(fix.get("soleGuardFor") or []),
-        })
+        }
+        if not joined:
+            unjoined.append(str(fix.get("id") or leaf))
+            # A guard whose wording shares nothing with a finding may still
+            # close it; with the model on it is asked rather than dropped
+            # unheard. (#3819)
+            if model_on:
+                probe.append(entry)
+            continue
+        kept.append(entry)
 
-    if kept and repo is not None:
-        _jev_refine_joins(kept, rows, unjoined, repo, output_dir)
+    if (kept or probe) and repo is not None:
+        _jev_refine_joins(kept, rows, unjoined, repo, output_dir, probe=probe)
 
     dropped_note = ""
     if gated:

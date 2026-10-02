@@ -1066,6 +1066,14 @@ remediation write-up, so a section inside `report.md` is not submittable.
 Verify that fixes on a fix-branch resolve each finding's root cause, introduce no
 regressions, and are upgrade-safe. Treat the fix diff as fresh, unaudited code.
 
+With `TYPESAFE_API_KEY` set, the p9 records also carry `jev` objects: the
+typed-decision answers beside the heuristic they sit next to, each with its
+`decisionId` (`fixes[].jev`, `operationalReadiness.jev`, `knowledgeCaptured.jev`,
+`reviews[].jev`, `fixInducedFindings[].jev`, `statuses[].jev`,
+`mitigationPriority[].jev`, the root-cause tasks and the autofix patches).
+Without the key none of them is written. See
+[jev-integration.md §3.9](jev-integration.md#39-phase-9-remediation).
+
 ### `remediation.json`: `Remediation`
 Terminal remediation artifact: per-fix verification, deployment, readiness, sign-off.
 
@@ -1088,7 +1096,7 @@ Per-finding fix-diff adequacy review (also embedded in `Remediation.review`).
 
 | Field | Type | Notes |
 |---|---|---|
-| `reviews` | `list[FixDiffReview]` | Per-fix diff classification |
+| `reviews` | `list[FixDiffReview]` | Per-fix diff classification. `storageLayoutSafe` is 9A.7's compiler verdict wherever the compiler diffed a contract the fix touches; the "upgradeable and a new declaration" regex only speaks where it did not, so a safe append no longer blocks sign-off (#3809, #3463) |
 | `regressionRiskNotes` | `list[str]` | New-bug risk |
 | `incompleteFixes` | `list[str]` | Symptom-only fixes |
 | `degraded` | `bool` | Diff-tooling flag |

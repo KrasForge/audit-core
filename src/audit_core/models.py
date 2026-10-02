@@ -5789,6 +5789,9 @@ class FilePatch:
     rulesApplied: list[str] = field(default_factory=list)
     diff: str = ""
     hunks: int = 0
+    #: ``{sites: [...]}``: the typed model's "is this match the bug?" answer per
+    #: rewrite site in this file, and whether the site was rewritten (#3816).
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5834,6 +5837,9 @@ class AutofixPatch(_Artefact):
     #: stop. (#3543)
     compiled: str = "not-attempted"
     notes: str = ""
+    #: ``{sites: [...]}``: every site the model was asked about, including those
+    #: in files left with no patch because no site was confirmed (#3816).
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 5B.9 — concolic seeds past the coverage wall (#2112) ───────────
@@ -6448,6 +6454,9 @@ class RootCauseVerdictTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: ``{rootCauseVerdict: record}``: the typed model's pre-filled verdict for
+    #: the agent to confirm (#3813). Never written into the agent's overlay.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7891,6 +7900,10 @@ class FixVerification:
     #: agree. (#3681)
     storageLayoutSafe: bool | None = None
     notes: str = ""
+    #: Typed-model answers beside the commit match, the PoC classification and
+    #: the regression attribution (#3757, #3761, #3763). Empty, and dropped,
+    #: when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7940,6 +7953,9 @@ class OperationalReadiness:
     emergencyProcedures: str = ""
     monitoring: list[str] = field(default_factory=list)
     notes: str = ""
+    #: Per-contract typed-model answers, ``{emergencyStop|keyControl: {contract:
+    #: record}}``, beside the text-presence result (#3764). Read by 10.5.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7950,6 +7966,9 @@ class KnowledgeCaptured:
     flowTemplates: list[str] = field(default_factory=list)
     adversarialMocks: list[str] = field(default_factory=list)
     postEngagementReview: str = ""
+    #: ``{bugClass: {findingId: record}}``: each captured finding's class from
+    #: a closed taxonomy, beside the verbatim title (#3765).
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7986,6 +8005,9 @@ class FixInducedFinding:
     line: int = 0
     source: str = ""
     description: str = ""
+    #: ``{realBug: record}``: whether the model judged this hit a real new bug
+    #: (#3812). A "no" keeps the hit in the notes and out of the status ladder.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8021,6 +8043,9 @@ class FixDiffReview:
     #: promoted off `unknown` when a diff was actually read. (#3463)
     classification: str = "unknown"
     notes: str = ""
+    #: Typed-model answers about this fix (#3766 to #3813), each beside the
+    #: heuristic value it sits next to. Empty, and dropped, with the model off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -8045,6 +8070,9 @@ class RemediationStatus:
     status: str = ""
     verdict: str = ""  # accept | reject
     note: str = ""
+    #: The typed-model signals the status ladder read for this finding: a
+    #: confirmed fix-induced bug (#3812), the root-cause verdict (#3813).
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

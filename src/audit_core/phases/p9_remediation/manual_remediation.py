@@ -220,6 +220,12 @@ def _with_rootcause_hint(note: str, rc: object) -> str:
     return f"{note}; {hint}" if note else hint
 
 
+#: The overlay's verdict vocabulary, and the two that may not derive `fixed`
+#: once the verdict is a ladder input (#3813).
+_ROOT_CAUSE_VERDICTS = frozenset({"fixed-root-cause", "symptom-only", "new-issue"})
+_ADVERSE_ROOT_CAUSE = frozenset({"symptom-only", "new-issue"})
+
+
 def _verdicts_by_id(overlay: dict | None) -> dict[str, dict]:
     """Index the fix-review overlay (``{"verdicts": [...]}`` or a bare list/map)
     by findingId, so ``derive_statuses`` can look up a verdict per finding."""
@@ -249,6 +255,11 @@ def _fix_induced_rows(rv: FixDiffReview | None) -> list[tuple[str, str, int]]:
 
     out: list[tuple[str, str, int]] = []
     for row in getattr(rv, "fixInducedFindings", None) or []:
+        # A hit the typed model judged NOT a real bug stays in the notes and
+        # out of the ladder; a "yes" or an unsure answer blocks as before.
+        # (#3812)
+        if _real_bug_state(row) == "no":
+            continue
         try:
             line = int(_field(row, "line") or 0)
         except (TypeError, ValueError):
@@ -259,11 +270,34 @@ def _fix_induced_rows(rv: FixDiffReview | None) -> list[tuple[str, str, int]]:
     return out
 
 
+def _real_bug_record(row: object) -> dict | None:
+    rec = (row.get("jev") if isinstance(row, dict) else getattr(row, "jev", None)) or {}
+    got = rec.get("realBug") if isinstance(rec, dict) else None
+    return got if isinstance(got, dict) else None
+
+
+def _real_bug_state(row: object) -> str:
+    from audit_core.phases.p9_remediation.jev_p9 import recorded_noul
+
+    rec = _real_bug_record(row)
+    return "unknown" if rec is None else recorded_noul(rec)
+
+
+def _confirmed_induced(rv: FixDiffReview | None) -> list[dict]:
+    """The model-confirmed fix-induced bugs, as the ladder's ``fixInducedBug`` signal."""
+    out: list[dict] = []
+    for row in getattr(rv, "fixInducedFindings", None) or []:
+        if _real_bug_state(row) == "yes":
+            out.append(dict(_real_bug_record(row) or {}))
+    return out
+
+
 def derive_statuses(
     remediation: dict,
     review: RemediationReview,
     overrides: dict | None = None,
     rootcause_verdicts: dict | None = None,
+    rootcause_prefill: dict | None = None,
 ) -> list[RemediationStatus]:
     """9C.1/9C.2 — per-finding status + accept/reject verdict.
 
@@ -272,9 +306,17 @@ def derive_statuses(
     is appended to the derived status note so the auditor sees it, but it never
     changes the derived status or accept/reject — the accountable decision stays
     with the auditor (and their ``status_overrides``).
+
+    *rootcause_prefill* (``{findingId: record}``, the typed model's pre-filled
+    root-cause verdict from the tasks file, #3813) makes the verdict a ladder
+    INPUT for the findings it covers: the agent's overlay verdict when there is
+    one, else the model's confident label, and an adverse one (``symptom-only``
+    / ``new-issue``) cannot derive ``fixed``. It exists only where the model ran,
+    so a keyless run derives exactly what it did before; an override still wins.
     """
     overrides = overrides or {}
     verdicts = _verdicts_by_id(rootcause_verdicts)
+    prefill = rootcause_prefill or {}
     fixes = _fix_status_map(remediation)
     review_map = {r.findingId: r for r in review.reviews}
 
@@ -391,6 +433,23 @@ def derive_statuses(
         else:
             status = "acknowledged"
 
+        # The root-cause verdict as a ladder input, where the model pre-filled
+        # one. It may only hold a finding back from `fixed`. (#3813)
+        signals: dict = {}
+        rc_effective = source = ""
+        pre = prefill.get(fid)
+        if isinstance(pre, dict):
+            agent = str((verdicts.get(fid) or {}).get("rootCauseVerdict") or "")
+            model = str(pre.get("label") or "")
+            if agent in _ROOT_CAUSE_VERDICTS:
+                rc_effective, source = agent, "agent"
+            elif model in _ROOT_CAUSE_VERDICTS:
+                rc_effective, source = model, "model"
+            signals["rootCauseVerdict"] = {**pre, "effective": rc_effective,
+                                           "source": source}
+            if rc_effective in _ADVERSE_ROOT_CAUSE and status == "fixed":
+                status = "partial"
+
         # verdict + note — derived from status; never auto-accept an unreviewed
         # or unresolved finding.
         note = ""
@@ -415,6 +474,9 @@ def derive_statuses(
                 note = "the fix introduces " + ", ".join(
                     f"{d} at {f}:{ln}" for d, f, ln in induced[:3]
                 )
+            elif rc_effective in _ADVERSE_ROOT_CAUSE and source == "model":
+                note = (f"root-cause review: {rc_effective} (typed-model pre-fill, "
+                        f"not yet confirmed by the agent)")
         else:  # acknowledged / unreviewed
             verdict = ""
 
@@ -422,8 +484,11 @@ def derive_statuses(
         # changing the derived status/verdict. (posture-B fix-review overlay)
         note = _with_rootcause_hint(note, verdicts.get(fid))
 
+        confirmed = _confirmed_induced(rv)
+        if confirmed:
+            signals["fixInducedBug"] = confirmed
         statuses.append(RemediationStatus(
-            findingId=fid, status=status, verdict=verdict, note=note,
+            findingId=fid, status=status, verdict=verdict, note=note, jev=signals,
         ))
     return statuses
 
@@ -506,6 +571,23 @@ def build_fix_review_letter(
 # ── orchestrator ───────────────────────────────────────────────────────
 
 
+def _load_prefill(output_dir: Path | None) -> dict[str, dict]:
+    """The typed-model root-cause pre-fill from ``rootcause-verdict-tasks.json``.
+
+    Empty when the tasks were never prepared or were prepared with the model
+    off, which is every keyless run. (#3813)
+    """
+    if output_dir is None:
+        return {}
+    from audit_core.phases.p9_remediation.fix_verdict_proposals import rootcause_prefill
+
+    try:
+        payload = json.loads((Path(output_dir) / "rootcause-verdict-tasks.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return rootcause_prefill(payload if isinstance(payload, dict) else None)
+
+
 def run_manual_remediation(
     repo: Path,  # noqa: ARG001 — kept for call-site symmetry with 9A/9B
     remediation: dict,
@@ -535,6 +617,7 @@ def run_manual_remediation(
     rem.statuses = derive_statuses(
         remediation, review, overrides=status_overrides,
         rootcause_verdicts=rootcause_verdicts,
+        rootcause_prefill=_load_prefill(output_dir),
     )
     rem.residualRisks = derive_residual_risks(
         rem.statuses, findings, owner=residual_owner,

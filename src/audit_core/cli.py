@@ -8061,7 +8061,8 @@ def _cmd_autofix_patch(args: argparse.Namespace) -> None:
         args.report, output_dir / "p8_reporting" / "report.json", None, "report.json",
     )
     result = run_autofix_patch(
-        report or None, gather_sources(repo), skip_tools=args.skip_tools)
+        report or None, gather_sources(repo), skip_tools=args.skip_tools,
+        decisions_dir=output_dir / "p9_remediation")
     _emit(output_dir / "p9_remediation" / "autofix-patch.json",
           _stamped("autofix_patch", output_dir, result.to_dict()),
           markdown=getattr(args, "markdown", False))

@@ -19,6 +19,7 @@ import re
 import shlex
 from pathlib import Path
 
+from audit_core import jev
 from audit_core.models import (
     DeploymentVerification,
     FixVerification,
@@ -26,6 +27,7 @@ from audit_core.models import (
     OperationalReadiness,
     Remediation,
     ScannerHealth,
+    _strip_empty_jev,
 )
 from audit_core.phases.p2_threat_modeling.mitigation_cutset import (
     remediation_priority,
@@ -117,6 +119,7 @@ def verify_fixes(
     base_branch: str = "",
     validated_findings: dict | None = None,
     skip_tools: bool = False,
+    output_dir: Path | None = None,
 ) -> list[FixVerification]:
     """9A.1 — Verify each reported finding has a corresponding fix.
 
@@ -144,6 +147,7 @@ def verify_fixes(
             repo, fid, f, fix_commits,
             poc=poc_map.get(fid),
             skip_tools=skip_tools,
+            output_dir=output_dir,
         )
         verifications.append(v)
 
@@ -151,10 +155,23 @@ def verify_fixes(
     # suite-wide signal by construction (`--fail-fast` aborts at the first
     # failure), so every finding must see the same value. (#2232)
     if verifications:
-        regression = _run_regression_suite(repo, skip_tools=skip_tools)
+        if jev.enabled():
+            regression, suite_output = _run_regression_suite_output(
+                repo, skip_tools=skip_tools)
+        else:
+            regression, suite_output = _run_regression_suite(
+                repo, skip_tools=skip_tools), ""
         if regression:
             for v in verifications:
                 v.regressionResult = regression
+        # The suite result stays on every finding: it is measured, and a red
+        # suite is red. The model only says which fix each failure belongs
+        # to. (#3763)
+        if regression == "fail" and jev.enabled():
+            by_id = {str(f.get("id", f.get("findingId", ""))): f
+                     for f in finding_list if isinstance(f, dict)}
+            _jev_attribute_regression(repo, verifications, by_id, suite_output,
+                                      output_dir)
 
     # "verified 46 fixes" was the log line for a run where all 46 were
     # `no-fix-found`. Terse mode is on by default, so for an agent-driven run
@@ -282,30 +299,93 @@ def reexecute_poc(
     actually ran and failed; a compile/setup failure (the test never ran)
     returns ``not-runnable`` so a build break is not mistaken for a fix.
     """
+    return reexecute_poc_classified(repo, poc, skip_tools=skip_tools)[0]
+
+
+#: How a failed PoC run maps onto the ``pocResult`` vocabulary. Only
+#: ``neutralised-by-fix`` is evidence the fix works; the other three are not,
+#: and the model may never manufacture ``exploit-still-works``, which is a
+#: claim only a measured rc 0 makes. (#3761)
+_POC_OUTCOME_RESULT = {
+    "neutralised-by-fix": "exploit-neutralised",
+    "failed-unrelated": "not-runnable",
+    "build/setup-error": "not-runnable",
+    "still-exploitable-different-assert": "not-runnable",
+}
+
+#: The tail of a PoC run sent as state: the failing line and the trace above it.
+_POC_OUTPUT_TAIL = 4000
+_POC_SOURCE_CAP = 30_000
+
+
+def reexecute_poc_classified(
+    repo: Path,
+    poc: dict,
+    *,
+    skip_tools: bool = False,
+    finding: dict | None = None,
+    diff_text: str = "",
+    output_dir: Path | None = None,
+) -> tuple[str, dict]:
+    """:func:`reexecute_poc`, plus the typed-model record when one was asked.
+
+    Return codes 0 and 124 are measured and are answered before the model is
+    ever consulted. Only the ambiguous branch, a non-zero exit that is not a
+    timeout, is classified by a Choice over the PoC output tail, the PoC test
+    source and the fix diff; the signature match is kept as ``heuristicValue``
+    and an unsure answer leaves it standing. (#3761)
+    """
     command = (poc.get("command") or "").strip()
     if skip_tools or not command:
-        return "not-runnable"
+        return "not-runnable", {}
     try:
         parts = shlex.split(command)
     except ValueError:
-        return "not-runnable"
+        return "not-runnable", {}
     if not parts or not which(parts[0]):
-        return "not-runnable"
+        return "not-runnable", {}
     try:
         result = run(parts, cwd=repo, timeout=180)
     except Exception:
-        return "not-runnable"
+        return "not-runnable", {}
     if result.returncode == 0:
-        return "exploit-still-works"
+        return "exploit-still-works", {}
     # A timeout (runner.run returns rc 124) means the PoC never finished, not
     # that the exploit was neutralised — reading it as a fix would be a false
     # positive. Treat it as inconclusive/not-runnable.
     if result.returncode == 124:
-        return "not-runnable"
-    output = f"{getattr(result, 'stdout', '') or ''}\n{getattr(result, 'stderr', '') or ''}".lower()
+        return "not-runnable", {}
+    raw = f"{getattr(result, 'stdout', '') or ''}\n{getattr(result, 'stderr', '') or ''}"
+    output = raw.lower()
     if any(sig in output for sig in _POC_SETUP_ERROR_SIGNATURES):
-        return "not-runnable"
-    return "exploit-neutralised"
+        heuristic = "not-runnable"
+    else:
+        heuristic = "exploit-neutralised"
+    if not jev.enabled():
+        return heuristic, {}
+
+    from audit_core.phases.p9_remediation import jev_p9
+
+    state: dict = {"pocOutputTail": raw[-_POC_OUTPUT_TAIL:], "exitCode": result.returncode,
+                   "finding": jev_p9.finding_record(finding), "diff": diff_text}
+    src_file = str(poc.get("file") or "")
+    if src_file:
+        try:
+            text = (repo / src_file).read_text(errors="replace")
+        except OSError:
+            text = ""
+        if text and len(text) <= _POC_SOURCE_CAP:
+            state["pocSource"] = text
+    fid = str((finding or {}).get("id") or (finding or {}).get("findingId") or "")
+    r = jev.ask(state, {"outcome": jev_p9.POC_OUTCOME}, output_dir=output_dir,
+                phase=jev_p9.PHASE,
+                consumer=f"{jev_p9.REMEDIATION}#fixes[findingId={fid}].pocResult")
+    a = r.get("outcome")
+    if a is None:
+        return heuristic, {}
+    label = jev.choice_label(a)
+    verdict = _POC_OUTCOME_RESULT.get(label, heuristic)
+    return verdict, a.record(heuristicValue=heuristic, label=label)
 
 
 def _collect_fix_commits(
@@ -414,13 +494,23 @@ def _substantive_change_to_file(
     )
     if result.returncode != 0 or not result.stdout:
         return (False, False)
+    return _scan_diff_for_change(result.stdout, target_file, target_line)
 
+
+def _scan_diff_for_change(
+    diff_text: str, target_file: str, target_line: int | None,
+) -> tuple[bool, bool]:
+    """The pure half of :func:`_substantive_change_to_file`, over a diff text.
+
+    Split out so the typed-model commit match (#3757) measures the same two
+    facts about a commit whose message does not name the finding.
+    """
     match_all = not target_file.strip()
     in_target = match_all
     old_ln = new_ln = 0
     found = covered = False
 
-    for raw in result.stdout.splitlines():
+    for raw in diff_text.splitlines():
         if raw.startswith("diff --git"):
             in_target = match_all or _diff_header_matches(raw, target_file)
             continue
@@ -474,6 +564,7 @@ def _verify_single_fix(
     *,
     poc: dict | None = None,
     skip_tools: bool = False,
+    output_dir: Path | None = None,
 ) -> FixVerification:
     """Check if a fix commit exists for the given finding ID.
 
@@ -499,48 +590,167 @@ def _verify_single_fix(
     ]
     if not referencing:
         v.status = "no-fix-found"
-        return v
-
-    # Require actual code-change evidence at the finding's locus. Prefer a
-    # referencing commit whose substantive change also covers the reported line;
-    # fall back to any referencing commit with a substantive change to the file.
-    fix_commit: dict | None = None
-    root_cause_covered = False
-    for c in referencing:
-        substantive, covers = _substantive_change_to_file(
-            repo, c["hash"], target_file, target_line,
-        )
-        if not substantive:
-            continue
-        if fix_commit is None:
-            fix_commit = c
-            root_cause_covered = covers
-        if covers:
-            fix_commit = c
-            root_cause_covered = True
-            break
-
-    if fix_commit is not None:
-        v.commitHash = fix_commit["hash"]
-        v.status = "fix-identified"
-        v.rootCauseAddressed = root_cause_covered
+        # The message-id test is a proxy: a correct fix whose message omits
+        # the id was never credited. With the model on, every commit in range
+        # is asked; off, this is today's early return exactly. (#3757)
+        if not (jev.enabled() and fix_commits):
+            return v
+        _jev_match_commit(repo, v, finding, fix_commits, set(),
+                          target_file, target_line, output_dir)
+        if v.status == "no-fix-found":
+            return v
     else:
-        # A commit names the finding but makes no substantive change to its
-        # locus (e.g. a comment- or whitespace-only edit, or a touch of an
-        # unrelated same-named file). Record the reference without claiming a
-        # fix. (#1221)
-        v.commitHash = referencing[0]["hash"]
-        v.status = "fix-referenced"
-        v.notes = (
-            "commit references finding id but no substantive code change to "
-            f"{target_file or 'the finding locus'} was found"
-        )
+        # Require actual code-change evidence at the finding's locus. Prefer a
+        # referencing commit whose substantive change also covers the reported
+        # line; fall back to any referencing commit with a substantive change
+        # to the file.
+        fix_commit: dict | None = None
+        root_cause_covered = False
+        for c in referencing:
+            substantive, covers = _substantive_change_to_file(
+                repo, c["hash"], target_file, target_line,
+            )
+            if not substantive:
+                continue
+            if fix_commit is None:
+                fix_commit = c
+                root_cause_covered = covers
+            if covers:
+                fix_commit = c
+                root_cause_covered = True
+                break
+
+        if fix_commit is not None:
+            v.commitHash = fix_commit["hash"]
+            v.status = "fix-identified"
+            v.rootCauseAddressed = root_cause_covered
+        else:
+            # A commit names the finding but makes no substantive change to its
+            # locus (e.g. a comment- or whitespace-only edit, or a touch of an
+            # unrelated same-named file). Record the reference without claiming
+            # a fix. (#1221)
+            v.commitHash = referencing[0]["hash"]
+            v.status = "fix-referenced"
+            v.notes = (
+                "commit references finding id but no substantive code change to "
+                f"{target_file or 'the finding locus'} was found"
+            )
+        if jev.enabled():
+            _jev_match_commit(repo, v, finding, fix_commits,
+                              {c["hash"] for c in referencing},
+                              target_file, target_line, output_dir)
 
     # #708 — re-execute the validated PoC against the patched code.
     if poc:
-        v.pocResult = reexecute_poc(repo, poc, skip_tools=skip_tools)
+        if jev.enabled():
+            from audit_core.phases.p9_remediation import jev_p9
+
+            diff = jev_p9.production_diff(jev_p9.commit_diff(repo, v.commitHash))
+            v.pocResult, rec = reexecute_poc_classified(
+                repo, poc, skip_tools=skip_tools, finding=finding,
+                diff_text=diff, output_dir=output_dir)
+            if rec:
+                v.jev["pocResult"] = rec
+        else:
+            v.pocResult = reexecute_poc(repo, poc, skip_tools=skip_tools)
 
     return v
+
+
+# ── typed-decision model: which commit fixes the finding (#3757) ───────────
+#
+# The match above needs the finding id in the commit message and a changed line
+# within ten of the reported one (#1221). Both are proxies. With the model on,
+# each commit in range (up to a cap) is asked two Nouls over the commit's diff,
+# the finding record and the code at its locus: does it address the finding,
+# and does it change the causal path. The answers sit beside the heuristic and
+# may only CREDIT a fix the proxies missed:
+#
+# * a commit the model says addresses the finding, and that makes a MEASURED
+#   substantive code change (the same `git diff-tree -w` test the heuristic
+#   uses), is the fix commit when the heuristic found none or only a bare
+#   reference. The model never un-credits a heuristic match.
+# * `rootCauseAddressed` is filled from the causal-path answer only where the
+#   heuristic left it False: no line to measure against, or a change outside
+#   the ten-line window. A heuristic True is never cleared.
+#
+# PoC return codes and the regression suite are not inputs and not touched.
+
+#: Commits asked per finding. A fix range is short; a 50-commit fallback log is
+#: not, and asking 50 questions per finding about unrelated commits is cost
+#: without signal.
+_JEV_MAX_COMMITS = 20
+
+
+def _jev_match_commit(
+    repo: Path,
+    v: FixVerification,
+    finding: dict,
+    fix_commits: list[dict],
+    referencing: set[str],
+    target_file: str,
+    target_line: int | None,
+    output_dir: Path | None,
+) -> None:
+    from audit_core.phases.p9_remediation import jev_p9
+
+    candidates: list[tuple[dict, bool, bool]] = []
+    requests = []
+    for c in fix_commits[:_JEV_MAX_COMMITS]:
+        res = run(["git", "diff-tree", "-p", "-w", "--no-commit-id", "-r", c["hash"]],
+                  cwd=repo, timeout=15)
+        tree = res.stdout if res.returncode == 0 and res.stdout else ""
+        substantive, _ = _scan_diff_for_change(tree, "", None)
+        _, covers = _scan_diff_for_change(tree, target_file, target_line)
+        diff = jev_p9.production_diff(jev_p9.commit_diff(repo, c["hash"]))
+        if not substantive or not diff.strip():
+            continue
+        state = jev_p9.locus_state(repo, finding, {
+            "commit": {"hash": c["hash"], "message": c.get("message", "")},
+            "diff": diff,
+        })
+        candidates.append((c, substantive, covers))
+        requests.append((state, {"addresses": jev_p9.COMMIT_ADDRESSES,
+                                 "causalPath": jev_p9.CAUSAL_PATH},
+                         f"{jev_p9.REMEDIATION}#fixes[findingId={v.findingId}]"
+                         f".commit[{c['hash']}]"))
+    if not requests:
+        return
+    results = jev.ask_many(requests, output_dir=output_dir, phase=jev_p9.PHASE)
+
+    rows: list[dict] = []
+    best: tuple[float, dict, bool, jev.Answer | None, jev.Answer] | None = None
+    for (c, _sub, covers), r in zip(candidates, results, strict=True):
+        addr, causal = r.get("addresses"), r.get("causalPath")
+        if addr is None and causal is None:
+            continue
+        row: dict = {"commit": c["hash"]}
+        if addr is not None:
+            row["addresses"] = addr.record(heuristicValue=c["hash"] in referencing)
+        if causal is not None:
+            row["causalPath"] = causal.record(heuristicValue=covers)
+        rows.append(row)
+        if jev.noul_state(addr) == "yes" and (best is None or addr.probability > best[0]):
+            best = (addr.probability, c, covers, causal, addr)
+    if not rows:
+        return
+    v.jev["commitMatch"] = rows
+
+    heuristic_status = v.status
+    if v.status in ("no-fix-found", "fix-referenced") and best is not None:
+        _p, c, covers, causal, addr = best
+        v.commitHash = c["hash"]
+        v.status = "fix-identified"
+        v.rootCauseAddressed = covers or jev.noul_state(causal) == "yes"
+        v.notes = ""
+        v.jev["matchedBy"] = {"commit": c["hash"], "decisionId": addr.decisionId,
+                              "heuristicValue": heuristic_status}
+    elif v.status == "fix-identified" and not v.rootCauseAddressed:
+        for row in rows:
+            if row["commit"] == v.commitHash and \
+                    jev_p9.recorded_noul(row.get("causalPath")) == "yes":
+                v.rootCauseAddressed = True
+                break
 
 
 #: The suite never ran. A THIRD state, deliberately: a boolean-shaped field with
@@ -561,8 +771,15 @@ def _run_regression_suite(repo: Path, *, skip_tools: bool = False) -> str:
     flaky suite could report a self-inconsistent regression state across
     `fixes[]`. Hoisted so it runs once and fans out. (#2232)
     """
+    return _run_regression_suite_output(repo, skip_tools=skip_tools)[0]
+
+
+def _run_regression_suite_output(
+    repo: Path, *, skip_tools: bool = False,
+) -> tuple[str, str]:
+    """:func:`_run_regression_suite`, plus the suite's output for attribution."""
     if skip_tools or not which("forge") or not (repo / "foundry.toml").exists():
-        return REGRESSION_NOT_RUN
+        return REGRESSION_NOT_RUN, ""
     result = run(["forge", "test", "--fail-fast"], cwd=repo, timeout=180)
     # An un-run suite is not a failing suite. #3530's gate, on this side of the
     # pipeline: a tree with no collectable tests, or one where `forge test` could
@@ -574,11 +791,87 @@ def _run_regression_suite(repo: Path, *, skip_tools: bool = False) -> str:
         executed_test_count,
     )
 
-    executed = executed_test_count(
-        f"{result.stdout or ''}\n{result.stderr or ''}")
+    output = f"{result.stdout or ''}\n{result.stderr or ''}"
+    executed = executed_test_count(output)
     if executed == 0:
-        return REGRESSION_NOT_RUN
-    return "pass" if result.returncode == 0 else "fail"
+        return REGRESSION_NOT_RUN, output
+    return ("pass" if result.returncode == 0 else "fail"), output
+
+
+# ── typed-decision model: which fix a regression failure belongs to (#3763) ──
+#
+# The suite runs once and its one result is copied to every finding (#2232), so
+# one failing test marked every fix as regressing and the fix that genuinely
+# broke it was indistinguishable from the rest. With the model on and the suite
+# red, each fix is asked one Noul per failing test, over the fix diff, the
+# finding and the suite output. A "yes" attaches the failure to that fix
+# (`fixes[].jev.regressionAttribution`); anything else lands under
+# `regressionNotAttributed`. `regressionResult` is not touched.
+
+_FORGE_FAIL_RE = re.compile(r"\[FAIL[^\]]*\]\s+(\w+)\s*\(")
+_SUITE_OUTPUT_TAIL = 6000
+_ATTRIBUTABLE = frozenset({"fix-identified", "fix-referenced"})
+
+
+def failing_tests(output: str) -> list[str]:
+    """The test names forge reported as failing, in order. Pure."""
+    out: list[str] = []
+    for m in _FORGE_FAIL_RE.finditer(output or ""):
+        if m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+def _jev_attribute_regression(
+    repo: Path,
+    verifications: list[FixVerification],
+    findings: dict[str, dict],
+    suite_output: str,
+    output_dir: Path | None,
+) -> None:
+    from audit_core.jev import Noul
+    from audit_core.phases.p9_remediation import jev_p9
+
+    tests = failing_tests(suite_output)
+    if not tests:
+        return
+    questions = {f"caused_{i}": Noul(
+        f"The regression suite fails on `{name}` after the fixes were applied. "
+        f"Is this failure caused by the fix in the state's diff, rather than by "
+        f"another fix or by something that was already broken?",
+        true="this fix's change is what makes the test fail",
+        false="the failure comes from elsewhere") for i, name in enumerate(tests)}
+    tail = suite_output[-_SUITE_OUTPUT_TAIL:]
+    targets: list[FixVerification] = []
+    requests = []
+    for v in verifications:
+        if v.status not in _ATTRIBUTABLE or not v.commitHash:
+            continue
+        diff = jev_p9.production_diff(jev_p9.commit_diff(repo, v.commitHash))
+        if not diff.strip():
+            continue
+        state = jev_p9.locus_state(repo, findings.get(v.findingId), {
+            "diff": diff, "failingTests": tests, "suiteOutputTail": tail})
+        targets.append(v)
+        requests.append((state, questions,
+                         f"{jev_p9.REMEDIATION}#fixes[findingId={v.findingId}]"
+                         f".regressionAttribution"))
+    if not requests:
+        return
+    results = jev.ask_many(requests, output_dir=output_dir, phase=jev_p9.PHASE)
+    for v, r in zip(targets, results, strict=True):
+        caused: dict[str, dict] = {}
+        not_caused: dict[str, dict] = {}
+        for i, name in enumerate(tests):
+            a = r.get(f"caused_{i}")
+            if a is None:
+                continue
+            rec = a.record(heuristicValue=True, test=name)
+            (caused if jev.noul_state(a) == "yes" else not_caused)[name] = rec
+        if caused:
+            v.jev["regressionAttribution"] = caused
+        if not_caused:
+            v.jev["regressionNotAttributed"] = not_caused
 
 
 # ── 9A.2  Deployment Verification ──────────────────────────────────────
@@ -867,13 +1160,19 @@ def _check_bytecode_match(
 # ── 9A.3  Operational Readiness ─────────────────────────────────────────
 
 
-def assess_operational_readiness(repo: Path) -> OperationalReadiness:
+def assess_operational_readiness(
+    repo: Path, *, output_dir: Path | None = None,
+) -> OperationalReadiness:
     """9A.3 — Scan for operational readiness indicators.
 
     Takes no ``skip_tools``: the body only globs and regexes source — no
     subprocess, no ``which()`` — so the knob was inert. (Unlike #1275, where
     dropping ``skip_tools`` genuinely defeated the offline-first contract;
     here there is nothing to skip.) (#2239)
+
+    With the typed-decision model on, each in-scope contract is also asked
+    whether it has an exercisable emergency stop and meaningful key control
+    (:func:`_jev_readiness`, #3764).
     """
     op = OperationalReadiness()
 
@@ -897,6 +1196,7 @@ def assess_operational_readiness(repo: Path) -> OperationalReadiness:
     emergency: list[str] = []
     events: set[str] = set()
     excluded = 0
+    texts: list[tuple[str, str]] = []
 
     for d in source_dirs:
         for sol in sorted(d.rglob("*.sol")):
@@ -920,6 +1220,7 @@ def assess_operational_readiness(repo: Path) -> OperationalReadiness:
             except OSError:
                 continue
             rel = str(rel_path)
+            texts.append((rel, text))
 
             if patterns["keyManagement"].search(text):
                 key_mgmt.append(rel)
@@ -945,6 +1246,8 @@ def assess_operational_readiness(repo: Path) -> OperationalReadiness:
             "sources: there is no emergency procedure to exercise"
         )
     op.monitoring = sorted(events)[:20]  # cap at 20 event names
+    if jev.enabled() and texts:
+        _jev_readiness(op, texts, set(key_mgmt), set(emergency), output_dir)
 
     _log(
         f"operational readiness assessed over the in-scope sources "
@@ -953,15 +1256,146 @@ def assess_operational_readiness(repo: Path) -> OperationalReadiness:
     return op
 
 
+# ── typed-decision model: readiness from the code (#3764) ─────────────────
+#
+# The scan above reads text presence: a `pause` token anywhere is an emergency
+# procedure, including one in a comment on a contract no function of which
+# checks it (#3461), and `multisigDistribution` was never set. With the model
+# on, each in-scope contract is asked two Nouls over its skeleton, its
+# fund-moving function bodies and the p1 actor model. The answers land per
+# contract under `operationalReadiness.jev` beside the text-presence result,
+# and fill `multisigDistribution` only while it is blank. The prose fields and
+# the `monitoring` list are left exactly as the scan wrote them.
+
+_CONTRACT_DECL_RE = re.compile(r"^\s*(?:abstract\s+)?contract\s+(\w+)[^{;]*\{", re.MULTILINE)
+_FN_DECL_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+_MOVES_FUNDS_RE = re.compile(
+    r"\.\s*(?:transfer|transferFrom|safeTransfer|safeTransferFrom|send)\s*\("
+    r"|\.\s*call\s*\{\s*value\s*:")
+_JEV_MAX_CONTRACTS = 40
+_JEV_MAX_FUND_FNS = 8
+
+
+def _actors_summary(output_dir: Path | None) -> list[dict]:
+    root = jev.audit_root(output_dir)
+    if root is None:
+        return []
+    try:
+        data = json.loads((root / "p1_fingerprinting" / "actors.json").read_text())
+    except (OSError, ValueError):
+        return []
+    rows = data.get("actors") if isinstance(data, dict) else data
+    keys = ("name", "role", "type", "trustLevel", "privileges", "functions")
+    return [{k: a[k] for k in keys if a.get(k)} for a in (rows or [])[:30]
+            if isinstance(a, dict)]
+
+
+def _contract_slices(text: str) -> list[tuple[str, str]]:
+    from audit_core.source_bodies import match_brace
+
+    out: list[tuple[str, str]] = []
+    for m in _CONTRACT_DECL_RE.finditer(text):
+        close = match_brace(text, m.end() - 1)
+        if close > m.start():
+            out.append((m.group(1), text[m.start():close + 1]))
+    return out
+
+
+def _fund_moving_bodies(contract_src: str) -> dict[str, str]:
+    from audit_core.source_bodies import function_body_span
+
+    out: dict[str, str] = {}
+    for m in _FN_DECL_RE.finditer(contract_src):
+        name = m.group(1)
+        if name in out:
+            continue
+        span = function_body_span(contract_src, name)
+        if span is None:
+            continue
+        body = contract_src[span[0]:span[2] + 1]
+        if _MOVES_FUNDS_RE.search(body):
+            out[name] = body
+            if len(out) >= _JEV_MAX_FUND_FNS:
+                break
+    return out
+
+
+def _jev_readiness(
+    op: OperationalReadiness,
+    texts: list[tuple[str, str]],
+    key_files: set[str],
+    emergency_files: set[str],
+    output_dir: Path | None,
+) -> None:
+    from audit_core import jev_questions
+    from audit_core.phases.p1_fingerprinting.skeleton import skeletonize_solidity
+    from audit_core.phases.p9_remediation import jev_p9
+
+    actors = _actors_summary(output_dir)
+    targets: list[tuple[str, str]] = []
+    requests = []
+    for rel, text in texts:
+        for name, src in _contract_slices(text):
+            if len(targets) >= _JEV_MAX_CONTRACTS:
+                break
+            state = {"contract": name, "file": rel,
+                     "skeleton": skeletonize_solidity(src).strip(),
+                     "fundMovingFunctions": _fund_moving_bodies(src)}
+            if actors:
+                state["actors"] = actors
+            targets.append((name, rel))
+            requests.append((state, jev_questions.READINESS_QUESTIONS,
+                             f"{jev_p9.REMEDIATION}#operationalReadiness.{name}"))
+    if not requests:
+        return
+    results = jev.ask_many(requests, output_dir=output_dir, phase=jev_p9.PHASE)
+    stop: dict[str, dict] = {}
+    keys: dict[str, dict] = {}
+    for (name, rel), r in zip(targets, results, strict=True):
+        a = r.get("emergencyStop")
+        if a is not None:
+            stop[name] = a.record(heuristicValue=rel in emergency_files)
+        a = r.get("keyControl")
+        if a is not None:
+            keys[name] = a.record(heuristicValue=rel in key_files)
+    if stop:
+        op.jev["emergencyStop"] = stop
+    if keys:
+        op.jev["keyControl"] = keys
+        held = sorted(c for c, rec in keys.items() if jev_p9.recorded_noul(rec) == "yes")
+        single = sorted(c for c, rec in keys.items() if jev_p9.recorded_noul(rec) == "no")
+        if not op.multisigDistribution and (held or single):
+            parts = []
+            if held:
+                parts.append("multisig, timelock or delay on the privileged paths of "
+                             + ", ".join(held))
+            if single:
+                parts.append("one key can act at once on the privileged paths of "
+                             + ", ".join(single))
+            op.multisigDistribution = (
+                "; ".join(parts) + " (typed-model answer, a ranking signal: confirm "
+                "against the deployment before relying on it)")
+
+
 # ── 9A.4  Knowledge Capture ────────────────────────────────────────────
 
 
 def capture_knowledge(
     findings: dict,
     test_results: dict,
+    *,
+    repo: Path | None = None,
+    fixes: list[FixVerification] | None = None,
+    output_dir: Path | None = None,
 ) -> KnowledgeCaptured:
-    """9A.4 — Extract reusable patterns from findings and test results."""
+    """9A.4 — Extract reusable patterns from findings and test results.
+
+    With the typed-decision model on, each finding is also given a bug class
+    from a closed taxonomy (:func:`_jev_bug_classes`, #3765).
+    """
     kc = KnowledgeCaptured()
+    if jev.enabled():
+        _jev_bug_classes(kc, findings, repo, fixes or [], output_dir)
 
     # Bug patterns from finding titles/descriptions
     for f in findings.get("findings", []):
@@ -987,6 +1421,50 @@ def capture_knowledge(
     _log(f"recorded {len(kc.bugPatterns)} bug pattern(s) from finding titles, "
          f"{len(kc.invariantTemplates)} invariant templates")
     return kc
+
+
+# The captured pattern is the verbatim title, "a record, not a pattern"
+# (#3465): two findings of one class with different titles never fold
+# together. With the model on, each finding is asked one Choice over
+# `jev_p9.BUG_CLASSES` from its root cause, the fixed function and the fix
+# diff. The class lands under `knowledgeCaptured.jev.bugClass`, with a
+# low-confidence answer recorded as `unknown`; the titles stay as they are.
+def _jev_bug_classes(
+    kc: KnowledgeCaptured,
+    findings: dict,
+    repo: Path | None,
+    fixes: list[FixVerification],
+    output_dir: Path | None,
+) -> None:
+    from audit_core.phases.p9_remediation import jev_p9
+
+    commit_of = {f.findingId: f.commitHash for f in fixes if f.commitHash}
+    ids: list[str] = []
+    requests = []
+    for f in findings.get("findings", []):
+        if not isinstance(f, dict):
+            continue
+        fid = str(f.get("id") or f.get("findingId") or "")
+        if not fid or not (f.get("title") or f.get("rootCause") or f.get("description")):
+            continue
+        ctx: dict = {}
+        if repo is not None and commit_of.get(fid):
+            diff = jev_p9.production_diff(jev_p9.commit_diff(repo, commit_of[fid]))
+            if diff.strip():
+                ctx["diff"] = diff
+        ids.append(fid)
+        requests.append((jev_p9.locus_state(repo, f, ctx), {"bugClass": jev_p9.BUG_CLASS},
+                         f"{jev_p9.REMEDIATION}#knowledgeCaptured.bugClass[{fid}]"))
+    if not requests:
+        return
+    results = jev.ask_many(requests, output_dir=output_dir, phase=jev_p9.PHASE)
+    classes = {}
+    for fid, r in zip(ids, results, strict=True):
+        a = r.get("bugClass")
+        if a is not None:
+            classes[fid] = a.record(bugClass=jev.choice_label(a))
+    if classes:
+        kc.jev["bugClass"] = classes
 
 
 # ── 9A.5  Scanner Health ───────────────────────────────────────────────
@@ -1171,6 +1649,7 @@ def run_automated_remediation(
         base_branch=base_branch,
         validated_findings=validated_findings,
         skip_tools=skip_tools,
+        output_dir=output_dir,
     )
     # storageLayoutSafe from the 9B review when a prior one exists (#1231).
     # Prefer the real 9B verdict on disk (remediation-review.json) over the
@@ -1179,8 +1658,10 @@ def run_automated_remediation(
     prior_review = _load_prior_review(output_dir, prior_review)
     _apply_storage_layout_safe(rem.fixes, prior_review)
     if rem.fixes and output_dir:
+        # `__dict__` carries the `jev` field even when it is empty; the strip
+        # keeps a keyless run's raw dump byte-identical. (#3757)
         save_raw(output_dir, "fix-verification", json.dumps(
-            [f.__dict__ for f in rem.fixes], indent=2,
+            [_strip_empty_jev(f.__dict__) for f in rem.fixes], indent=2,
         ))
 
     # 9A.2
@@ -1189,11 +1670,13 @@ def run_automated_remediation(
     )
 
     # 9A.3
-    rem.operationalReadiness = assess_operational_readiness(repo)
+    rem.operationalReadiness = assess_operational_readiness(
+        repo, output_dir=output_dir)
 
     # 9A.4 — capture knowledge from the same delivered finding set
     rem.knowledgeCaptured = capture_knowledge(
         fix_set, test_results or {},
+        repo=repo, fixes=rem.fixes, output_dir=output_dir,
     )
 
     # 9A.5

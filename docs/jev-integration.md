@@ -443,6 +443,19 @@ redaction rules (§2.5).
 | 9.13 | autofix rule triggers | `autofix_patch.rules_for` :133 | Noul per (rule, finding) and per site | substring; docstring admits matches in comments and already-checked sends | "is this match the bug?"; the rewrite stays deterministic | 2 |
 | 9.14 | guard closes finding, fix priority | `mitigation_cutset` :378-547 | Noul per pair + Score | shares 2.12 | shares 2.12 | 1 |
 
+**As built (#3721).** The questions and state builders live in
+`phases/p9_remediation/jev_p9.py`; the causal-path Noul is one wording shared by
+9.1 and 9.7, and 9.4's two questions are in `jev_questions.py` for 10.5 to read
+(`readiness_record`). 9.6, 9.7 and 9.9 are one request per fix. Three places
+differ from the table: 9.9's compiler path needs no key (a measurement winning
+over a regex), so it changes keyless output where a 9A.7 diff exists; 9.11's
+premise predates #3906, which already routes every fix-induced hit into
+`derive_statuses`, so the Noul's job is the other direction (a "no" keeps a hit
+out of the ladder); and 9.12's pre-fill is the ladder input only where the model
+ran, so an agent-only verdict stays the note hint #3684 made it. The model may
+withdraw a "fix proven" reading in 9.2 but never produce `exploit-still-works`.
+9.5's labels are the 21 families of [bug-taxonomy.md](bug-taxonomy.md).
+
 ### 3.10 Phase 10: monitoring
 
 | # | Decision | Where | Shape | Today | Model question | Pri |
