@@ -13,6 +13,7 @@ import re
 from datetime import date
 from pathlib import Path
 
+from audit_core import jev
 from audit_core.models import SelectionCriteria, TargetProfile
 from audit_core.runner import log
 
@@ -753,6 +754,7 @@ def run_target_profile(
     """
     _log("starting target profile generation")
     profile = TargetProfile()
+    jev_limits: list[str] = []
 
     # 1. Detect or use provided protocol type
     if protocol_type:
@@ -769,6 +771,12 @@ def run_target_profile(
             _log(f"protocol type (detected): {detected}")
         else:
             _log("protocol type: could not auto-detect")
+        # The regex counts keywords; the model reads the code. Only a confident
+        # answer replaces the count, which is kept beside it. Off: unchanged.
+        # An explicit protocol_type (intake, the auditor) is never asked
+        # about, so it can never be clobbered. (#3751)
+        if jev.enabled() and output_dir is not None:
+            jev_limits.extend(_jev_protocol_type(profile, repo, scope, output_dir))
 
     # 2. Map to priority attacker objectives
     if profile.protocolType:
@@ -806,6 +814,11 @@ def run_target_profile(
     profile.selection = detect_selection_criteria(
         repo, scope, fork_delta=fork_delta,
     )
+    if jev.enabled() and output_dir is not None:
+        jev_limits.extend(_jev_zk_math(profile, repo, scope, output_dir))
+    if jev_limits:
+        profile.coverageLimitation = "; ".join(
+            filter(None, [profile.coverageLimitation, *jev_limits]))
     _log(
         f"selection: zkOrMathHeavy={profile.selection.zkOrMathHeavy}, "
         f"previousAudits={profile.selection.previousAuditsAvailable}, "
@@ -824,3 +837,125 @@ def run_target_profile(
 
     _log("done")
     return profile
+
+
+# ── typed-model consumers (Jev): 0.7, 0.8 ──────────────────────────────────
+
+#: The README's opening section, the sponsor's own one-paragraph statement of
+#: what the protocol is.
+_README_CHARS = 4000
+
+
+def _readme_intro(repo: Path) -> str:
+    for name in ("README.md", "readme.md", "Readme.md"):
+        p = repo / name
+        if p.is_file():
+            text = _read_capped(p) or ""
+            m = re.search(r"^##\s", text, re.MULTILINE)
+            return (text[:m.start()] if m else text)[:_README_CHARS]
+    return ""
+
+
+def _rel(repo: Path, p: Path) -> str:
+    try:
+        return p.resolve().relative_to(repo.resolve()).as_posix()
+    except (ValueError, OSError):
+        return p.as_posix()
+
+
+def protocol_type_question() -> jev.Choice:
+    """One Choice over the taxonomy plus ``unknown``. Shared with p1 row 1.2,
+    which reads the recorded distribution through the decision id."""
+    return jev.Choice.of(
+        "Which protocol type best describes this codebase as a whole?",
+        [*PROTOCOL_TYPES, "unknown"])
+
+
+def _jev_protocol_type(
+    profile: TargetProfile, repo: Path, scope: dict, output_dir: Path,
+) -> list[str]:
+    from audit_core.jev_questions import source_view
+
+    files = [p for p in _resolve_source_files(repo, _dict(scope)) if p.is_file()]
+    contracts: dict[str, str] = {}
+    for p in files:
+        view = source_view(repo, _rel(repo, p), skeleton_only=True)
+        if "skeleton" in view:
+            contracts[view["file"]] = view["skeleton"]
+    if not contracts:
+        return []
+    r = jev.ask({"readme": _readme_intro(repo), "contracts": contracts},
+                {"protocolType": protocol_type_question()},
+                output_dir=output_dir, phase="p0",
+                consumer="p0_scoping/target-profile.json#jev")
+    a = r.get("protocolType")
+    if a is None:
+        return []
+    heuristic = profile.protocolType
+    label = jev.choice_label(a)
+    profile.jev["protocolType"] = a.record(heuristicValue=heuristic)
+    if label != "unknown":
+        profile.protocolType = label
+        return []
+    return [f"the typed model could not settle the protocol type (top label "
+            f"{a.value!r} at confidence {a.confidence:.2f}), so the keyword "
+            f"count's answer {heuristic or 'none'!r} stands"]
+
+
+ZK_OR_MATH_HEAVY = jev.Noul(
+    "Does this contract implement non-trivial cryptography (a proof verifier, "
+    "pairing or curve arithmetic, a custom signature scheme) or fixed-point "
+    "math (WAD/RAY scaling, mulDiv, exp/ln/sqrt), as opposed to calling a "
+    "standard library for a signature check?",
+    true="implements cryptography or fixed-point math",
+    false="no non-trivial cryptography or fixed-point math",
+)
+
+
+def zk_math_from_states(states: dict[str, str]) -> bool | None:
+    """Target-level flag: True if any contract is a confident yes, False if
+    every one is a confident no, None (unknown) otherwise. Pure. (#3756)"""
+    vals = list(states.values())
+    if "yes" in vals:
+        return True
+    if vals and all(v == "no" for v in vals):
+        return False
+    return None
+
+
+def _jev_zk_math(
+    profile: TargetProfile, repo: Path, scope: dict, output_dir: Path,
+) -> list[str]:
+    from audit_core.jev_questions import source_view
+
+    reqs, rels = [], []
+    for p in _resolve_source_files(repo, _dict(scope)):
+        if not p.is_file():
+            continue
+        view = source_view(repo, _rel(repo, p))
+        if "skippedReason" in view:
+            continue
+        reqs.append((view, {"zkOrMathHeavy": ZK_OR_MATH_HEAVY},
+                     f"p0_scoping/target-profile.json#jev.zkOrMathHeavy.files[{view['file']}]"))
+        rels.append(view["file"])
+    results = jev.Session(output_dir, "p0").ask_many(reqs)
+    states: dict[str, str] = {}
+    records: dict[str, dict] = {}
+    for rel, r in zip(rels, results, strict=True):
+        a = r.get("zkOrMathHeavy")
+        if a is None:
+            continue
+        states[rel] = jev.noul_state(a)
+        records[rel] = a.record(state=states[rel])
+    if not records:
+        return []
+    heuristic = profile.selection.zkOrMathHeavy
+    flag = zk_math_from_states(states) if len(states) == len(rels) else (
+        True if "yes" in states.values() else None)
+    profile.jev["zkOrMathHeavy"] = {"heuristicValue": heuristic, "files": records}
+    if flag is None:
+        return ["the typed model could not settle whether the code is zk / "
+                "math-heavy, so the keyword answer "
+                f"({str(heuristic).lower()}) stands"]
+    profile.selection.zkOrMathHeavy = flag
+    return []

@@ -605,8 +605,11 @@ def _render_intake(d: dict) -> str:
         preferred = ("bountyCompetitionUrl", "githubRepoUrl", "platform",
                      "client", "commit", "protocolTypes", "deploymentTargets",
                      "coreInvariants", "specAvailable", "natspecCoverage")
+        # `jev` is the typed-model provenance of pre-filled answers (#3790), not
+        # a question; a pre-filled answer is marked instead.
+        prefilled = set(_as_dict(q.get("jev")))
         for key in [k for k in preferred if k in q] + \
-                   [k for k in q if k not in preferred]:
+                   [k for k in q if k not in preferred and k != "jev"]:
             val = q[key]
             if isinstance(val, bool):
                 val = "yes" if val else "no"
@@ -614,6 +617,8 @@ def _render_intake(d: dict) -> str:
                 val = ", ".join(str(v) for v in val) or "none"
             elif isinstance(val, dict):
                 val = ", ".join(f"{k}={v}" for k, v in val.items()) or "none"
+            if key in prefilled and val:
+                val = f"{val} (pre-filled by the typed model; confirm)"
             parts.append(_kv(key, val or "none") or f"**{key}:** none")
     parts.append(_notes(d))
     return "\n".join(parts)

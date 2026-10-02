@@ -103,6 +103,9 @@ class ScopeActor:
     name: str = ""
     trustLevel: str = ""
     powers: list[str] = field(default_factory=list)
+    #: The p1 actor trust answer this ``trustLevel`` was seeded from (#3795).
+    #: Empty, and so absent, when the model is off or the auditor set it.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -118,6 +121,9 @@ class PreviousAuditEntry:
     date: str = ""
     url: str = ""
     reportPath: str = ""
+    #: Typed-model provenance: is this an audit report, and which firm (#3732,
+    #: #3736). Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -128,6 +134,9 @@ class KnownIssueEntry:
     status: str = ""  # acknowledged | fixed | wontfix | mitigated
     source: str = ""  # file path or URL where the issue was documented
     note: str = ""
+    #: Typed-model provenance: the known-issue Noul (#3745), or the severity and
+    #: status Choices of a prior-report row (#3739). Empty when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -187,6 +196,11 @@ class ScopeArtefact(_Artefact):
     degraded: bool = False
     completeness: float = 1.0
     notes: str = ""
+    #: Typed-model provenance (``audit_core.jev``): the per-file in-scope answer
+    #: (#3730), the per-family upgrade answer (#3726), the seeded assumptions
+    #: (#3795), each with its decision id and the heuristic value it sits
+    #: beside. Empty, and so absent from scope.json, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 0M — targets.json (multi-target / monorepo engagement) ───────────
@@ -285,6 +299,9 @@ class DependencyScopeReconciliation:
     currentScope: str = ""  # in-scope | out-of-scope | unlisted
     recommendation: str = ""  # include | exclude | review
     reason: str = ""
+    #: Typed-model provenance: the include / exclude / review Choice and its
+    #: reason label (#3781). Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -334,6 +351,10 @@ class VendoredDep:
     path: str = ""
     locallyModified: bool = False
     diffSummary: str | None = None
+    #: Typed-model advisory: does the diff change a security property of the
+    #: library (#3772)? Never replaces ``locallyModified``, which is measured.
+    #: Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -406,6 +427,10 @@ class TargetProfile(_Artefact):
     #: "unknown", the same way ``Invariants.coverageLimitation`` does. (#3407)
     coverageLimitation: str = ""
     notes: str = ""
+    #: Typed-model provenance: the protocol-type Choice (#3751) and the
+    #: per-contract zk / math Noul (#3756), each beside the regex value.
+    #: Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 0.5 — effort-estimate.json ───────────────────────────────────────
@@ -421,6 +446,9 @@ class EffortSegment:
     auditorDays: float = 0.0
     # signals that drove the multiplier (e.g. "inline-assembly", "cross-chain")
     factors: list[str] = field(default_factory=list)
+    #: Typed-model provenance: the complexity Score (#3768) beside the keyword
+    #: tier and multiplier. Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -462,6 +490,10 @@ class ContractInstance:
     # shared state. The cross-instance invariants (#1977) reason over this: a
     # conservation invariant sums an independent-storage field across instances.
     storageIndependent: bool = True
+    #: Typed-model provenance of an offline ``kind`` pre-classification
+    #: (#3776). Only ever written where no on-chain probe measured the address,
+    #: and the RPC lead stays. Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -687,6 +719,10 @@ class ReadinessItem:
     passed: bool = False
     blocking: bool = False
     detail: str = ""
+    #: Typed-model provenance for the three document checks (#3786): the
+    #: per-document answers and the name/regex verdict as heuristicValue.
+    #: Empty, and so absent, when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
