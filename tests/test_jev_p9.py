@@ -1,0 +1,245 @@
+"""Phase 9 typed-decision consumers (#3721, children #3757 to #3819).
+
+Every test pins one of three things per issue: (a) the keyless path is
+untouched, asserted with a transport that fails the test if it is ever called;
+(b) with a stub transport the documented effect appears; (c) the issue's own
+acceptance bullets. No test validates a stage by an expected finding appearing:
+the stub decides the answer, so what is under test is where the answer lands
+and what it may not touch.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+from audit_core import jev, jev_questions, jev_state
+from audit_core.phases.p9_remediation import jev_p9
+
+# ── stub transport ─────────────────────────────────────────────────────────
+
+Rule = Callable[[str, dict, object], object]
+
+
+def _answer(q: dict, value: object) -> dict:
+    if q["type"] == "noul":
+        return {"type": "noul", "noul": float(0.5 if value is None else value)}
+    if q["type"] == "choice":
+        labels = list(q["criteria"])
+        label, conf = (labels[0], 0.5) if value is None else (
+            value if isinstance(value, tuple) else (value, 0.9))
+        rest = (1 - conf) / max(1, len(labels) - 1)
+        return {"type": "choice", "choice": label, "confidence": conf,
+                "probabilities": {lab: (conf if lab == label else rest) for lab in labels}}
+    n = len(q["criteria"])
+    v = float(0 if value is None else value)
+    lvl = max(0, min(n - 1, round(v)))
+    return {"type": "score", "score": v, "confidence": 0.8,
+            "probabilities": {str(i): (0.8 if i == lvl else 0.2 / max(1, n - 1))
+                              for i in range(n)}}
+
+
+class Fake:
+    """Answers each question by ``rule(name, wire_question, state)``.
+
+    ``None`` is the undecided default: Noul 0.5, Choice at 0.5 confidence,
+    Score 0. A Choice rule may return a label (0.9 confidence) or
+    ``(label, confidence)``.
+    """
+
+    def __init__(self, rule: Rule | None = None) -> None:
+        self.rule = rule or (lambda n, q, s: None)
+        self.calls: list[tuple] = []
+
+    def __call__(self, state, questions, model):
+        self.calls.append((state, questions))
+        return {"model": "jev-test-1",
+                "answers": {n: _answer(q, self.rule(n, q, state)) for n, q in questions.items()}}
+
+
+def _boom(*a, **k):
+    raise AssertionError("the transport must not be called without a key")
+
+
+@pytest.fixture(autouse=True)
+def _clean():
+    jev_state.reset_memo()
+    jev_questions.reset_index()
+    jev_p9.reset()
+    jev._memo.clear()
+    yield
+    jev.set_transport(None)
+    jev_state.reset_memo()
+    jev_questions.reset_index()
+    jev_p9.reset()
+    jev._memo.clear()
+
+
+@pytest.fixture
+def keyless(monkeypatch):
+    monkeypatch.delenv(jev.API_KEY_ENV, raising=False)
+    jev.set_transport(_boom)
+
+
+@pytest.fixture
+def keyed(monkeypatch):
+    monkeypatch.setenv(jev.API_KEY_ENV, "test-key")
+
+    def install(rule: Rule | None = None) -> Fake:
+        fake = Fake(rule)
+        jev.set_transport(fake)
+        return fake
+
+    return install
+
+
+def _dump(obj) -> str:
+    return json.dumps(obj, sort_keys=True, default=lambda o: getattr(o, "__dict__", str(o)))
+
+
+def _decision_ids(root: Path) -> set[str]:
+    data = jev.load_decisions(root)
+    return {d["id"] for d in data["decisions"]}
+
+
+def _assert_resolves(obj, root: Path) -> None:
+    ids = _decision_ids(root)
+    carried = list(jev.decision_ids_in(obj))
+    assert carried, "a keyed answer must leave a decision id on the record"
+    for path, did in carried:
+        assert did in ids, f"{path} carries {did}, which jev-decisions.json does not hold"
+
+
+# ── a git target ───────────────────────────────────────────────────────────
+
+VAULT = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+contract Vault {
+    mapping(address => uint256) public balances;
+
+    function deposit() external payable {
+        balances[msg.sender] += msg.value;
+    }
+
+    function withdraw(uint256 amount) external {
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        require(ok, "send failed");
+        balances[msg.sender] -= amount;
+    }
+}
+"""
+
+VAULT_FIXED = VAULT.replace(
+    """        (bool ok, ) = msg.sender.call{value: amount}("");
+        require(ok, "send failed");
+        balances[msg.sender] -= amount;""",
+    """        balances[msg.sender] -= amount;
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        require(ok, "send failed");""",
+)
+
+
+def _git(repo: Path, *args: str) -> str:
+    out = subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+    return out.stdout.strip()
+
+
+def _commit(repo: Path, files: dict[str, str], message: str) -> str:
+    for rel, text in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "--short", "HEAD")
+
+
+@pytest.fixture
+def gitrepo(tmp_path):
+    repo = tmp_path / "target"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "commit.gpgsign", "false")
+    base = _commit(repo, {"src/Vault.sol": VAULT}, "initial vault")
+    return repo, base
+
+
+FINDING = {
+    "id": "F-1", "title": "Reentrancy in withdraw", "severity": "High",
+    "rootCause": "withdraw sends ETH before it debits the balance",
+    "file": "src/Vault.sol", "line": 12,
+}
+
+
+# ── 9.1 (#3757): match fix commits without the commit message ──────────────
+
+
+def test_9_1_keyless_unchanged(keyless, gitrepo, tmp_path):
+    from audit_core.phases.p9_remediation.automated_remediation import verify_fixes
+
+    repo, _ = gitrepo
+    _commit(repo, {"src/Vault.sol": VAULT_FIXED}, "reorder the debit")
+    out = tmp_path / "out" / "p9_remediation"
+    [v] = verify_fixes(repo, {"findings": [FINDING]}, output_dir=out, skip_tools=True)
+    assert v.status == "no-fix-found"
+    assert v.jev == {}
+    assert not jev.decisions_path(out).exists()
+
+
+def test_9_1_commit_without_the_id_is_matched(keyed, gitrepo, tmp_path):
+    from audit_core.phases.p9_remediation.automated_remediation import verify_fixes
+
+    repo, base = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_FIXED}, "reorder the debit")
+
+    def rule(name, q, state):
+        is_fix = state["commit"]["hash"] == fix
+        return 0.92 if is_fix else 0.05
+
+    keyed(rule)
+    out = tmp_path / "out" / "p9_remediation"
+    [v] = verify_fixes(repo, {"findings": [FINDING]}, output_dir=out, skip_tools=True)
+    assert v.status == "fix-identified"
+    assert v.commitHash == fix
+    assert v.rootCauseAddressed is True
+    assert v.jev["matchedBy"]["heuristicValue"] == "no-fix-found"
+    # The root commit has no parent diff, so only commits that change code are asked.
+    assert {row["commit"] for row in v.jev["commitMatch"]} == {fix}
+    assert base != fix
+    _assert_resolves({"jev": v.jev}, out)
+
+
+def test_9_1_no_line_finding_is_no_longer_forced_partial(keyed, gitrepo, tmp_path):
+    from audit_core.phases.p9_remediation.automated_remediation import verify_fixes
+
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_FIXED}, "F-1: reorder the debit")
+    finding = {k: v for k, v in FINDING.items() if k != "line"}
+    keyed(lambda n, q, s: 0.9 if s["commit"]["hash"] == fix else 0.1)
+    out = tmp_path / "out" / "p9_remediation"
+    [v] = verify_fixes(repo, {"findings": [finding]}, output_dir=out, skip_tools=True)
+    assert v.status == "fix-identified" and v.commitHash == fix
+    # The heuristic cannot measure a window without a line; the causal answer fills it.
+    row = next(r for r in v.jev["commitMatch"] if r["commit"] == fix)
+    assert row["causalPath"]["heuristicValue"] is False
+    assert v.rootCauseAddressed is True
+
+
+def test_9_1_model_never_uncredits_a_heuristic_match(keyed, gitrepo, tmp_path):
+    from audit_core.phases.p9_remediation.automated_remediation import verify_fixes
+
+    repo, _ = gitrepo
+    fix = _commit(repo, {"src/Vault.sol": VAULT_FIXED}, "F-1: reorder the debit")
+    keyed(lambda n, q, s: 0.02)
+    out = tmp_path / "out" / "p9_remediation"
+    [v] = verify_fixes(repo, {"findings": [FINDING]}, output_dir=out, skip_tools=True)
+    assert v.status == "fix-identified" and v.commitHash == fix
+    assert v.rootCauseAddressed is True
+    assert "matchedBy" not in v.jev

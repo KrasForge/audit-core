@@ -19,6 +19,7 @@ import re
 import shlex
 from pathlib import Path
 
+from audit_core import jev
 from audit_core.models import (
     DeploymentVerification,
     FixVerification,
@@ -26,6 +27,7 @@ from audit_core.models import (
     OperationalReadiness,
     Remediation,
     ScannerHealth,
+    _strip_empty_jev,
 )
 from audit_core.phases.p2_threat_modeling.mitigation_cutset import (
     remediation_priority,
@@ -117,6 +119,7 @@ def verify_fixes(
     base_branch: str = "",
     validated_findings: dict | None = None,
     skip_tools: bool = False,
+    output_dir: Path | None = None,
 ) -> list[FixVerification]:
     """9A.1 — Verify each reported finding has a corresponding fix.
 
@@ -144,6 +147,7 @@ def verify_fixes(
             repo, fid, f, fix_commits,
             poc=poc_map.get(fid),
             skip_tools=skip_tools,
+            output_dir=output_dir,
         )
         verifications.append(v)
 
@@ -414,13 +418,23 @@ def _substantive_change_to_file(
     )
     if result.returncode != 0 or not result.stdout:
         return (False, False)
+    return _scan_diff_for_change(result.stdout, target_file, target_line)
 
+
+def _scan_diff_for_change(
+    diff_text: str, target_file: str, target_line: int | None,
+) -> tuple[bool, bool]:
+    """The pure half of :func:`_substantive_change_to_file`, over a diff text.
+
+    Split out so the typed-model commit match (#3757) measures the same two
+    facts about a commit whose message does not name the finding.
+    """
     match_all = not target_file.strip()
     in_target = match_all
     old_ln = new_ln = 0
     found = covered = False
 
-    for raw in result.stdout.splitlines():
+    for raw in diff_text.splitlines():
         if raw.startswith("diff --git"):
             in_target = match_all or _diff_header_matches(raw, target_file)
             continue
@@ -474,6 +488,7 @@ def _verify_single_fix(
     *,
     poc: dict | None = None,
     skip_tools: bool = False,
+    output_dir: Path | None = None,
 ) -> FixVerification:
     """Check if a fix commit exists for the given finding ID.
 
@@ -499,48 +514,157 @@ def _verify_single_fix(
     ]
     if not referencing:
         v.status = "no-fix-found"
-        return v
-
-    # Require actual code-change evidence at the finding's locus. Prefer a
-    # referencing commit whose substantive change also covers the reported line;
-    # fall back to any referencing commit with a substantive change to the file.
-    fix_commit: dict | None = None
-    root_cause_covered = False
-    for c in referencing:
-        substantive, covers = _substantive_change_to_file(
-            repo, c["hash"], target_file, target_line,
-        )
-        if not substantive:
-            continue
-        if fix_commit is None:
-            fix_commit = c
-            root_cause_covered = covers
-        if covers:
-            fix_commit = c
-            root_cause_covered = True
-            break
-
-    if fix_commit is not None:
-        v.commitHash = fix_commit["hash"]
-        v.status = "fix-identified"
-        v.rootCauseAddressed = root_cause_covered
+        # The message-id test is a proxy: a correct fix whose message omits
+        # the id was never credited. With the model on, every commit in range
+        # is asked; off, this is today's early return exactly. (#3757)
+        if not (jev.enabled() and fix_commits):
+            return v
+        _jev_match_commit(repo, v, finding, fix_commits, set(),
+                          target_file, target_line, output_dir)
+        if v.status == "no-fix-found":
+            return v
     else:
-        # A commit names the finding but makes no substantive change to its
-        # locus (e.g. a comment- or whitespace-only edit, or a touch of an
-        # unrelated same-named file). Record the reference without claiming a
-        # fix. (#1221)
-        v.commitHash = referencing[0]["hash"]
-        v.status = "fix-referenced"
-        v.notes = (
-            "commit references finding id but no substantive code change to "
-            f"{target_file or 'the finding locus'} was found"
-        )
+        # Require actual code-change evidence at the finding's locus. Prefer a
+        # referencing commit whose substantive change also covers the reported
+        # line; fall back to any referencing commit with a substantive change
+        # to the file.
+        fix_commit: dict | None = None
+        root_cause_covered = False
+        for c in referencing:
+            substantive, covers = _substantive_change_to_file(
+                repo, c["hash"], target_file, target_line,
+            )
+            if not substantive:
+                continue
+            if fix_commit is None:
+                fix_commit = c
+                root_cause_covered = covers
+            if covers:
+                fix_commit = c
+                root_cause_covered = True
+                break
+
+        if fix_commit is not None:
+            v.commitHash = fix_commit["hash"]
+            v.status = "fix-identified"
+            v.rootCauseAddressed = root_cause_covered
+        else:
+            # A commit names the finding but makes no substantive change to its
+            # locus (e.g. a comment- or whitespace-only edit, or a touch of an
+            # unrelated same-named file). Record the reference without claiming
+            # a fix. (#1221)
+            v.commitHash = referencing[0]["hash"]
+            v.status = "fix-referenced"
+            v.notes = (
+                "commit references finding id but no substantive code change to "
+                f"{target_file or 'the finding locus'} was found"
+            )
+        if jev.enabled():
+            _jev_match_commit(repo, v, finding, fix_commits,
+                              {c["hash"] for c in referencing},
+                              target_file, target_line, output_dir)
 
     # #708 — re-execute the validated PoC against the patched code.
     if poc:
         v.pocResult = reexecute_poc(repo, poc, skip_tools=skip_tools)
 
     return v
+
+
+# ── typed-decision model: which commit fixes the finding (#3757) ───────────
+#
+# The match above needs the finding id in the commit message and a changed line
+# within ten of the reported one (#1221). Both are proxies. With the model on,
+# each commit in range (up to a cap) is asked two Nouls over the commit's diff,
+# the finding record and the code at its locus: does it address the finding,
+# and does it change the causal path. The answers sit beside the heuristic and
+# may only CREDIT a fix the proxies missed:
+#
+# * a commit the model says addresses the finding, and that makes a MEASURED
+#   substantive code change (the same `git diff-tree -w` test the heuristic
+#   uses), is the fix commit when the heuristic found none or only a bare
+#   reference. The model never un-credits a heuristic match.
+# * `rootCauseAddressed` is filled from the causal-path answer only where the
+#   heuristic left it False: no line to measure against, or a change outside
+#   the ten-line window. A heuristic True is never cleared.
+#
+# PoC return codes and the regression suite are not inputs and not touched.
+
+#: Commits asked per finding. A fix range is short; a 50-commit fallback log is
+#: not, and asking 50 questions per finding about unrelated commits is cost
+#: without signal.
+_JEV_MAX_COMMITS = 20
+
+
+def _jev_match_commit(
+    repo: Path,
+    v: FixVerification,
+    finding: dict,
+    fix_commits: list[dict],
+    referencing: set[str],
+    target_file: str,
+    target_line: int | None,
+    output_dir: Path | None,
+) -> None:
+    from audit_core.phases.p9_remediation import jev_p9
+
+    candidates: list[tuple[dict, bool, bool]] = []
+    requests = []
+    for c in fix_commits[:_JEV_MAX_COMMITS]:
+        res = run(["git", "diff-tree", "-p", "-w", "--no-commit-id", "-r", c["hash"]],
+                  cwd=repo, timeout=15)
+        tree = res.stdout if res.returncode == 0 and res.stdout else ""
+        substantive, _ = _scan_diff_for_change(tree, "", None)
+        _, covers = _scan_diff_for_change(tree, target_file, target_line)
+        diff = jev_p9.production_diff(jev_p9.commit_diff(repo, c["hash"]))
+        if not substantive or not diff.strip():
+            continue
+        state = jev_p9.locus_state(repo, finding, {
+            "commit": {"hash": c["hash"], "message": c.get("message", "")},
+            "diff": diff,
+        })
+        candidates.append((c, substantive, covers))
+        requests.append((state, {"addresses": jev_p9.COMMIT_ADDRESSES,
+                                 "causalPath": jev_p9.CAUSAL_PATH},
+                         f"{jev_p9.REMEDIATION}#fixes[findingId={v.findingId}]"
+                         f".commit[{c['hash']}]"))
+    if not requests:
+        return
+    results = jev.ask_many(requests, output_dir=output_dir, phase=jev_p9.PHASE)
+
+    rows: list[dict] = []
+    best: tuple[float, dict, bool, jev.Answer | None, jev.Answer] | None = None
+    for (c, _sub, covers), r in zip(candidates, results, strict=True):
+        addr, causal = r.get("addresses"), r.get("causalPath")
+        if addr is None and causal is None:
+            continue
+        row: dict = {"commit": c["hash"]}
+        if addr is not None:
+            row["addresses"] = addr.record(heuristicValue=c["hash"] in referencing)
+        if causal is not None:
+            row["causalPath"] = causal.record(heuristicValue=covers)
+        rows.append(row)
+        if jev.noul_state(addr) == "yes" and (best is None or addr.probability > best[0]):
+            best = (addr.probability, c, covers, causal, addr)
+    if not rows:
+        return
+    v.jev["commitMatch"] = rows
+
+    heuristic_status = v.status
+    if v.status in ("no-fix-found", "fix-referenced") and best is not None:
+        _p, c, covers, causal, addr = best
+        v.commitHash = c["hash"]
+        v.status = "fix-identified"
+        v.rootCauseAddressed = covers or jev.noul_state(causal) == "yes"
+        v.notes = ""
+        v.jev["matchedBy"] = {"commit": c["hash"], "decisionId": addr.decisionId,
+                              "heuristicValue": heuristic_status}
+    elif v.status == "fix-identified" and not v.rootCauseAddressed:
+        for row in rows:
+            if row["commit"] == v.commitHash and \
+                    jev_p9.recorded_noul(row.get("causalPath")) == "yes":
+                v.rootCauseAddressed = True
+                break
 
 
 #: The suite never ran. A THIRD state, deliberately: a boolean-shaped field with
@@ -1171,6 +1295,7 @@ def run_automated_remediation(
         base_branch=base_branch,
         validated_findings=validated_findings,
         skip_tools=skip_tools,
+        output_dir=output_dir,
     )
     # storageLayoutSafe from the 9B review when a prior one exists (#1231).
     # Prefer the real 9B verdict on disk (remediation-review.json) over the
@@ -1179,8 +1304,10 @@ def run_automated_remediation(
     prior_review = _load_prior_review(output_dir, prior_review)
     _apply_storage_layout_safe(rem.fixes, prior_review)
     if rem.fixes and output_dir:
+        # `__dict__` carries the `jev` field even when it is empty; the strip
+        # keeps a keyless run's raw dump byte-identical. (#3757)
         save_raw(output_dir, "fix-verification", json.dumps(
-            [f.__dict__ for f in rem.fixes], indent=2,
+            [_strip_empty_jev(f.__dict__) for f in rem.fixes], indent=2,
         ))
 
     # 9A.2

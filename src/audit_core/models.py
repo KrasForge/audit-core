@@ -7670,6 +7670,10 @@ class FixVerification:
     #: agree. (#3681)
     storageLayoutSafe: bool | None = None
     notes: str = ""
+    #: Typed-model answers beside the commit match, the PoC classification and
+    #: the regression attribution (#3757, #3761, #3763). Empty, and dropped,
+    #: when the model is off.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
