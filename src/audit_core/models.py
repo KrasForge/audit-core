@@ -3554,6 +3554,10 @@ class StaticAnalysis(_Artefact):
     #: ``{excluded segment: count}`` behind that tally, so a future analyzer
     #: that reintroduces a leak shows up as a number rather than as silence.
     outOfScopeDropReasons: dict = field(default_factory=dict)
+    #: Typed-model provenance: the per-file in-scope answers the drop filter
+    #: read (row 3.3) and the protocol-category answers that activated custom
+    #: rule categories (row 3.2). Empty when the model was not asked. (#3715)
+    jev: dict = field(default_factory=dict)
 
 
 # ── correlation.json (declarative triage promotion, #1987/#2018) ─────────────
@@ -3574,6 +3578,9 @@ class CorrelationEntry:
     # Why-provenance: the leaf facts (e.g. ``always_promote_detector("...")``,
     # ``threat_review_lane("Vault.sol")``) the correlation rules fired on.
     why: list[str] = field(default_factory=list)
+    #: The true-positive answer (row 3.14) that fed the ruleset, beside the
+    #: file-stem-only verdict. Empty when no answer was on record. (#3822)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3878,6 +3885,11 @@ class ConfirmedLead:
     correlationGroup: str = ""
     llmReasoning: str = ""
     tool: str = ""   # reporting tool, for independent-corroboration checks (#1051)
+    #: Typed-model provenance (``audit_core.jev``): the true-positive answer
+    #: (row 3.8) and every other p3 answer that fed this row, each beside the
+    #: heuristic value it sits next to. Empty, and so absent from the artifact,
+    #: when the model was not asked. (#3715)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3895,6 +3907,11 @@ class SuspiciousItem:
     correlationGroup: str = ""
     llmReasoning: str = ""
     tool: str = ""   # reporting tool, for independent-corroboration checks (#1051)
+    #: Typed-model provenance (``audit_core.jev``): the true-positive answer
+    #: (row 3.8) and every other p3 answer that fed this row, each beside the
+    #: heuristic value it sits next to. Empty, and so absent from the artifact,
+    #: when the model was not asked. (#3715)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3904,6 +3921,9 @@ class DismissedItem:
     line: int = 0
     dismissalReason: str = ""
     llmReasoning: str = ""
+    #: Typed-model provenance for the dismissal (rows 3.6, 3.8, 3.12, 3.13).
+    #: Empty when the model was not asked. (#3715)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3943,6 +3963,9 @@ class KnownExploitMatch:
     confidence: str = ""  # high | medium | low
     reference: str = ""
     notes: str = ""
+    #: The precondition / match-strength answers (row 3.18) beside the
+    #: hit-count confidence. Empty when the model was not asked. (#3843)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

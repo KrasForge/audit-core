@@ -909,6 +909,23 @@ def _check_tool_defects(output_dir: Path) -> list[ValidationIssue]:
     ]
 
 
+def _llm_reasoning_ids(obj, path: str = ""):
+    """Every ``(field path, decision id)`` an ``llmReasoning`` string names."""
+    from audit_core.jev_questions import LLM_REASONING_RE
+
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            here = f"{path}.{k}" if path else str(k)
+            if k == "llmReasoning" and isinstance(v, str):
+                for m in LLM_REASONING_RE.finditer(v):
+                    yield here, m.group(1)
+            else:
+                yield from _llm_reasoning_ids(v, here)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from _llm_reasoning_ids(v, f"{path}[{i}]")
+
+
 def _check_jev_decisions(output_dir: Path) -> list[ValidationIssue]:
     """Every field that claims a typed-model origin must have one on record. (#3874)
 
@@ -945,6 +962,16 @@ def _check_jev_decisions(output_dir: Path) -> list[ValidationIssue]:
                     message=(f"carries Jev decision id {did}, which has no record in "
                              f"{DECISIONS_FILE}. The field claims a model origin that "
                              f"nothing on record backs"),
+                ))
+        # The p3 triage rows also state their true-positive decision in prose,
+        # in `llmReasoning` (row 3.19). A model-origin claim there is held to
+        # the same rule as one under a `jev` key. (#3850)
+        for field_path, did in _llm_reasoning_ids(obj):
+            if did not in known:
+                issues.append(ValidationIssue(
+                    severity="error", artefact=rel, path=field_path,
+                    message=(f"llmReasoning names Jev decision {did}, which has no "
+                             f"record in {DECISIONS_FILE}"),
                 ))
     for r in records:
         if not r.get("consumer"):

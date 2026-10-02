@@ -1,0 +1,574 @@
+"""Phase 3 consumers of the typed-decision model (Jev). (#3715)
+
+Every function here runs only when :func:`audit_core.jev.enabled` is true; the
+producers call them behind that gate, so a run without ``TYPESAFE_API_KEY``
+takes exactly the code path it took before this module existed and writes the
+same bytes. Each consumer follows the pattern of ``docs/jev-integration.md``
+§2.8:
+
+* the heuristic runs first, unchanged, and its value is kept beside the answer
+  as ``heuristicValue``;
+* every question about one state goes in one request: the static-analysis hits
+  of one file are one state, and the questions about all of them, and about
+  every pair of them, ride in that one request;
+* a low-confidence answer lands as ``unknown`` and changes nothing;
+* a probability is a ranking signal. It may reorder a queue, set a confidence,
+  veto a keyword match, or fill a blank. The confirmed bucket needs the
+  existing promotion signals and the answer to agree: a ``no`` from the
+  true-positive Noul holds a heuristic promotion back, but no answer promotes a
+  row the heuristics did not.
+
+The weights that combine a probability with the heuristic signals
+(:data:`TP_WEIGHT`, :data:`STYLE_DAMPING`, :data:`XREF_TP_WEIGHT`) are
+provisional: §2.7 says nothing gets a trusted weight until bugbench has measured
+it, and ``bugbench --jev-field`` (#3879) is where that happens. They are module
+constants so the measurement can replace them in one place.
+
+The question wordings live here, or in :mod:`audit_core.jev_questions` when a
+later phase reads the same answer (the true-positive Noul).
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from audit_core import jev, jev_questions
+from audit_core.jev import Choice, Noul, Question
+
+PHASE = "p3"
+SA = "p3_automated_triage/static-analysis.json"
+TRIAGE = "p3_automated_triage/triage.json"
+
+#: Lines either side of a flagged line that a finding's snippet carries.
+SNIPPET_RADIUS = 8
+
+#: A chunk of one file's findings is sent while its state stays under this.
+_STATE_BUDGET = int(jev.MAX_STATE_CHARS * 0.85)
+
+#: Longest description carried per finding. A description is the detector's
+#: prose; the code is in the snippet and the function body.
+_DESCRIPTION_CAP = 600
+
+#: Provisional weights (§2.7). ``TP_WEIGHT`` is the share of a suspicious
+#: item's confidence the true-positive probability takes; ``STYLE_DAMPING``
+#: how far a confident style/gas answer pulls it down; ``XREF_TP_WEIGHT`` the
+#: true-positive share of a cross-referenced confidence, the rest being the
+#: strongest threat pairing.
+TP_WEIGHT = 0.5
+STYLE_DAMPING = 0.5
+XREF_TP_WEIGHT = 0.5
+
+
+def _clip(v: float) -> float:
+    return round(min(max(float(v), 0.0), 1.0), 4)
+
+
+def finding_ref(f: Mapping | Any) -> str:
+    """``file:line:detector`` of a finding dict or a triage row."""
+    get = f.get if isinstance(f, Mapping) else (lambda k, d=None: getattr(f, k, d))
+    return f"{get('file', '') or ''}:{get('line', 0) or 0}:{get('detector', '') or ''}"
+
+
+# ── the per-file finding state ─────────────────────────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class Entry:
+    """One finding as the state lists it, under a request-local key."""
+
+    key: str
+    file: str
+    line: int
+    detector: str = ""
+    tool: str = ""
+    severity: str = ""
+    description: str = ""
+
+
+@dataclass
+class FileBatch:  # mutable builder: questions are added per consumer, then sent
+    """Every finding of one file and every question about them."""
+
+    file: str
+    entries: dict[str, Entry] = field(default_factory=dict)
+    #: name -> (question, consumer, the entry keys it is about)
+    questions: dict[str, tuple[Question, str, tuple[str, ...]]] = field(default_factory=dict)
+    extra: dict = field(default_factory=dict)
+
+    def add(self, name: str, q: Question, consumer: str, keys: Iterable[str]) -> None:
+        self.questions[name] = (q, consumer, tuple(keys))
+
+
+def _resolve(repo: Path | str | None, file: str) -> Path | None:
+    if repo is None or not file:
+        return None
+    p = Path(file)
+    if p.is_absolute():
+        return p if p.is_file() else None
+    cand = Path(repo) / file
+    return cand if cand.is_file() else None
+
+
+def _entry_view(e: Entry, source: str | None) -> tuple[dict, str, str, str]:
+    """``(entry dict, function name, function body, contract)`` for one entry."""
+    from audit_core.source_bodies import function_at_line
+
+    view: dict[str, Any] = {"id": e.key, "detector": e.detector, "line": e.line}
+    if e.tool:
+        view["tool"] = e.tool
+    if e.severity:
+        view["severity"] = e.severity
+    if e.description:
+        view["description"] = e.description[:_DESCRIPTION_CAP]
+    name = body = contract = ""
+    if source is not None and e.line > 0:
+        lines = source.split("\n")
+        lo, hi = max(1, e.line - SNIPPET_RADIUS), min(len(lines), e.line + SNIPPET_RADIUS)
+        view["snippet"] = "\n".join(f"{i}: {lines[i - 1]}" for i in range(lo, hi + 1))
+        loc = function_at_line(source, e.line)
+        if loc is not None:
+            from audit_core.jev_state import _enclosing_contract
+
+            name, decl, _b, close = loc
+            body = source[decl:close + 1]
+            enc = _enclosing_contract(source, decl)
+            contract = enc[0] if enc else ""
+            view["function"] = f"{contract}.{name}" if contract else name
+    return view, (f"{contract}.{name}" if contract else name), body, contract
+
+
+def _contract_skeleton(source: str, contract: str) -> str:
+    from audit_core.jev_state import _contract_context, _enclosing_contract
+
+    for m in re.finditer(rf"\b(?:abstract\s+contract|contract|library)\s+{re.escape(contract)}\b",
+                         source):
+        enc = _enclosing_contract(source, m.end())
+        if enc and enc[0] == contract:
+            return _contract_context(source, m.end())
+    return ""
+
+
+def _size(obj: Any) -> int:
+    import json
+
+    return len(json.dumps(obj, default=str))
+
+
+def build_requests(
+    repo: Path | str | None, batches: Iterable[FileBatch],
+) -> list[tuple[dict, dict[str, Question], dict[str, str]]]:
+    """The ``(state, questions, consumers)`` requests for *batches*. Pure but for reads.
+
+    One file is one state: its findings (each with a snippet), the bodies of
+    the functions they sit in (each once), and the skeletons of the contracts
+    those functions belong to. A file whose state is over the budget is split
+    into chunks of findings, and a question is sent with the chunk that holds
+    every finding it is about; a pair split across two chunks is not asked,
+    which its consumer reads as "no answer". A file that cannot be read is not
+    asked about: a true-positive answer about code the model never saw would
+    read as one about the code.
+    """
+    out: list[tuple[dict, dict[str, Question], dict[str, str]]] = []
+    for b in batches:
+        if not b.questions:
+            continue
+        path = _resolve(repo, b.file)
+        if path is None:
+            continue
+        try:
+            source = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        views: list[tuple[str, dict, str, str, str]] = []
+        for key, e in b.entries.items():
+            view, fname, body, contract = _entry_view(e, source)
+            views.append((key, view, fname, body, contract))
+        chunks: list[dict] = []
+        cur: dict = {}
+        for _key, view, fname, body, contract in views:
+            add = _size(view) + (len(body) if fname and fname not in cur.get("functions", {}) else 0)
+            if cur and _size(cur) + add > _STATE_BUDGET:
+                chunks.append(cur)
+                cur = {}
+            if not cur:
+                cur = {"file": b.file, "findings": [], "functions": {}, "contracts": {}, **b.extra}
+            cur["findings"].append(view)
+            if fname and body:
+                cur["functions"].setdefault(fname, body)
+            if contract and contract not in cur["contracts"]:
+                skel = _contract_skeleton(source, contract)
+                if skel and _size(cur) + len(skel) <= _STATE_BUDGET:
+                    cur["contracts"][contract] = skel
+        if cur:
+            chunks.append(cur)
+        for chunk in chunks:
+            keys = {v["id"] for v in chunk["findings"]}
+            qs = {n: q for n, (q, _c, ks) in b.questions.items() if set(ks) <= keys}
+            if not qs:
+                continue
+            cons = {n: b.questions[n][1] for n in qs}
+            if not chunk["functions"]:
+                chunk.pop("functions")
+            if not chunk["contracts"]:
+                chunk.pop("contracts")
+            out.append((chunk, qs, cons))
+    return out
+
+
+def ask_batches(
+    repo: Path | str | None, batches: Iterable[FileBatch], *,
+    output_dir: Path | str | None, session: jev.Session | None = None,
+) -> dict[str, jev.Answer]:
+    """Every answer to every question in *batches*, by question name."""
+    reqs = build_requests(repo, batches)
+    if not reqs:
+        return {}
+    s = session or jev.Session(output_dir, PHASE)
+    results = s.ask_many(reqs)
+    answers: dict[str, jev.Answer] = {}
+    for r in results:
+        for name, a in (r.answers or {}).items():
+            answers[name] = a
+    return answers
+
+
+# ── 3.1 / 3.4 / 3.5 / 3.6 / 3.7 / 3.8: the triage-workflow request ──────────
+
+#: ``triage_workflow._DASP_10`` labels plus its unknown label; a test holds the
+#: two together.
+DASP_LABELS: tuple[str, ...] = (
+    "DASP-1: Reentrancy", "DASP-2: Access Control", "DASP-3: Arithmetic",
+    "DASP-4: Unchecked Returns", "DASP-5: Denial of Service",
+    "DASP-6: Bad Randomness", "DASP-7: Front-Running",
+    "DASP-8: Time Manipulation", "DASP-9: Short Addresses",
+    "DeFi-1: Flash Loan Manipulation", "DeFi-2: Oracle Manipulation",
+    "DeFi-3: Governance Manipulation", "DeFi-4: Cross-Chain / L2",
+    "DASP-10: Unknown",
+)
+
+#: The canonical severity ladder of ``standard_static_analyzers`` (#1030).
+SEVERITY_LABELS: dict[str, str] = {
+    "Critical": "direct loss or permanent lock of funds, or takeover, by any caller",
+    "High": "loss of funds or a broken core invariant under realistic conditions",
+    "Medium": "a conditional loss, a griefing vector, or a broken non-core property",
+    "Low": "a minor issue with limited or unlikely impact",
+    "Informational": "no security impact: style, gas, documentation or QA",
+}
+
+
+def severity_question(key: str) -> Choice:
+    """Row 3.1: the finding's severity, from its description and code."""
+    return Choice.of(
+        f"Finding {key}: given what the code at its line does, how severe is the "
+        f"defect the detector reports? Judge the code, not the tool's own label.",
+        SEVERITY_LABELS)
+
+
+def dasp_question(key: str) -> Choice:
+    """Row 3.4: the finding's DASP category, from its description and code."""
+    return Choice.of(
+        f"Finding {key}: which vulnerability category does it report? Judge from "
+        f"its description and the code, not from the detector's name alone.",
+        list(DASP_LABELS))
+
+
+def style_gas_question(key: str) -> Noul:
+    """Row 3.7."""
+    return Noul(
+        f"Finding {key}: is it a style, gas or QA observation with no security "
+        f"consequence?",
+        true="style, gas or QA only",
+        false="a possible security consequence")
+
+
+def benign_question(key: str, rule: str) -> Noul:
+    """Row 3.6: the dismissal question, naming the rule or path test that fired."""
+    return Noul(
+        f"Finding {key}: is it a known benign pattern, either test or mock code "
+        f"or the documented safe form of this rule: {rule}? Answer no if the "
+        f"code could still be the real defect.",
+        true="a known benign pattern",
+        false="could be the real defect")
+
+
+def same_defect_question(a: str, b: str) -> Noul:
+    """Row 3.5."""
+    return Noul(
+        f"Do findings {a} and {b} report the same defect at the same place in "
+        f"the code, so that one is a duplicate of the other?",
+        true="the same defect",
+        false="different defects")
+
+
+#: Hits further apart than this are never asked about as a pair. Wide enough to
+#: span a correlation bucket's edge (#1051) and the ±3-line window (#1935).
+PAIR_WINDOW = 10
+#: Pairs asked per file at most, so a dense file cannot crowd out its request.
+MAX_PAIRS_PER_FILE = 200
+
+
+@dataclass
+class TriageAnswers:  # mutable builder: filled once per triage run
+    """What the triage workflow got back, keyed by finding index."""
+
+    per: dict[int, dict[str, jev.Answer]] = field(default_factory=dict)
+    pairs: dict[frozenset[int], jev.Answer] = field(default_factory=dict)
+
+    def get(self, i: int, kind: str) -> jev.Answer | None:
+        return self.per.get(i, {}).get(kind)
+
+    def same(self, i: int, j: int) -> str | None:
+        """``yes`` / ``no`` for a decided pair, ``None`` when undecided or not asked."""
+        a = self.pairs.get(frozenset((i, j)))
+        if a is None:
+            return None
+        st = jev.noul_state(a)
+        return None if st == "unknown" else st
+
+
+def candidate_pairs(findings: Sequence[Mapping]) -> list[tuple[int, int]]:
+    """Index pairs of hits in one file within :data:`PAIR_WINDOW` lines. Pure."""
+    by_file: dict[str, list[int]] = {}
+    for i, f in enumerate(findings):
+        by_file.setdefault(str(f.get("file", "") or ""), []).append(i)
+    out: list[tuple[int, int]] = []
+    for file, idx in by_file.items():
+        if not file:
+            continue
+        idx = sorted(idx, key=lambda i: int(findings[i].get("line", 0) or 0))
+        n = 0
+        for a_pos, i in enumerate(idx):
+            li = int(findings[i].get("line", 0) or 0)
+            for j in idx[a_pos + 1:]:
+                if int(findings[j].get("line", 0) or 0) - li > PAIR_WINDOW:
+                    break
+                if n >= MAX_PAIRS_PER_FILE:
+                    break
+                out.append((min(i, j), max(i, j)))
+                n += 1
+    return out
+
+
+def ask_triage(
+    repo: Path | str | None,
+    findings: Sequence[Mapping],
+    *,
+    benign_rules: Mapping[int, str],
+    output_dir: Path | str | None,
+) -> TriageAnswers:
+    """One request per file over the raw static-analysis hits. (3.1, 3.4-3.8)
+
+    Each hit is asked its severity (3.1), DASP category (3.4), style/gas (3.7)
+    and true-positive (3.8) questions; a hit a dismissal rule or the test-path
+    test matched is also asked the benign-pattern question naming that rule
+    (3.6); and every pair of hits within :data:`PAIR_WINDOW` lines the
+    same-defect question (3.5). Asked before dedup, because the category and
+    the pair answers are what dedup reads.
+    """
+    out = TriageAnswers()
+    if not jev.enabled() or not findings:
+        return out
+    batches: dict[str, FileBatch] = {}
+    names: dict[str, tuple[int, str]] = {}
+    for i, f in enumerate(findings):
+        file = str(f.get("file", "") or "")
+        if not file:
+            continue
+        b = batches.setdefault(file, FileBatch(file))
+        key = f"f{i}"
+        line = int(f.get("line", 0) or 0)
+        det = str(f.get("detector", "") or "")
+        b.entries[key] = Entry(
+            key=key, file=file, line=line, detector=det,
+            tool=str(f.get("tool", "") or ""),
+            severity=str(f.get("rawSeverity", "") or f.get("severity", "") or ""),
+            description=str(f.get("description", "") or ""))
+        ref = finding_ref(f)
+        qs: dict[str, Question] = {
+            jev_questions.TRUE_POSITIVE_KEY: jev_questions.true_positive_question(key, det, line),
+            "styleGas": style_gas_question(key),
+            "category": dasp_question(key),
+            "severity": severity_question(key),
+        }
+        if i in benign_rules:
+            qs["benign"] = benign_question(key, benign_rules[i])
+        for kind, q in qs.items():
+            name = f"{kind}_{key}"
+            b.add(name, q, f"{TRIAGE}#{ref}.jev.{kind}", (key,))
+            names[name] = (i, kind)
+    for i, j in candidate_pairs(findings):
+        file = str(findings[i].get("file", "") or "")
+        name = f"sameDefect_f{i}_f{j}"
+        batches[file].add(name, same_defect_question(f"f{i}", f"f{j}"),
+                          f"{TRIAGE}#{finding_ref(findings[i])}.jev.sameDefect", (f"f{i}", f"f{j}"))
+        names[name] = (-1, f"{i}:{j}")
+    answers = ask_batches(repo, batches.values(), output_dir=output_dir)
+    for name, a in answers.items():
+        i, kind = names.get(name, (None, ""))
+        if i is None:
+            continue
+        if i == -1:
+            x, y = (int(v) for v in kind.split(":"))
+            out.pairs[frozenset((x, y))] = a
+        else:
+            out.per.setdefault(i, {})[kind] = a
+    return out
+
+
+def choice_override(a: jev.Answer | None, heuristic: str) -> tuple[str, dict | None]:
+    """``(value, record)``: the answer when it clears the bar, else *heuristic*.
+
+    The record is written whenever there was an answer, so a reader sees the
+    answer beside the heuristic even where the heuristic stood.
+    """
+    if a is None:
+        return heuristic, None
+    label = jev.choice_label(a)
+    value = label if label != "unknown" else heuristic
+    return value, a.record(heuristicValue=heuristic, applied=value != heuristic)
+
+
+def combine_suspicious_confidence(heuristic: float, tp: jev.Answer | None,
+                                  style: jev.Answer | None = None) -> float:
+    """Row 3.9: the true-positive probability folded into the constant stack.
+
+    ``(1 - TP_WEIGHT) * heuristic + TP_WEIGHT * p_tp``, then pulled down by a
+    confident style/gas answer (3.7). Without a true-positive answer the
+    heuristic value stands, byte for byte.
+    """
+    if tp is None:
+        return heuristic
+    v = (1 - TP_WEIGHT) * heuristic + TP_WEIGHT * tp.probability
+    if style is not None and jev.noul_state(style) == "yes":
+        v *= 1 - STYLE_DAMPING * style.probability
+    return _clip(v)
+
+
+# ── 3.3: is this finding about target code (reads 0.2) ────────────────────
+
+
+def scope_answer(scope: Mapping | None, file: str) -> tuple[str, dict | None]:
+    """``(state, record)`` of p0's per-file answer for *file*. (3.3, 3.6)
+
+    p0 records the answer keyed by the repo-relative path; a finding may carry
+    the same path or one with a leading ``./``.
+    """
+    rel = str(file or "").replace("\\", "/").lstrip("./") if file else ""
+    for cand in (str(file or ""), rel):
+        rec = jev_questions.in_scope_record(scope, cand)
+        if rec is not None:
+            return jev_questions.recorded_noul_state(rec), dict(rec)
+    return "unknown", None
+
+
+def is_directory_guess(reason: str) -> bool:
+    """True when a drop reason is the directory-name guess, not the engagement's list."""
+    r = str(reason or "")
+    return bool(r) and not r.startswith("listed in scope.outOfScope") \
+        and r != "not listed in scope.inScope"
+
+
+# ── 3.19: llmReasoning ─────────────────────────────────────────────────────
+
+
+def stamp_row(row: Any, answers: Mapping[str, jev.Answer | None],
+              records: Mapping[str, dict | None]) -> None:
+    """Write the true-positive record, every other record, and llmReasoning.
+
+    *answers* holds the live answers (for the 3.19 line); *records* the
+    records to write under ``jev``, each already carrying its heuristicValue.
+    """
+    block = dict(getattr(row, "jev", {}) or {})
+    for k, rec in records.items():
+        if rec:
+            block[k] = rec
+    tp = answers.get(jev_questions.TRUE_POSITIVE_KEY)
+    if tp is not None:
+        block.setdefault(jev_questions.TRUE_POSITIVE_KEY, tp.record())
+        row.llmReasoning = jev_questions.with_llm_reasoning(
+            row.llmReasoning, jev_questions.llm_reasoning_line(tp))
+    if block:
+        row.jev = block
+
+
+# ── shared readers for later p3 steps ──────────────────────────────────────
+
+
+def tp_probability(row: Any) -> float | None:
+    rec = jev_questions.true_positive_record(row)
+    if rec is None:
+        return None
+    try:
+        return float(rec.get("probability"))
+    except (TypeError, ValueError):
+        return None
+
+
+def style_gas_state(row: Any) -> str:
+    """The recorded 3.7 answer on a triage row: ``yes`` / ``no`` / ``unknown``."""
+    block = getattr(row, "jev", None) if not isinstance(row, Mapping) else row.get("jev")
+    rec = (block or {}).get("styleGas") if isinstance(block, Mapping) else None
+    return jev_questions.recorded_noul_state(rec)
+
+
+def descriptions(output_dir: Path | str | None) -> dict[tuple[str, str, int], str]:
+    """``(detector, file, line) -> description`` from the run's static-analysis.json.
+
+    The triage rows do not carry the description (the gap #1850 names); the
+    states of 3.10, 3.12 and 3.13 need it, so it is read back from the artifact
+    the rows were triaged from. Never raises.
+    """
+    data = sibling(output_dir, SA)
+    out: dict[tuple[str, str, int], str] = {}
+    for run in (data.get("runs") or []) if isinstance(data, dict) else []:
+        for f in (run.get("findings") or []) if isinstance(run, dict) else []:
+            if isinstance(f, dict):
+                try:
+                    line = int(f.get("line", 0) or 0)
+                except (TypeError, ValueError):
+                    line = 0
+                out.setdefault((str(f.get("detector", "")), str(f.get("file", "")), line),
+                               str(f.get("description", "") or ""))
+    return out
+
+
+def sibling(output_dir: Path | str | None, rel: str) -> dict:
+    """An artifact under the run root (``p3_automated_triage/x.json``), or ``{}``."""
+    import json
+
+    root = jev.audit_root(output_dir)
+    if root is None:
+        return {}
+    try:
+        data = json.loads((root / rel).read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def row_batches(
+    rows: Iterable[Any], *, desc: Mapping[tuple[str, str, int], str] | None = None,
+    prefix: str = "r",
+) -> tuple[dict[str, FileBatch], dict[int, str]]:
+    """One :class:`FileBatch` per file for triage *rows*; ``(batches, row index -> key)``."""
+    batches: dict[str, FileBatch] = {}
+    keys: dict[int, str] = {}
+    for i, r in enumerate(rows):
+        file = str(getattr(r, "file", "") or "")
+        if not file:
+            continue
+        line = int(getattr(r, "line", 0) or 0)
+        det = str(getattr(r, "detector", "") or "")
+        key = f"{prefix}{i}"
+        text = (desc or {}).get((det, file, line), "") or jev_questions.strip_llm_reasoning(
+            str(getattr(r, "reason", "") or ""))
+        batches.setdefault(file, FileBatch(file)).entries[key] = Entry(
+            key=key, file=file, line=line, detector=det,
+            tool=str(getattr(r, "tool", "") or ""),
+            severity=str(getattr(r, "severity", "") or ""), description=text)
+        keys[i] = key
+    return batches, keys

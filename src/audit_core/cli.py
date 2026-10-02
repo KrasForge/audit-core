@@ -4355,7 +4355,7 @@ def _cmd_triage_workflow(args: argparse.Namespace) -> None:
     )
     result = run_triage_workflow(
         static_analysis, threat_model, fingerprint, attack_surface,
-        output_dir=triage_dir, scope=scope,
+        output_dir=triage_dir, scope=scope, repo=repo,
     )
 
     triage_path = triage_dir / "triage.json"

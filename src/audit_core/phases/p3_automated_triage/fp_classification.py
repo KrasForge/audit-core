@@ -660,10 +660,14 @@ def _match_text(item) -> str:
     upstream (it never reaches ``SuspiciousItem``); the complete fix is to
     propagate it there — see SHARED-EDITS. (#1850)
     """
+    from audit_core.jev_questions import strip_llm_reasoning
+
+    # The typed-model provenance line (row 3.19) is a decision id, not
+    # description text; the FP rules must not match against it. (#3850)
     parts = (
         getattr(item, "reason", "") or "",
         getattr(item, "category", "") or "",
-        getattr(item, "llmReasoning", "") or "",
+        strip_llm_reasoning(getattr(item, "llmReasoning", "") or ""),
     )
     return " ".join(p for p in parts if p)
 
