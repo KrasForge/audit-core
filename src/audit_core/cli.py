@@ -6537,6 +6537,10 @@ def _cmd_finding_proposals_prepare(args: argparse.Namespace) -> None:
     result = prepare_finding_proposal_tasks(
         review_prep or {}, review_workspace or {},
         max_tasks=args.max_tasks, output_dir=p4_dir, scope=scope,
+        # Read only by the typed pre-score, which is off without a key. (#3916)
+        repo=repo,
+        threat_model=_read_json_or_none(
+            output_dir / "p2_threat_modeling" / "threat-model.json"),
     )
     _emit(p4_dir / "finding-proposal-tasks.json", result,
           markdown=getattr(args, "markdown", False))
@@ -6559,7 +6563,8 @@ def _cmd_finding_proposals_apply(args: argparse.Namespace) -> None:
     # payload to the phase's own normaliser, which accepts the list, the
     # {"proposals": [...]} wrapper and a single bare proposal. (#2369)
     proposals = _load_required_json(args.proposals, "finding proposals")
-    result = apply_finding_proposals(proposals, output_dir=p4_dir)
+    # *repo* feeds only the typed "same bug?" dedup, off without a key. (#3918)
+    result = apply_finding_proposals(proposals, output_dir=p4_dir, repo=repo)
     _emit(p4_dir / "finding-proposals-applied.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -6632,6 +6637,8 @@ def _cmd_untested_invariant_expressions_prepare(args: argparse.Namespace) -> Non
     result = prepare_untested_invariant_expression_tasks(
         untested or {}, public_members=list(public_members(repo, target)),
         output_dir=p4_dir,
+        # Read only by the typed 2.30 triage, off without a key. (#3919)
+        repo=repo,
     )
     _emit(p4_dir / TASKS_FILE, result,
           markdown=getattr(args, "markdown", False))
@@ -7611,7 +7618,9 @@ def _cmd_review_prep(args: argparse.Namespace) -> None:
 
 
 def _cmd_async_composition(args: argparse.Namespace) -> None:
+    from audit_core.jev import enabled as jev_enabled
     from audit_core.phases.p4_manual_review.async_composition_review import (
+        ask_boundary_questions,
         run_async_composition_review,
     )
 
@@ -7629,7 +7638,15 @@ def _cmd_async_composition(args: argparse.Namespace) -> None:
     tm = _load_json(
         args.threat_model, p2 / "threat-model.json", None, "threat-model.json",
     )
-    result = run_async_composition_review(atk or None, threat_model=tm or None)
+    # With the typed model on, each boundary is classified from its handler
+    # code; off, this returns {} without reading a file. (#3904)
+    answers = ask_boundary_questions(
+        atk or None, repo=repo,
+        message_catalog=_load_json(
+            None, p2 / "message-catalog.json", None, "message-catalog.json"),
+        output_dir=p4) if jev_enabled() else {}
+    result = run_async_composition_review(
+        atk or None, threat_model=tm or None, jev_answers=answers)
 
     out_path = p4 / "async-composition.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)

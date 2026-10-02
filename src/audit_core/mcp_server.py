@@ -3969,7 +3969,9 @@ async def async_composition(
     hold across the async gap, and a reviewer prompt. Writes
     p4_manual_review/async-composition.json.
     """
+    from audit_core.jev import enabled as jev_enabled
     from audit_core.phases.p4_manual_review.async_composition_review import (
+        ask_boundary_questions,
         run_async_composition_review,
     )
 
@@ -3977,7 +3979,13 @@ async def async_composition(
     p4 = o / "p4_manual_review"
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
-    result = run_async_composition_review(atk or None, threat_model=tm or None)
+    # Typed per-boundary classification; {} with the model off. (#3904)
+    answers = ask_boundary_questions(
+        atk or None, repo=r,
+        message_catalog=_upstream(o, "p2_threat_modeling", "message-catalog.json"),
+        output_dir=p4) if jev_enabled() else {}
+    result = run_async_composition_review(
+        atk or None, threat_model=tm or None, jev_answers=answers)
     return await _write_and_return(p4 / "async-composition.json", result, ctx)
 
 
@@ -6302,6 +6310,9 @@ async def prepare_finding_proposals(
         prep, workspace, max_tasks=max_tasks, output_dir=p4,
         # Validate the anchors this step inherits. (#3521)
         scope=_upstream(o, "p0_scoping", "scope.json"),
+        # Read only by the typed pre-score, which is off without a key. (#3916)
+        repo=r,
+        threat_model=_upstream(o, "p2_threat_modeling", "threat-model.json"),
     )
     return await _write_and_return(p4 / "finding-proposal-tasks.json", result, ctx)
 
@@ -6337,7 +6348,8 @@ async def apply_finding_proposals(
 
     r, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
-    result = _apply_fp(proposals, output_dir=p4)
+    # *repo* feeds only the typed "same bug?" dedup, off without a key. (#3918)
+    result = _apply_fp(proposals, output_dir=p4, repo=r)
     return await _write_and_return(
         p4 / "finding-proposals-applied.json", result, ctx
     )
@@ -6457,6 +6469,8 @@ async def prepare_untested_invariant_expressions(
     target = target_type or str(fingerprint.get("primaryContract") or "")
     result = prepare_untested_invariant_expression_tasks(
         untested, public_members=list(public_members(r, target)), output_dir=p4,
+        # Read only by the typed 2.30 triage, off without a key. (#3919)
+        repo=r,
     )
     return await _write_and_return(p4 / TASKS_FILE, result, ctx)
 

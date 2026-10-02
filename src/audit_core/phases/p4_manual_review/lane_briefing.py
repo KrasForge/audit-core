@@ -50,8 +50,10 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from typing import cast
 
 from audit_core.artifact_io import atomic_write_text
 from audit_core.runner import log
@@ -86,6 +88,23 @@ class StructuralFact:
     subject: str = ""
     detail: str = ""
     fragment: str = ""
+    #: The function the fact was read from (``""`` for a declaration fact). Kept
+    #: out of the artifact row by :func:`fact_row`; it is the locus key the
+    #: typed lane routing joins on. (#3910, #3912)
+    function: str = ""
+    #: The typed answer that kept or emitted this fact, beside the hint-word
+    #: verdict as ``heuristicValue``. Empty, and dropped from the row, when the
+    #: model is off. (#3910)
+    jev: dict = field(default_factory=dict)
+
+
+def fact_row(f: StructuralFact) -> dict:
+    """The ``structuralFacts[]`` row for *f*: today's shape, plus ``jev`` when set."""
+    row = asdict(f)
+    row.pop("function", None)
+    if not row.get("jev"):
+        row.pop("jev", None)
+    return row
 
 
 _FUNC_DECL = re.compile(r"\bfunction\s+(\w+)\s*\(([^)]*)\)([^{;]*)\{")
@@ -249,14 +268,30 @@ def _line_of(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
+def function_key(rel: str, line: int, name: str) -> str:
+    """The key a function's typed fact answers are filed under. (#3910)"""
+    return f"{rel}:{line}:{name}"
+
+
 def extract_structural_facts(
     sources: list[tuple[str, str]],
+    *,
+    jev_answers: Mapping[str, object] | None = None,
+    suppressed: list[dict] | None = None,
+    candidates: list[tuple[str, int, str]] | None = None,
 ) -> list[StructuralFact]:
     """Read the facts the lane leads are routed from. Pure.
 
     ``sources`` is ``(repo-relative path, text)``. Every fact carries the file,
     line and source fragment that produced it — the briefing is evidence, not
     description.
+
+    *jev_answers* (``{function_key: answers}``, see :func:`ask_fact_questions`)
+    adjudicates each function's facts: a confident "no" suppresses a
+    hint-word fact (appended to *suppressed* with its record), a confident
+    "yes" emits a fact the hint words missed, and an unsure answer keeps the
+    hint-word verdict. *candidates*, when given, collects the functions worth
+    asking about. Without answers the facts are exactly today's. (#3910)
     """
     facts: list[StructuralFact] = []
     counter = 0
@@ -295,6 +330,7 @@ def extract_structural_facts(
             body, _end = _brace_block(text, fm.end() - 1)
             fline = _line_of(text, fm.start())
             external = bool(re.search(r"\b(external|public)\b", quals))
+            first_fact = len(facts)
 
             # 1. Caller-growable collection: an external path pushes onto a
             #    declared collection, and something iterates its length.
@@ -438,7 +474,160 @@ def extract_structural_facts(
                         fragment=_fragment(f"{led}[...] updated in {fname}()"),
                     )
 
+            # The facts this function produced carry its name, so the typed
+            # routing can join them to the locus's lane answer. (#3912)
+            facts[first_fact:] = [replace(f, function=fname) for f in facts[first_fact:]]
+            key = function_key(rel, fline, fname)
+            if candidates is not None and (
+                len(facts) > first_fact or (external and _EXTERNAL_CALL.search(body))
+            ):
+                candidates.append((rel, fline, fname))
+            answer = (jev_answers or {}).get(key)
+            if answer is not None:
+                def emit(kind: str, rel: str = rel, fline: int = fline,
+                         fname: str = fname, decl: str = fm.group(0)) -> None:
+                    add(kind=kind, file=rel, line=fline, subject=fname,
+                        detail=f"{fname}(): {FACT_QUESTIONS[kind][1]}",
+                        fragment=_fragment(decl), function=fname)
+
+                _adjudicate_facts(facts, first_fact, answer, suppressed, emit)
+
     return _cap_by_kind(facts)
+
+
+# ── typed fact adjudication (#3910) ─────────────────────────────────────
+#
+# Each per-function fact above is a hint-word or regex verdict, and one of them,
+# `_receiver_is_caller_chosen`, accounted for 13 of 20 false positives on one
+# run (#3755). With the model on, every candidate function is asked one Noul per
+# fact kind, all in one request with its body and contract context: a confident
+# "no" suppresses the hint-word fact (it is kept on the record, not lost), a
+# confident "yes" emits a fact the hint words missed, and an unsure answer keeps
+# the hint-word verdict. Either way the hint-word verdict rides beside the
+# answer as `heuristicValue`.
+
+#: Function-scoped fact kind → (the Noul, the detail a model-emitted fact reads).
+FACT_QUESTIONS: dict[str, tuple[str, str]] = {
+    "caller-growable-collection": (
+        "Does this externally callable function let a caller grow a stored "
+        "collection (push onto an array or list) that other code iterates?",
+        "a caller can grow a stored collection here; anything that iterates "
+        "it inherits that growth"),
+    "unbounded-iteration": (
+        "Does this function loop over a stored collection whose length a "
+        "caller can grow without bound?",
+        "iterates a collection whose size a caller controls"),
+    "asset-id-pair": (
+        "Does this function move value while more than one distinct asset or "
+        "token identifier is in play, so it could pay in the wrong one?",
+        "moves value with more than one asset identifier in scope"),
+    "attacker-controlled-call": (
+        "Does this function let the CALLER choose the address of a contract it "
+        "then calls? A constant, an immutable, or an address only governance "
+        "sets is not caller-chosen; a parameter, or a record the caller wrote, "
+        "is.",
+        "calls out to an address the caller chooses"),
+    "allowance-around-call": (
+        "Does this function grant a token allowance around an external call, "
+        "so the allowance can be left standing on some return path?",
+        "grants an allowance around an external call"),
+    "multi-path-payout": (
+        "Does this function move value on more than one branch of a try/catch, "
+        "so the payout count can differ between success and failure?",
+        "moves value on more than one try/catch path"),
+    "aa-validation": (
+        "Is this function on the ERC-4337 validation or execution path "
+        "(validateUserOp, a paymaster's validation or postOp)?",
+        "sits on the ERC-4337 validation/execution split"),
+    "aa-module-install": (
+        "Does this function install, uninstall, enable or disable a module, "
+        "validator, executor or hook on a smart account?",
+        "changes the account's module wiring"),
+    "aa-delegated-eoa": (
+        "Does this function touch an EIP-7702 delegation designation?",
+        "touches an EIP-7702 delegation"),
+    "ledger-write": (
+        "Is this function externally callable, and does it write a per-account "
+        "value ledger (a mapping of balances, shares or debt)?",
+        "is externally callable and mutates a per-account value ledger"),
+}
+
+
+def fact_questions() -> dict:
+    """One Noul per function-scoped fact kind, all asked in one request."""
+    from audit_core.jev import Noul
+
+    return {kind.replace("-", "_"): Noul(text) for kind, (text, _) in FACT_QUESTIONS.items()}
+
+
+def _adjudicate_facts(
+    facts: list[StructuralFact],
+    start: int,
+    answer: object,
+    suppressed: list[dict] | None,
+    emit: Callable[[str], None],
+) -> None:
+    """Apply one function's fact answers to ``facts[start:]`` in place."""
+    from audit_core import jev
+
+    get = getattr(answer, "get", None)
+    if get is None:
+        return
+    kept: list[StructuralFact] = []
+    heuristic_kinds: set[str] = set()
+    for f in facts[start:]:
+        heuristic_kinds.add(f.kind)
+        a = get(f.kind.replace("-", "_")) if f.kind in FACT_QUESTIONS else None
+        if a is None:
+            kept.append(f)
+            continue
+        state = jev.noul_state(a)
+        rec = a.record(state=state, heuristicValue=True)
+        if state == "no":
+            if suppressed is not None:
+                suppressed.append({**fact_row(f), "jev": {"fact": rec}})
+            continue
+        kept.append(replace(f, jev={"fact": rec}))
+    facts[start:] = kept
+    for kind in FACT_QUESTIONS:
+        if kind in heuristic_kinds:
+            continue
+        a = get(kind.replace("-", "_"))
+        if a is None or jev.noul_state(a) != "yes":
+            continue
+        emit(kind)
+        facts[-1] = replace(facts[-1], jev={"fact": a.record(state="yes", heuristicValue=False)})
+
+
+def ask_fact_questions(
+    repo: Path,
+    candidates: list[tuple[str, int, str]],
+    *,
+    output_dir: Path | None = None,
+) -> dict[str, object]:
+    """``{function_key: answers}`` for every candidate function. (#3910)
+
+    The shell half: one request per function, all of them concurrent, with the
+    function body and its contract's skeleton as state. ``{}`` with the model
+    off, so the keyless walk never builds a state.
+    """
+    from audit_core import jev
+    from audit_core.jev_state import function_state
+
+    if not jev.enabled() or not candidates:
+        return {}
+    qs = fact_questions()
+    keys: list[str] = []
+    reqs: list[tuple] = []
+    for rel, line, name in dict.fromkeys(candidates):
+        state = function_state(repo, rel, line)
+        if "skippedReason" in state:
+            continue
+        keys.append(function_key(rel, line, name))
+        reqs.append((state, qs,
+                     f"p4_manual_review/lane-briefing.json#structuralFacts[{rel}:{name}]"))
+    results = jev.ask_many(reqs, output_dir=output_dir, phase="p4")
+    return {k: r for k, r in zip(keys, results, strict=True) if r}
 
 
 def _cap_by_kind(facts: list[StructuralFact]) -> list[StructuralFact]:
@@ -622,8 +811,91 @@ ROUTES: tuple[_Route, ...] = (
 )
 
 
-def route_leads(facts: list[StructuralFact]) -> list[dict]:
+# ── the shared lane-routing answer (#3912) ──────────────────────────────
+#
+# `ROUTES` and `_CONSEQUENCE_LANE` route by fact KIND, so a fact lands in the
+# same lanes whatever function it sits in, and a lane no table row names can
+# never receive one (#3413). Phase 2 already asks, per review locus, one Noul
+# per lane and a Choice of the primary lane (row 2.16) and records the answers
+# on `review-allocation.json`. This reads them, it does not re-ask: a fact or
+# sweep lead whose function has an answer goes to the lanes the model chose,
+# minus the table lanes it confidently ruled out, with the table lanes beside
+# them as `heuristicValue`. A locus with no answer keeps the table.
+
+#: The question a lead routed by the model, not by a table row, carries.
+_MODEL_ROUTE_QUESTION = (
+    "The typed lane routing sends this function to your lane. Read it with "
+    "your lane's lens: what does this {kind} fact let an attacker do here?"
+)
+_MODEL_ROUTE_WHY = (
+    "routed by the Phase 2 per-locus lane answer (row 2.16), not by the "
+    "fixed fact-kind table, which does not route {kind} facts to this lane"
+)
+
+
+def locus_routing(allocation: dict | None) -> dict[str, dict]:
+    """``{name: route}`` from the Phase 2 lane answers. Pure.
+
+    ``route`` holds ``lanes`` (the primary lane, then every confident-yes
+    lane), ``no`` (the confident-no lanes) and ``record`` (the p2 decision
+    records, so this artifact cites the same ids). Keyed by ``Contract.fn``
+    and by the bare function name; a bare name two contracts share is
+    ambiguous and dropped, so it routes by the table.
+    """
+    from audit_core.jev_questions import recorded_label, split_name
+
+    out: dict[str, dict] = {}
+    ambiguous: set[str] = set()
+    for row in _as_rows(allocation, "allocations"):
+        routing = ((row.get("jev") or {}).get("routing")
+                   if isinstance(row.get("jev"), dict) else None)
+        if not isinstance(routing, dict):
+            continue
+        ep = str(row.get("entryPoint") or "")
+        raw_lanes = routing.get("lanes")
+        lanes_rec: dict = raw_lanes if isinstance(raw_lanes, dict) else {}
+        yes = [lane for lane, rec in lanes_rec.items()
+               if isinstance(rec, dict) and rec.get("state") == "yes" and lane in ROUTABLE_LANES]
+        no = {lane for lane, rec in lanes_rec.items()
+              if isinstance(rec, dict) and rec.get("state") == "no"}
+        primary = recorded_label(routing.get("primaryLane"))
+        lanes = [primary] if primary in ROUTABLE_LANES and primary not in no else []
+        lanes += [lane for lane in yes if lane not in lanes]
+        if not lanes and not no:
+            continue
+        route = {"lanes": lanes, "no": no, "record": {
+            k: routing[k] for k in ("primaryLane", "lanes") if k in routing}}
+        contract, fn = split_name(ep)
+        if contract:
+            out[f"{contract}.{fn}"] = route
+        if fn in out and out[fn] is not route:
+            ambiguous.add(fn)
+        out.setdefault(fn, route)
+    for fn in ambiguous:
+        out.pop(fn, None)
+    return out
+
+
+def _routed_lanes(table: list[str], route: dict | None) -> list[str]:
+    """The table lanes minus the confident-no ones, plus the model's lanes."""
+    if not route:
+        return table
+    lanes = [lane for lane in table if lane not in route["no"]]
+    lanes += [lane for lane in route["lanes"] if lane not in lanes]
+    return lanes or table
+
+
+def _routing_record(table: list[str], route: dict) -> dict:
+    return {"routing": {**route["record"], "heuristicValue": list(table)}}
+
+
+def route_leads(
+    facts: list[StructuralFact], routing: dict[str, dict] | None = None,
+) -> list[dict]:
     """Group the routed leads by lane. Pure.
+
+    *routing* is :func:`locus_routing`'s map. Without it, or when no fact's
+    function has an answer, this is the fixed-table routing exactly. (#3912)
 
     Returns one entry per lane that has at least one lead. A lane with no facts
     gets no *lead* here, and never a hedged one: a briefing that names state the
@@ -635,6 +907,8 @@ def route_leads(facts: list[StructuralFact]) -> list[dict]:
     an absent entry is what the Phase-4 lead reads as "no matching
     structure". (#3396)
     """
+    if routing and any(f.function in routing for f in facts):
+        return _route_leads_typed(facts, routing)
     by_lane: dict[str, list[dict]] = {}
     for route in ROUTES:
         matched = [f for f in facts if f.kind == route.kind]
@@ -658,6 +932,53 @@ def route_leads(facts: list[StructuralFact]) -> list[dict]:
                 for f in matched[:12]
             ],
         })
+    return [
+        {"lane": lane, "leadCount": len(leads), "leads": leads}
+        for lane, leads in sorted(by_lane.items())
+    ]
+
+
+def _evidence(f: StructuralFact) -> dict:
+    return {"file": f.file, "line": f.line, "subject": f.subject,
+            "detail": f.detail, "fragment": f.fragment}
+
+
+def _route_leads_typed(
+    facts: list[StructuralFact], routing: dict[str, dict],
+) -> list[dict]:
+    """:func:`route_leads` with each fact sent to its locus's answered lanes."""
+    table: dict[str, list[str]] = {}
+    for route in ROUTES:
+        table.setdefault(route.kind, []).append(route.lane)
+    rows: dict[tuple[str, str], _Route] = {(r.lane, r.kind): r for r in ROUTES}
+    groups: dict[tuple[str, str], list[StructuralFact]] = {}
+    for f in facts:
+        if f.kind not in table:
+            continue
+        for lane in _routed_lanes(table[f.kind], routing.get(f.function)):
+            groups.setdefault((lane, f.kind), []).append(f)
+    order = [(r.lane, r.kind) for r in ROUTES]
+    order += sorted(k for k in groups if k not in rows)
+    by_lane: dict[str, list[dict]] = {}
+    for lane, kind in order:
+        matched = groups.get((lane, kind))
+        if not matched:
+            continue
+        row = rows.get((lane, kind))
+        leads = by_lane.setdefault(lane, [])
+        lead: dict = {
+            "leadId": f"L-{lane}-{len(leads) + 1:02d}",
+            "question": row.question if row else _MODEL_ROUTE_QUESTION.format(kind=kind),
+            "why": row.why if row else _MODEL_ROUTE_WHY.format(kind=kind),
+            "factKind": kind,
+            "factIds": [f.id for f in matched[:12]],
+            "evidence": [_evidence(f) for f in matched[:12]],
+        }
+        routed = {f.function: _routing_record(table[kind], routing[f.function])["routing"]
+                  for f in matched[:12] if f.function in routing}
+        if routed:
+            lead["jev"] = {"routing": routed}
+        leads.append(lead)
     return [
         {"lane": lane, "leadCount": len(leads), "leads": leads}
         for lane, leads in sorted(by_lane.items())
@@ -849,7 +1170,9 @@ def build_briefing(
     key for was simply absent, and the Phase-4 lead's "no lead means no matching
     structure" rule turned that absence into a clean bill of health. (#3396)
     """
-    lanes = route_leads(facts)
+    # The p2 per-locus lane answers, when the allocation carries them. (#3912)
+    routing = locus_routing(allocation)
+    lanes = route_leads(facts, routing)
     kinds: dict[str, int] = {}
     for f in facts:
         kinds[f.kind] = kinds.get(f.kind, 0) + 1
@@ -873,7 +1196,7 @@ def build_briefing(
     priorfix_leads = incomplete_fix_leads(scope)
 
     wired = [
-        *surface_sweep_leads(surface_sweep),
+        *surface_sweep_leads(surface_sweep, routing),
         *async_boundary_leads(async_composition),
         *adversary_hypothesis_leads(adversary),
         *taint_flow_leads(taint),
@@ -908,7 +1231,7 @@ def build_briefing(
     lanes = [by_lane[k] for k in sorted(by_lane)]
 
     sources_used = {
-        "surface-sweep": len(surface_sweep_leads(surface_sweep)),
+        "surface-sweep": len(surface_sweep_leads(surface_sweep, routing)),
         "async-composition": len(async_boundary_leads(async_composition)),
         "adversary-hypotheses": len(adversary_hypothesis_leads(adversary)),
         "taint-flows": len(taint_flow_leads(taint)),
@@ -1045,7 +1368,7 @@ def build_briefing(
         )
     return {
         "protocolModel": protocol_model,
-        "structuralFacts": [asdict(f) for f in facts],
+        "structuralFacts": [fact_row(f) for f in facts],
         "laneBriefings": lanes,
         # Low-confidence prior art, kept out of the lanes so it cannot crowd the
         # briefing, but not discarded. (#3318)
@@ -1148,6 +1471,18 @@ def run_lane_briefing(
     _log("deriving lane briefing from source + upstream artifacts")
     sources = collect_sources(repo, scope)
     facts = extract_structural_facts(sources)
+    suppressed: list[dict] = []
+    from audit_core import jev
+
+    if jev.enabled():
+        # Ask the candidate functions their fact Nouls and re-read the facts
+        # with the answers; keyless, the walk above is the whole story. (#3910)
+        candidates: list[tuple[str, int, str]] = []
+        extract_structural_facts(sources, candidates=candidates)
+        answers = ask_fact_questions(repo, candidates, output_dir=output_dir)
+        if answers:
+            facts = extract_structural_facts(
+                sources, jev_answers=answers, suppressed=suppressed)
     # `structuralFacts: 0` from 15 files and from 0 files are very different
     # results and were indistinguishable. Report what the walk actually read.
     # (#3525)
@@ -1173,6 +1508,17 @@ def run_lane_briefing(
         monotonicity=monotonicity,
         sourcesRead=len(sources),
     )
+    if suppressed:
+        # A fact the typed model judged false is kept on the record beside its
+        # hint-word verdict, never silently dropped. (#3910)
+        result.setdefault("jev", {})["suppressedFacts"] = suppressed
+    if jev.enabled():
+        # The read order inside each lane, and the appendix gate. (#3914)
+        result = apply_lead_answers(
+            result,
+            ask_lead_questions(result, repo=repo, known_exploits=known_exploits,
+                               output_dir=output_dir),
+            known_exploits=known_exploits)
     _log(
         f"{result['summary']['factCount']} structural fact(s) produced "
         f"{result['summary']['leadCount']} lead(s) across "
@@ -1295,6 +1641,9 @@ _HAZARD_LANE: dict[str, tuple[str, ...]] = {
     "stale-read": ("reentrancy-composition",),
     "ordering": ("cross-chain", "mev-ordering"),
     "double-claim": ("cross-chain", "mev-ordering"),
+    # Only a typed-model answer names this hazard (#3904): message replay is
+    # the cross-chain lane's own subject.
+    "replay": ("cross-chain",),
 }
 
 #: taint sink label → the lane that owns the sink it reaches.
@@ -1563,7 +1912,9 @@ def monotonicity_leads(monotonicity: dict | None) -> list[dict]:
     return out
 
 
-def surface_sweep_leads(sweep: dict | None) -> list[dict]:
+def surface_sweep_leads(
+    sweep: dict | None, routing: dict[str, dict] | None = None,
+) -> list[dict]:
     """Per-entrypoint consequence lists as lane leads. (#3316)
 
     ``surface_sweep`` exists because the pipeline finds *one* consequence of an
@@ -1574,6 +1925,8 @@ def surface_sweep_leads(sweep: dict | None) -> list[dict]:
 
     A multi-consequence entrypoint is routed to every lane owning one of its
     sinks, so the "enumerate all of them" instruction reaches each of them.
+    With *routing* (:func:`locus_routing`) the entrypoint's answered lanes
+    adjust that set, the table lanes kept beside them. (#3912)
     """
     out: list[dict] = []
     for ep in _as_rows(sweep, "entrypoints"):
@@ -1582,8 +1935,14 @@ def surface_sweep_leads(sweep: dict | None) -> list[dict]:
             continue  # a single consequence is not the under-enumeration gap
         fn = str(ep.get("function") or "")
         kinds = [str(c.get("kind") or "") for c in consequences]
-        for lane in sorted({_CONSEQUENCE_LANE.get(k, "business-logic") for k in kinds}):
+        table = sorted({_CONSEQUENCE_LANE.get(k, "business-logic") for k in kinds})
+        route = (routing or {}).get(f"{ep.get('contract') or ''}.{fn}") or (
+            routing or {}).get(fn)
+        lanes = _routed_lanes(table, route)
+        for lane in (sorted(lanes) if route else table):
+            lead_jev = _routing_record(table, route) if route else {}
             out.append({
+                **({"jev": lead_jev} if lead_jev else {}),
                 "lane": lane,
                 "leadId": f"L-sweep-{fn}",
                 "question": (
@@ -1685,32 +2044,39 @@ def known_exploit_leads(matches: dict | None) -> tuple[list[dict], list[dict]]:
         if confidence != "high":
             appendix.append(row)
             continue
-        lane = _lane_for(f"{bug_class} {m.get('pattern', '')}", _EXPLOIT_LANE,
-                         "business-logic")
-        leads.append({
-            "lane": lane,
-            "leadId": f"L-prior-{m.get('matchId', '')}",
-            "question": (
-                f"{name} was drained via {bug_class or 'this mechanism'}. The "
-                f"precondition that made it work: {m.get('pattern', '')}. Verify "
-                f"whether that precondition holds here."
-            ),
-            "why": (
-                f"prior art, not a similarity score: {row['protocol']} lost "
-                f"{m.get('lossUsd', 'funds')} to this mechanism, and this target "
-                f"matched on {m.get('matchedArtifact', 'an artifact')}"
-            ),
-            "factKind": "known-exploit",
-            "factIds": [str(m.get("matchId") or "")],
-            "evidence": [{
-                "file": str(m.get("matchedArtifact") or ""),
-                "line": 0,
-                "subject": name,
-                "detail": str(m.get("matchedDetail") or ""),
-                "fragment": str(m.get("reference") or ""),
-            }],
-        })
+        leads.append(_prior_lead(m))
     return leads, appendix
+
+
+def _prior_lead(m: dict) -> dict:
+    """The lane lead one known-exploit match becomes. (#3318)"""
+    name = str(m.get("exploitName") or "")
+    bug_class = str(m.get("bugClass") or "")
+    lane = _lane_for(f"{bug_class} {m.get('pattern', '')}", _EXPLOIT_LANE,
+                     "business-logic")
+    return {
+        "lane": lane,
+        "leadId": f"L-prior-{m.get('matchId', '')}",
+        "question": (
+            f"{name} was drained via {bug_class or 'this mechanism'}. The "
+            f"precondition that made it work: {m.get('pattern', '')}. Verify "
+            f"whether that precondition holds here."
+        ),
+        "why": (
+            f"prior art, not a similarity score: {m.get('protocol') or ''} lost "
+            f"{m.get('lossUsd', 'funds')} to this mechanism, and this target "
+            f"matched on {m.get('matchedArtifact', 'an artifact')}"
+        ),
+        "factKind": "known-exploit",
+        "factIds": [str(m.get("matchId") or "")],
+        "evidence": [{
+            "file": str(m.get("matchedArtifact") or ""),
+            "line": 0,
+            "subject": name,
+            "detail": str(m.get("matchedDetail") or ""),
+            "fragment": str(m.get("reference") or ""),
+        }],
+    }
 
 
 #: Bug-class words in a prior finding's title, mapped to the lane that can
@@ -2564,3 +2930,186 @@ def value_flow_completeness_leads(completeness: dict | None) -> list[dict]:
             }],
         })
     return out
+
+
+# ── typed read order inside a lane (#3914) ──────────────────────────────
+#
+# Inside a lane, leads came in feed order (the order `build_briefing` lists
+# the producers in), and the known-exploit feed was gated on its upstream
+# `confidence == "high"`, so a low-confidence match never reached a lane at
+# all. With the model on, every lead of a lane is asked in one request how
+# early the lane should read it (a Score) and whether it is worth the lane's
+# pass (a Noul), with the lead, its evidence and the code at its locus as
+# state; the lane's appendix rows are asked the same. The Score orders the
+# lane, a confident "not worth it" sorts a lead last (it is never dropped),
+# and a confident "worth it" promotes an appendix row into its lane. The feed
+# position and the gate verdict ride beside each answer as `heuristicValue`.
+# Ordering only: nothing here is a verdict.
+
+LEAD_ORDER_LEVELS: tuple[str, ...] = (
+    "last: generic, or about code with nothing of value at stake",
+    "late: plausible but weakly tied to this code",
+    "middle: a concrete question about code that moves value or authority",
+    "early: a concrete, checkable question at a value-moving or privileged locus",
+    "first: points at the statement a fund-loss or takeover bug would sit on",
+)
+
+#: A lane's request is split past this many characters of lead state.
+_LEAD_CHUNK_CHARS = 80_000
+
+
+def _lead_state(repo: Path | None, key: str, lead: dict) -> dict:
+    from audit_core.jev_state import window_state
+
+    row: dict = {"key": key,
+                 **{k: lead.get(k) for k in ("leadId", "question", "why", "factKind")},
+                 "evidence": list(lead.get("evidence") or [])[:3]}
+    for ev in row["evidence"]:
+        file = str(ev.get("file") or "")
+        try:
+            line = int(ev.get("line") or 0)
+        except (TypeError, ValueError):
+            line = 0
+        if repo is not None and file.endswith(".sol") and line > 0:
+            w = window_state(repo, file, line, radius=8)
+            if "snippet" in w:
+                row["code"] = w["snippet"]
+                break
+    return row
+
+
+def _lead_questions(key: str) -> dict:
+    from audit_core.jev import Noul, Score
+
+    return {
+        f"{key}_worth": Noul(
+            f"Is lead {key} worth the review lane's pass: a concrete question "
+            f"about this target's code that could reveal a real bug?"),
+        f"{key}_order": Score(
+            f"How early should the lane read lead {key}?", LEAD_ORDER_LEVELS),
+    }
+
+
+def _appendix_by_lane(known_exploits: dict | None) -> dict[str, list[dict]]:
+    """The below-gate known-exploit matches, as the leads they would become."""
+    out: dict[str, list[dict]] = {}
+    for m in _as_rows(known_exploits, "matches"):
+        if str(m.get("confidence") or "").strip().lower() == "high":
+            continue
+        lead = _prior_lead(m)
+        out.setdefault(lead.pop("lane"), []).append(lead)
+    return out
+
+
+def ask_lead_questions(
+    briefing: dict,
+    *,
+    repo: Path | None,
+    known_exploits: dict | None = None,
+    output_dir: Path | None = None,
+) -> dict[str, object]:
+    """``{lane: answers}`` for every lane, one request per lane (chunked past
+    :data:`_LEAD_CHUNK_CHARS`). The shell half of #3914; ``{}`` with the model off.
+    """
+    from audit_core import jev
+
+    if not jev.enabled():
+        return {}
+    appendix = _appendix_by_lane(known_exploits)
+    reqs: list[tuple] = []
+    lanes: list[str] = []
+
+    def flush(lane: str, chunk: list[dict], qs: dict, consumers: dict) -> None:
+        if chunk:
+            reqs.append(({"lane": lane, "leads": chunk}, qs, consumers))
+            lanes.append(lane)
+
+    for entry in briefing.get("laneBriefings") or []:
+        lane = str(entry.get("lane") or "")
+        rows = [(f"l{i}", lead) for i, lead in enumerate(entry.get("leads") or [])]
+        rows += [(f"a{j}", lead) for j, lead in enumerate(appendix.get(lane, []))]
+        chunk: list[dict] = []
+        qs: dict = {}
+        consumers: dict[str, str] = {}
+        size = 0
+        for key, lead in rows:
+            st = _lead_state(repo, key, lead)
+            n = len(json.dumps(st, default=str))
+            if chunk and size + n > _LEAD_CHUNK_CHARS:
+                flush(lane, chunk, qs, consumers)
+                chunk, qs, consumers, size = [], {}, {}, 0
+            chunk.append(st)
+            size += n
+            for name, q in _lead_questions(key).items():
+                qs[name] = q
+                consumers[name] = (
+                    f"p4_manual_review/lane-briefing.json#laneBriefings[{lane}]"
+                    f".leads[{lead.get('leadId', key)}].{name.split('_', 1)[1]}")
+        flush(lane, chunk, qs, consumers)
+    results = jev.ask_many(reqs, output_dir=output_dir, phase="p4")
+    merged: dict[str, dict] = {}
+    for lane, r in zip(lanes, results, strict=True):
+        if r:
+            merged.setdefault(lane, {}).update(r.answers or {})
+    return {lane: jev.JevResult(a) for lane, a in merged.items()}
+
+
+def apply_lead_answers(
+    briefing: dict, answers: Mapping[str, object], *,
+    known_exploits: dict | None = None,
+) -> dict:
+    """Order each lane by its answers and promote worth-it appendix rows.
+
+    Pure over its arguments (it edits *briefing* in place and returns it).
+    With no answers, *briefing* comes back untouched.
+    """
+    from audit_core import jev
+
+    if not answers:
+        return briefing
+    appendix = _appendix_by_lane(known_exploits)
+    for entry in briefing.get("laneBriefings") or []:
+        lane = str(entry.get("lane") or "")
+        get = getattr(answers.get(lane), "get", None)
+        if get is None:
+            continue
+        ranked: list[tuple[tuple, dict]] = [
+            (_lead_key(get, f"l{i}", i, lead, in_lane=True), lead)
+            for i, lead in enumerate(entry.get("leads") or [])
+        ]
+        for j, lead in enumerate(appendix.get(lane, [])):
+            if jev.noul_state(get(f"a{j}_worth")) != "yes":
+                continue
+            ranked.append((_lead_key(get, f"a{j}", len(ranked), lead, in_lane=False), lead))
+        ranked.sort(key=lambda kv: kv[0])
+        entry["leads"] = [lead for _, lead in ranked]
+        entry["leadCount"] = len(entry["leads"])
+        if entry["leadCount"]:
+            entry["reason"] = ""
+    lanes = briefing.get("laneBriefings") or []
+    summary = briefing.setdefault("summary", {})
+    summary["lanesBriefed"] = [e["lane"] for e in lanes if e.get("leadCount")]
+    summary["lanesEmpty"] = [e["lane"] for e in lanes if not e.get("leadCount")]
+    summary["leadCount"] = sum(int(e.get("leadCount") or 0) for e in lanes)
+    return briefing
+
+
+def _lead_key(get: Callable[[str], object], key: str, position: int, lead: dict,
+              *, in_lane: bool) -> tuple:
+    """Sort key for one lead; records its answers on the lead."""
+    from audit_core import jev
+
+    worth = cast("jev.Answer | None", get(f"{key}_worth"))
+    order = cast("jev.Answer | None", get(f"{key}_order"))
+    rec: dict = {}
+    worth_state = "unknown"
+    if worth is not None:
+        worth_state = jev.noul_state(worth)
+        rec["worth"] = worth.record(state=worth_state, heuristicValue=in_lane)
+    level: float | None = None
+    if order is not None:
+        level = float(order.value)
+        rec["order"] = order.record(heuristicValue=position if in_lane else "appendix")
+    if rec:
+        lead["jev"] = {**(lead.get("jev") or {}), **rec}
+    return (worth_state == "no", 0 if level is not None else 1, -(level or 0.0), position)

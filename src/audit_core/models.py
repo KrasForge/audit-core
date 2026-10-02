@@ -3989,11 +3989,16 @@ class AsyncReviewItem:
     # request | pending | claim | settle | callback | unknown — `_phase_fallback`
     # may also substitute a named upstream lifecycle state for `unknown`. (#2479)
     lifecyclePhase: str = ""
-    # reentrancy | ordering | stale-read | double-claim
+    # reentrancy | ordering | stale-read | double-claim (and, only from a
+    # typed-model answer, replay) (#3904)
     hazard: str = ""
     invariant: str = ""           # what must hold across the async gap
     reviewerPrompt: str = ""
     severity: str = "medium"
+    #: The typed per-boundary answers behind ``hazard`` / ``lifecyclePhase`` /
+    #: ``severity``, each with its decision id and the template value as
+    #: ``heuristicValue``. Absent when the model is off. (#3904)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7590,6 +7595,11 @@ class FindingProposalTask(_Artefact):
     priority: int = 0
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: The typed pre-score (``priority`` Score, ``worthAgentPass`` Noul) and the
+    #: ``prefill`` of the closed-vocabulary proposal fields, each with its
+    #: decision id; ``state`` is the code the model read. The agent's values
+    #: always win. Absent when the model is off. (#3916, #3917)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7646,6 +7656,10 @@ class SurfaceConsequence:
     line: int = 0
     snippet: str = ""
     note: str = ""
+    #: The typed sink-kind answer (or, for a write the name-gated regex missed,
+    #: the "security-critical write" answer), with the regex label as
+    #: ``heuristicValue``. Absent when the model is off. (#3907)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -7662,6 +7676,10 @@ class EntrypointSweep:
     # true when >1 distinct consequence — the "enumerate them all" signal that a
     # single flagship finding would otherwise leave the rest of unreviewed.
     multiConsequence: bool = False
+    #: The typed ``privileged`` / ``attackerControlled`` answers and the
+    #: exposure ``rank`` Score, each beside the regex or bucket value as
+    #: ``heuristicValue``. Absent when the model is off. (#3907, #3908)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
