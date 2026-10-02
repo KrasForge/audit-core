@@ -50,7 +50,8 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
@@ -86,6 +87,23 @@ class StructuralFact:
     subject: str = ""
     detail: str = ""
     fragment: str = ""
+    #: The function the fact was read from (``""`` for a declaration fact). Kept
+    #: out of the artifact row by :func:`fact_row`; it is the locus key the
+    #: typed lane routing joins on. (#3910, #3912)
+    function: str = ""
+    #: The typed answer that kept or emitted this fact, beside the hint-word
+    #: verdict as ``heuristicValue``. Empty, and dropped from the row, when the
+    #: model is off. (#3910)
+    jev: dict = field(default_factory=dict)
+
+
+def fact_row(f: StructuralFact) -> dict:
+    """The ``structuralFacts[]`` row for *f*: today's shape, plus ``jev`` when set."""
+    row = asdict(f)
+    row.pop("function", None)
+    if not row.get("jev"):
+        row.pop("jev", None)
+    return row
 
 
 _FUNC_DECL = re.compile(r"\bfunction\s+(\w+)\s*\(([^)]*)\)([^{;]*)\{")
@@ -249,14 +267,30 @@ def _line_of(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
+def function_key(rel: str, line: int, name: str) -> str:
+    """The key a function's typed fact answers are filed under. (#3910)"""
+    return f"{rel}:{line}:{name}"
+
+
 def extract_structural_facts(
     sources: list[tuple[str, str]],
+    *,
+    jev_answers: Mapping[str, object] | None = None,
+    suppressed: list[dict] | None = None,
+    candidates: list[tuple[str, int, str]] | None = None,
 ) -> list[StructuralFact]:
     """Read the facts the lane leads are routed from. Pure.
 
     ``sources`` is ``(repo-relative path, text)``. Every fact carries the file,
     line and source fragment that produced it — the briefing is evidence, not
     description.
+
+    *jev_answers* (``{function_key: answers}``, see :func:`ask_fact_questions`)
+    adjudicates each function's facts: a confident "no" suppresses a
+    hint-word fact (appended to *suppressed* with its record), a confident
+    "yes" emits a fact the hint words missed, and an unsure answer keeps the
+    hint-word verdict. *candidates*, when given, collects the functions worth
+    asking about. Without answers the facts are exactly today's. (#3910)
     """
     facts: list[StructuralFact] = []
     counter = 0
@@ -295,6 +329,7 @@ def extract_structural_facts(
             body, _end = _brace_block(text, fm.end() - 1)
             fline = _line_of(text, fm.start())
             external = bool(re.search(r"\b(external|public)\b", quals))
+            first_fact = len(facts)
 
             # 1. Caller-growable collection: an external path pushes onto a
             #    declared collection, and something iterates its length.
@@ -438,7 +473,161 @@ def extract_structural_facts(
                         fragment=_fragment(f"{led}[...] updated in {fname}()"),
                     )
 
+            # The facts this function produced carry its name, so the typed
+            # routing can join them to the locus's lane answer. (#3912)
+            facts[first_fact:] = [replace(f, function=fname) for f in facts[first_fact:]]
+            key = function_key(rel, fline, fname)
+            if candidates is not None and (
+                len(facts) > first_fact or (external and _EXTERNAL_CALL.search(body))
+            ):
+                candidates.append((rel, fline, fname))
+            answer = (jev_answers or {}).get(key)
+            if answer is not None:
+                _adjudicate_facts(
+                    facts, first_fact, answer, suppressed,
+                    lambda kind, rel=rel, fline=fline, fname=fname, fm=fm: add(
+                        kind=kind, file=rel, line=fline, subject=fname,
+                        detail=f"{fname}(): {FACT_QUESTIONS[kind][1]}",
+                        fragment=_fragment(fm.group(0)), function=fname,
+                    ),
+                )
+
     return _cap_by_kind(facts)
+
+
+# ── typed fact adjudication (#3910) ─────────────────────────────────────
+#
+# Each per-function fact above is a hint-word or regex verdict, and one of them,
+# `_receiver_is_caller_chosen`, accounted for 13 of 20 false positives on one
+# run (#3755). With the model on, every candidate function is asked one Noul per
+# fact kind, all in one request with its body and contract context: a confident
+# "no" suppresses the hint-word fact (it is kept on the record, not lost), a
+# confident "yes" emits a fact the hint words missed, and an unsure answer keeps
+# the hint-word verdict. Either way the hint-word verdict rides beside the
+# answer as `heuristicValue`.
+
+#: Function-scoped fact kind → (the Noul, the detail a model-emitted fact reads).
+FACT_QUESTIONS: dict[str, tuple[str, str]] = {
+    "caller-growable-collection": (
+        "Does this externally callable function let a caller grow a stored "
+        "collection (push onto an array or list) that other code iterates?",
+        "a caller can grow a stored collection here; anything that iterates "
+        "it inherits that growth"),
+    "unbounded-iteration": (
+        "Does this function loop over a stored collection whose length a "
+        "caller can grow without bound?",
+        "iterates a collection whose size a caller controls"),
+    "asset-id-pair": (
+        "Does this function move value while more than one distinct asset or "
+        "token identifier is in play, so it could pay in the wrong one?",
+        "moves value with more than one asset identifier in scope"),
+    "attacker-controlled-call": (
+        "Does this function let the CALLER choose the address of a contract it "
+        "then calls? A constant, an immutable, or an address only governance "
+        "sets is not caller-chosen; a parameter, or a record the caller wrote, "
+        "is.",
+        "calls out to an address the caller chooses"),
+    "allowance-around-call": (
+        "Does this function grant a token allowance around an external call, "
+        "so the allowance can be left standing on some return path?",
+        "grants an allowance around an external call"),
+    "multi-path-payout": (
+        "Does this function move value on more than one branch of a try/catch, "
+        "so the payout count can differ between success and failure?",
+        "moves value on more than one try/catch path"),
+    "aa-validation": (
+        "Is this function on the ERC-4337 validation or execution path "
+        "(validateUserOp, a paymaster's validation or postOp)?",
+        "sits on the ERC-4337 validation/execution split"),
+    "aa-module-install": (
+        "Does this function install, uninstall, enable or disable a module, "
+        "validator, executor or hook on a smart account?",
+        "changes the account's module wiring"),
+    "aa-delegated-eoa": (
+        "Does this function touch an EIP-7702 delegation designation?",
+        "touches an EIP-7702 delegation"),
+    "ledger-write": (
+        "Is this function externally callable, and does it write a per-account "
+        "value ledger (a mapping of balances, shares or debt)?",
+        "is externally callable and mutates a per-account value ledger"),
+}
+
+
+def fact_questions() -> dict:
+    """One Noul per function-scoped fact kind, all asked in one request."""
+    from audit_core.jev import Noul
+
+    return {kind.replace("-", "_"): Noul(text) for kind, (text, _) in FACT_QUESTIONS.items()}
+
+
+def _adjudicate_facts(
+    facts: list[StructuralFact],
+    start: int,
+    answer: object,
+    suppressed: list[dict] | None,
+    emit: Callable[[str], None],
+) -> None:
+    """Apply one function's fact answers to ``facts[start:]`` in place."""
+    from audit_core import jev
+
+    get = getattr(answer, "get", None)
+    if get is None:
+        return
+    kept: list[StructuralFact] = []
+    heuristic_kinds: set[str] = set()
+    for f in facts[start:]:
+        heuristic_kinds.add(f.kind)
+        a = get(f.kind.replace("-", "_")) if f.kind in FACT_QUESTIONS else None
+        if a is None:
+            kept.append(f)
+            continue
+        state = jev.noul_state(a)
+        rec = a.record(state=state, heuristicValue=True)
+        if state == "no":
+            if suppressed is not None:
+                suppressed.append({**fact_row(f), "jev": {"fact": rec}})
+            continue
+        kept.append(replace(f, jev={"fact": rec}))
+    facts[start:] = kept
+    for kind in FACT_QUESTIONS:
+        if kind in heuristic_kinds:
+            continue
+        a = get(kind.replace("-", "_"))
+        if a is None or jev.noul_state(a) != "yes":
+            continue
+        emit(kind)
+        facts[-1] = replace(facts[-1], jev={"fact": a.record(state="yes", heuristicValue=False)})
+
+
+def ask_fact_questions(
+    repo: Path,
+    candidates: list[tuple[str, int, str]],
+    *,
+    output_dir: Path | None = None,
+) -> dict[str, object]:
+    """``{function_key: answers}`` for every candidate function. (#3910)
+
+    The shell half: one request per function, all of them concurrent, with the
+    function body and its contract's skeleton as state. ``{}`` with the model
+    off, so the keyless walk never builds a state.
+    """
+    from audit_core import jev
+    from audit_core.jev_state import function_state
+
+    if not jev.enabled() or not candidates:
+        return {}
+    qs = fact_questions()
+    keys: list[str] = []
+    reqs: list[tuple] = []
+    for rel, line, name in dict.fromkeys(candidates):
+        state = function_state(repo, rel, line)
+        if "skippedReason" in state:
+            continue
+        keys.append(function_key(rel, line, name))
+        reqs.append((state, qs,
+                     f"p4_manual_review/lane-briefing.json#structuralFacts[{rel}:{name}]"))
+    results = jev.ask_many(reqs, output_dir=output_dir, phase="p4")
+    return {k: r for k, r in zip(keys, results, strict=True) if r}
 
 
 def _cap_by_kind(facts: list[StructuralFact]) -> list[StructuralFact]:
@@ -1045,7 +1234,7 @@ def build_briefing(
         )
     return {
         "protocolModel": protocol_model,
-        "structuralFacts": [asdict(f) for f in facts],
+        "structuralFacts": [fact_row(f) for f in facts],
         "laneBriefings": lanes,
         # Low-confidence prior art, kept out of the lanes so it cannot crowd the
         # briefing, but not discarded. (#3318)
@@ -1148,6 +1337,18 @@ def run_lane_briefing(
     _log("deriving lane briefing from source + upstream artifacts")
     sources = collect_sources(repo, scope)
     facts = extract_structural_facts(sources)
+    suppressed: list[dict] = []
+    from audit_core import jev
+
+    if jev.enabled():
+        # Ask the candidate functions their fact Nouls and re-read the facts
+        # with the answers; keyless, the walk above is the whole story. (#3910)
+        candidates: list[tuple[str, int, str]] = []
+        extract_structural_facts(sources, candidates=candidates)
+        answers = ask_fact_questions(repo, candidates, output_dir=output_dir)
+        if answers:
+            facts = extract_structural_facts(
+                sources, jev_answers=answers, suppressed=suppressed)
     # `structuralFacts: 0` from 15 files and from 0 files are very different
     # results and were indistinguishable. Report what the walk actually read.
     # (#3525)
@@ -1173,6 +1374,10 @@ def run_lane_briefing(
         monotonicity=monotonicity,
         sourcesRead=len(sources),
     )
+    if suppressed:
+        # A fact the typed model judged false is kept on the record beside its
+        # hint-word verdict, never silently dropped. (#3910)
+        result.setdefault("jev", {})["suppressedFacts"] = suppressed
     _log(
         f"{result['summary']['factCount']} structural fact(s) produced "
         f"{result['summary']['leadCount']} lead(s) across "
