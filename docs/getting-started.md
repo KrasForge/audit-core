@@ -47,7 +47,7 @@ conflict blocks it, the server still runs from a source checkout with `src/` on
 the path:
 
 ```bash
-pip install --ignore-installed 'mcp>=1.0.0'
+pip install --ignore-installed 'mcp>=1.0.0,<2'
 PYTHONPATH=src python -m audit_core.mcp_server --output-dir audit-output
 ```
 
