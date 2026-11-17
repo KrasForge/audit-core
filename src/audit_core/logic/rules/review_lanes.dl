@@ -17,6 +17,10 @@ lane("upgradeability") :- signal("upgradeable").
 lane("upgradeability") :- signal("delegatecall").
 lane("cross-chain") :- signal("bridge").
 lane("cross-chain") :- signal("cross-chain-messaging").
+// AA was routable only by the typed model (`model:account-abstraction`), so
+// with TYPESAFE_API_KEY unset an ERC-4337 / 7579 / 7702 target never got the
+// lane from its fingerprint, unlike every other conditional lane.
+lane("account-abstraction") :- signal("account-abstraction").
 lane("mev-ordering") :- signal("amm").
 lane("mev-ordering") :- signal("auction").
 lane("mev-ordering") :- signal("liquidation").

@@ -49,6 +49,17 @@ def route_lanes(signals: set[str]) -> list[LaneDecision]:
 
 # Fingerprint/threat fields → routing signals. Each entry is a
 # (signal, predicate-over-the-artifact) the distiller checks.
+#: ERCs/EIPs whose presence means an account-abstraction surface, normalised
+#: to ``erc<NNNN>`` (``ERC-4337``, ``eip-7702`` and ``ERC4337`` all match).
+_AA_ERCS = frozenset({"erc4337", "erc6900", "erc7579", "erc7702"})
+#: Vocabulary specific to the AA standards, matched in the lowercased values.
+_AA_TOKENS = (
+    "erc-4337", "erc4337", "erc-7579", "erc7579", "erc-6900", "erc6900",
+    "eip-7702", "eip7702", "useroperation", "validateuserop", "paymaster",
+    "entrypoint",
+)
+
+
 def signals_from_fingerprint(fingerprint: dict, threat: dict | None = None) -> set[str]:
     """Distill the ``signal(...)`` set from a fingerprint (+ optional threat) artifact."""
     fp = fingerprint or {}
@@ -128,6 +139,13 @@ def signals_from_fingerprint(fingerprint: dict, threat: dict | None = None) -> s
         signals.add("bridge")
     if "layerzero" in text or "ccip" in text or "cross-chain" in text or "crosschain" in text:
         signals.add("cross-chain-messaging")
+    # Account abstraction. Keyed on the standards' numbers and their own
+    # vocabulary, never on generic words like "module" or "account", which
+    # every target has. This used to have no fingerprint signal at all, so the
+    # lane was reachable only through the typed model. (see review_lanes.dl)
+    if _AA_ERCS & {e.replace("-", "").replace("eip", "erc") for e in ercs} or any(
+            tok in text for tok in _AA_TOKENS):
+        signals.add("account-abstraction")
     if "auction" in text:
         signals.add("auction")
     if "liquidat" in text:
