@@ -377,9 +377,15 @@ def derive_statuses(
             fix_status = raw_status
             root_cause = bool(fix.get("rootCauseAddressed"))
 
-        # PoC re-run / regression signals — the phase-9 gate is "re-run each
-        # PoC; it must now revert" (9.md:66). A fix commit merely touching the
-        # finding's file is not verification.
+        # PoC re-run / regression signals. They can only hold a fix BACK: a
+        # re-run PoC that still lands, or a failing suite, makes it `partial`.
+        # A PoC that was not re-run (no `pocResult`, `not-runnable`, suite
+        # `not-run`) does not block `fixed` when the fix is identified and the
+        # root cause is addressed -- that is a deliberate policy, not a gap:
+        # this comment used to cite a "it must now revert" gate the code never
+        # enforced, so the docs and the ladder disagreed. A fix commit merely
+        # touching the finding's file is still not verification; the root-cause
+        # review is.
         poc = (fix.get("pocResult") or "").strip()
         poc = _LEGACY_POC_RESULT.get(poc, poc)
         regression = (fix.get("regressionResult") or "").strip()

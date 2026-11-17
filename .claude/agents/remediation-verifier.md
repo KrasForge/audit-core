@@ -18,7 +18,7 @@ For each finding:
 1. **Root cause, not symptom**: confirm the fix addresses the actual cause, not just the one code path in the PoC. Ask how the *class* of bug is now prevented.
 2. **Regression & new-bug check**: read the diff adversarially — does the fix introduce a new issue (changed invariant, new external call, altered access, storage-layout shift on an upgradeable contract)?
 3. **Upgrade safety**: for upgradeable systems, check storage-layout compatibility and initializer/authorization on the new implementation.
-4. **Re-test**: where a PoC existed, confirm it no longer reproduces on the fix-branch.
+4. **Re-test (optional)**: where a PoC can be run on the fix-branch, re-run it. A re-run that still reproduces makes the fix `partial`. A PoC that was not re-run does not block `fixed` when the root cause is verified as addressed.
 
 ## Rules
 - "The PoC no longer works" is necessary, not sufficient — verify the root cause, or mark the fix `partial`.

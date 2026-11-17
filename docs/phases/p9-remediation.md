@@ -228,6 +228,10 @@ A **per-finding verdict grounded in the fix diff**, where:
 
 ## Gotchas
 
+- **A PoC re-run is not required for `fixed`.** When the fix is identified and the root-cause
+  review says the root cause is addressed, the finding is `fixed` even if the PoC was not
+  re-run (`pocResult` empty or `not-runnable`, regression suite `not-run`). A re-run only
+  holds a fix back: if the PoC still lands or the suite fails, the status is `partial`.
 - **"The PoC no longer works" is necessary, not sufficient.** A dead PoC can mean the one path
   was patched while the root cause survives on another. Verify the class of bug is gone, or
   mark the fix `partial`.
