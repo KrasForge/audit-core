@@ -55,7 +55,24 @@ def render(artifact_name: str, data: dict) -> str:
     fn = _RENDERERS.get(artifact_name)
     if fn is None:
         return ""
-    return _redact(fn(data))
+    return _redact(fn(_drop_null_fields(data)))
+
+
+def _drop_null_fields(data: dict) -> dict:
+    """*data* without its top-level ``null`` fields.
+
+    ``validate._compatible`` declares a ``null`` actual to be "a field left
+    unset", but the renderers read fields as ``d.get(key, default)``, which
+    returns the ``None`` rather than the default when the key is present. Around
+    twenty of them then raised on a present-but-null field — ``len(None)``,
+    ``None.upper()``, ``f"{None:,.0f}"``, iterating ``None`` — so one hand-edited
+    field failed the whole render. Dropping the key makes "null" and "absent"
+    the same thing at every call site at once, which is what the validator
+    already says they are; ``d.get(key)`` is unchanged. (#2688)
+    """
+    if not isinstance(data, dict):
+        return data
+    return {k: v for k, v in data.items() if v is not None}
 
 
 # ---------------------------------------------------------------------------
@@ -7441,7 +7458,7 @@ def render_html(
     fn = _HTML_RENDERERS.get(artifact_name)
     if fn is None:
         return ""
-    out = str(_redact(fn(data, theme=theme, view=view)))
+    out = str(_redact(fn(_drop_null_fields(data), theme=theme, view=view)))
     if view == "submission":
         out = _scrub_submission_ids(data, out)
     return out

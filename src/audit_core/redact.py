@@ -110,10 +110,51 @@ def _mask_group(template: str, group: int) -> Callable[[re.Match[str]], str]:
 #: audit output that inlines Solidity rewrote working exploit code. Matching the
 #: declared type is what separates the two: a credential assignment is never
 #: preceded by a Solidity type keyword. (#3274)
+#:
+#: The type used to be matched anywhere in the text before the name, with a
+#: bare ``[A-Z]\w*`` alternative, so ANY capital-led run before a space counted
+#: as a "type": ``Use API_KEY=…`` was exempt, and so was the second key of
+#: ``FOO=Bar API_KEY=…`` (the ``Bar`` value read as a type). Both leaked, and
+#: ``contains_secret`` reported them clean. The type now has to start a token
+#: (line start, whitespace or ``( , { ;``), and :func:`_is_declaration`
+#: requires a statement terminator for the user-defined-type alternative,
+#: because a capitalised English word and a contract type are lexically the
+#: same thing.
 _DECL_TYPE_RE = re.compile(
-    r"(?:address|uint\d*|int\d*|bytes\d*|string|bool|mapping|contract|interface|"
-    r"struct|enum|I[A-Z]\w*|[A-Z]\w*)\s+(?:memory|calldata|storage|payable|"
-    r"immutable|constant|public|private|internal|external\s)*\s*$")
+    r"(?:^|(?<=[\s(,{;]))"
+    r"(?P<type>address|uint\d*|int\d*|bytes\d*|string|bool|mapping|contract|"
+    r"interface|struct|enum|[A-Z]\w*)"
+    r"\s+(?:(?:memory|calldata|storage|payable|immutable|constant|public|"
+    r"private|internal|external)\s+)*$")
+
+#: Built-in Solidity type keywords: never a sentence-initial English word in the
+#: position before ``name =``, so these need no further evidence of code.
+_SOLIDITY_TYPE_KEYWORD_RE = re.compile(
+    r"address|u?int\d*|bytes\d*|string|bool|mapping|contract|interface|struct|enum")
+
+#: A trailing ``// comment`` on the statement, ignored when looking for ``;``.
+_LINE_COMMENT_RE = re.compile(r"\s*//.*$")
+
+
+def _is_declaration(match: re.Match[str]) -> bool:
+    """Whether a credential-shaped match is really a Solidity declaration.
+
+    A built-in type keyword before the name is enough. A user-defined type
+    (``IERC20 token = …``) is only distinguishable from prose (``Use token=…``)
+    by being a *statement*: the declaration ends in ``;`` on that line.
+    """
+    text = match.string
+    before = text[:match.start(0)]
+    line_start = before.rfind("\n") + 1
+    decl = _DECL_TYPE_RE.search(before[line_start:])
+    if decl is None:
+        return False
+    if _SOLIDITY_TYPE_KEYWORD_RE.fullmatch(decl.group("type")):
+        return True
+    line_end = text.find("\n", match.end(0))
+    rest = text[match.end(0):] if line_end < 0 else text[match.end(0):line_end]
+    statement = _LINE_COMMENT_RE.sub("", match.group(0) + rest).rstrip()
+    return statement.endswith(";")
 
 
 def _mask_credential_value(group: int) -> Callable[[re.Match[str]], str]:
@@ -125,9 +166,7 @@ def _mask_credential_value(group: int) -> Callable[[re.Match[str]], str]:
     inner = _mask_group("", group)
 
     def _repl(match: re.Match[str]) -> str:
-        before = match.string[:match.start(0)]
-        line_start = before.rfind("\n") + 1
-        if _DECL_TYPE_RE.search(before[line_start:]):
+        if _is_declaration(match):
             return match.group(0)
         return inner(match)
 
@@ -325,8 +364,14 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # is matched only up to the first '/', so it must sit in the authority
     # (before the path); ordinary URLs and bare "user@host" prose (no scheme)
     # are untouched.
+    #
+    # The userinfo runs to the LAST ``@`` of the authority, not the first: a
+    # password holding a raw ``@`` (``user:p@ss@host`` — invalid unencoded, and
+    # pasted that way all the same) masked only ``user:p`` and leaked ``ss``.
+    # ``?`` and ``#`` end the authority too, so ``https://x.io?to=a@b.com`` is
+    # a query, not a credential, and is left alone.
     (
-        re.compile(_RPC_SCHEME + r"([^\s/@]+)@"),
+        re.compile(_RPC_SCHEME + r"([^\s/?#]+)@"),
         _mask_group("", 1),
     ),
     # API key embedded in an RPC provider URL path, e.g.
@@ -381,6 +426,16 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
         re.compile(r"(?i)(mnemonic|seed[\s_-]?phrase)(\s*[=:]\s*)([^'\"\n]{8,})"),
         _mask_group("", 3),
     ),
+    # The same label with a JSON-array value: ``"mnemonic": ["abandon", …]``.
+    # Neither form above can see it (the value starts with ``[``, and the key's
+    # own closing quote sits before the ``:``), and the bare-phrase rule below
+    # could not either, because ``","`` was not a word separator. Replaced by a
+    # one-element array so redacting serialised JSON still leaves valid JSON.
+    (
+        re.compile(
+            r"(?i)(mnemonic|seed[\s_-]?phrase)(['\"]?\s*[=:]\s*)(\[[^\]\n]{8,}\])"),
+        lambda m: m.group(1) + m.group(2) + '["' + _MASK + '"]',
+    ),
     # Sensitive query-string parameter or key=value / key: value assignment,
     # including the JSON ``"key": "value"`` shape (the key's own closing quote
     # sits between the name and the separator, so it must be allowed). The value
@@ -429,6 +484,16 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # HTTP bearer / authorization tokens.
     (
         re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/-]{12,}=*)"),
+        _mask_group("", 2),
+    ),
+    # HTTP Basic credentials: base64 of ``user:password``, trivially decoded.
+    # Only the bearer scheme was handled, so ``Authorization: Basic …`` leaked
+    # verbatim. Anchored on the header name, because ``basic`` followed by a
+    # long word is ordinary prose (``basic implementation``).
+    (
+        re.compile(
+            r"(?i)(authorization['\"]?\s*[:=]\s*['\"]?basic\s+)"
+            r"([A-Za-z0-9+/]{8,}={0,2})"),
         _mask_group("", 2),
     ),
     # AWS access key ids (AKIA..., ASIA..., etc.).
@@ -502,8 +567,18 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # to a plausible BIP-39 length). Case-insensitive and comma-tolerant so a
     # capitalised ("Legal winner …") or comma-separated phrase is still caught —
     # the previous lowercase/whitespace-only gate leaked both verbatim.
+    #
+    # The separator also admits JSON-array punctuation (``"abandon","ability"``)
+    # and list numbering (``1. abandon 2. ability``, ``1) …``): a phrase written
+    # down as a numbered list, or serialised as a string array, leaked whole,
+    # and ``contains_secret`` called it clean. Widening the bracket is safe
+    # because ``_mask_mnemonic`` still masks only runs whose every word is on
+    # the BIP-39 list. A quote is a boundary only when it is not an apostrophe
+    # inside a word (``don't``), so ``['abandon', …]`` is caught too.
     (
-        re.compile(r"(?<![\w'-])[A-Za-z]{3,8}(?:[,\s]+[A-Za-z]{3,8}){11,}(?![\w'-])"),
+        re.compile(
+            r"(?<![\w-])(?<!\w')[A-Za-z]{3,8}"
+            r"(?:(?:[,\s\"'\[\]]|\d{1,2}[.)])+[A-Za-z]{3,8}){11,}(?![\w-])(?!'\w)"),
         _mask_mnemonic,
     ),
 ]
@@ -583,17 +658,60 @@ def redact(text: str) -> Redacted:
     return Redacted("".join(out))
 
 
+#: A mapping key that names a credential. The stems are the assignment rule's,
+#: WITHOUT its bare ``token`` alternative: ``{"token": "0xA0b8…"}`` is the
+#: ordinary token-address field of half the artifacts in an EVM audit.
+_CREDENTIAL_KEY_RE = re.compile(
+    r"(?i)(?:api[_-]?key|apikey|app[_-]?key|access[_-]?key|access[_-]?token|"
+    r"auth[_-]?token|secret|client[_-]?secret|private[_-]?key|passphrase|"
+    r"mnemonic|seed[_-]?phrase|password|passwd|pwd|dkey)")
+
+#: Keys whose value legitimately spans whitespace (a seed phrase).
+_PHRASE_KEY_RE = re.compile(r"(?i)mnemonic|seed[_-]?phrase|passphrase")
+
+
+def _credential_value(key: object, value: str) -> bool:
+    """Whether *value*, stored under *key*, is a credential by its label.
+
+    The same bar the ``name = value`` rule applies to text: at least 8
+    characters, and a single token unless the label is a phrase.
+    """
+    if not isinstance(key, str) or not _CREDENTIAL_KEY_RE.search(key):
+        return False
+    if value == _MASK or len(value) < 8:
+        return False
+    return bool(_PHRASE_KEY_RE.search(key)) or not any(c.isspace() for c in value)
+
+
 def redact_obj(obj: object) -> object:
     """Recursively redact every string leaf of *obj*.
 
     ``dict`` / ``list`` / ``tuple`` containers are rebuilt; other scalar types
     are returned unchanged. Dictionary keys are preserved verbatim (only values
     are scrubbed).
+
+    A value is also masked by its KEY. Leaves used to be scrubbed one at a time,
+    out of context, so ``{"ETHERSCAN_API_KEY": "<key>"}`` passed: the bare value
+    has no ``name = value`` shape for the assignment rule to see. The same
+    document serialised and passed to :func:`redact` WAS masked, so
+    ``redact_mapping``'s output failed ``contains_secret`` on its own dump —
+    and ``jev`` sends a ``redact_obj`` result to an external API.
     """
     if isinstance(obj, str):
         return redact(obj)
     if isinstance(obj, dict):
-        return {key: redact_obj(value) for key, value in obj.items()}
+        out: dict = {}
+        for key, value in obj.items():
+            if isinstance(value, str) and _credential_value(key, value):
+                _MASK_LOG.append({
+                    "rule": "credential-key",
+                    "sample": f"{value[:6]}…{value[-4:]}" if len(value) > 12 else "…",
+                    "context": str(key)[-60:],
+                })
+                out[key] = _MASK
+            else:
+                out[key] = redact_obj(value)
+        return out
     if isinstance(obj, list):
         return [redact_obj(value) for value in obj]
     if isinstance(obj, tuple):
