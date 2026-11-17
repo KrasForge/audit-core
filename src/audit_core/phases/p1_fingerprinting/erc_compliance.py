@@ -1090,9 +1090,6 @@ _CHECK_DISPATCHERS: dict[str, Callable[..., list]] = {
 
 # ── Orchestrator ────────────────────────────────────────────────────────
 
-_SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
-
-
 def _fingerprint_ercs(fingerprint: dict) -> list[str]:
     """The ``ercsDetected`` list of fingerprint.json, normalised to our names.
 
@@ -1160,14 +1157,6 @@ def run_erc_compliance(
     """
     _log("starting ERC compliance scan")
 
-    # Find source root
-    source_root = repo
-    for d in _SOURCE_DIRS:
-        candidate = repo / d
-        if candidate.is_dir() and any(candidate.rglob("*.sol")):
-            source_root = candidate
-            break
-
     # Collect Solidity files (scope + test/mock exclusions are the shared
     # selector's job now — see below)
     sol_files: list[Path] = []
@@ -1187,16 +1176,19 @@ def run_erc_compliance(
     from audit_core.sol_scope import select_sol_sources
 
     selection = select_sol_sources(repo, scope if isinstance(scope, dict) else None)
-    kept = {str(repo / rel) for rel in selection.files}
     for reason in selection.excluded.values():
         if "scope" in reason:
             out_of_scope += 1
         else:
             excluded += 1
 
-    for sol in sorted(source_root.rglob("*.sol")):
-        if str(sol) not in kept:
-            continue
+    # Iterate the selector's own file list. This used to walk only the first of
+    # `src`/`contracts`/… that held any `.sol` and intersect it with the
+    # selection, so a repo with a one-file `src/` beside the real
+    # `contracts/Token.sol` scanned 1 file, reported `no-standard-surface`, and
+    # never counted the dropped token as excluded: the selector had kept it and
+    # the walk silently threw it away.
+    for sol in sorted(repo / rel for rel in selection.files):
         # A bare `Test` *prefix* is not a test-file convention: it dropped
         # in-scope production contracts — `TestnetUSDC.sol`, `TestableVault.sol`
         # — from the scan entirely, and silently, since an excluded file never
@@ -1245,6 +1237,14 @@ def run_erc_compliance(
             continue
 
         contract_name = sol.stem
+        # The checks match body text (`_fn_bodies`, the round-up idioms, the
+        # inflation-mitigation names), and they were handed the RAW file while
+        # detection already stripped comments (#3566). A doc comment saying
+        # "never use Math.Rounding.Ceil here" on a Floor-rounding
+        # `convertToShares` was reported as a high-severity round-up failure,
+        # and a `// TODO: add virtual shares` passed the inflation check.
+        # String literals stay: the EIP-712 typehash check reads them.
+        code = strip_noncode(text, strings=False)
         standards = detect_standards(text)
         all_standards.update(standards)
 
@@ -1254,10 +1254,10 @@ def run_erc_compliance(
             # checks — detection stays loose on purpose (#3233), the CHECKS do
             # not. (#3566)
             if checker and implements_standard(std, text):
-                checks = checker(text, contract_name)
+                checks = checker(code, contract_name)
                 all_checks.extend(checks)
 
-            conformance = build_erc_conformance(std, text, contract_name)
+            conformance = build_erc_conformance(std, code, contract_name)
             if conformance is not None:
                 all_conformance.append(conformance)
             else:

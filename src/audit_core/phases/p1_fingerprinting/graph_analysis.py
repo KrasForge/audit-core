@@ -1756,9 +1756,39 @@ _RE_FUNC_DECL = re.compile(
 # `s.field = v` — so `_dirty_state_at` and the read-only-reentrancy scan were
 # blank for every mapping/array write. The base identifier is captured, with any
 # index/member suffix consumed. (#2636)
+#
+# The index suffix is bracket-balanced one level deep: `[^\]]*` stopped at the
+# inner `]` of `shares[users[i]] = 0`, so the whole write failed to match and a
+# nested-index mapping write was invisible.
+_STATE_INDEX = r"(?:\[(?:[^\[\]]|\[[^\[\]]*\])*\]|\.\w+)*"
 _RE_STATE_WRITE = re.compile(
-    r"\b(\w+)\s*(?:\[[^\]]*\]|\.\w+)*\s*(?:=(?!=)|(?:\+|-|\*|/|%|\||\&|\^)=)",
+    rf"\b(\w+)\s*{_STATE_INDEX}\s*(?:=(?!=)|(?:\+|-|\*|/|%|\||\&|\^)=)",
 )
+
+# The unary mutations `_RE_STATE_WRITE` cannot see: `x++` / `x--` / `++x` /
+# `--x` / `delete x[...]`. Only `=` and `op=` were recognised, so a withdraw
+# that ran `delete shares[msg.sender]; totalShares--;` after its external call
+# reported no dirty state and the read-only-reentrancy scan stayed silent on a
+# contract it flags when the same writes are spelled `= 0` / `-= s`. Kept as a
+# separate pattern (one capture group per form) because `_RE_STATE_WRITE`'s
+# `group(1)` contract is shared with p6 `chain_substrate`; read both through
+# `_state_write_names`.
+_RE_STATE_UNARY_WRITE = re.compile(
+    r"(?:\+\+|--)\s*\b(\w+)"
+    r"|\bdelete\s+(\w+)"
+    rf"|\b(\w+)\s*{_STATE_INDEX}\s*(?:\+\+|--)",
+)
+
+
+def _state_write_names(line: str) -> list[str]:
+    """Base identifiers written on *line*, assignment and unary forms, in order."""
+    hits: list[tuple[int, str]] = [
+        (m.start(), m.group(1)) for m in _RE_STATE_WRITE.finditer(line)
+    ]
+    for m in _RE_STATE_UNARY_WRITE.finditer(line):
+        name = next(g for g in m.groups() if g)
+        hits.append((m.start(), name))
+    return [name for _, name in sorted(hits)]
 
 # External call patterns (the reentrancy window)
 _RE_EXTERNAL_CALL = re.compile(
@@ -2000,8 +2030,7 @@ def _parse_contract_functions(
                         first_ext_call_line = line_idx
 
                 # Check for state variable writes
-                for wm in _RE_STATE_WRITE.finditer(stripped):
-                    var_name = wm.group(1)
+                for var_name in _state_write_names(stripped):
                     if var_name not in state_vars:
                         continue
                     # Skip local declarations (uint, address, etc.). The word
@@ -2486,8 +2515,7 @@ def _dirty_state_at(
         stripped = func_lines[i].strip()
         if not stripped:
             continue
-        for wm in _RE_STATE_WRITE.finditer(stripped):
-            var = wm.group(1)
+        for var in _state_write_names(stripped):
             if var in state_vars and var not in dirty:
                 # Skip local variable declarations. The trailing word boundary
                 # keeps identifiers like `intBalance` / `addressBook` (real

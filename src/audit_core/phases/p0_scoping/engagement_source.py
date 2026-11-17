@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from urllib.parse import urlparse
 
 from audit_core.models import EngagementSource
 from audit_core.redact import redact
@@ -77,18 +76,28 @@ def _as_str(value: object) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def _authority_and_path(url: str) -> tuple[str, str]:
+    """``(authority, path)`` of *url*, scheme optional; query/fragment dropped."""
+    rest = url.split("://", 1)[1] if "://" in url else url
+    rest = re.split(r"[?#]", rest, maxsplit=1)[0]
+    authority, sep, path = rest.partition("/")
+    return authority, sep + path
+
+
 def _host_of(url: str) -> str:
     """Lowercased bare host of ``url`` — no user-info, no port, no path.
 
     Isolated from :func:`detect_platform` so the platform match runs against a
     real host string rather than the whole URL (#2866).
     """
-    host = (urlparse(url).netloc or "").lower()
-    if not host:
-        # Bare host with no scheme (``cantina.xyz/...``) — urlparse puts it in
-        # the path, so take the first path segment as the host.
-        host = url.lower().split("/")[0].split("?")[0].split("#")[0]
-    host = host.split("@")[-1]  # drop any user-info prefix
+    # Split the authority by hand rather than through ``urlparse``: the caller
+    # hands in the *redacted* URL, and ``redact`` turns ``https://tok@host/``
+    # into ``https://[REDACTED]@host/``, whose bracketed user-info makes
+    # ``urlparse`` raise ``ValueError`` (it reads ``[…]`` as an IPv6 literal).
+    # A competition or repo link carrying a credential crashed the whole
+    # engagement_source step instead of being recorded scrubbed.
+    host = _authority_and_path(url)[0].lower()
+    host = host.rsplit("@", 1)[-1]  # drop any user-info prefix
     if host.startswith("["):
         host = host.partition("]")[0].lstrip("[")  # IPv6 literal
     elif ":" in host:
@@ -121,27 +130,55 @@ def detect_platform(url: str) -> str:
 
 
 # ── GitHub URL normalisation ────────────────────────────────────────────────
-_GITHUB_RE = re.compile(
-    r"github\.com[:/]+([\w.-]+)/([\w.-]+?)(?:\.git)?(?:[/#?].*)?$",
-    re.IGNORECASE,
-)
+# The repo reference is parsed host-first, the way ``detect_platform`` already
+# is (#2866). A bare ``github\.com[:/]+owner/repo`` search used to match the
+# substring anywhere in the URL, so ``https://notgithub.com/evil/repo`` and
+# ``https://evil.io/github.com/a/b`` were both rewritten to a *real* GitHub repo
+# — a different repository than the one handed in — and recorded as
+# ``source.repositoryUrl`` / ``target.repository`` for every later phase.
+_GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
+#: scp-style ssh: ``git@github.com:owner/repo.git`` (no scheme, ``:`` path).
+_SCP_RE = re.compile(r"^[\w.-]+@(?P<host>[^:/]+):(?P<path>.*)$")
+_SEGMENT_RE = re.compile(r"^[\w.-]+$")
+
+
+def _github_owner_repo(url: str) -> tuple[str, str] | None:
+    """``(owner, repo)`` when *url*'s HOST is GitHub, else ``None``."""
+    scp = _SCP_RE.match(url)
+    if scp and "://" not in url:
+        host, path = scp.group("host"), scp.group("path")
+    else:
+        host, path = _host_of(url), _authority_and_path(url)[1]
+    if host.lower() not in _GITHUB_HOSTS:
+        return None
+    parts = [p for p in path.split("/") if p]
+    if len(parts) < 2:
+        return None
+    owner, repo = parts[0], parts[1]
+    if repo.lower().endswith(".git"):
+        repo = repo[:-4]
+    if not (_SEGMENT_RE.match(owner) and _SEGMENT_RE.match(repo)):
+        return None
+    return owner, repo
 
 
 def normalize_repo_url(url: str) -> str:
     """Canonicalise a GitHub repo reference to ``https://github.com/owner/repo``.
 
-    Accepts https, ssh (``git@github.com:owner/repo.git``) and tree/blob deep
-    links; strips embedded credentials and the ``.git`` suffix. A non-GitHub URL
-    is returned redacted-but-unchanged (still a usable source pointer); an empty
-    input yields ``""``.
+    Accepts https, ssh (``git@github.com:owner/repo.git`` and
+    ``ssh://git@github.com/…``) and tree/blob deep links; strips embedded
+    credentials and the ``.git`` suffix. A non-GitHub URL — including one that
+    merely *contains* ``github.com`` outside its host — is returned
+    redacted-but-unchanged (still a usable source pointer); an empty input
+    yields ``""``.
     """
     url = _as_str(url)
     if not url:
         return ""
     url = redact(url)  # scrub any https://token@… credentials first
-    m = _GITHUB_RE.search(url)
-    if m:
-        owner, repo = m.group(1), m.group(2)
+    hit = _github_owner_repo(url)
+    if hit:
+        owner, repo = hit
         return f"https://github.com/{owner}/{repo}"
     return url.rstrip("/")
 
