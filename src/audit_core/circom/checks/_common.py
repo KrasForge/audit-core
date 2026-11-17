@@ -15,6 +15,18 @@ CONSTRAINT_RE = re.compile(r"===|<==|==>")
 ASSIGN_RE = re.compile(r"<--|-->")
 
 
+def _signal_word(name: str) -> re.Pattern[str]:
+    """*name* as the template's own signal, not a component port.
+
+    A bare ``\\bname\\b`` also matched ``z.out`` and ``n2b.in``, so a
+    constraint on a subcomponent's port counted as binding the template's own
+    ``out`` / ``in`` (the two commonest signal names), which hid
+    under-constrained and public-binding findings. A match preceded by ``.``
+    is a port; one followed by ``.`` is a component of that name.
+    """
+    return re.compile(rf"(?<![.\w]){re.escape(name)}\b(?!\s*\.)")
+
+
 def constrains(body: str, name: str) -> bool:
     """Whether *body* contains a constraint statement mentioning *name*.
 
@@ -24,7 +36,7 @@ def constrains(body: str, name: str) -> bool:
     than the finding is worth. A statement that both constrains and mentions the
     signal is treated as constraining it.
     """
-    word = re.compile(rf"\b{re.escape(name)}\b")
+    word = _signal_word(name)
     for stmt in body.split(";"):
         if CONSTRAINT_RE.search(stmt) and word.search(stmt):
             return True
@@ -73,7 +85,7 @@ def statements(body: str) -> list[tuple[int, str]]:
 
 def mentions(text: str, names: set[str] | list[str]) -> set[str]:
     """The subset of *names* that appear as whole words in *text*."""
-    return {n for n in names if re.search(rf"\b{re.escape(n)}\b", text)}
+    return {n for n in names if _signal_word(n).search(text)}
 
 
 def component_types(body: str) -> dict[str, str]:

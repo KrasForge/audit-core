@@ -22,11 +22,18 @@ from audit_core.kernel import strip_noncode
 
 _PRAGMA_RE = re.compile(r"\bpragma\s+circom\s+([0-9][\w.]*)")
 _INCLUDE_RE = re.compile(r'\binclude\s+"([^"]+)"')
-_TEMPLATE_RE = re.compile(r"\btemplate\s+(\w+)\s*\(([^)]*)\)")
+#: `template T(n)`, plus the `parallel` / `custom` modifiers circom accepts
+#: between the keyword and the name. Without them in the pattern the modifier
+#: was captured as the name, the `(` then failed, and the template was skipped.
+_TEMPLATE_RE = re.compile(
+    r"\btemplate\s+(?:(?:parallel|custom)\s+)*(\w+)\s*\(([^)]*)\)")
 _FUNCTION_RE = re.compile(r"\bfunction\s+(\w+)\s*\(([^)]*)\)")
 #: `signal input a;`, `signal output c[4];`, `signal x;` (intermediate).
 _SIGNAL_RE = re.compile(
     r"\bsignal\s+(input|output)?\s*(?:\{[^}]*\}\s*)?([A-Za-z_]\w*)((?:\s*\[[^\]]*\])*)")
+#: Further names in a comma list after the first (`signal input a, b[2];`).
+#: Matched from the end of a `_SIGNAL_RE` hit; stops at `;` or an assignment.
+_SIGNAL_MORE_RE = re.compile(r"\s*,\s*([A-Za-z_]\w*)((?:\s*\[[^\]]*\])*)")
 #: `component main {public [a, b]} = Tmpl(...);` — the `{public [...]}` block is
 #: optional, and its absence is itself meaningful (every input stays private).
 _MAIN_RE = re.compile(
@@ -157,10 +164,18 @@ def parse_file(path: str, src: str) -> tuple[list[Template], list[str], list[str
             body=body, start=brace + 1)
         for sm in _SIGNAL_RE.finditer(body):
             kind = sm.group(1) or "intermediate"
+            line = _line_of(code, brace + 1 + sm.start())
             tmpl.signals.append(Signal(
-                name=sm.group(2), kind=kind,
-                line=_line_of(code, brace + 1 + sm.start()),
+                name=sm.group(2), kind=kind, line=line,
                 dims=(sm.group(3) or "").strip()))
+            # `signal input a, b;` declares both; recording only `a` left `b`
+            # invisible to every check, all of which filter on declared names.
+            pos = sm.end()
+            while (more := _SIGNAL_MORE_RE.match(body, pos)) is not None:
+                tmpl.signals.append(Signal(
+                    name=more.group(1), kind=kind, line=line,
+                    dims=(more.group(2) or "").strip()))
+                pos = more.end()
         templates.append(tmpl)
 
     functions = [m.group(1) for m in _FUNCTION_RE.finditer(code)]
