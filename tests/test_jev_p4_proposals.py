@@ -125,4 +125,4 @@ def test_an_agent_value_is_never_overwritten_by_a_prefill(keyed, tmp_path):
     }], output_dir=out)
     _prepare(tmp_path)  # a re-run of prepare
     f = json.loads((out / "findings.json").read_text())["findings"][0]
-    assert (f["severity"], f["lane"], f["needsPoc"]) == ("Low", "business-logic", False)
+    assert (f["severity"], f["lane"], f["needsPoc"]) == ("low", "business-logic", False)

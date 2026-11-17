@@ -44,8 +44,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
@@ -219,9 +219,44 @@ def _norm_file(path: str) -> str:
 
     Lanes cite the same file with different prefixes (``contracts/X.sol`` vs
     ``./contracts/X.sol`` vs an absolute path), so compare on the tail.
+
+    Returns the whole normalised path; which tail names which file is decided
+    per finding set by :func:`_canonical_files`. This used to return
+    ``p.rsplit("/", 2)[-1]``, the bare basename, so ``src/v1/Vault.sol`` and
+    ``src/v2/Vault.sol`` were one locus: a High only one lane reached in one of
+    them merged with an unrelated finding in the other, counted as a 2-lane
+    convergence, and never reached the refutation queue.
     """
-    p = str(path or "").replace("\\", "/").lstrip("./")
-    return p.rsplit("/", 2)[-1] if p else ""
+    parts = [
+        seg for seg in str(path or "").replace("\\", "/").split("/")
+        if seg and seg not in (".", "..")
+    ]
+    return "/".join(parts)
+
+
+def _canonical_files(paths: Iterable[str]) -> dict[str, str]:
+    """Map each normalised path to the one spelling of its file in this set.
+
+    A path whose segments are a suffix of exactly one longest path in the set
+    is that file (``X.sol``, ``contracts/X.sol`` and ``/abs/contracts/X.sol``
+    are one file). A path that is a suffix of two different longest paths
+    (``Vault.sol`` beside ``v1/Vault.sol`` and ``v2/Vault.sol``) names neither
+    for certain, so it stays its own locus rather than bridging the two.
+    """
+    split = {p: tuple(p.split("/")) for p in set(paths) if p}
+
+    def is_suffix(short: tuple[str, ...], long: tuple[str, ...]) -> bool:
+        return len(short) <= len(long) and long[len(long) - len(short):] == short
+
+    out: dict[str, str] = {}
+    for p, segs in split.items():
+        holders = [q for q, qs in split.items() if is_suffix(segs, qs)]
+        maximal = [
+            q for q in holders
+            if not any(r != q and is_suffix(split[q], split[r]) for r in holders)
+        ]
+        out[p] = maximal[0] if len(maximal) == 1 else p
+    return out
 
 
 def _as_int(v: object) -> int:
@@ -353,6 +388,8 @@ def cluster_findings(
     regex-and-window one.
     """
     rows = [_row_of(f, mechanisms) for f in findings if isinstance(f, dict)]
+    canon = _canonical_files(r.file for r in rows)
+    rows = [replace(r, file=canon.get(r.file, r.file)) for r in rows]
     # Group deterministically: file, then line, then id — so the same input
     # always yields the same clusters and the same representative.
     rows.sort(key=lambda r: (r.file, r.line, r.id))
@@ -733,10 +770,11 @@ def ask_convergence_questions(
     if not jev.enabled():
         return {}
     by_file: dict[str, list[tuple[_Row, dict]]] = {}
-    for f in findings:
-        if isinstance(f, dict) and str(f.get("id") or ""):
-            row = _row_of(f)
-            by_file.setdefault(row.file, []).append((row, f))
+    members_in = [(_row_of(f), f) for f in findings
+                  if isinstance(f, dict) and str(f.get("id") or "")]
+    canon = _canonical_files(r.file for r, _ in members_in)
+    for row, f in members_in:
+        by_file.setdefault(canon.get(row.file, row.file), []).append((row, f))
     reqs: list[tuple] = []
     plans: list[tuple[dict[str, str], dict[str, frozenset[str]]]] = []
     for file, members in by_file.items():

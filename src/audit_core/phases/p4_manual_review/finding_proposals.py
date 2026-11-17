@@ -43,10 +43,13 @@ from audit_core.models import (
     FindingProposalTasks,
 )
 from audit_core.phases.p4_manual_review.manual_findings import (
+    _bump_seq_floor,
     _load,
     _next_id,
     _save,
+    _seq_floor,
     _upsert_raw,
+    _validated_severity,
     add_suspicious_site,
 )
 from audit_core.runner import log
@@ -700,6 +703,13 @@ def _apply_finding_proposals_locked(
     # Work on the raw dicts so unknown per-finding keys survive — never rebuild
     # from the Finding dataclass. (#1924)
     findings_rows: list = list(raw.get("findings", []))
+    # The same monotonic id floor `add_finding` honours. This used to allocate
+    # with `_next_id("F-", findings_rows)` and save without carrying the floor
+    # forward, so an id the auditor had retired by deleting its finding was
+    # issued again here, to an unrelated proposal, and every stale reference to
+    # the old id silently pointed at the new bug (the #2428 defect, on the
+    # second write path into findings.json).
+    floor = _seq_floor(raw, "nextFindingSeq")
 
     # Dedup within-batch: the same finding / site touched twice in one apply
     # counts once (net insertions), keyed by finding id / site identity. (#1924)
@@ -726,6 +736,24 @@ def _apply_finding_proposals_locked(
             })
             continue
 
+        # Folded onto the ladder like every other write path. This used to
+        # store `str(p.get("severity"))` verbatim, so `Info` and `severe`
+        # reached p7 in findings.json, past the one fold #3450 put on the write
+        # side; and a site proposal's bad severity raised out of
+        # `add_suspicious_site` mid-batch, so the whole batch was lost after
+        # some of its sites had already been written. An unplaceable severity
+        # is now this proposal's skip reason, and the rest of the batch applies.
+        try:
+            severity = _validated_severity(str(p.get("severity", "") or "")) or ""
+        except ValueError as exc:
+            skipped.append({
+                "title": str(p.get("title", "") or ""),
+                "file": str(p.get("file", "") or ""),
+                "line": _as_int(p.get("line", 0)),
+                "reason": str(exc),
+            })
+            continue
+
         if p.get("kind") == "suspicious-site":
             file = str(p.get("file", ""))
             function = str(p.get("function", ""))
@@ -736,7 +764,7 @@ def _apply_finding_proposals_locked(
                 function=function,
                 reason=reason,
                 lane=str(p.get("lane", "")),
-                severity=str(p.get("severity", "")),
+                severity=severity,
                 hypothesis=str(p.get("hypothesis", "")),
                 riskCluster=str(p.get("riskCluster", "")),
             )
@@ -768,13 +796,13 @@ def _apply_finding_proposals_locked(
 
         fid = (
             (str(findings_rows[idx].get("id", "")) if idx is not None else "")
-            or _next_id("F-", findings_rows)
+            or _next_id("F-", findings_rows, floor)
         )
         fields = asdict(Finding(
             id=fid,
             lane=str(p.get("lane", "")),
             status=_STATUS_PROPOSED,
-            severity=str(p.get("severity", "")),
+            severity=severity,
             title=title,
             file=file,
             line=line,
@@ -790,7 +818,10 @@ def _apply_finding_proposals_locked(
         added_by_id[fid] = {"id": fid, "title": title, "file": file, "line": line,
                             **({"jev": match_jev} if match_jev else {})}
 
-    _save(findings_path, {**raw, "findings": findings_rows, "notes": raw.get("notes", "")})
+    _save(findings_path, {
+        **raw, "findings": findings_rows, "notes": raw.get("notes", ""),
+        "nextFindingSeq": _bump_seq_floor("F-", findings_rows, floor),
+    })
 
     added = list(added_by_id.values())
     sites_added = list(sites_by_key.values())

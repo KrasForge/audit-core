@@ -44,6 +44,7 @@ copied in two places is the same drift this file's history is made of.
 from __future__ import annotations
 
 import functools
+import inspect
 import json
 import os
 from collections.abc import Callable
@@ -430,6 +431,25 @@ def _validated_severity(severity: str | None) -> str | None:
     )
 
 
+def _checked_shard_fields(locked: Callable[..., object], output_dir: Path,
+                          kwargs: dict) -> dict:
+    """*kwargs* as the shard should store them, or raise what the merge would.
+
+    The shard branch used to store the lane's kwargs verbatim, so a value the
+    direct path rejects on the spot (a severity off the ladder, an argument the
+    recorder does not take) was accepted, reported back to the lane as
+    recorded, and only failed when ``merge_lane_shards`` replayed it -- after
+    the lane had finished and could no longer correct it. Checking here, with
+    the very recorder the merge replays through, gives the shard path the same
+    contract as the direct one: rejected at the call, never lost later.
+    """
+    inspect.signature(locked).bind(output_dir, **kwargs)  # TypeError, as the merge
+    out = dict(kwargs)
+    if "severity" in out:
+        out["severity"] = _validated_severity(out["severity"])  # type: ignore[arg-type]
+    return out
+
+
 def add_finding(
     output_dir: Path,
     *,
@@ -452,7 +472,8 @@ def add_finding(
         shard_path,
     )
 
-    record_to_shard(Path(output_dir), lane, KIND_FINDING, kwargs)
+    record_to_shard(Path(output_dir), lane, KIND_FINDING,
+                    _checked_shard_fields(_add_finding_locked, Path(output_dir), kwargs))
     rows = _shard_rows(Path(output_dir), lane, KIND_FINDING)
     return ManualFindings(
         findings=_rows_to_models(rows, Finding),
@@ -578,7 +599,8 @@ def add_suspicious_site(
         record_to_shard,
     )
 
-    record_to_shard(Path(output_dir), lane, KIND_SITE, kwargs)
+    record_to_shard(Path(output_dir), lane, KIND_SITE,
+                    _checked_shard_fields(_add_suspicious_site_locked, Path(output_dir), kwargs))
     return SuspiciousSites(sites=_rows_to_models(
         _shard_rows(Path(output_dir), lane, KIND_SITE), SuspiciousSite))
 
@@ -680,7 +702,9 @@ def promote_to_exploit_candidate(
         record_to_shard,
     )
 
-    record_to_shard(Path(output_dir), lane, KIND_CANDIDATE, kwargs)
+    record_to_shard(
+        Path(output_dir), lane, KIND_CANDIDATE,
+        _checked_shard_fields(_promote_to_exploit_candidate_locked, Path(output_dir), kwargs))
     return ReviewExploitCandidates(candidates=_rows_to_models(
         _shard_rows(Path(output_dir), lane, KIND_CANDIDATE), ReviewExploitCandidate))
 
@@ -749,7 +773,9 @@ def add_untested_invariant(
         record_to_shard,
     )
 
-    record_to_shard(Path(output_dir), lane, KIND_INVARIANT, kwargs)
+    record_to_shard(
+        Path(output_dir), lane, KIND_INVARIANT,
+        _checked_shard_fields(_add_untested_invariant_locked, Path(output_dir), kwargs))
     return UntestedInvariants(invariants=_rows_to_models(
         _shard_rows(Path(output_dir), lane, KIND_INVARIANT), UntestedInvariant))
 

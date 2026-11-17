@@ -120,8 +120,19 @@ def clean_fields(fields: Mapping[str, object]) -> dict:
 
 
 def next_local_id(existing: Sequence[ShardRecord]) -> str:
-    """The next shard-local key.  Scoped to one shard, so no coordination."""
-    return f"{LOCAL_PREFIX}{len(existing) + 1:03d}"
+    """The next shard-local key.  Scoped to one shard, so no coordination.
+
+    One past the highest key present, not ``len + 1``: a merge now rewrites a
+    shard down to its failed records, so a shard can hold ``L-003`` alone, and
+    counting would mint a second ``L-002`` beside a promotion that may already
+    name the first.
+    """
+    highest = len(existing)
+    for r in existing:
+        suffix = r.localId[len(LOCAL_PREFIX):] if r.localId.startswith(LOCAL_PREFIX) else ""
+        if suffix.isdigit():
+            highest = max(highest, int(suffix))
+    return f"{LOCAL_PREFIX}{highest + 1:03d}"
 
 
 def shard_to_dict(shard: LaneShard) -> dict:
@@ -388,6 +399,22 @@ def _record_one(
     return _allocated_id(record.kind, result, kwargs), ""
 
 
+def _retained(record: ShardRecord, local_to_id: Mapping[str, str]) -> ShardRecord:
+    """A failed *record* as it is kept for the next merge.
+
+    A promotion's ``findingId`` is rewritten to the real id when this merge
+    already allocated it: the shard-local key only means something inside the
+    shard that minted it, and the finding it named has left that shard.
+    """
+    if record.kind != KIND_CANDIDATE:
+        return record
+    fields = dict(record.fields)
+    ref = resolve_finding_ref(fields.get("findingId"), local_to_id)
+    if ref:
+        fields["findingId"] = ref
+    return ShardRecord(kind=record.kind, localId=record.localId, fields=fields)
+
+
 def merge_lane_shards(
     output_dir: Path, *, clear: bool = True,
 ) -> LaneShardMerge:
@@ -414,6 +441,9 @@ def merge_lane_shards(
     counts = dict.fromkeys(KINDS, 0)
     errors: list[str] = []
     summaries: list[LaneShardSummary] = []
+    #: Per shard path, the records that did NOT replay. Kept so ``clear`` can
+    #: leave exactly those on disk.
+    failed_by_path: dict[str, list[ShardRecord]] = {}
 
     for shard in ordered:
         # Shard-scoped, deliberately rebuilt per shard: every shard numbers its
@@ -429,6 +459,8 @@ def merge_lane_shards(
                 allocated, error = _record_one(out, record, local_to_id)
                 if error:
                     errors.append(f"{shard.lane}/{shard.writer} {record.localId}: {error}")
+                    failed_by_path.setdefault(shard.path, []).append(
+                        _retained(record, local_to_id))
                     continue
                 if allocated and record.localId:
                     local_to_id[record.localId] = allocated
@@ -443,9 +475,24 @@ def merge_lane_shards(
         ))
 
     if clear:
+        # Only what replayed is removed. This used to unlink every shard it had
+        # read, including one whose records had just failed to replay, so a
+        # record rejected here (a severity off the ladder, say) was reported
+        # once in `errors` and then deleted with its shard: the next merge saw
+        # `no-shards` and the lane's finding was gone with nothing left to fix
+        # and re-merge. A shard that replayed in full is unlinked; one that did
+        # not is rewritten to hold only its failed records, so a re-merge after
+        # the fix retries those and does not double-record the rest.
         for shard in ordered:
+            failed = failed_by_path.get(shard.path)
             try:
-                Path(shard.path).unlink()
+                if failed:
+                    _write_shard(Path(shard.path), LaneShard(
+                        lane=shard.lane, writer=shard.writer,
+                        records=tuple(failed), path=shard.path,
+                    ))
+                else:
+                    Path(shard.path).unlink()
             except OSError:
                 pass
 
@@ -470,6 +517,11 @@ def merge_lane_shards(
             )
         if errors:
             notes += f". {len(errors)} record(s) failed to replay"
+            if clear:
+                notes += (
+                    " and were kept in their lane shard for a re-merge once "
+                    "fixed"
+                )
 
     log(PHASE, notes)
     return LaneShardMerge(
