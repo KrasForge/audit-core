@@ -28,9 +28,19 @@ _TARGET = _REPO_ROOT / "src" / "audit_core" / "phase_surface.py"
 # verifies every entry against the live parser, so an entry that goes stale
 # fails here rather than silently recording a phase-gate run under a name the
 # table does not contain.
+#
+# This is the ONE copy. It is emitted into the generated module as
+# ``CLI_NAME_MAP`` and `tests/test_cli_mcp_parity.py` imports it from there; the
+# two used to be hand-kept twins, and they drifted. The generator's copy lacked
+# the four invariant-expression pairs, so `invariant-expressions-apply` and its
+# siblings resolved to no ledger key and running them from the CLI recorded
+# nothing — p2/p4 stayed open after the work was done. Both copies also mapped
+# `tools_report` to `doctor`, which is the cross-artefact consistency LINTER: the
+# real equivalent `audit-core tools` could never close p0, while an unrelated
+# `doctor` run would have closed it.
 _NAME_MAP: dict[str, str] = {
     "export_sarif": "sarif",
-    "tools_report": "doctor",
+    "tools_report": "tools",
     "build_targets": "targets",
     "economic_attack_paths": "economic-paths",
     "known_exploit_matching": "known-exploits",
@@ -41,6 +51,13 @@ _NAME_MAP: dict[str, str] = {
     "message_lifecycle_analysis": "message-lifecycle",
     "oapp_integration_misuse_analysis": "oapp-integration-misuse",
     "promote_to_exploit_candidate": "promote-candidate",
+    # prepare/apply handshake pairs are `<thing>-prepare` / `<thing>-apply`.
+    "prepare_invariant_expressions": "invariant-expressions-prepare",
+    "apply_invariant_expressions": "invariant-expressions-apply",
+    "prepare_untested_invariant_expressions":
+        "untested-invariant-expressions-prepare",
+    "apply_untested_invariant_expressions":
+        "untested-invariant-expressions-apply",
     "prepare_severity_decisions": "severity-decisions-prepare",
     "apply_severity_decisions": "severity-decisions-apply",
     "prepare_author_fields": "author-fields-prepare",
@@ -116,6 +133,56 @@ from __future__ import annotations
 '''
 
 
+_RERUN_NOTE = """#: MCP tool → ``(cli_subcommand, repo_slot, takes_output_dir, needs)``: how to
+#: re-run that tool from a fresh interpreter. ``cli_subcommand`` is ``""`` for
+#: an MCP-only tool. ``repo_slot`` says where the repo goes: ``positional``,
+#: a flag (``--repo``, ``--program``), ``output`` when the one positional is the
+#: audit-output directory itself, or ``none``. ``needs`` names every other
+#: required input, which a defect record does not carry.
+#:
+#: `tool_defects.rerun_command` used to derive the argv by swapping ``_`` for
+#: ``-`` and appending the repo, which is right for most tools and produced a
+#: command that exits 2 for every tool named differently on the CLI
+#: (`known_exploit_matching` is `known-exploits`) or shaped differently
+#: (`pack_bridge` is `pack-bridge <pack> --program <repo>`) — on the one path
+#: CLAUDE.md requires for re-running a mid-run fix. Read off the live parser
+#: here, so the shape cannot drift from the command it describes."""
+
+
+def _rerun_shape(sp: argparse.ArgumentParser) -> tuple[str, bool, tuple[str, ...]]:
+    """``(repo_slot, takes_output_dir, needs)`` for one CLI subparser."""
+    positional = [
+        a for a in sp._actions
+        if not a.option_strings and a.nargs not in ("?", "*")
+        and a.dest != argparse.SUPPRESS
+    ]
+    flags = {o for a in sp._actions for o in a.option_strings}
+    required_flags = [
+        a.option_strings[0] for a in sp._actions if a.option_strings and a.required]
+    takes_output_dir = "--output-dir" in flags
+    needs: list[str] = []
+    # `validate` / `sarif` take the audit-output directory itself as an
+    # OPTIONAL positional defaulting to a cwd-relative `audit-output`, so it
+    # must be passed explicitly or the re-run reads the wrong tree.
+    output_positional = [
+        a for a in sp._actions if not a.option_strings and a.dest == "output"]
+    if output_positional and not positional:
+        slot = "output"
+    elif positional and positional[0].dest == "repo":
+        slot = "positional"
+        needs += [a.dest for a in positional[1:]]
+    else:
+        needs += [a.dest for a in positional]
+        if "--program" in required_flags:
+            slot = "--program"
+        elif "--repo" in flags:
+            slot = "--repo"
+        else:
+            slot = "none"
+    needs += [f for f in required_flags if f != slot]
+    return slot, takes_output_dir, tuple(needs)
+
+
 def _phase_of_group(group: str) -> str:
     """``p3-scan:erc`` → ``p3``; a phase group is already its own phase."""
     return group.split("-", 1)[0]
@@ -128,7 +195,8 @@ def _build() -> str:
     from audit_core.mcp_server import _ALL_TOOLS
 
     parser = build_parser()
-    cli_names = set(_subparser_action(parser).choices)
+    cli_parsers = _subparser_action(parser).choices
+    cli_names = set(cli_parsers)
 
     from audit_core.phases.p3_automated_triage.scan_all import registered_tools
 
@@ -175,7 +243,33 @@ def _build() -> str:
             f"tool: {', '.join(orphans)}"
         )
 
-    out = [_HEADER, "TOOLS: tuple[tuple[str, str, str], ...] = ("]
+    rerun: list[str] = []
+    for tool in sorted(_ALL_TOOLS):
+        cli = _NAME_MAP.get(tool, tool.replace("_", "-"))
+        if cli not in cli_names:
+            rerun.append(f'    "{tool}": ("", "", False, ()),')
+            continue
+        slot, takes_out, needs = _rerun_shape(cli_parsers[cli])
+        quoted = [f'"{n}"' for n in needs]
+        needs_src = (
+            "()" if not quoted
+            else f"({quoted[0]},)" if len(quoted) == 1
+            else "(" + ", ".join(quoted) + ")")
+        rerun.append(f'    "{tool}": ("{cli}", "{slot}", {takes_out}, {needs_src}),')
+
+    out = [_HEADER]
+    out.append("#: MCP tool → CLI subcommand, where the two names differ by more than the")
+    out.append("#: underscore/dash swap. The single copy: the parity test imports it.")
+    out.append("CLI_NAME_MAP: dict[str, str] = {")
+    out += [f'    "{t}": "{c}",' for t, c in sorted(_NAME_MAP.items())]
+    out.append("}")
+    out.append("")
+    out.append(_RERUN_NOTE)
+    out.append("RERUN_SHAPE: dict[str, tuple[str, str, bool, tuple[str, ...]]] = {")
+    out += rerun
+    out.append("}")
+    out.append("")
+    out.append("TOOLS: tuple[tuple[str, str, str], ...] = (")
     out += [f'    ("{t}", "{c}", "{p}"),' for t, c, p in rows]
     out.append(")")
     out.append("")

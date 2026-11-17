@@ -20,47 +20,15 @@ import pytest
 
 from audit_core.cli import _subparser_action, build_parser
 from audit_core.mcp_server import mcp
+from audit_core.phase_surface import CLI_NAME_MAP
 
 # MCP tool → CLI subcommand, where the two names differ by more than
-# underscore/dash. Each entry is a real command, just named for its surface.
-_NAME_MAP: dict[str, str] = {
-    "export_sarif": "sarif",
-    "tools_report": "doctor",
-    "build_targets": "targets",
-    "economic_attack_paths": "economic-paths",
-    # `erc_compliance` and `storage_layout_diff` used to be mapped onto
-    # similar-sounding but *different* commands — `erc-compliance-diff` (only the
-    # spelling differed) and `storage-layout-viz` (a genuinely different tool
-    # that visualizes one layout rather than diffing two). Both now have their
-    # documented CLI spelling, so the default `_`→`-` mapping applies. (#2725)
-    "known_exploit_matching": "known-exploits",
-    "vm_semantic_diff": "vm-diff",
-    "scenario_harness_generator": "scenario-harness",
-    "assumption_liveness_analysis": "assumption-liveness",
-    "config_interaction_analysis": "config-interaction",
-    "message_lifecycle_analysis": "message-lifecycle",
-    "oapp_integration_misuse_analysis": "oapp-integration-misuse",
-    "promote_to_exploit_candidate": "promote-candidate",
-    # prepare/apply handshake pairs are `<thing>-prepare` / `<thing>-apply`.
-    "prepare_invariant_expressions": "invariant-expressions-prepare",
-    "apply_invariant_expressions": "invariant-expressions-apply",
-    "prepare_untested_invariant_expressions":
-        "untested-invariant-expressions-prepare",
-    "apply_untested_invariant_expressions":
-        "untested-invariant-expressions-apply",
-    "prepare_severity_decisions": "severity-decisions-prepare",
-    "apply_severity_decisions": "severity-decisions-apply",
-    "prepare_author_fields": "author-fields-prepare",
-    "apply_author_field_proposals": "author-fields-apply",
-    "prepare_refutations": "refutations-prepare",
-    "apply_refutations": "refutations-apply",
-    "prepare_rootcause_verdicts": "rootcause-verdicts-prepare",
-    "apply_rootcause_verdicts": "rootcause-verdicts-apply",
-    "prepare_finding_proposals": "finding-proposals-prepare",
-    "apply_finding_proposals": "finding-proposals-apply",
-    "prepare_report_writeups": "report-writeups-prepare",
-    "apply_report_writeups": "report-writeups-apply",
-}
+# underscore/dash. Imported from the generated phase surface rather than kept
+# here: this file and `scripts/gen_phase_surface.py` each held a hand copy, the
+# generator's lacked the four invariant-expression pairs (so those CLI runs
+# were never ledgered), and both mapped `tools_report` to `doctor` — the
+# consistency linter, not the tool report, which is `tools`. One copy now.
+_NAME_MAP: dict[str, str] = CLI_NAME_MAP
 
 # MCP tools that deliberately have no CLI subcommand. Each needs a reason —
 # an entry here is a recorded decision; anything else is drift.
@@ -238,7 +206,13 @@ _CLI_ONLY: dict[str, str] = {
                     "filesystem setup, not a pipeline phase",
     "manifest": "(re)generates run-manifest.json for an existing output tree",
     "config": "prints the resolved .audit-core.toml; the MCP server has load_config",
-    "tools": "alias of `doctor`, which maps to the tools_report MCP tool",
+    # This entry used to be `tools`, described as "alias of `doctor`, which
+    # maps to the tools_report MCP tool". Neither half was true: `tools` IS the
+    # tool report, and `doctor` is the cross-artefact consistency linter — a
+    # different parser — so the false alias let `doctor` close p0's
+    # `tools_report` in the ledger while `tools` never could.
+    "doctor": "cross-artefact consistency linter over a finished run's "
+              "artefacts; the MCP surface checks artefacts with `validate`",
     "run": "the CLI's own phase composer; the MCP surface has run_pipeline",
     "monitor-derive": "second spelling of `monitoring-setup` (same handler), "
                       "which has the monitoring_setup MCP tool",

@@ -604,6 +604,7 @@ def _cmd_phase_waive(args: argparse.Namespace) -> None:
 def _cmd_record_tool_defect(args: argparse.Namespace) -> None:
     from audit_core.phase_closure import _now
     from audit_core.tool_defects import (
+        NoCliRerun,
         ToolDefect,
         framework_rev,
         record_defect,
@@ -669,13 +670,18 @@ def _cmd_record_tool_defect(args: argparse.Namespace) -> None:
         at=_now(),
     )
     record_defect(output_dir, defect)
-    print(json.dumps({
-        "recorded": defect.to_dict(),
-        "rerunCommand": " ".join(
-            rerun_command(args.tool, str(args.repo), str(output_dir))),
-        "issues": [{"severity": s, "message": m}
-                   for s, m in validation_issues(output_dir)],
-    }, indent=2))
+    # Recorded either way; only the re-run hint can be refused, and a refusal
+    # says why instead of printing an argv that exits 2. (see `rerun_command`)
+    out: dict = {"recorded": defect.to_dict()}
+    try:
+        out["rerunCommand"] = " ".join(
+            rerun_command(args.tool, str(args.repo), str(output_dir)))
+    except NoCliRerun as exc:
+        out["rerunCommand"] = ""
+        out["rerunRefused"] = str(exc)
+    out["issues"] = [{"severity": s, "message": m}
+                     for s, m in validation_issues(output_dir)]
+    print(json.dumps(out, indent=2))
 
 
 def _stamped(

@@ -207,16 +207,64 @@ def server_is_stale() -> bool:
     return bool(mine and disk and mine != disk)
 
 
+class NoCliRerun(ValueError):
+    """*tool* cannot be re-run from a defect record alone.
+
+    Either it has no CLI subcommand (an MCP session control), or its subcommand
+    needs an input the record does not carry (`pack_bridge` needs the pack name,
+    `add_finding` the finding). The message says which, and what to run by hand.
+    """
+
+
 def rerun_command(tool: str, repo: str, output_dir: str | None = None) -> list[str]:
     """The argv that re-runs *tool* against current on-disk source. Pure.
 
     A fresh interpreter, so the fix is actually loaded. *tool* is the MCP
-    snake_case name; the CLI's mirrored subcommand is the same name in
-    dash-case, which CLI/MCP parity guarantees exists.
+    snake_case name. The CLI spelling and argv shape come from the generated
+    ``phase_surface.RERUN_SHAPE``, read off the live parser: the old rule — the
+    same name in dash-case, repo positional — exited 2 with ``invalid choice``
+    for every tool named differently on the CLI (`known_exploit_matching` is
+    `known-exploits`, `export_sarif` is `sarif`), and for `pack_bridge`, whose
+    repo goes in ``--program``. That is the one path CLAUDE.md requires for
+    re-running a mid-run fix, so a wrong argv there leaves the fix unverifiable.
+
+    A name the table does not know (a pack subcommand, say) keeps the dash-case
+    rule. Raises :class:`NoCliRerun` rather than return an argv that cannot run.
     """
-    argv = ["python", "-m", "audit_core.cli",
-            str(tool or "").strip().replace("_", "-"), str(repo)]
-    if output_dir:
+    from audit_core.phase_surface import RERUN_SHAPE
+
+    name = str(tool or "").strip()
+    shape = RERUN_SHAPE.get(name)
+    if shape is None:
+        argv = ["python", "-m", "audit_core.cli", name.replace("_", "-"), str(repo)]
+        if output_dir:
+            argv += ["--output-dir", str(output_dir)]
+        return argv
+    cli, slot, takes_output_dir, needs = shape
+    if not cli:
+        raise NoCliRerun(
+            f"{name} has no CLI subcommand (it is MCP-only), so it cannot be "
+            f"re-run in a fresh interpreter; restart the MCP server and call it "
+            f"again there")
+    if needs:
+        raise NoCliRerun(
+            f"`{cli}` needs {', '.join(needs)} as well as the repo, and a defect "
+            f"record does not carry them; re-run it by hand as "
+            f"`python -m audit_core.cli {cli} …` (see `{cli} --help`)")
+    argv = ["python", "-m", "audit_core.cli", cli]
+    if slot == "positional":
+        argv.append(str(repo))
+    elif slot == "output":
+        # `validate` / `sarif` take the output root as an optional positional
+        # whose default is cwd-relative, so name it even when the caller did
+        # not: the default root for *repo*, same rule every other tool uses.
+        from audit_core.output_location import default_output_dir
+
+        argv.append(str(output_dir or default_output_dir(Path(repo))))
+        return argv
+    elif slot.startswith("--"):
+        argv += [slot, str(repo)]
+    if output_dir and takes_output_dir:
         argv += ["--output-dir", str(output_dir)]
     return argv
 

@@ -9287,6 +9287,7 @@ def record_tool_defect(
     """
     from audit_core.phase_closure import _now
     from audit_core.tool_defects import (
+        NoCliRerun,
         ToolDefect,
         framework_rev,
         record_defect,
@@ -9343,13 +9344,22 @@ def record_tool_defect(
     )
     record_defect(o, defect)
     issues = validation_issues(o)
+    # The defect is recorded either way; only the re-run hint can be refused.
+    # An argv that exits 2 with `invalid choice` used to be handed back here for
+    # every tool named differently on the CLI. (see `rerun_command`)
+    try:
+        rerun_cmd, rerun_refused = " ".join(rerun_command(tool, repo, output_dir)), ""
+    except NoCliRerun as exc:
+        rerun_cmd, rerun_refused = "", str(exc)
     out: dict = {
         "recorded": defect.to_dict(),
         "defectCount": len(load_tool_defects(o).get("defects") or []),
-        "rerunCommand": " ".join(rerun_command(tool, repo, output_dir)),
+        "rerunCommand": rerun_cmd,
         "serverRestartRequired": stale,
         "issues": [{"severity": s, "message": m} for s, m in issues],
     }
+    if rerun_refused:
+        out["rerunRefused"] = rerun_refused
     if stale:
         out["note"] = (
             "This MCP server is running the PRE-FIX modules and will keep "
@@ -9787,9 +9797,20 @@ def _record_phase_run(name: str, arguments: dict, result: object = None) -> None
     # An analyzer whose own runs failed does not account for the tool: the phase
     # stays open until it is re-run or the gap is waived. (#3311)
     status = status_after_run(key, output_dir)
-    if status == "ran" and isinstance(result, dict) and str(
-        result.get("skippedReason") or ""
-    ).strip():
+    # The same rule the CLI recorder applies: a run that decided nothing is a
+    # skip. This used to test only `result["skippedReason"]` at the TOP level,
+    # which under `AUDIT_CORE_MCP_TERSE` (this repo's default) is nested in
+    # `summary` — so `halmos_check` with no cheatcodes recorded `skipped` in
+    # full mode and on the CLI, and `ran` in terse mode, closing p5 as clean.
+    # `undecided_reason` reads the artifact-write decisions as well as the
+    # return, so it does not depend on how the return was shaped.
+    undecided = undecided_reason(result)
+    if not undecided and isinstance(result, dict) and isinstance(
+            result.get("summary"), dict):
+        # A terse digest of a tool that never went through `_write_and_return`
+        # carries its own skip only in the summary.
+        undecided = undecided_reason(result["summary"])
+    if status == "ran" and undecided:
         status = "skipped"
     spec = next((s for s in PHASE_INPUTS.values() if s.mcp_tool == key), None)
     reason = ""
@@ -9807,7 +9828,7 @@ def _record_phase_run(name: str, arguments: dict, result: object = None) -> None
                 str(u) for u in report.unmet) if report.unmet else ""
     try:
         record_run(output_dir, key, via="mcp", status=status, reason=reason,
-                   undecided=undecided_reason(result))
+                   undecided=undecided)
     except OSError:
         pass
 
