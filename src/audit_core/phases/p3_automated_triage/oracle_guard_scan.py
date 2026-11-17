@@ -30,6 +30,9 @@ from ._solparse import strip_noncode
 # A Chainlink price read.
 _CHAINLINK_READ = re.compile(
     r"\b(?:latestRoundData|latestAnswer|getRoundData|latestRound)\s*\(")
+# The read regex also matches the interface *declaration* of the same name;
+# this recognises the `function` keyword immediately before it.
+_DECL_PREFIX = re.compile(r"\bfunction\s+$")
 # Tokens that indicate a min / max bound comparison is present in the file.
 # Matched case-insensitively with a \w* prefix/suffix (the same shape as
 # oracle_scan._STALE_GUARD_RE), because the old \b-anchored case-sensitive
@@ -93,7 +96,13 @@ def find_oracle_guard_issues(
         # one. strip_noncode blanks noncode while preserving offsets, so the
         # line/snippet lookups below stay correct.
         text = strip_noncode(text)
-        reads = list(_CHAINLINK_READ.finditer(text))
+        # A `function latestRoundData()` *declaration* is not a read. Counting it
+        # made a vendored interface-only file (`interfaces/AggregatorV3Interface.sol`)
+        # report both shapes with no consumer anywhere, and in a file that declares
+        # the interface beside its consumer it anchored the finding at the
+        # interface line rather than at the read an auditor has to look at.
+        reads = [m for m in _CHAINLINK_READ.finditer(text)
+                 if not _DECL_PREFIX.search(text, max(0, m.start() - 64), m.start())]
         if not reads:
             continue
         # The guard checks below are file-scoped, so every read shares the same

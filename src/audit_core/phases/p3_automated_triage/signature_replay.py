@@ -239,20 +239,27 @@ def _is_internal(header: str) -> bool:
     return bool(_INTERNAL_VIS_RE.search(header))
 
 
-def _func_bodies(text: str) -> list[tuple[str, str, int, str]]:
+def _func_bodies(
+    text: str, view: str | None = None,
+) -> list[tuple[str, str, int, str]]:
     """``(name, body, 1-based line, header)`` for each function definition.
 
     ``header`` is the text between the parameter-list ``(`` and the body ``{`` —
     it carries the visibility / mutability / returns clause, so a caller can tell
     a public entry point from an internal helper.
+
+    Structure (headers, braces) is read from *text*; when *view* is given — a
+    same-length copy of it, e.g. one that still carries string literals — the
+    returned body and header are sliced from *view* at the same offsets.
     """
+    src = text if view is None else view
     out: list[tuple[str, str, int, str]] = []
     for m in _FUNC_RE.finditer(text):
         brace = text.find("{", m.end())
         semi = text.find(";", m.end())
         if brace == -1 or (semi != -1 and semi < brace):
             continue
-        header = text[m.end():brace]
+        header = src[m.end():brace]
         depth, j = 0, brace
         while j < len(text):
             if text[j] == "{":
@@ -263,7 +270,7 @@ def _func_bodies(text: str) -> list[tuple[str, str, int, str]]:
                     break
             j += 1
         out.append(
-            (m.group(1), text[brace:j + 1], text.count("\n", 0, m.start()) + 1, header))
+            (m.group(1), src[brace:j + 1], text.count("\n", 0, m.start()) + 1, header))
     return out
 
 
@@ -277,6 +284,14 @@ def find_signature_issues(sources: list[tuple[str, str]]) -> list[SignatureIssue
         # reads as evidence; strip_noncode preserves length/offsets, so every
         # reported line stays correct.
         text = strip_noncode(raw, strings=False)
+        # …but decide *where* ecrecover is called on code alone. Gating on the
+        # string-preserving copy made `emit Log("ecrecover(hash, v, r, s)", x)`
+        # an ecrecover function and minted four high findings (missing-chainid /
+        # -nonce / -deadline, unchecked-ecrecover) for a contract that verifies
+        # no signature. Function structure is read from the same code-only copy,
+        # so a `function f(` inside a string cannot fabricate a header either;
+        # the bodies handed to the evidence checks still carry their strings.
+        code = strip_noncode(raw)
         # chainId is usually in a DOMAIN_SEPARATOR built elsewhere, so check
         # file-wide; nonce and deadline are consumed in the verifying function.
         has_chainid = bool(_CHAINID_RE.search(text))
@@ -288,8 +303,9 @@ def find_signature_issues(sources: list[tuple[str, str]]) -> list[SignatureIssue
         if has_chainid:
             engine.add_fact("chainid", ("f",))
         fn_meta: dict[str, tuple[str, int]] = {}
-        for name, body, line, header in _func_bodies(text):
-            if not _ECRECOVER_RE.search(body):
+        for (name, body, line, header), (_n, code_body, _l, _h) in zip(
+                _func_bodies(code, view=text), _func_bodies(code), strict=True):
+            if not _ECRECOVER_RE.search(code_body):
                 continue
             # An internal recover-helper whose only job is to return the ecrecover
             # result, with that return compared against an expected signer at a
@@ -367,7 +383,7 @@ def find_signature_issues(sources: list[tuple[str, str]]) -> list[SignatureIssue
         # no low-s bound is enforced, a reshaped signature keys differently and
         # replays. Gated on all three so a nonce- or message-hash-keyed guard, or
         # one with an explicit s-bound / OZ ECDSA, stays silent.
-        if _ECRECOVER_RE.search(text) and not _LOW_S_GUARD_RE.search(text):
+        if _ECRECOVER_RE.search(code) and not _LOW_S_GUARD_RE.search(text):
             key = _SIG_AS_KEY_RE.search(text) or _SIG_RAW_KEY_RE.search(text)
             if key:
                 issues.append(SignatureIssue(

@@ -61,10 +61,15 @@ NO_CIRCUIT_REASON = (
     "has nothing to read here. Not applicable, not clean.")
 
 
-def _annotate_circuit_coverage(runs: list[dict], repo: Path) -> None:
+def _annotate_circuit_coverage(
+    runs: list[dict], repo: Path | None, count: int | None = None,
+) -> None:
     from audit_core.phases.p1_fingerprinting.fork_delta import iter_circuit_paths
 
-    count = sum(1 for p in iter_circuit_paths(repo) if p.suffix == ".circom")
+    if count is None:
+        if repo is None:
+            return
+        count = sum(1 for p in iter_circuit_paths(repo) if p.suffix == ".circom")
     for run in runs:
         run["analysedTargets"] = count
         run["totalTargets"] = count
@@ -76,6 +81,7 @@ def _annotate_circuit_coverage(runs: list[dict], repo: Path) -> None:
 
 def annotate_source_coverage(
     runs: list[dict], repo: Path | None, sources_analysed: int | None = None,
+    circuits_analysed: int | None = None,
 ) -> list[dict]:
     """Stamp corpus size onto *runs*, and fail loudly when the corpus was empty.
 
@@ -88,19 +94,37 @@ def annotate_source_coverage(
 
     Populating the count is the general defence: any future enumeration bug shows
     up as ``analysedTargets: 0`` rather than as a pass. (#3341)
+
+    The recount (no explicit count) re-enumerates the repo *without* the
+    engagement scope, while ``scan_all`` scans the scope-filtered corpus. So a
+    scope that excluded every file stamped ``status: ok, analysedTargets: N`` on
+    passes that read nothing -- the exact clean-looking empty run this function
+    exists to prevent -- and an ``inScope``-widened ``lib/`` file was scanned but
+    not counted. A producer that knows what it read passes the count; a row
+    already stamped with one is then left alone by a later recount (the MCP
+    registrar's :func:`annotate_changed_runs`), rather than overwritten with the
+    unscoped number.
     """
-    if repo is None and sources_analysed is None:
+    if repo is None and sources_analysed is None and circuits_analysed is None:
         return runs
     circuit_runs = [r for r in runs if _tool_of(r) in CIRCUIT_CORPUS_TOOLS]
-    if circuit_runs and repo is not None:
-        _annotate_circuit_coverage(circuit_runs, Path(repo))
+    if circuits_analysed is None:
+        circuit_runs = [r for r in circuit_runs if not _stamped(r)]
+    if circuit_runs:
+        _annotate_circuit_coverage(
+            circuit_runs, Path(repo) if repo is not None else None,
+            circuits_analysed)
     runs_sol = [r for r in runs if _tool_of(r) not in CIRCUIT_CORPUS_TOOLS]
+    if sources_analysed is None:
+        runs_sol = [r for r in runs_sol if not _stamped(r)]
     if not runs_sol:
         return runs
     if sources_analysed is None:
+        if repo is None:
+            return runs
         from audit_core.phases.p1_fingerprinting.fork_delta import iter_source_paths
 
-        sources_analysed = len(iter_source_paths(Path(repo)))  # type: ignore[arg-type]
+        sources_analysed = len(iter_source_paths(Path(repo)))
     for run in runs_sol:
         run["analysedTargets"] = sources_analysed
         run["totalTargets"] = sources_analysed
@@ -114,6 +138,11 @@ def annotate_source_coverage(
             if not run.get("coverageLimitation"):
                 run["coverageLimitation"] = EMPTY_CORPUS_NOTE
     return runs
+
+
+def _stamped(run: Any) -> bool:
+    """Whether *run* already carries a corpus count from the producer itself."""
+    return isinstance(run, dict) and run.get("analysedTargets") is not None
 
 
 def _tool_of(run: Any) -> str:

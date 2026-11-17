@@ -266,12 +266,46 @@ def _checked_downstream(text: str, call_pos: int, var: str) -> bool:
         after) is not None
 
 
+#: Calldata arguments that encode no function call at all.
+_EMPTY_CALLDATA_RE = re.compile(
+    r"""\s*(?:""|''|hex""|hex''|new\s+bytes\s*\(\s*0\s*\)"""
+    r"""|bytes\s*\(\s*(?:""|'')\s*\))\s*""")
+
+
+def _empty_calldata(raw: str, text: str, open_pos: int) -> bool:
+    """Whether the `.call` whose `(` or `{` sits at *open_pos* is a value send
+    with no calldata.
+
+    *text* is the comment/string-stripped copy of *raw* (same offsets) and is
+    used for bracket matching; the argument itself is read from *raw*.
+    """
+    if open_pos >= len(text):
+        return False
+    pos = open_pos
+    if text[pos] != "{":
+        return False     # no call options, so no value: not a value send
+    opts_end = _match(text, pos, "{", "}")
+    # Only a *value* send is exempt. A bare `t.call("")` or a gas-only
+    # `t.call{gas: g}("")` moves nothing, and the seed benchmark labels both as
+    # arbitrary-call; the payout idiom this exemption exists for always names
+    # a value.
+    if not re.search(r"\bvalue\s*:", text[pos:opts_end]):
+        return False
+    pos = opts_end + 1
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    if pos >= len(text) or text[pos] != "(":
+        return False
+    close = _match(text, pos, "(", ")")
+    return _EMPTY_CALLDATA_RE.fullmatch(raw[pos + 1:close]) is not None
+
+
 def find_lowlevel_issues(sources: list[tuple[str, str]]) -> list[LowLevelIssue]:
     """Flag unchecked low-level calls, calls to caller-controlled targets, and the
     two statically-detectable router / approval-exposure shapes (class 31)."""
     issues: list[LowLevelIssue] = []
-    for path, text in sources:
-        text = strip_noncode(text)
+    for path, raw in sources:
+        text = strip_noncode(raw)
         # A contract that pulls approved funds custodies third-party allowances;
         # combined with an arbitrary call, crafted calldata drains them (31.1/31.2).
         holds_approvals = bool(_APPROVAL_CUSTODY_RE.search(text))
@@ -311,6 +345,16 @@ def find_lowlevel_issues(sources: list[tuple[str, str]]) -> list[LowLevelIssue]:
                 for m in _TARGET_CALL_RE.finditer(f.body):
                     recv = _receiver(f.body, m.start())
                     if not (recv and recv in f.params):
+                        continue
+                    # A value send with empty calldata runs no code on the
+                    # target's behalf except its receive/fallback, so "the contract
+                    # can be made to call any address as itself" does not hold.
+                    # Without this every `withdrawTo(address payable recipient)`
+                    # payout -- `recipient.call{value: amt}("")` -- was a high
+                    # arbitrary-call. Read from *raw*: the stripped text blanks
+                    # every string literal, so `""` and `"0x…"` look the same there.
+                    body_off = f.start + len(f.sig)
+                    if _empty_calldata(raw, text, body_off + m.end() - 1):
                         continue
                     # Absolute offset of the match: the body starts at the `{`,
                     # which sits at f.start + len(f.sig) (f.sig spans the keyword

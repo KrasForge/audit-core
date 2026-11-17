@@ -23,8 +23,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import blank_member_bodies, brace_end, strip_noncode
 from ._solparse import line_of as _line_of
-from ._solparse import strip_noncode
 
 # A state variable: an identifier that immediately follows a visibility keyword
 # (with optional constant / immutable) and ends the declaration. Function
@@ -125,6 +125,48 @@ def _param_name(param: str) -> str | None:
     return names[-1] if names else None
 
 
+_CONTRACT_HDR_RE = re.compile(
+    r"\b(?:contract|library|interface)\s+([A-Za-z_]\w*)([^{;]*)\{")
+
+
+def _contract_state_vars(
+    code: str,
+) -> list[tuple[int, int, str, tuple[str, ...], set[str]]]:
+    """``(start, end, name, bases, state_vars)`` per contract in *code*."""
+    out = []
+    for m in _CONTRACT_HDR_RE.finditer(code):
+        brace = m.end() - 1
+        end = brace_end(code, brace)
+        bases: tuple[str, ...] = ()
+        heritage = re.search(r"\bis\b(.*)", m.group(2), re.DOTALL)
+        if heritage:
+            bases = tuple(re.findall(r"([A-Za-z_]\w*)\s*(?:\([^)]*\))?\s*(?:,|$)",
+                                     heritage.group(1).strip()))
+        own = set(_STATE_VAR_RE.findall(blank_member_bodies(code[brace:end + 1])))
+        out.append((m.start(), end, m.group(1), bases, own))
+    return out
+
+
+def _vars_in_scope(
+    spans: list[tuple[int, int, str, tuple[str, ...], set[str]]], pos: int,
+) -> set[str]:
+    enclosing = [sp for sp in spans if sp[0] <= pos <= sp[1]]
+    if not enclosing:
+        return set()      # a free function: no contract state to shadow
+    by_name = {sp[2]: sp for sp in spans}
+    seen: set[str] = set()
+    out: set[str] = set()
+    stack = [max(enclosing, key=lambda sp: sp[0])[2]]
+    while stack:
+        name = stack.pop()
+        if name in seen or name not in by_name:
+            continue
+        seen.add(name)
+        out |= by_name[name][4]
+        stack.extend(by_name[name][3])
+    return out
+
+
 def _matching_paren(text: str, open_idx: int) -> int:
     """Index of the ``)`` matching the ``(`` at *open_idx*.
 
@@ -202,12 +244,26 @@ def find_identifier_issues(
         # unchanged. The homoglyph pass below stays on the raw text: comments and
         # string literals are deliberately its surface.
         code = strip_noncode(raw)
-        state_vars = set(_STATE_VAR_RE.findall(code))
+        spans = _contract_state_vars(code)
+        file_vars = set(_STATE_VAR_RE.findall(code))
 
         for m in _FUNC_RE.finditer(code):
             line = _line_of(code, m.start())
             open_idx = m.end() - 1
             close_idx = _matching_paren(code, open_idx)
+            # A bodiless declaration (an interface or abstract function) has no
+            # body in which a parameter could hide a store, so it can shadow
+            # nothing.
+            brace = code.find("{", close_idx)
+            semi = code.find(";", close_idx)
+            if brace == -1 or (semi != -1 and semi < brace):
+                continue
+            # The state variables in scope are the enclosing contract's (plus the
+            # bases it names in the same file), not the file's. A single set per
+            # file made `onFlashLoan(address token, ...)` in a borrower "shadow"
+            # the `token` of an unrelated vault declared above it. A snippet with
+            # no contract keyword keeps the file-wide set.
+            state_vars = _vars_in_scope(spans, m.start()) if spans else file_vars
             snippet = raw[m.start():min(close_idx + 1, len(raw))].strip()[:120]
             for param in _split_top_level(code[open_idx + 1:close_idx]):
                 name = _param_name(param)

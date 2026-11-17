@@ -297,6 +297,14 @@ _ZERO_SUPPLY_RE = re.compile(
 _INFLATION_GUARD_RE = re.compile(
     r"MINIMUM_LIQUIDITY|_?decimalsOffset|virtualShares|virtual_shares|"
     r"deadShares|DEAD_SHARES|_decimalsOffset")
+# Share-issuance context: the zero-supply branch only prices a first deposit
+# when the contract actually issues shares. Without this, Synthetix
+# StakingRewards' `if (totalSupply == 0) return rewardPerTokenStored;` -- a
+# divide-by-zero guard in a contract that mints nothing -- was a high
+# first-depositor-inflation.
+_SHARE_ISSUE_RE = re.compile(
+    r"\w*[Ss]hares?\b\s*(?:\[[^\]]*\])?\s*\+?=(?!=)"
+    r"|\b_?mint\s*\(|\bconvertToShares\b|\bpreviewDeposit\b|\bpreviewMint\b")
 # Contract / library boundary, so the first-depositor check scopes per contract:
 # a sibling vault's mitigation must not mask an unguarded one. (#1064)
 _CONTRACT_RE = re.compile(r"\b(?:contract|library|interface)\s+\w+")
@@ -404,7 +412,7 @@ def find_precision_shapes(source_text: str, file: str = "") -> list[PrecisionIss
     #    unguarded vault in the same file. (#1064)
     for c_start, c_end in _contract_spans(source_text):
         scope = source_text[c_start:c_end]
-        if _INFLATION_GUARD_RE.search(scope):
+        if _INFLATION_GUARD_RE.search(scope) or not _SHARE_ISSUE_RE.search(scope):
             continue
         zm = _ZERO_SUPPLY_RE.search(scope)
         if zm:

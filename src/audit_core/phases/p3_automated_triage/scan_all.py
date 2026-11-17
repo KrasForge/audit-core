@@ -153,6 +153,18 @@ def _is_circuit(row: object) -> bool:
             and str(row[0]).endswith(_CIRCUIT_SUFFIXES))
 
 
+class ScanResults(list):
+    """:func:`scan_repo`'s per-pass results, plus the corpus size actually read.
+
+    A ``list`` so every existing caller keeps working; the counts ride along so
+    :func:`fold_into_static_analysis` can stamp ``analysedTargets`` with the
+    scope-filtered corpus instead of re-enumerating the repo without the scope.
+    """
+
+    sources_analysed: int | None = None
+    circuits_analysed: int | None = None
+
+
 def registered_tools() -> list[str]:
     """The run tool names produced by an aggregate scan, in order."""
     return [tool for tool, _mod, _fn in _PASSES]
@@ -226,7 +238,11 @@ def scan_repo(
         if str(rel).endswith(_CIRCUIT_SUFFIXES)
         and not out_of_scope_finding(rel, scope)
     ]
-    return run_findings(sources)
+    results = ScanResults(run_findings(sources))
+    circuits = sum(1 for r in sources if _is_circuit(r))
+    results.sources_analysed = len(sources) - circuits
+    results.circuits_analysed = circuits
+    return results
 
 
 def fold_into_static_analysis(
@@ -250,5 +266,8 @@ def fold_into_static_analysis(
             pathFilters=[], findings=findings))
         for tool, findings in results
     ]
-    data["runs"] = merge_runs(data.get("runs"), annotate_source_coverage(incoming, repo))
+    data["runs"] = merge_runs(data.get("runs"), annotate_source_coverage(
+        incoming, repo,
+        getattr(results, "sources_analysed", None),
+        circuits_analysed=getattr(results, "circuits_analysed", None)))
     return data

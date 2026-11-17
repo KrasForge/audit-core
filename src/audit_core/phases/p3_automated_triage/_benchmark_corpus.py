@@ -342,7 +342,7 @@ contract C {
         IERC20(token).transferFrom(msg.sender, address(this), amount);
     }
 }
-""", "permit-frontrun-dos", "unchecked-transfer"),
+""", "permit-frontrun-dos", "unchecked-transfer", "unchecked-erc20-transfer"),
 
     _c("array_length_mismatch", """
 contract C {

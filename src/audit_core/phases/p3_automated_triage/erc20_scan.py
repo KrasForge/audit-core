@@ -25,11 +25,18 @@ from .account_compat_scan import is_erc721_approve_line, is_erc721_transfer_line
 # boundary (start of line, ``;``, ``{`` or ``}``), so a ``require(...)`` wrapper,
 # an assignment (``bool ok = ``), a ``return`` or an ``if (!...)`` guard - all of
 # which consume the boolean - do not match. The receiver is an identifier chain
-# with optional member accesses and index expressions; a ``payable(x)`` cast has
-# a paren group the chain cannot span, so ETH sends never match here.
+# with optional member accesses and index expressions, optionally headed by one
+# interface cast. The receiver used to be an identifier chain only, so the
+# textbook ``IERC20(token).transfer(to, amount);`` -- the cast form most
+# integrations write -- was never matched. ETH sends stay out twice over: a
+# ``payable(x)`` head is refused outright, and the arity check below rejects a
+# one-argument ``transfer`` whatever its receiver. A cast's argument may not
+# itself contain parentheses, which also keeps ``require(...)`` / ``if (...)``
+# wrappers from being read as a cast.
 _BARE_CALL_RE = re.compile(
     r"(?:^|[;{}])\s*"
-    r"(?P<recv>[A-Za-z_]\w*(?:\.\w+|\[[^\]\n]*\])*)"
+    r"(?P<recv>(?:(?!payable\b)[A-Za-z_]\w*\s*\([^()\n;]*\)|[A-Za-z_]\w*)"
+    r"(?:\.\w+|\[[^\]\n]*\])*)"
     r"\.(?P<method>transferFrom|transfer|approve)\s*\((?P<args>[^;]*?)\)\s*;",
     re.MULTILINE,
 )

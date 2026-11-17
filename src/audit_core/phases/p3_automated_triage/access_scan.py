@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import strip_noncode
+from ._solparse import brace_end, strip_noncode
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 # `init` on its own is the canonical minimal-proxy / clone initializer name, but
@@ -129,9 +129,57 @@ def _reachable(f: _Func) -> bool:
     return "external" in f.mods or "public" in f.mods
 
 
-def _mods_guarded(mods: str) -> bool:
-    """True when the modifier section carries an access-control modifier."""
-    return bool(_AUTH_MOD_RE.search(mods) or _AUTH_GUARD_RE.search(mods))
+def _mods_guarded(mods: str, local_guards: frozenset[str] = frozenset()) -> bool:
+    """True when the modifier section carries an access-control modifier.
+
+    *local_guards* are modifiers defined in the function's own contract whose
+    body gates the caller (:func:`_local_guard_modifiers`).
+    """
+    if _AUTH_MOD_RE.search(mods) or _AUTH_GUARD_RE.search(mods):
+        return True
+    return any(tok in local_guards for tok in re.findall(r"\b[A-Za-z_]\w*\b", mods))
+
+
+_MODIFIER_DEF_RE = re.compile(r"\bmodifier\s+([A-Za-z_]\w*)")
+_CONTRACT_START_RE = re.compile(r"\b(?:contract|library|interface)\s+[A-Za-z_]\w*")
+# A modifier body that *admits* only a particular caller: the generic auth guard,
+# or a positive membership test of msg.sender in a mapping -- DSS's
+# `require(wards[msg.sender] == 1)`, `require(isMinter[msg.sender])`. A negated
+# lookup (`!blacklist[msg.sender]`) excludes callers rather than admitting one
+# and is NOT authorization (#1023), and a modifier that never compares the caller
+# (`updateReward(msg.sender)`-style bookkeeping) never matches.
+_CALLER_ALLOW_RE = re.compile(
+    r"(?<![!\w])\w+\s*\[\s*msg\.sender\s*\]\s*(?:==\s*(?:1|true)\b|[,)&|])")
+
+
+def _contract_of(starts: list[int], pos: int) -> int:
+    owner = -1
+    for st in starts:
+        if st > pos:
+            break
+        owner = st
+    return owner
+
+
+def _local_guard_modifiers(text: str) -> dict[int, frozenset[str]]:
+    """Caller-gating modifiers defined in each contract, keyed by contract start.
+
+    The modifier-name whitelist cannot know a project-local name, so a DSS
+    `auth` (`require(wards[msg.sender] == 1)`) guarded `file()` read as an
+    unprotected setter. Resolving the modifier's own body, in the same contract,
+    is what tells `auth` apart from a same-named modifier that checks nothing.
+    """
+    starts = [m.start() for m in _CONTRACT_START_RE.finditer(text)]
+    out: dict[int, set[str]] = {}
+    for m in _MODIFIER_DEF_RE.finditer(text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue
+        body = text[brace:brace_end(text, brace) + 1]
+        if _AUTH_GUARD_RE.search(body) or _CALLER_ALLOW_RE.search(body):
+            out.setdefault(_contract_of(starts, m.start()), set()).add(m.group(1))
+    return {k: frozenset(v) for k, v in out.items()}
 
 
 # A contract-scope (state) variable declaration: `<type> [vis/mut]* NAME [= …];`.
@@ -145,7 +193,7 @@ _STATE_DECL_RE = re.compile(
     re.MULTILINE)
 # An assignment to a bare (non-member) identifier: `NAME [subscript] = / += / -=`.
 _ASSIGN_RE = re.compile(
-    r"(?<![.\w])([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*(?:=(?!=)|[-+]=)")
+    r"(?<![.\w])([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*(=(?!=)|[-+]=)")
 # A type token right before an identifier — marks a LOCAL declaration, not a
 # state write, even when it shadows a state variable name.
 _DECL_PREFIX_RE = re.compile(
@@ -189,6 +237,12 @@ def _writes_privileged(body: str, state_vars: set[str]) -> str:
         name = m.group(1)
         if name not in state_vars or not _is_privileged(name):
             continue
+        if m.group(2) != "=":
+            # `accruedFees += fee` inside a permissionless `swap()` is the
+            # protocol accruing its cut, not a caller choosing the fee: the
+            # substring match on `fee` made every fee accumulator a high
+            # unprotected-setter. Only a plain assignment *sets* the value.
+            continue
         if _DECL_PREFIX_RE.search(body[max(0, m.start(1) - 60):m.start(1)]):
             continue  # a local declaration, not a state write
         return name
@@ -207,11 +261,15 @@ def find_access_issues(sources: list[tuple[str, str]]) -> list[AccessIssue]:
         text = strip_noncode(text)
         funcs = _functions(text)
         state_vars = _state_vars(text, funcs)
+        contract_starts = [m.start() for m in _CONTRACT_START_RE.finditer(text)]
+        guards_by_contract = _local_guard_modifiers(text)
         for f in funcs:
+            local = guards_by_contract.get(
+                _contract_of(contract_starts, f.body_start), frozenset())
             # 1. unprotected initializer
             if (_INIT_NAME_RE.match(f.name) and _reachable(f)
                     and not _INITIALIZER_GUARD_RE.search(f.mods + f.body)
-                    and not _mods_guarded(f.mods)):
+                    and not _mods_guarded(f.mods, local)):
                 issues.append(AccessIssue(
                     "unprotected-initializer", path, f.line, f"function {f.name}",
                     "initializer has no initializer modifier or already-initialized "
@@ -227,7 +285,7 @@ def find_access_issues(sources: list[tuple[str, str]]) -> list[AccessIssue]:
             # 3. unguarded privileged setter
             if (_reachable(f) and "view" not in f.mods and "pure" not in f.mods
                     and not _INIT_NAME_RE.match(f.name)
-                    and not _mods_guarded(f.mods)
+                    and not _mods_guarded(f.mods, local)
                     and not _AUTH_GUARD_RE.search(f.body)):
                 var = _writes_privileged(f.body, state_vars)
                 if var:
