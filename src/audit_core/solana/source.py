@@ -41,6 +41,9 @@ class AccountField:
     address_checked: bool = False
     is_close: bool = False
     constraints: list[str] = field(default_factory=list)
+    # Keys named by Anchor's SPL constraints ``token::authority = x`` /
+    # ``associated_token::authority = x``: the token account must be owned by x.
+    token_authority: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -120,6 +123,7 @@ def _parse_account_attr(attr: str) -> dict:
         "is_close": False,
         "is_signer": False,
         "constraints": [],
+        "token_authority": [],
     }
     if re.search(r"\bmut\b", attr):
         out["is_mut"] = True
@@ -143,6 +147,12 @@ def _parse_account_attr(attr: str) -> dict:
         out["is_close"] = True
     for c in re.findall(r"constraint\s*=\s*([^,]+)", attr):
         out["constraints"].append(c.strip())
+    # Anchor's SPL token constraints link a token account to its authority just
+    # as has_one does, but only ``constraint =`` expressions were collected, so
+    # an idiomatic ``token::authority = authority`` read as "not linked to the
+    # signer" in solana.missing-constraint.
+    for ta in re.findall(r"\b(?:associated_)?token\s*::\s*authority\s*=\s*(\w+)", attr):
+        out["token_authority"].append(ta)
     return out
 
 
@@ -211,6 +221,7 @@ def parse_accounts_structs(sources: list[SourceFile]) -> list[AccountsStruct]:
                     fld.address_checked = flags["address_checked"]
                     fld.is_close = flags["is_close"]
                     fld.constraints = flags["constraints"]
+                    fld.token_authority = flags["token_authority"]
                 struct.fields.append(fld)
             structs.append(struct)
     return structs

@@ -22,7 +22,7 @@ from audit_core.ton.findings import Finding
 
 _CATEGORY = "unchecked-sender"
 
-_SENDER_CHECK = re.compile(r"equal_slices\s*\(|sender_address\s*(?:==|!=)")
+_SENDER_CHECK = re.compile(_common.EQUAL_SLICES + r"|sender_address\s*(?:==|!=)")
 
 
 class UncheckedSender:

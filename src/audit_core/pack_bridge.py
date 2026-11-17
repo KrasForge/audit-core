@@ -140,6 +140,14 @@ def _humanize(category: str) -> str:
     return " ".join(words).capitalize()
 
 
+# Pack name (the ``<out>/<pack>/`` directory and the ``pack`` argument) → the
+# ``audit_core.<module>`` package, where the two differ. The Move pack writes
+# ``move/`` but lives in ``audit_core.move_lang``, so ``audit_core.move.taxonomy``
+# failed to import and every Move finding silently got a humanised id instead of
+# its taxonomy title.
+_PACK_MODULE: dict[str, str] = {"move": "move_lang", "rust-wasm": "rust_wasm"}
+
+
 def _taxonomy_title(pack: str, category: str) -> str:
     """Resolve a human title for *category* from ``audit_core.<pack>.taxonomy``.
 
@@ -151,7 +159,9 @@ def _taxonomy_title(pack: str, category: str) -> str:
     if not pack:
         return _humanize(category)
     try:
-        module: Any = importlib.import_module(f"audit_core.{pack}.taxonomy")
+        module: Any = importlib.import_module(
+            f"audit_core.{_PACK_MODULE.get(pack, pack)}.taxonomy"
+        )
     except Exception:
         return _humanize(category)
 

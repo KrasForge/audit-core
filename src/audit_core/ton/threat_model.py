@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from audit_core.ton import source, taxonomy
-from audit_core.ton.checks._common import has_auth_guard
+from audit_core.ton.checks._common import EQUAL_SLICES, has_auth_guard
 from audit_core.ton.detectors import SourceFile
 from audit_core.ton.source import TonFn
 
@@ -56,7 +56,9 @@ _SEND_CALL = re.compile(
 )
 
 # Sender-identity extraction/verification (the FunC low-level idiom).
-_SENDER_SIGNAL = re.compile(r"sender_address\b|equal_slices\s*\(|\bsender\s*\(\s*\)")
+_SENDER_SIGNAL = re.compile(
+    r"sender_address\b|" + EQUAL_SLICES + r"|\bsender\s*\(\s*\)"
+)
 
 # Bounce / failure handling.
 _BOUNCE_SIGNAL = re.compile(r"flags\s*&\s*1\b|\bbounced\b", re.IGNORECASE)

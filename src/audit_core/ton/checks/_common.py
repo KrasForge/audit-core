@@ -15,6 +15,13 @@ import re
 from audit_core.ton import source
 from audit_core.ton.detectors import DetectorContext
 
+# FunC's slice-equality builtin, under every name a stdlib.fc has shipped it as:
+# the original ``equal_slices`` and the ``equal_slices_bits`` /
+# ``equal_slice_bits`` spellings of the newer stdlib. Matching only
+# ``equal_slices(`` reported every contract built on the current stdlib as
+# having no sender check at all, at high severity.
+EQUAL_SLICES = r"(?:equal_slices(?:_bits)?|equal_slice_bits)\s*\("
+
 # An authorization check: a guarding construct paired with a privileged-role
 # term, or Tact's `sender() == self.owner` idiom. Deliberately narrower than
 # "any sender check" (see `ton.unchecked-sender`, which flags the absence of
@@ -28,7 +35,7 @@ _PRINCIPAL = r"(?:owner|admin|authority|governance|guardian|signer)"
 _AUTH_GUARD = re.compile(
     _GUARD_KW + r"[^;\n]*" + _PRINCIPAL +
     r"|\bsender\s*\(\s*\)\s*(?:==|!=)\s*(?:self\s*\.\s*)?\w+"
-    r"|equal_slices\s*\([^)]*owner",
+    r"|" + EQUAL_SLICES + r"[^)]*owner",
     re.IGNORECASE,
 )
 

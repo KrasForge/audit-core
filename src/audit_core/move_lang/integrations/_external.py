@@ -35,10 +35,14 @@ _KEYWORD_CATEGORY: tuple[tuple[str, str], ...] = (
     ("invariant", "economic-invariant"),
 )
 
+# "informational" is listed explicitly: an unmapped string falls back to
+# "medium", so an analyzer's Informational note used to be promoted to Medium all
+# the way through pack_bridge into p7 (the cairo sibling already mapped it).
 _SEVERITY_MAP = {
     "critical": "high", "high": "high", "error": "high",
     "medium": "medium", "moderate": "medium", "warning": "medium",
     "low": "low", "info": "info", "note": "info", "hint": "info",
+    "informational": "info",
 }
 
 

@@ -40,6 +40,8 @@ class MissingConstraint:
                     continue  # relationship is enforced
                 if any(a in " ".join(fld.constraints) for a in authorities):
                     continue  # a constraint references the authority
+                if any(a in fld.token_authority for a in authorities):
+                    continue  # token::authority = <signer> binds it to the authority
                 findings.append(Finding(
                     detector=self.id,
                     category=self.category,

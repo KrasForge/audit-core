@@ -17,6 +17,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from audit_core.pack_check_common import strip_literals
+
 # Operand names that suggest value-carrying integers worth guarding.
 _AMOUNT_HINT = re.compile(
     r"\b(amount|balance|lamports|supply|total|reserve|debt|shares|price|fee|"
@@ -27,19 +29,32 @@ _GUARDED = re.compile(r"\.(checked_|saturating_|wrapping_|overflowing_)\w+")
 _ARITH = re.compile(r"[A-Za-z0-9_.\)\]]\s*([+\-*])\s*[A-Za-z0-9_.\(]")
 _ASSIGN_ARITH = re.compile(r"([+\-*])=")
 
-# String literals and trailing line comments contain prose (e.g. a panic message
-# "must be non-negative", an oracle pair "ETH/USD") whose punctuation and
-# amount-like words otherwise cause phantom arithmetic hits. They are stripped
-# before the operator scan — real arithmetic never lives inside a string.
-_STRING = re.compile(r'"(?:\\.|[^"\\])*"')
-_LINE_COMMENT = re.compile(r"//.*$")
+# A unary ``*`` (deref) or ``-`` (negation) right after a keyword: ``if
+# *balance < amount``, ``match *amount {``, ``return *self.total_supply``.
+# ``_ARITH`` only sees "word, operator, word", so the keyword's last letter read
+# as a left operand and every deref of an amount-like value was reported as an
+# unchecked multiply. The operator is dropped before the scan so only a real
+# binary operator can match.
+_UNARY_AFTER_KEYWORD = re.compile(
+    r"\b(if|match|return|while|in|else|break|let|mut)(\s+)[*\-]"
+)
 
 
 def _strip_literals(line: str) -> str:
     """Blank out string-literal contents and any trailing ``//`` comment so the
-    arithmetic/amount-hint scan sees only code."""
-    line = _LINE_COMMENT.sub("", line)
-    return _STRING.sub('""', line)
+    arithmetic/amount-hint scan sees only code.
+
+    String literals and trailing line comments contain prose (a panic message
+    "must be non-negative", an oracle pair "ETH/USD") whose punctuation and
+    amount-like words otherwise cause phantom arithmetic hits. This used to cut
+    the ``//`` comment *before* blanking strings, so a ``//`` inside a string (a
+    URL in a ``msg!``) truncated the line mid-literal, the now-unterminated
+    string was never blanked, and its prose was scanned as code. The shared
+    :func:`audit_core.pack_check_common.strip_literals` blanks strings first,
+    which is the order every other pack already used.
+    """
+    line = strip_literals(line)
+    return _UNARY_AFTER_KEYWORD.sub(r"\1\2", line)
 
 
 @dataclass(frozen=True)
