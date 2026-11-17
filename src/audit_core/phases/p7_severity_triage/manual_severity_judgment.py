@@ -31,6 +31,10 @@ from audit_core.phases.p7_severity_triage.automated_severity_prep import (
     _CLASSIFICATION_TO_IMPACT,
     resolve_confidence,
 )
+from audit_core.phases.p7_severity_triage.usd_figures import (
+    LOSS_USD_RE,
+    parse_usd,
+)
 from audit_core.runner import log, save_raw
 
 PHASE = "7C"
@@ -75,28 +79,11 @@ _SHERLOCK_HIGH_REL = 0.01    # High:   ≥ 1% of affected funds / TVL
 _SHERLOCK_HIGH_ABS = 10.0    # High:   ≥ $10 absolute
 
 
-def _parse_usd(value: str | float | int) -> float:
-    """Convert a human-readable USD string ('$1.2M', '500000') to float.
-
-    Returns 0.0 for anything unparseable — callers treat 0.0 as "unknown".
-    """
-    if isinstance(value, (int, float)):
-        return float(value)
-    if not value:
-        return 0.0
-    m = re.search(r"\$?\s*([\d,]+(?:\.\d+)?)\s*([kmb])?", str(value), re.IGNORECASE)
-    if not m:
-        return 0.0
-    try:
-        num = float(m.group(1).replace(",", ""))
-    except ValueError:
-        return 0.0
-    suffix = (m.group(2) or "").lower()
-    return num * {"k": 1_000, "m": 1_000_000, "b": 1_000_000_000}.get(suffix, 1.0)
-
-
-# A dollar amount embedded in prose ("$5M", "up to $250,000").
-_LOSS_USD_RE = re.compile(r"\$\s*[\d,]+(?:\.\d+)?\s*[kmb]?", re.IGNORECASE)
+# The shared parser: the k/m/b suffix used to match the first letter of the
+# next word ("$5 because" read as $5B), and this module carried its own copy
+# of that parser. (see `usd_figures`)
+_parse_usd = parse_usd
+_LOSS_USD_RE = LOSS_USD_RE
 
 
 def _scope_tvl_usd(scope: dict) -> float:

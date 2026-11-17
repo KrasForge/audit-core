@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -411,6 +411,40 @@ def _source_locations(manual_findings: dict | None) -> dict[str, str]:
     return out
 
 
+def _rejoin_map(
+    validated_findings: dict | None, value_of: Callable[[dict], str],
+) -> dict[str, str]:
+    """``{key: value}`` over p6 validated findings, keyed by id AND sourceId.
+
+    Every rejoin below used to ``setdefault`` both keys in one pass, so a
+    ``sourceId`` shared by two candidates -- two p5 violations of one finding,
+    two two-instance breaks of one invariant -- kept the FIRST candidate's
+    value, and the second finding was pre-filled with the first one's PoC,
+    root cause and attack scenario. A back-ref that names more than one record
+    identifies none of them, so an ambiguous ``sourceId`` is not registered,
+    and no ``sourceId`` may shadow a record's own id.
+    """
+    rows = [vf for vf in (validated_findings or {}).get("findings") or []
+            if isinstance(vf, dict)]
+    out: dict[str, str] = {}
+    for vf in rows:
+        value = value_of(vf)
+        key = vf.get("id")
+        if value and _is_identity(key):
+            out.setdefault(str(key), value)
+    claims: dict[str, int] = {}
+    for vf in rows:
+        key = vf.get("sourceId")
+        if _is_identity(key):
+            claims[str(key)] = claims.get(str(key), 0) + 1
+    for vf in rows:
+        value = value_of(vf)
+        key = str(vf.get("sourceId") or "")
+        if value and claims.get(key) == 1 and key not in out:
+            out[key] = value
+    return out
+
+
 def _attack_scenarios(validated_findings: dict | None) -> dict[str, str]:
     """Map each finding id → a real, code-derived attack-scenario narrative. (#1966)
 
@@ -420,21 +454,14 @@ def _attack_scenarios(validated_findings: dict | None) -> dict[str, str]:
     of a templated threat-model string. Keyed by the validated finding's id AND
     its sourceId back-ref so a triaged/report finding resolves it either way.
     """
-    out: dict[str, str] = {}
-    for vf in (validated_findings or {}).get("findings") or []:
-        if not isinstance(vf, dict):
-            continue
-        seq = [str(s).strip() for s in (vf.get("callSequence") or []) if str(s).strip()]
+    def _scenario(vf: dict) -> str:
+        seq = [str(s).strip() for s in (vf.get("callSequence") or [])
+               if str(s).strip()]
         if seq:
-            scenario = "Attacker call sequence: " + ", then ".join(seq)
-        else:
-            scenario = str(vf.get("redTeamReason") or "").strip()
-        if not scenario:
-            continue
-        for key in (vf.get("id"), vf.get("sourceId")):
-            if _is_identity(key):
-                out.setdefault(str(key), scenario)
-    return out
+            return "Attacker call sequence: " + ", then ".join(seq)
+        return str(vf.get("redTeamReason") or "").strip()
+
+    return _rejoin_map(validated_findings, _scenario)
 
 
 def _root_causes(validated_findings: dict | None) -> dict[str, str]:
@@ -450,17 +477,8 @@ def _root_causes(validated_findings: dict | None) -> dict[str, str]:
     ``_attack_scenarios`` / ``_poc_texts``: keyed by the validated finding's id
     AND its sourceId back-ref.
     """
-    out: dict[str, str] = {}
-    for vf in (validated_findings or {}).get("findings") or []:
-        if not isinstance(vf, dict):
-            continue
-        root = str(vf.get("rootCause") or "").strip()
-        if not root:
-            continue
-        for key in (vf.get("id"), vf.get("sourceId")):
-            if _is_identity(key):
-                out.setdefault(str(key), root)
-    return out
+    return _rejoin_map(
+        validated_findings, lambda vf: str(vf.get("rootCause") or "").strip())
 
 
 def _path_like(value: object) -> str:
@@ -500,17 +518,7 @@ def _poc_texts(validated_findings: dict | None) -> dict[str, str]:
     it either way. Keyed by id AND sourceId so a triaged/report finding
     resolves it from either back-ref.
     """
-    out: dict[str, str] = {}
-    for vf in (validated_findings or {}).get("findings") or []:
-        if not isinstance(vf, dict):
-            continue
-        text = _poc_to_text(vf.get("poc"))
-        if not text:
-            continue
-        for key in (vf.get("id"), vf.get("sourceId")):
-            if _is_identity(key):
-                out.setdefault(str(key), text)
-    return out
+    return _rejoin_map(validated_findings, lambda vf: _poc_to_text(vf.get("poc")))
 
 
 #: A PoC path that names an unimplemented scaffold, whatever the flag says.
@@ -706,10 +714,14 @@ def prefill_finding_templates(
         # bare path — see _poc_texts. (#3274) The record's own AUTHORED text is
         # merged in rather than losing to it, because a per-finding caveat and
         # p6's file-level command are two halves of one fact. (#3677)
+        #
+        # The record's OWN id is tried first: a sourceId is a back-ref other
+        # candidates can share, and trying it first handed one finding its
+        # neighbour's PoC (see `_rejoin_map`).
         src_ref = f.get("sourceId", "")
         poc_text = _merge_poc_text(
-            (poc_texts.get(src_ref) if _is_identity(src_ref) else "")
-            or poc_texts.get(fid)
+            poc_texts.get(fid)
+            or (poc_texts.get(src_ref) if _is_identity(src_ref) else "")
             or next(
                 (poc_texts[m] for m in (f.get("mergedFrom") or [])
                  if m in poc_texts),
@@ -737,8 +749,8 @@ def prefill_finding_templates(
         # (#1966)
         scenario = (
             f.get("attackScenario")
-            or attack_scenarios.get(f.get("sourceId", ""))
             or attack_scenarios.get(fid)
+            or attack_scenarios.get(f.get("sourceId", ""))
             or ""
         )
 
@@ -759,8 +771,8 @@ def prefill_finding_templates(
                 f.get("sourceId")),
             rootCause=(
                 f.get("rootCause")
-                or root_causes.get(f.get("sourceId", ""))
                 or root_causes.get(fid)
+                or root_causes.get(f.get("sourceId", ""))
                 or ""
             ),
             attackScenario=scenario,

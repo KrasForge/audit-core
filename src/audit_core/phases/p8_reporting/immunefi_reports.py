@@ -60,6 +60,7 @@ from audit_core.phases.p8_reporting.submission_ids import (
     strip_poc_header,
     submission_filename,
 )
+from audit_core.runner import log
 
 __all__ = [
     "immunefi_report",
@@ -1292,6 +1293,37 @@ def _references(finding: dict, meta: dict) -> str:
     return "\n".join(refs)
 
 
+def _learn_public_constants(repo: Path | None) -> None:
+    """Register the target's in-scope 64-hex literals as public. (#3537)"""
+    if not repo:
+        return
+    from audit_core.redact import learn_public_constants
+
+    try:
+        from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+        learn_public_constants(gather_sources(repo))
+    except OSError:
+        # Unreadable source only means a quoted bytes32 may be masked; the
+        # mask is reported in `redacted`, so it cannot pass unnoticed.
+        pass
+
+
+def _redact_body(body: str) -> tuple[str, list[dict]]:
+    """*body* through the redaction guard, plus what it masked. (#3537)"""
+    from audit_core.redact import clear_redaction_log, redact, redaction_log
+
+    clear_redaction_log()
+    out = str(redact(body))
+    masks = redaction_log()
+    if masks:
+        log("8C", f"REDACTED {len(masks)} value(s) from a bug report: "
+            + "; ".join(f"{m['rule']} near '{m['context'][-32:]}'"
+                        for m in masks[:5])
+            + ". Check each is a real secret and not a finding's evidence")
+    return out, masks
+
+
 def write_immunefi_reports(
     report: dict, output_dir: Path, *, repo: Path | None = None,
     include_informational: bool = False,
@@ -1350,6 +1382,16 @@ def write_immunefi_reports(
     leaked: list[dict] = []
     retracted: list[dict] = []
     jev_answers = _ask_jev(findings, roots, output_dir)
+    # The PoC and affected-code embeds read the source tree at render time,
+    # i.e. AFTER report.json went through `finalize_report_hygiene`, so the
+    # redaction guard never saw them: a fork test's
+    # `vm.createSelectFork("https://…/v2/<key>")` shipped verbatim into a
+    # judge-facing submission. Each assembled body is now redacted on the way
+    # out. In-scope constants are registered as public first, for the same
+    # reason report_write does it: a typehash quoted from shipped source is
+    # evidence, not a secret. (#3537)
+    _learn_public_constants(Path(repo) if repo else None)
+    redacted: list[dict] = []
     jev_records: dict[str, dict] = {}
     for finding in findings:
         fid = _text(finding.get("id") or finding.get("findingId")) or "FINDING"
@@ -1383,6 +1425,9 @@ def write_immunefi_reports(
         # survives is a pattern this module does not know about yet -- reported
         # rather than shipped silently, because everywhere else in the pipeline
         # these ids are correct and the leak WILL come back. (#3466)
+        body, masks = _redact_body(body)
+        if masks:
+            redacted.append({"id": fid, "file": name, "masks": masks})
         survivors = scan_internal_ids(body, tier_ids=True)
         if survivors:
             leaked.append({"id": fid, "file": name, "ids": survivors})
@@ -1485,6 +1530,9 @@ def write_immunefi_reports(
         # would hide the contradiction. It is the more dangerous of the two
         # leaks, because it renders as machine-verified fact. (#3496)
         "retractedWording": retracted,
+        # What the redaction guard masked, per report. Never silent: a mask
+        # can remove a finding's evidence as easily as a secret. (#3537)
+        "redacted": redacted,
         "degraded": bool(leaked or retracted),
         "coverageLimitation": "; ".join(filter(None, [
             (
