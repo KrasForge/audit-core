@@ -108,6 +108,9 @@ from pathlib import Path
 from audit_core.artifact_io import atomic_write_text
 from audit_core.phases.p5_dynamic_analysis.codegen import encode_call as _encode_call
 from audit_core.phases.p5_dynamic_analysis.codegen import splice as _splice
+from audit_core.phases.p5_dynamic_analysis.differential_harness import (
+    parse_unattributed_failures,
+)
 from audit_core.phases.p5_dynamic_analysis.harness_shim import (
     SHIM_FILENAME,
     needs_shim,
@@ -1342,8 +1345,14 @@ def _split_test(
             vm.stopPrank();
 
             // Both paths must be viable before the ledgers are comparable;
-            // a revert on either side is a different question.
-            if (!okBulk || !okSplit) return;
+            // a revert on either side is a different question. `vm.assume`,
+            // not an early `return`: a returning test PASSES, so a target on
+            // which every call reverts (an ERC20-pulling deposit with no
+            // approval) compared nothing and read as "relation holds". A
+            // rejected input is discarded instead, and a run where every input
+            // is rejected fails with forge's too-many-rejects error, which the
+            // campaign counts as UNDECIDED.
+            vm.assume(okBulk && okSplit);
             assertEq(
                 bulk.{cand.ledger}(actor), split.{cand.ledger}(actor),
                 "{VIOLATION_TAG} split-equivalence in {rel.function}"
@@ -1421,8 +1430,9 @@ def _order_test(
             __CALLS__
 
             // Every leg must be viable before the ledgers are comparable; a
-            // revert under one order is a different question.
-            if (!({ok_expr})) return;
+            // revert under one order is a different question. `vm.assume`, not
+            // an early `return`, so an all-revert run is undecided, not a pass.
+            vm.assume({ok_expr});
             uint256 abTotal = ab.{cand.ledger}(actor) + ab.{cand.ledger}(actorB);
             uint256 baTotal = ba.{cand.ledger}(actor) + ba.{cand.ledger}(actorB);
             __CHECK__
@@ -1475,8 +1485,9 @@ def _replay_test(
             okReplay;
 
             // The first op has to have been viable on both instances before
-            // "replaying it changed nothing" means anything.
-            if (!okOnce || !okFirst) return;
+            // "replaying it changed nothing" means anything. `vm.assume`, not
+            // an early `return`, so an all-revert run is undecided, not a pass.
+            vm.assume(okOnce && okFirst);
             assertEq(
                 once.{cand.ledger}(actor), twice.{cand.ledger}(actor),
                 "{VIOLATION_TAG} replay-idempotence in {rel.function}"
@@ -1567,6 +1578,43 @@ def generate_metamorphic_suite(
     return _splice(template, "__TESTS__", "\n".join(tests))
 
 
+_CONTRACT_HEAD_RE = r"\b(?P<abstract>abstract\s+)?contract\s+{name}\b[^{{;]*\{{"
+_CONSTRUCTOR_RE = re.compile(r"\bconstructor\s*\((?P<params>[^)]*)\)")
+
+
+def _undeployable_reason(source_text: str, target_contract: str) -> str:
+    """Why ``new <target>()`` cannot compile, or ``""``. Pure.
+
+    Every generated test deploys two fresh instances with a bare
+    ``new {target}()``. A target whose constructor takes parameters
+    (``constructor(IERC20 t)``, the ordinary vault shape) made that a solc
+    "wrong argument count" error, and because the suite lands in
+    ``test/audit-core/`` it broke ``forge build`` for the sibling invariant and
+    differential suites too. Nothing invents constructor arguments here: a
+    placeholder the constructor rejects would only move the failure to runtime.
+    The suite is not generated, and the reason says so.
+    """
+    text = _blank_comments(source_text)
+    head = re.search(_CONTRACT_HEAD_RE.format(name=re.escape(target_contract)), text)
+    if head is None:
+        return ""
+    if head.group("abstract"):
+        return (
+            f"`{target_contract}` is abstract, so the generated `new "
+            f"{target_contract}()` cannot compile. No metamorphic suite was "
+            f"generated and nothing was asserted")
+    body = _brace_block(text, head.end() - 1)
+    ctor = _CONSTRUCTOR_RE.search(body)
+    if ctor and ctor.group("params").strip():
+        return (
+            f"`{target_contract}`'s constructor takes parameters "
+            f"({ctor.group('params').strip()}), so the generated `new "
+            f"{target_contract}()` cannot compile and would break the build of "
+            f"every suite under test/audit-core. No metamorphic suite was "
+            f"generated and nothing was asserted")
+    return ""
+
+
 def _violation_note(relation: str, function: str) -> str:
     """What a violation of *relation* on *function* actually means. Pure.
 
@@ -1647,7 +1695,22 @@ def run_metamorphic(
         return result
     result["ran"] = True
     result["violations"] = violations
-    result["ok"] = not violations
+    # "forge ran and no violation tag appeared" was read as ok, so a suite in
+    # which every test aborted before comparing anything (a constructor revert,
+    # or `vm.assume` rejecting every input because every call reverts) reported
+    # "relation holds". Same defect #3690 fixed in the differential lane, and
+    # the same parser decides it, so the two lanes cannot drift apart.
+    unattributed = [
+        f for f in parse_unattributed_failures(text)
+        if VIOLATION_TAG not in f.get("reason", "")
+    ]
+    result["unattributedFailures"] = unattributed
+    result["ok"] = not violations and not unattributed
+    if unattributed and not violations:
+        result["skippedReason"] = (
+            f"{len(unattributed)} generated test(s) failed before comparing "
+            f"anything (first: {unattributed[0]['reason']}). The campaign "
+            f"decided nothing, so this is UNDECIDED, not 'relation holds'")
     return result
 
 
@@ -1710,6 +1773,8 @@ def run_metamorphic_harness(
         )
     elif not target_contract or not import_path:
         report["skippedReason"] = "no target contract supplied"
+    elif (why := _undeployable_reason(source_text or "", target_contract)):
+        report["skippedReason"] = why
     else:
         pragma = _pragma_for(source_text)
         harness_dir = audit_core_test_dir(repo)
@@ -1745,7 +1810,9 @@ def run_metamorphic_harness(
     report["summary"]["violationCount"] = len(report["violations"])
     report["summary"]["verdict"] = (
         "relation holds" if campaign.get("ran") and campaign.get("ok")
-        else "violations found" if campaign.get("ran")
+        else "violations found" if campaign.get("ran") and report["violations"]
+        else "undecided: no relation was compared, NOT clean"
+        if campaign.get("ran")
         else "not run: result unknown, NOT clean"
     )
     if output_dir is not None:

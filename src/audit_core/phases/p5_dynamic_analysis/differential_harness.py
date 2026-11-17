@@ -1116,8 +1116,12 @@ def parse_divergences(text: str) -> list[dict]:
 
 #: One Foundry failure line: ``[FAIL: <reason>] testName(uint256) (runs: ...)``.
 #: The reason itself contains ``]`` (``args=[...]``), so the anchor is the
-#: bracket that a test NAME follows, not the first one.
-_FAIL_RE = re.compile(r"\[FAIL:\s*(?P<reason>.*?)\]\s+(?P<test>\w+)\s*\(")
+#: bracket that a test NAME follows, not the first one. Pre-mid-2024 forge
+#: printed ``[FAIL. Reason: <reason>]``, and a failure with no reason is a bare
+#: ``[FAIL]``; only the colon form used to match, so on an older forge every
+#: aborted test was invisible and the campaign read "no divergence".
+_FAIL_RE = re.compile(
+    r"\[FAIL(?:[:.]\s*(?:Reason:\s*)?(?P<reason>.*?))?\]\s+(?P<test>\w+)\s*\(")
 
 
 def parse_unattributed_failures(text: str) -> list[dict]:
@@ -1138,7 +1142,7 @@ def parse_unattributed_failures(text: str) -> list[dict]:
     out: list[dict] = []
     seen: set[str] = set()
     for m in _FAIL_RE.finditer(text):
-        reason, test = m.group("reason"), m.group("test")
+        reason, test = m.group("reason") or "", m.group("test")
         if DIVERGENCE_TAG in reason or test in seen:
             continue
         seen.add(test)

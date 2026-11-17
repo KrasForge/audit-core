@@ -233,6 +233,22 @@ def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
     # mutants under the per-file cap. Blank the arrow tokens (length-preserving,
     # so the displayed snippet and columns are unaffected). (#2342)
     code = code.replace("=>", "  ").replace("->", "  ")
+    # Same class for the shift and step operators: `x >> 96` matched ROR `>`
+    # and emitted `x <> 96` / `x >=> 96`, `1 << 96` emitted `1 >< 96`, and the
+    # AOR `+` of `total + x` on a `for (…; i++)` line was patched into `i-+`.
+    # All of them are syntax errors, and the campaign reads a non-compiling
+    # tree as a red suite, i.e. a KILL, so every one inflated the mutation
+    # score. Blank them, longest first, length-preserving.
+    for tok in (">>=", "<<=", ">>", "<<", "++", "--"):
+        code = code.replace(tok, " " * len(tok))
+
+    def _faithful(token: str, at: int) -> bool:
+        # `applied_mutant` patches the FIRST occurrence of the token text in
+        # the raw line, so a mutant is only emitted when that is the span
+        # matched here: the LVR rule (#3697), applied to every operator. A
+        # `>` that first occurs inside `>>`, a string literal or a stripped
+        # comment would otherwise be patched in the wrong place.
+        return line.find(token) == at
 
     # guard-removal: drop a whole require/assert guard. We do NOT return early:
     # the condition *inside* the guard must also be mutated. Relational and
@@ -248,7 +264,7 @@ def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
 
     # AOR: first spaced arithmetic operator on the line.
     m = _AOR_RE.search(code)
-    if m:
+    if m and _faithful(m.group(1), m.start(1)):
         op = m.group(1)
         out.append(Mutant(
             file=rel, line=lineno, operator="AOR",
@@ -263,6 +279,8 @@ def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
     for op, rep in _ROR:
         idx = code.find(op)
         if idx != -1:
+            if not _faithful(op, idx):
+                break
             out.append(Mutant(
                 file=rel, line=lineno, operator="ROR",
                 original=op, mutated=rep, snippet=stripped_snip,
@@ -278,6 +296,8 @@ def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
     # LOR: first logical operator.
     for op, rep in _LOR.items():
         if op in code:
+            if not _faithful(op, code.find(op)):
+                break
             out.append(Mutant(
                 file=rel, line=lineno, operator="LOR",
                 original=op, mutated=rep, snippet=stripped_snip,
@@ -286,7 +306,7 @@ def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
 
     # literal-flip: first boolean literal.
     bm = _BOOL_RE.search(code)
-    if bm:
+    if bm and _faithful(bm.group(1), bm.start(1)):
         lit = bm.group(1)
         out.append(Mutant(
             file=rel, line=lineno, operator="literal-flip",
@@ -519,6 +539,25 @@ _TOTAL_TESTS_RE = re.compile(r"\((\d+) total tests?\)")
 #: What forge says when the filter selected nothing at all.
 _NO_TESTS_RE = re.compile(r"No tests? (?:match|to run|found)", re.I)
 
+#: What forge says when the tree does not compile.
+_COMPILE_FAILED_RE = re.compile(
+    r"Compiler run failed|Compilation failed|\bError \(\d+\):", re.I)
+
+
+def is_stillborn_run(output: str, baseline_tests: int | None) -> bool:
+    """True when a mutant's `forge test` run executed nothing. Pure.
+
+    A mutant that does not compile is *stillborn*: the suite never ran against
+    it, so it was neither killed nor survived. The exit code alone cannot tell
+    that apart from a red suite, and reading it as a kill credited the target's
+    tests with catching a syntax error. Zero executed tests is the same, and so
+    is output whose test count cannot be read when the baseline's could.
+    """
+    if _COMPILE_FAILED_RE.search(output or ""):
+        return True
+    tests = executed_test_count(output)
+    return tests == 0 or (tests is None and baseline_tests is not None)
+
 
 def executed_test_count(output: str) -> int | None:
     """How many tests a `forge test` run actually executed.
@@ -649,6 +688,7 @@ def _run_foundry_campaign(
     selected = mutants if max_mutants <= 0 else mutants[:max_mutants]
     deadline = time.monotonic() + _CAMPAIGN_TIMEOUT
     executed = 0
+    stillborn = 0
     stopped_early = ""
 
     # Group by file so each source is read and restored once per mutant rather
@@ -669,8 +709,15 @@ def _run_foundry_campaign(
             proc = runner.run(
                 _forge_test_cmd(), cwd=repo, timeout=_FORGE_TEST_TIMEOUT)
             rc = getattr(proc, "returncode", 1)
+            out = (getattr(proc, "stdout", "") or "") + (
+                getattr(proc, "stderr", "") or "")
             if runner.result_skip_reason(proc):
                 verdicts[mut.id] = "timeout"
+            elif rc != 0 and is_stillborn_run(out, baseline_tests):
+                # No verdict: a stillborn mutant stays unscored, so it counts
+                # against the plan as an unverdicted mutant, never as a kill.
+                stillborn += 1
+                continue
             else:
                 verdicts[mut.id] = "killed" if rc != 0 else "survived"
             executed += 1
@@ -695,6 +742,11 @@ def _run_foundry_campaign(
             f"; the plan was SAMPLED at {max_mutants} (pass max_mutants=0 for "
             f"the full census), so the score is an estimate over that sample, "
             f"not over all {len(mutants)}"
+        )
+    if stillborn:
+        note += (
+            f"; {stillborn} mutant(s) were STILLBORN (the mutated tree did not "
+            f"compile or ran no test) and carry no verdict: they are not kills"
         )
     if stopped_early:
         note += f". {stopped_early}"

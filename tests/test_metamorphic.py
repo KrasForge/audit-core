@@ -682,7 +682,7 @@ class TestSuiteGeneration:
 
     def test_a_revert_on_either_side_is_not_reported_as_a_divergence(self) -> None:
         suite = self._suite(EXACT, "ExactVault")
-        assert "if (!okBulk || !okSplit) return;" in suite
+        assert "vm.assume(okBulk && okSplit);" in suite
 
     def _all(self, src: str, contract: str) -> str:
         relations, _ = derive_relations(src)
@@ -718,7 +718,7 @@ class TestSuiteGeneration:
         suite = self._all(REPLAY_UNGUARDED, "Airdrop")
         assert "testMetamorphic_replay_claim" in suite
         assert "okReplay;" in suite
-        assert "if (!okOnce || !okFirst) return;" in suite
+        assert "vm.assume(okOnce && okFirst);" in suite
 
     def test_one_function_can_carry_relations_from_several_families(self) -> None:
         """The suite indexes candidates by (family, function): a name-only index

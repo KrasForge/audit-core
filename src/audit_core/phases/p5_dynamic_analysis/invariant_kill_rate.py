@@ -689,6 +689,7 @@ def _run_invariant_kill_rate(
     deadline = time.monotonic() + _CAMPAIGN_TIMEOUT
     kills_by_prop: dict[str, int] = {p.id: 0 for p in scored_props}
     executed = 0
+    unmeasured = 0
     stopped_early = ""
 
     # Paired by position, not by mutant id: `plan` was built from `mutants` in
@@ -705,7 +706,17 @@ def _run_invariant_kill_rate(
             if not ok:
                 row.status = "unapplied"
                 continue
-            status, _err = _run_harness(repo, match_path)
+            status, err = _run_harness(repo, match_path)
+        # A mutant run that timed out, did not compile, or printed nothing
+        # parseable observed nothing. `_err` used to be discarded and the empty
+        # status fed to `killers()`, so the mutant was counted as executed and
+        # recorded "survived": a run that never happened read as a derivation
+        # gap, the kill-rate dropped, and `degraded` stayed false. Unmeasured is
+        # neither a kill nor a survival, so it is kept out of `executed`.
+        if err or not status:
+            row.status = "not-run"
+            unmeasured += 1
+            continue
         killed_by = killers(scored_props, status)
         executed += 1
         for pid in killed_by:
@@ -728,6 +739,11 @@ def _run_invariant_kill_rate(
             f". The plan holds {len(mutants)} mutant(s) and {executed} were "
             f"executed, so the rate is an estimate over that sample "
             f"(max_mutants=0 runs the census)"
+        )
+    if unmeasured:
+        notes += (
+            f". {unmeasured} mutant run(s) produced no readable result (timeout, "
+            f"compile failure or unparseable output) and are NOT scored"
         )
     if stopped_early:
         notes += f". {stopped_early}"
