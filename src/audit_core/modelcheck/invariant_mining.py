@@ -23,15 +23,23 @@ class VerifiedInvariant:
     invariant: str
     source: str = "model-check"
     confidence: str = "high"
+    #: The step bound the checker explored (0 = unbounded). A seed from a
+    #: bounded `quint verify` pass used to carry no trace of that, so p5 took
+    #: "no violation within 10 steps" as an established invariant.
+    max_steps: int = 0
 
     def to_seed(self) -> dict:
         """A derive_invariants / SpecIR candidate seed, tagged model-verified."""
-        return {
+        seed: dict = {
             "invariant": self.invariant,
             "verified": True,
             "source": self.source,
             "confidence": self.confidence,
         }
+        if self.max_steps:
+            seed["bounded"] = True
+            seed["maxSteps"] = self.max_steps
+        return seed
 
 
 def mine_verified(results: list[ModelCheckResult]) -> list[VerifiedInvariant]:
@@ -45,7 +53,8 @@ def mine_verified(results: list[ModelCheckResult]) -> list[VerifiedInvariant]:
     for r in results:
         if r.holds and r.invariant and r.invariant not in seen:
             seen.add(r.invariant)
-            out.append(VerifiedInvariant(r.invariant))
+            out.append(VerifiedInvariant(
+                r.invariant, max_steps=r.max_steps if r.bounded else 0))
     return out
 
 

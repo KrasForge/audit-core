@@ -305,12 +305,18 @@ def _summarise(results: list[ModelCheckResult]) -> dict:
     """
     violated = sum(1 for r in results if r.violated)
     holds = sum(1 for r in results if r.holds)
+    # `holds` from a bounded checker is "no violation within N steps". It is
+    # still counted in `holds` (it is the checker's verdict), but broken out so
+    # the headline can say how many of those are bounded, and to what depth.
+    bounded = [r for r in results if r.bounded]
     skipped = sum(1 for r in results if r.status == "skipped")
     errors = sum(1 for r in results if r.status == "error")
     return {
         "checked": len(results),
         "violated": violated,
         "holds": holds,
+        "holdsBounded": len(bounded),
+        "maxSteps": max((r.max_steps for r in bounded), default=0),
         "skipped": skipped,
         "errors": errors,
         "unaccounted": max(

@@ -1843,6 +1843,18 @@ def _render_consolidated_invariants(d: dict) -> str:
 
 
 
+def _bounded_holds_note(summary: dict) -> str:
+    """`` (N bounded to K steps)`` when some `holds` verdicts are bounded.
+
+    A bounded checker's pass means "no violation within K steps", and the
+    headline used to print it as a bare `holds`, which reads as proven.
+    """
+    n = int(summary.get("holdsBounded") or 0)
+    if not n:
+        return ""
+    return f" ({n} bounded to {summary.get('maxSteps', 0)} steps, not proven)"
+
+
 def _lock_lead_headline(summary: dict) -> str:
     """The permanent-lock count, or why it is not one. (#3572)
 
@@ -1879,7 +1891,8 @@ def _render_design_model_check(d: dict) -> str:
         f"**Status:** {d.get('status', '')} "
         f"| **Checker:** {d.get('checker') or 'none'} "
         f"| **Properties:** {summary.get('checked', 0)} "
-        f"(violated {summary.get('violated', 0)}, holds {summary.get('holds', 0)}, "
+        f"(violated {summary.get('violated', 0)}, holds {summary.get('holds', 0)}"
+        f"{_bounded_holds_note(summary)}, "
         f"skipped {summary.get('skipped', 0)}) "
         f"| **Permanent-lock leads:** {_lock_lead_headline(summary)}"
     )
@@ -4319,7 +4332,7 @@ def _render_remediation(d: dict) -> str:
 
     parts: list[str] = [_h1("Remediation")]
 
-    # 9A — fix verification (re-run each PoC; it must now revert).
+    # 9A — fix verification (a re-run PoC that still lands holds the fix back; no re-run is required for `fixed`).
     fixes = [f for f in _as_list(d.get("fixes")) if isinstance(f, dict)]
     if fixes:
         parts.append(_h2(f"Fix Verification ({len(fixes)})"))

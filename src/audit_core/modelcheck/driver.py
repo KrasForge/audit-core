@@ -20,6 +20,17 @@ _QUINT = "quint"
 _APALACHE = "apalache-mc"
 _TLC = "tlc"
 
+#: The step bound passed to a bounded checker. `quint verify` (and Apalache
+#: under it) explores only this many steps, so its "holds" means "no violation
+#: within N steps", not a proof. It is passed explicitly, rather than left to
+#: the tool's own default, so the bound recorded on the result is the one the
+#: checker actually used.
+DEFAULT_MAX_STEPS = 10
+
+#: Checkers whose "holds" is bounded by :data:`DEFAULT_MAX_STEPS`. TLC explores
+#: the full (finite) state space, so its verdict carries no step bound.
+_BOUNDED = frozenset({_QUINT, _APALACHE})
+
 
 def quint_available() -> bool:
     return bool(which(_QUINT))
@@ -46,6 +57,16 @@ class ModelCheckResult:
     invariant: str = ""
     counterexample: tuple[dict, ...] = field(default_factory=tuple)
     skipped_reason: str = ""
+    #: The step bound a bounded checker explored (0 = unbounded / not run).
+    #: This used to be absent, so a bounded `quint verify` pass read as
+    #: `holds` with nothing to say it covered only the first N steps; a reader
+    #: (and `mine_verified`, which seeds p5 from it) took it as a proof.
+    max_steps: int = 0
+
+    @property
+    def bounded(self) -> bool:
+        """Whether a ``holds`` verdict is only up to :attr:`max_steps` steps."""
+        return self.status == "holds" and self.max_steps > 0
 
     @property
     def holds(self) -> bool:
@@ -61,6 +82,9 @@ class ModelCheckResult:
             d["counterexample"] = [dict(s) for s in self.counterexample]
         if self.skipped_reason:
             d["skippedReason"] = self.skipped_reason
+        if self.bounded:
+            d["bounded"] = True
+            d["maxSteps"] = self.max_steps
         return d
 
 
@@ -155,8 +179,13 @@ def run_check(
     *,
     skip_tools: bool = False,
     timeout: int = 300,
+    max_steps: int = DEFAULT_MAX_STEPS,
 ) -> ModelCheckResult:
-    """Run the model checker on *spec_path* for *invariant*, degrading gracefully."""
+    """Run the model checker on *spec_path* for *invariant*, degrading gracefully.
+
+    A bounded checker's ``holds`` carries *max_steps* on the result, so it is
+    reported as "no violation within N steps" rather than as a proof.
+    """
     tool = available_checker()
     if skip_tools:
         return ModelCheckResult("none", "skipped", invariant,
@@ -166,7 +195,12 @@ def run_check(
             "none", "skipped", invariant,
             skipped_reason="no model checker (quint / apalache-mc / tlc) on PATH",
         )
-    argv = [tool, "verify", "--invariant", invariant, spec_path]  # pragma: no cover
+    argv = [tool, "verify", "--invariant", invariant]  # pragma: no cover
+    if tool == _QUINT:  # pragma: no cover
+        argv += ["--max-steps", str(max_steps)]
+    argv.append(spec_path)  # pragma: no cover
     proc = run(argv, cwd=Path(spec_path).resolve().parent, timeout=timeout)  # pragma: no cover
     status, trace = parse_quint_output((proc.stdout or "") + "\n" + (proc.stderr or ""))  # pragma: no cover
-    return ModelCheckResult(tool, status, invariant, trace)  # pragma: no cover
+    return ModelCheckResult(  # pragma: no cover
+        tool, status, invariant, trace,
+        max_steps=max_steps if tool in _BOUNDED else 0)
