@@ -65,15 +65,67 @@ class ModelCheckResult:
 
 
 # A state line in a Quint/Apalache counterexample trace, e.g. `s: "paused"`.
-_STATE_RE = re.compile(r"^\s*(\w+)\s*[:=]\s*(.+?)\s*$")
+_STATE_RE = re.compile(r"^\s*(\w+)\s*[:=]\s*(.+?)\s*,?\s*$")
+
+# The header that opens one trace step. Apalache writes `State 0:`; Quint writes
+# `[State 0]`, usually with the whole state record on the same line. This used
+# to match only the bare `State N` form, so every Quint violation -- and quint is
+# the checker `available_checker` prefers -- came back `violated` with an EMPTY
+# trace, and the p6 scenario built from it had zero steps.
+_STEP_RE = re.compile(r"^\s*\[?\s*State\s+\d+\s*\]?\s*:?\s*(.*)$")
+
+# A checker status line (`[violation] Found an issue`, `[ok] ...`). It ends the
+# step before it: Quint prints the verdict AFTER the trace, so without this a
+# trailing `error: ...` line was folded into the last state as a field.
+_MARKER_RE = re.compile(r"^\s*\[(?:violation|ok|error)\]", re.IGNORECASE)
+
+
+def _split_top_level(text: str) -> list[str]:
+    """Split a record body on commas that are not nested in brackets or quotes.
+
+    A Quint value can itself hold commas (`Map("a" -> 1, "b" -> 2)`), so a plain
+    `split(",")` would cut one field into several.
+    """
+    parts: list[str] = []
+    depth = 0
+    quoted = False
+    start = 0
+    for i, ch in enumerate(text):
+        if ch == '"' and (i == 0 or text[i - 1] != "\\"):
+            quoted = not quoted
+        elif quoted:
+            continue
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return [p for p in (x.strip() for x in parts) if p]
+
+
+def _inline_record(rest: str) -> dict:
+    """The fields of a one-line `{ k: v, ... }` record (``{}`` when there is none)."""
+    body = rest.strip()
+    if not (body.startswith("{") and body.endswith("}")):
+        return {}
+    fields: dict = {}
+    for part in _split_top_level(body[1:-1]):
+        m = _STATE_RE.match(part)
+        if m:
+            fields[m.group(1)] = m.group(2)
+    return fields
 
 
 def parse_quint_output(text: str) -> tuple[str, tuple[dict, ...]]:
     """Parse a checker's stdout into (status, counterexample trace).
 
-    Recognises quint's ``[ok]`` / ``[violation]`` markers and an Apalache-style
-    ``State N: {...}`` trace. Robust to the exact tool: any "violation"/"error"
-    marker with a trace is a violated property.
+    Recognises quint's ``[ok]`` / ``[violation]`` markers, Quint's
+    ``[State N] { k: v, ... }`` trace (inline or pretty-printed over several
+    lines) and an Apalache-style ``State N:`` trace. Robust to the exact tool:
+    any "violation"/"error" marker with a trace is a violated property.
     """
     low = text.lower()
     if "[ok]" in low or "no violation" in low or "invariant holds" in low:
@@ -82,9 +134,13 @@ def parse_quint_output(text: str) -> tuple[str, tuple[dict, ...]]:
         trace: list[dict] = []
         current: dict | None = None
         for line in text.splitlines():
-            if re.match(r"\s*State\s+\d+", line) or line.strip().startswith("- action"):
-                current = {}
+            step = _STEP_RE.match(line)
+            if step or line.strip().startswith("- action"):
+                current = _inline_record(step.group(1)) if step else {}
                 trace.append(current)
+                continue
+            if _MARKER_RE.match(line):
+                current = None
                 continue
             m = _STATE_RE.match(line)
             if m and current is not None:
