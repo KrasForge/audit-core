@@ -165,7 +165,7 @@ Two shipped GitHub Actions:
 
 | Workflow | What it runs |
 |---|---|
-| `.github/workflows/code-scanning.yml` | `audit-core run` (phases 0 to 3), `audit-core sarif`, then `github/codeql-action/upload-sarif` into the Security tab |
+| `.github/workflows/code-scanning.yml` | `audit-core run` (phases 0 to 3), `audit-core sarif`, uploads `audit-output/` (with `findings.sarif`) as the `audit-core-sarif` build artifact, fails on `audit-core validate` errors, then `github/codeql-action/upload-sarif` into the Security tab when the code-scanning API says code scanning is available (a private repository needs GitHub Advanced Security for it) |
 | `.github/workflows/pr-review.yml` | `review-diff` (the `/review-diff` detectors over a PR's changed Solidity), then posts findings as inline PR review comments on the changed lines |
 
 The SARIF document is the most outward-facing artifact emitted (CI uploads it
