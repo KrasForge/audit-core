@@ -4337,9 +4337,9 @@ def run_bytecode_evm_analysis(
             f"raise budget_seconds to complete the pass"
         )
         _log(limitation)
-        for run in runs:
-            if run.tool in exhausted:
-                run.coverageLimitation = limitation
+        for tool_run in runs:
+            if tool_run.tool in exhausted:
+                tool_run.coverageLimitation = limitation
         result.notes = (result.notes + "\n" + limitation).strip()
 
     # ── save summary ────────────────────────────────────────────────────

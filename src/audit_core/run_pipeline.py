@@ -108,6 +108,15 @@ PIPELINE: list[tuple[int, str]] = [
     (3, "standard-static-analyzers"),
     (3, "scan-all"),
     (3, "triage-workflow"),
+    # `triage-output` declares `correlation.json` and
+    # `known-exploit-matches.json` as required inputs, but the sweep never ran
+    # their producers, so every `audit-core run` stamped `triage.json` and
+    # `phase3-synthesis.json` incomplete and `validate` reported two errors on
+    # any target. Both are offline and need no operator input. They read the
+    # `triage.json` that `triage-workflow` has just written, and
+    # `triage-output` reads what they write, so they go between the two.
+    (3, "correlate"),
+    (3, "known-exploits"),
     (3, "coverage-analysis"),
     (3, "triage-output"),
 ]
