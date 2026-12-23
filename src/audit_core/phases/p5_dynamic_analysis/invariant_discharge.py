@@ -20,7 +20,7 @@ real (balances / supplies / reserves are non-negative) and, over that abstractio
   monotone lower/upper-bound family a z3 **Fixedpoint (CHC)** preservation lemma
   is discharged (the bound is preserved by any monotonic transition).
 
-A **new capability, not a Datalog backend** (see ``docs/adr-001``): gated behind
+A **new capability, not a Datalog backend** (see ``openwiki/architecture/logic-layer.md``): gated behind
 graceful degradation — no-ops with a ``skippedReason`` when ``z3`` is absent.
 """
 

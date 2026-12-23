@@ -7,7 +7,7 @@ are covered, what MEV protection is missing, what role an accounting variable
 plays, how the cross-contract passes read, whether a spec item is enforced,
 what a documented invariant's status is and what a lifecycle state's hazard
 is. Every one of them was decided by a keyword table, a token overlap or a
-name stem (``docs/jev-integration.md`` §3.4). This module asks the same
+name stem (``openwiki/integrations/jev.md`` §3.4). This module asks the same
 questions of the code itself.
 
 The rules every function here follows, so a reviewer can check one shape:

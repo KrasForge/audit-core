@@ -40,7 +40,7 @@ Coordinate the Phase 5 specialists — the harness engineer runs first, then fan
 
 **Completeness:** drive **all three** technique families — fuzzing (Echidna/Medusa), symbolic/formal (Halmos/SMTChecker/Certora/Scribble), and robustness (mutation/gas-DoS/fork) — not just whichever is easiest. A family is skipped only when its whole toolchain is missing (which the Phase-0 pre-flight should have installed); record which ran vs. skipped before you synthesize.
 
-The full Phase 5 playbook is in `docs/phases.md`.
+The full Phase 5 playbook is in `openwiki/pipeline/phases.md`.
 
 ## Phases run in order
 

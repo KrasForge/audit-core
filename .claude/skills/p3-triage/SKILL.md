@@ -61,7 +61,7 @@ subphase checklists (`p3-triage-erc` / `-aa` / `-crypto`); `scan_all` covers the
 aggregate across all four, and the standalone passes above are on top of it. After
 `scan_all`, confirm every detector ran, and list any that skipped so none silently sat out.
 `phase_status` is the arbiter: p3 is not closed while a standalone pass is still open.
-Full playbook: [`../../../docs/phases.md`](../../../docs/phases.md).
+Full playbook: [`../../../openwiki/pipeline/phases.md`](../../../openwiki/pipeline/phases.md).
 
 ## Phases run in order
 

@@ -17,7 +17,7 @@ Vendored from [ste-plain-writing](https://github.com/Ryuketsukami/ste-plain-writ
 - `skippedReason`, `coverageLimitation`, `error` and other degradation strings. These are read under pressure by someone deciding whether a phase actually ran.
 
 **Apply, STE-flavored mode.** General audit prose:
-- `report.md`, the executive summary, per-finding narrative, PR and issue text, `docs/`.
+- `report.md`, the executive summary, per-finding narrative, PR and issue text, `openwiki/`.
 - **The comments inside a PoC.** Phase 8 inlines the PoC file *verbatim* into the submission (`immunefi_reports.py`), so a triager reads every comment the PoC author wrote. Those comments were the one report-facing surface with no linter at all, because the default mode strips them before scoring. Lint them on their own: `ste_lint.py --comments path/to/Exploit.t.sol`. The two scores are not comparable, and the comment score must never be folded into a document's score, which is the exact mismeasurement `strip_code` was added to fix. PoC comments carry `file:line` references and mechanism claims that are as load-bearing as anything in the finding text, so the fact-preservation rules below apply in full.
 
 **Do NOT apply:**

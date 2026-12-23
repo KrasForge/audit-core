@@ -1,6 +1,6 @@
 """Typed-decision questions asked in more than one phase. (#3710)
 
-Several rows of ``docs/jev-integration.md`` §3 ask the same question in two or
+Several rows of ``openwiki/integrations/jev.md`` §3 ask the same question in two or
 three phases: whether a file is audited target code (0.2, 1.1, 3.3), which
 upgrade families a contract uses (0.1, 1.4), whether a token deviates from
 ERC-20 transfer semantics (0.14, 2.6), which trust level an actor holds (1.7,
@@ -251,7 +251,7 @@ def actor_trust_record(actor: Mapping | None) -> dict | None:
 
 # ── 1.8 / 2.9 / 4.2: can an unprivileged caller reach the state write ──────
 
-#: Row 1.8 of docs/jev-integration.md, read by rows 2.9 (leaf feasibility) and
+#: Row 1.8 of openwiki/integrations/jev.md, read by rows 2.9 (leaf feasibility) and
 #: 4.2 (guarded by what) through the decision id p1 records in actors.json.
 UNPRIVILEGED_REACH = Noul(
     "Can an unprivileged caller reach the state write in this function body? "

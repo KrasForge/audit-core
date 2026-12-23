@@ -19,12 +19,12 @@ This file provides guidance to agents when working with code in this repository.
 - **JSON artifacts**: All phase outputs go to `audit-output/p{N}_{phase}/` with `.json` and `.md` versions
 - **Phase structure**: Each phase lives in `src/audit_core/phases/p{phase_number}_{name}/`
 - **MCP integration**: Tools are defined in `src/audit_core/mcp_server.py` and map to CLI subcommands
-- **Claude Code commands**: one slash command per phase in `.claude/commands/`. `/audit` orchestrates all of them, and `/scope`, `/fingerprint`, `/threat-model`, `/triage`, `/review`, `/dynamic`, `/exploit`, `/severity`, `/report`, `/remediate` and `/monitor` each run a single phase. The exhaustive per-phase playbooks live in `docs/phases.md`.
+- **Claude Code commands**: one slash command per phase in `.claude/commands/`. `/audit` orchestrates all of them, and `/scope`, `/fingerprint`, `/threat-model`, `/triage`, `/review`, `/dynamic`, `/exploit`, `/severity`, `/report`, `/remediate` and `/monitor` each run a single phase. The exhaustive per-phase playbooks live in `openwiki/pipeline/phases.md`.
 - **External tool wrapping**: many CLI tools such as Slither and Aderyn are optional, and the code degrades gracefully when a binary is missing
 
 ## Critical Gotchas
-0. **Proof, prerequisites, redaction, sandbox**: `docs/hardening.md` lists what the code enforces. Launch tools through `audit_core.runner.run` and write artifacts through `audit_core.artifact_io`; tests fail otherwise.
-1. **PYTHONPATH**: the MCP server needs `PYTHONPATH` to include the `src/` directory, or an editable install. See `docs/getting-started.md`.
+0. **Proof, prerequisites, redaction, sandbox**: `openwiki/pipeline/proof-and-sandbox.md` lists what the code enforces. Launch tools through `audit_core.runner.run` and write artifacts through `audit_core.artifact_io`; tests fail otherwise.
+1. **PYTHONPATH**: the MCP server needs `PYTHONPATH` to include the `src/` directory, or an editable install. See `openwiki/operations/configuration.md`.
 2. **Output directory**: the default is `<repo>-audit-output/`, a sibling of the target repo (not inside it, and not the current directory) — a source walk of the target must not be able to reach audit-core's own output (#3509)
 3. **Phase dependencies**: later phases depend on JSON artifacts from earlier phases, so check `audit-output/`
 4. **MCP server auth**: external MCP servers such as GitHub and Etherscan need API keys in the environment

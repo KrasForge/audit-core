@@ -24,7 +24,7 @@ Verify **every** finding — status one of fixed / partial / mitigated / acknowl
 disputed, with the commit/diff evidence — none left unchecked. See [`checklist.md`](checklist.md)
 for the exhaustive p9 tool list. Read the fix diff adversarially: a fix can introduce a new
 bug or a storage-layout/upgrade break. Full playbook:
-[`../../../docs/phases.md`](../../../docs/phases.md).
+[`../../../openwiki/pipeline/phases.md`](../../../openwiki/pipeline/phases.md).
 
 ## Phases run in order
 

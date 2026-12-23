@@ -907,7 +907,7 @@ def gate_on_discharge(
         elif kind == CONTINGENT:
             # *priorities* reach ONLY this branch: a tautology or contradiction
             # is proved, not judged, and no answer is read or written for it.
-            # (#3737, docs/jev-integration.md §2.5)
+            # (#3737, openwiki/integrations/jev.md §2.5)
             prio, rec = (priorities or {}).get(cid, (None, {}))
             decisions.append(DischargeDecision(
                 index=i, id=cid, verdictId=vid, verdict=kind,

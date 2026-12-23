@@ -10,7 +10,7 @@ causal-path question about the SAME finding state and their answers agree.
 
 What phase 9 measures it keeps: the regression suite's pass/fail, a PoC return
 code of 0 or 124, and the compiler storage-layout diff are never sent to the
-model and never overridden (``docs/jev-integration.md`` §2.5).
+model and never overridden (``openwiki/integrations/jev.md`` §2.5).
 
 Every helper here is inert with the model off: :func:`audit_core.jev.enabled`
 is checked by each consumer before anything is read, and a consumer that gets
@@ -192,7 +192,7 @@ POC_OUTCOME = Choice.of(
 
 #: A closed taxonomy, so two findings of one class fold together in the
 #: knowledge base whatever their titles say. The labels are the 21 families of
-#: ``docs/bug-taxonomy.md``, in its order, so a captured class can be looked up
+#: ``openwiki/pipeline/detectors.md``, in its order, so a captured class can be looked up
 #: in the catalogue of how audit-core covers it. ``other`` is a real answer
 #: (the class is not in the list); ``unknown`` is what a low-confidence answer
 #: is recorded as, and is never offered as an option.

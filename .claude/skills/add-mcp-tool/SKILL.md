@@ -33,10 +33,10 @@ upstream artifacts, and write one phase artifact.
   loader both entrypoints route through so their input sets can't drift.
 - `tests/test_cli_mcp_scan_parity.py`, `tests/test_phase_inputs.py`,
   `tests/test_readme_counts.py` — the parity + count guards you must keep green.
-- Docs: [`../../../docs/contributing.md`](../../../docs/contributing.md)
+- Docs: [`../../../openwiki/development/contributing.md`](../../../openwiki/development/contributing.md)
   ("Adding an MCP tool / CLI subcommand"),
-  [`../../../docs/mcp-reference.md`](../../../docs/mcp-reference.md),
-  [`../../../docs/tool-surface.md`](../../../docs/tool-surface.md)
+  [`../../../openwiki/architecture/tool-surfaces.md`](../../../openwiki/architecture/tool-surfaces.md),
+  [`../../../openwiki/architecture/tool-surfaces.md`](../../../openwiki/architecture/tool-surfaces.md)
   (the CLI ↔ MCP parity guarantee).
 
 ## Procedure
@@ -111,7 +111,7 @@ URI (not the full JSON). Full JSON is one `set_verbosity("full")` away.
 - Add a test exercising the orchestrator and/or the wrappers.
 - Adding a tool bumps the registered surface, so update the headline counts —
   README (`N MCP tools`, `N CLI subcommands`), AGENTS.md (`N subcommands`), and
-  `docs/tool-surface.md` (`N core subcommands`, `N tools`) — or
+  `openwiki/architecture/tool-surfaces.md` (`N core subcommands`, `N tools`) — or
   `tests/test_readme_counts.py` fails. **Use the `sync-references` skill** to
   recompute and patch those counts from the live surface.
 - `tests/test_cli_mcp_scan_parity.py` covers the `*_scan` family specifically;
@@ -125,10 +125,8 @@ URI (not the full JSON). Full JSON is one `set_verbosity("full")` away.
   `tests/test_phase_surface.py` fails. It is a separate generated file from the
   checklists (`src/audit_core/phase_surface.py`), and it is the one that is easy
   to miss because nothing else points at it.
-- Three more literal counts move with the surface and each has its own guard:
-  `docs/phases/pN-*.md`'s "The pN surface is **N tools**" claim
-  (`tests/test_pN_docs_review.py`), and — if you added an `_Artefact` model —
-  the class count in `tests/test_models.py` and in `docs/artifacts.md`.
+- If you added an `_Artefact` model, update the class count in
+  `tests/test_models.py`.
 
 ### 7. Gate
 
@@ -138,7 +136,7 @@ ruff check .
 ```
 
 Both must be clean (CI also runs `mypy`). Then tick the PR checklist's
-**CLI ↔ MCP parity** and **docs updated** boxes in `contributing.md`.
+**CLI ↔ MCP parity** and **docs updated** boxes in the pull request template.
 
 ## Checklist
 

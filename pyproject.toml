@@ -56,7 +56,7 @@ sim = ["nashpy>=0.0.35", "radcad>=0.8.0"]
 # capabilities (#2011-#2014): clingo (ASP) for optimal exploit-chain / economic-
 # path / attack-tree search, z3 (Fixedpoint/Spacer) for discharging derived
 # invariants. Import-guarded — the adapters no-op with a skippedReason when
-# absent, so the base install stays dependency-light. (docs/adr-001)
+# absent, so the base install stays dependency-light. (openwiki/architecture/logic-layer.md)
 solvers = ["clingo>=5.6", "z3-solver>=4.12"]
 # Typed-decision model (TypeSafe Jev, #3710). Import-guarded in
 # `audit_core.jev`: without the SDK, and without TYPESAFE_API_KEY, every call

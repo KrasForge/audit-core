@@ -1204,7 +1204,7 @@ def resolve_confidence(prep_finding) -> str:
     Prefers the calibrated ``confidence.band`` (#1301, which compounds
     detection × validation × economics) and falls back to the coarse 7A.3
     signal-count ``confidenceScore.autoConfidence`` only when the calibrated
-    value is absent — the precedence ``docs/severity-model.md`` documents and
+    value is absent — the precedence ``openwiki/pipeline/severity-model.md`` documents and
     that 7B.5 and 7C already used.
 
     7A.4 did not: it is the one *grading* site in the phase, and it read the

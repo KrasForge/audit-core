@@ -29,7 +29,7 @@ hints). A tool is left unrun only when genuinely N/A (record why) or its binary 
 (auto-`skippedReason`). Close the phase by reconciling **run / N/A / skipped**.
 
 Provenance red flags are findings — surface them loudly; in `/audit`, stop and alert the
-user. Full playbook: [`../../../docs/phases.md`](../../../docs/phases.md) (p0 section).
+user. Full playbook: [`../../../openwiki/pipeline/phases.md`](../../../openwiki/pipeline/phases.md) (p0 section).
 
 ## Phases run in order
 

@@ -109,7 +109,7 @@ In Claude Code the whole sequence is one command: `/pack-audit <pack> <repo>`.
 
 ## 5. Docs + tests
 
-- Add a row for the pack to the **capability matrix** in `docs/ecosystem-packs.md` (fingerprint /
+- Add a row for the pack to the **capability matrix** in `openwiki/integrations/ecosystem-packs.md` (fingerprint /
   own detectors / external SAST wrapped / threat-model / exploit-gen / dynamic / fuzz-gen /
   prove), a per-pack reference subsection, and the prefix table. Be honest with the legend
   (**✓** real · **~** thin/stub · **—** absent) — Sway (no SAST, stub prover) and TON (no prove
@@ -126,9 +126,9 @@ In Claude Code the whole sequence is one command: `/pack-audit <pack> <repo>`.
 
 ## References
 
-- [`../../../docs/ecosystem-packs.md`](../../../docs/ecosystem-packs.md) — the engine+packs model,
+- [`../../../openwiki/integrations/ecosystem-packs.md`](../../../openwiki/integrations/ecosystem-packs.md) — the engine+packs model,
   the shared verb vocabulary, the capability matrix, and the per-pack reference.
-- [`../../../docs/contributing.md`](../../../docs/contributing.md) — the "Adding an ecosystem pack"
+- [`../../../openwiki/development/contributing.md`](../../../openwiki/development/contributing.md) — the "Adding an ecosystem pack"
   note and the PR checklist.
-- [`../../../docs/phases.md`](../../../docs/phases.md) — the full per-phase tool sets the bridged
+- [`../../../openwiki/pipeline/phases.md`](../../../openwiki/pipeline/phases.md) — the full per-phase tool sets the bridged
   findings flow into from p7 onward.

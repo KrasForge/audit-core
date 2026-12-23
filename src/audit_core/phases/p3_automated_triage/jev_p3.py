@@ -3,7 +3,7 @@
 Every function here runs only when :func:`audit_core.jev.enabled` is true; the
 producers call them behind that gate, so a run without ``TYPESAFE_API_KEY``
 takes exactly the code path it took before this module existed and writes the
-same bytes. Each consumer follows the pattern of ``docs/jev-integration.md``
+same bytes. Each consumer follows the pattern of ``openwiki/integrations/jev.md``
 §2.8:
 
 * the heuristic runs first, unchanged, and its value is kept beside the answer

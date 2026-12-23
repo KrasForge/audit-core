@@ -38,9 +38,9 @@ Fan out to the Phase 1 specialists (in parallel), then synthesize their outputs 
 
 **Record the fan-out as you go.** For every lane above, call `record_specialist(repo, phase="p1", specialist="<name>", status=...)`: `dispatched` when you spawned it, `lead` **only** when the specialist failed or is genuinely unavailable (not as a convenience shortcut), `not_applicable` (with a note) when the target has no surface for it. `phase_status` reports `specialists.unaccounted` and `validate` warns while a lane is unrecorded. Record each lane when it finishes, not in a batch at the end: an interrupt takes the batch with it.
 
-**Completeness:** run every p1 tool whose precondition the target meets (value-flow, access, upgradeable, deps/coverage, structure/lineage — see the p1 table in `docs/phases.md`), not just the load-bearing few. A tool is left unrun only when genuinely N/A (record why) or its binary is absent (auto-`skippedReason`). Reconcile run / N/A / skipped before you synthesize.
+**Completeness:** run every p1 tool whose precondition the target meets (value-flow, access, upgradeable, deps/coverage, structure/lineage — see the p1 table in `openwiki/pipeline/phases.md`), not just the load-bearing few. A tool is left unrun only when genuinely N/A (record why) or its binary is absent (auto-`skippedReason`). Reconcile run / N/A / skipped before you synthesize.
 
-The full Phase 1 playbook is in `docs/phases.md`.
+The full Phase 1 playbook is in `openwiki/pipeline/phases.md`.
 
 ## Phases run in order
 

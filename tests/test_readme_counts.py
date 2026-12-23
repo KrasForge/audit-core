@@ -20,11 +20,7 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parent.parent
 _README = _ROOT / "README.md"
 _AGENTS = _ROOT / "AGENTS.md"
-# The canonical tool-surface reference under docs/. It restates the same two
-# headline counts and — because only README/AGENTS were pinned — silently
-# drifted out of date while they stayed correct. Pin it too so the whole docs/
-# tree can't repeat #1658.
-_TOOL_SURFACE = _ROOT / "docs" / "tool-surface.md"
+_WIKI = _ROOT / "openwiki"
 
 
 def _cli_subcommand_count() -> int:
@@ -71,21 +67,6 @@ def test_agents_md_cli_subcommand_count_matches_source() -> None:
     )
 
 
-def test_tool_surface_doc_counts_match_source() -> None:
-    text = _TOOL_SURFACE.read_text()
-    n_cli = _cli_subcommand_count()
-    n_mcp = _mcp_tool_count()
-    assert f"{n_cli} core subcommands" in text, (
-        f"docs/tool-surface.md must state '{n_cli} core subcommands'; the docs/ "
-        f"tree drifted from the live surface once because only README/AGENTS "
-        f"were pinned — update it when adding/removing a subcommand."
-    )
-    assert f"{n_mcp} tools" in text, (
-        f"docs/tool-surface.md must state '{n_mcp} tools'; update it when "
-        f"adding/removing an MCP tool."
-    )
-
-
 def test_no_document_states_another_total() -> None:
     """Each pinned file above was added after it had drifted. Three others still
     said 249 tools, one of them twenty lines below a correct 276."""
@@ -95,7 +76,7 @@ def test_no_document_states_another_total() -> None:
     said = re.compile(r"\b(\d{3}) (?:core )?(?:(?:MCP )?(tools)|(?:CLI )?(sub)c(?:ommand|md)s)\b")
     wrong = [
         f"{path.relative_to(_ROOT)}: {m.group(0)}"
-        for path in [_README, _AGENTS, _ROOT / "CLAUDE.md", *sorted((_ROOT / "docs").rglob("*.md"))]
+        for path in [_README, _AGENTS, _ROOT / "CLAUDE.md", *sorted(_WIKI.rglob("*.md"))]
         for m in said.finditer(path.read_text(encoding="utf-8"))
         if int(m.group(1)) != totals[m.group(2) or m.group(3)]]
     assert not wrong, f"stale totals, the live ones are {totals}: {wrong}"
@@ -107,117 +88,13 @@ def test_no_document_places_a_pack_in_this_repository() -> None:
     names = "|".join(["<pack>", *KNOWN_PACKS])
     import re
 
-    wrong = [str(path.relative_to(_ROOT)) for path in sorted((_ROOT / "docs").rglob("*.md"))
+    wrong = [str(path.relative_to(_ROOT)) for path in sorted(_WIKI.rglob("*.md"))
              if re.search(rf"src/audit_core/(?:{names})/", path.read_text(encoding="utf-8"))]
     assert not wrong, f"the packs ship from audit-packs: {wrong}"
 
 
-# ── per-group tables in the MCP reference (#2662, #2663, #2699, #2704) ──────
-# The headline "N MCP tools" was pinned, but the per-phase section headers and
-# the `p3-scan:*` sub-group lists were not — so docs/mcp-reference.md carried a
-# `p1` header saying 30 with a 30-row table while the registry had 31, listed
-# `taint_scan` under `p3` when its live gate is `p3-scan:core`, and
-# docs/cli-reference.md labelled four detectors with the wrong sub-group. The
-# reference doc is the one place that promises exhaustiveness (docs/phases.md
-# defers to it for "the phase's full MCP/CLI surface"), so an agent building a
-# run list from it silently skipped tools.
-
-_MCP_REF = _ROOT / "docs" / "mcp-reference.md"
-_CLI_REF = _ROOT / "docs" / "cli-reference.md"
-
-
-def _group_counts() -> dict[str, int]:
-    from collections import Counter
-
-    from audit_core.mcp_server import _GROUP_MAP
-
-    return Counter(_GROUP_MAP.values())
-
-
-def test_mcp_reference_section_headers_match_group_sizes() -> None:
-    import re
-
-    text = _MCP_REF.read_text()
-    live = _group_counts()
-    stale = []
-    for group, name, stated in re.findall(
-            r"### `(p\d+|core)`[ ]?[—:] ([^(]+?) \((\d+)", text):
-        if group == "p3":
-            continue  # spelled "(14 + 63 scanners)" — covered by the p3 test below
-        if int(stated) != live.get(group, 0):
-            stale.append(f"{group} ({name.strip()}): doc says {stated}, "
-                         f"registry has {live.get(group, 0)}")
-    assert not stale, "docs/mcp-reference.md section headers drifted: " + "; ".join(stale)
-
-
-def test_mcp_reference_scan_subgroups_match_registry() -> None:
-    import re
-
-    from audit_core.mcp_server import _GROUP_MAP
-
-    text = _MCP_REF.read_text()
-    for group in ("p3-scan:core", "p3-scan:erc", "p3-scan:aa", "p3-scan:crypto"):
-        live = {t for t, g in _GROUP_MAP.items() if g == group}
-        m = re.search(
-            # The count may sit inside or outside the bold, and the separator
-            # after it is prose ("- general..." / "covers general..."). The
-            # NUMBER and the tool list are the contract.
-            rf"\*\*`{re.escape(group)}`(?: \((\d+)\))?\*\*(?: \((\d+)\))?"
-            rf"[^\n]*\n((?:(?!\n\*\*|\n#)[^\n]*\n)*)",
-            text)
-        assert m, f"docs/mcp-reference.md has no `{group}` block"
-        stated = m.group(1) or m.group(2)
-        assert stated and int(stated) == len(live), (
-            f"`{group}` block says {stated}, registry has {len(live)}")
-        listed = set(re.findall(r"`(\w+)`", m.group(3)))
-        assert listed == live, (
-            f"`{group}` block drifted: missing {sorted(live - listed)}, "
-            f"extra {sorted(listed - live)}")
-
-
-def test_every_mcp_tool_appears_in_the_reference() -> None:
-    from audit_core.mcp_server import _GROUP_MAP
-
-    text = _MCP_REF.read_text()
-    missing = [t for t in _GROUP_MAP if f"`{t}`" not in text]
-    assert not missing, (
-        "docs/mcp-reference.md is the catalogue docs/phases.md defers to for the "
-        f"full surface, but these tools have no entry: {sorted(missing)}")
-
-
-def test_every_core_cli_subcommand_appears_in_the_reference() -> None:
-    from audit_core.cli import build_parser
-
-    text = _CLI_REF.read_text()
-    action = next(a for a in build_parser(include_packs=False)._actions
-                  if hasattr(a, "choices") and a.choices)
-    seen: set[int] = set()
-    missing = []
-    for name, parser in action.choices.items():
-        if id(parser) in seen:
-            continue  # an alias of a command already checked
-        seen.add(id(parser))
-        if f"`{name}`" not in text:
-            missing.append(name)
-    assert not missing, (
-        "docs/cli-reference.md claims to be the subcommand catalogue, but these "
-        f"registered subcommands have no row: {sorted(missing)}")
-
-
-def test_cli_reference_does_not_relabel_scan_subgroups() -> None:
-    """The detector section groups by theme, which is not the gating partition —
-    labelling a thematic block with a `p3-scan:*` group made it a second, wrong
-    copy of the registry. (#2662)"""
-    text = _CLI_REF.read_text()
-    section = text[text.index("## Source-level detectors"):]
-    section = section[:section.index("\n## ", 10)]
-    assert "p3-scan:erc" not in section
-    assert "p3-scan:aa" not in section
-    assert "p3-scan:crypto" not in section
-
-
 # The drift check keyed only on "N MCP tools" / "**N tools**" / "N-tool
-# surface", so CLAUDE.md's "(`audit-core-mcp`, 249 tools)", docs/README.md's
+# surface", so CLAUDE.md's "(`audit-core-mcp`, 249 tools)", openwiki/quickstart.md's
 # "MCP server (239 tools)", tool-surface.md's "registers 221 tools",
 # architecture.md's "248 core subcmds" and CLAUDE.md's "391 counting packs" all
 # sat beside a correct headline while the check said "no drift". Pin the

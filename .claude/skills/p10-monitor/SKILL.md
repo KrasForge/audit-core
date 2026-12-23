@@ -25,7 +25,7 @@ deviations, invariant violations, failed critical-path txs, proxy/bytecode chang
 give every monitor an owner. See [`checklist.md`](checklist.md) for the exhaustive p10 tool
 list. **Phase 10 is a loop:** re-enter on every upgrade and incident; a value-flow or
 upgrade-model change re-enters Phase 0. Full playbook:
-[`../../../docs/phases.md`](../../../docs/phases.md).
+[`../../../openwiki/pipeline/phases.md`](../../../openwiki/pipeline/phases.md).
 
 ## Phases run in order
 

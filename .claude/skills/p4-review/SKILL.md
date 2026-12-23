@@ -40,7 +40,7 @@ surface is genuinely absent (record which and why) so no bug class silently sits
 names every lane it can address, and a lane with `leadCount: 0` carries the `reason` its
 entry is empty. An empty entry is a derived N/A; a **missing** entry is a wiring hole and
 must not be recorded as "no surface". Full playbook:
-[`../../../docs/phases.md`](../../../docs/phases.md).
+[`../../../openwiki/pipeline/phases.md`](../../../openwiki/pipeline/phases.md).
 
 ## Phases run in order
 
