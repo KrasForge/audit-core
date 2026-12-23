@@ -541,6 +541,7 @@ Deduped, FP-classified survivors as a risk-ordered manual-review queue.
 |---|---|---|
 | `confirmedLeads` | `list[ConfirmedLead]` | True-positive leads |
 | `suspicious` | `list[SuspiciousItem]` | Needs manual check |
+| `confirmedLeads[].pastLift`, `suspicious[].pastLift` | `float \| null` | How often the detector's hits were near a finding in past audits, against chance (1.0). Orders the hits of one severity. `null` without `AUDIT_CORE_HISTORY` |
 | `dismissed` | `list[DismissedItem]` | FP with rationale |
 | `extraReviewTargets` | `list[ExtraReviewTarget]` | Threat-model-derived additions |
 | `degraded` | `bool` | Degradation flag |

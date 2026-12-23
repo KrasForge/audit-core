@@ -11,11 +11,13 @@ Phase 4 (manual review) and Phase 5 (dynamic testing).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
 from audit_core.artifact_io import write_text
+from audit_core.attribution import load_history
 from audit_core.models import (
     ConfirmedLead,
     DismissedItem,
@@ -390,11 +392,27 @@ def _typed_priorities(additions: list[dict], files: list[str], triage: Triage) -
 
 # ── orchestrator ───────────────────────────────────────────────────────────
 
+def order_by_history(triage: Triage, weights: Mapping[str, float]) -> None:
+    """Order both queues by severity, then by the detector's record. Drops nothing."""
+    # Here, because triage_workflow imports this module through fp_classification.
+    from audit_core.phases.p3_automated_triage.triage_workflow import _severity_rank
+
+    def key(row: ConfirmedLead | SuspiciousItem) -> tuple[int, float]:
+        # A detector with no record is neither good nor bad.
+        return _severity_rank(row.severity), -(row.pastLift or 1.0)
+
+    for queue in (triage.confirmedLeads, triage.suspicious):
+        for row in queue:
+            row.pastLift = weights.get(row.detector or row.tool)
+        queue.sort(key=key)
+
+
 def run_triage_output(
     triage: dict,
     *,
     correlation: dict | None = None,
     output_dir: Path | None = None,
+    history: tuple[Mapping[str, float], str] | None = None,
 ) -> Triage:
     """Phase 3.2.4 — triage output.
 
@@ -405,6 +423,9 @@ def run_triage_output(
     than sitting beside it as a parallel opinion: each finding carries the
     decision and its ground facts, a ``blocked`` verdict suppresses, and any
     disagreement with the imperative path is recorded. (#3315)
+
+    ``history`` is what past audits say about each detector, as
+    :func:`audit_core.attribution.load_history` returns it (the default).
 
     Returns the validated :class:`Triage`.
     """
@@ -444,6 +465,15 @@ def run_triage_output(
         ],
         notes=triage.get("notes", ""),
     )
+
+    weights, note = load_history() if history is None else history
+    if note:
+        _log(note)
+        # The pipeline runs this step on its own output, so say it once.
+        if note not in result.notes:
+            result.notes = f"{result.notes}; {note}" if result.notes else note
+    if weights:
+        order_by_history(result, weights)
 
     # ── statistics ──────────────────────────────────────────────────────
     stats = compute_stats(result)

@@ -3921,6 +3921,9 @@ class ConfirmedLead:
     correlationGroup: str = ""
     llmReasoning: str = ""
     tool: str = ""   # reporting tool, for independent-corroboration checks (#1051)
+    #: How often this detector's hits were near a finding in past audits, against
+    #: chance (1.0). None without a history, or for a detector it does not know.
+    pastLift: float | None = None
     #: Typed-model provenance (``audit_core.jev``): the true-positive answer
     #: (row 3.8) and every other p3 answer that fed this row, each beside the
     #: heuristic value it sits next to. Empty, and so absent from the artifact,
@@ -3943,6 +3946,9 @@ class SuspiciousItem:
     correlationGroup: str = ""
     llmReasoning: str = ""
     tool: str = ""   # reporting tool, for independent-corroboration checks (#1051)
+    #: How often this detector's hits were near a finding in past audits, against
+    #: chance (1.0). None without a history, or for a detector it does not know.
+    pastLift: float | None = None
     #: Typed-model provenance (``audit_core.jev``): the true-positive answer
     #: (row 3.8) and every other p3 answer that fed this row, each beside the
     #: heuristic value it sits next to. Empty, and so absent from the artifact,

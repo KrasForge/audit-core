@@ -4720,6 +4720,10 @@ async def attribution(
     findings are. `zeroYield` and `belowChance` are the candidates for leaving the
     default sweep; `silent` tools never fired and are not candidates.
 
+    `detectors` weighs each detector by the same comparison. Set the environment
+    variable AUDIT_CORE_HISTORY to the written file and triage orders the hits of one
+    severity by it, if `heldOut.usable` says that this was better on held-out audits.
+
     `runs` is one or more comma-separated audit-output directories, or folders to
     search for them.
     """
