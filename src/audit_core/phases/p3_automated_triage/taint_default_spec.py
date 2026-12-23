@@ -136,6 +136,7 @@ def value_state_sinks(text: str) -> list[str]:
       flows landed on ``variantTransactionData``, which a value-only sink set
       would have missed entirely.
     """
+    from audit_core.frontend import parse_sources
     from audit_core.phases.p1_fingerprinting.custody_structure import find_ledgers
 
     src = _blank_comments(text)
@@ -148,7 +149,10 @@ def value_state_sinks(text: str) -> list[str]:
         name = m.group(2)
         if name not in names:
             names.append(name)
-    return [f"{contract}.{n}" for n in names]
+    # A file often starts with an interface, so the first contract is not always the owner.
+    owned = [f"{c.name}.{v.name}" for unit in parse_sources([("", text)])
+             for c in unit.contracts for v in c.state_vars if v.name in names]
+    return owned or [f"{contract}.{n}" for n in names]
 
 
 def derive_default_spec(sources: list[tuple[str, str]]) -> DefaultSpec:

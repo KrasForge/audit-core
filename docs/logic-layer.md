@@ -17,7 +17,7 @@ machine-checkable proof.
 | `logic/datalog.py` | The engine: facts, Horn rules, stratified negation, semi-naive fixpoint, safety checks, comparison built-ins, why-provenance. Pure-Python, dependency-free. |
 | `logic/rules/*.dl` | The rulesets as editable data: `taint`, `correlation`, `negative_space`, `invariant_derivation`, `graph`, `statemachine`. |
 | `logic/provenance.py` | Three views of a proof: `leaf_facts` (base premises), `rule_chain` (rules that fired), `proof_tree` (full nested), `explain` (human-readable). |
-| `logic/fact_extraction.py` | Extract taint facts from the frontend AST (#2055). Lights up `taint.dl` with no external toolchain. |
+| `logic/fact_extraction.py` | Read which variable derives from which out of the source, with no compiler (#2055). Supplies `taint.dl` next to Slither, or alone. |
 | `logic/souffle.py` | Optional Soufflé backend (#2009): same least model, binary when present, pure-Python fallback otherwise. |
 | `logic/asp/*.lp` | ASP (clingo) search/optimization programs: exploit-chain, economic-portfolio, attack-tree. |
 

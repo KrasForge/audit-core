@@ -6,8 +6,9 @@ real IR — Slither's ``--print data-dependency`` (already parsed into ``DfgFact
 by ``graph_analysis.parse_slither_data_dependency``) — via a thin adapter, so the
 analysis reasons over a sound-ish dependency graph rather than regex proximity.
 
-Graceful degradation is the contract: when Slither is absent the orchestrator
-no-ops with a ``skippedReason``. The rule evaluation itself is pure and testable
+The same facts are also read from the source (``logic/fact_extraction.py``). They are the
+whole graph when Slither is missing or compiles nothing, and otherwise add the writes its
+printer leaves out, such as ``balances[a][b] += amount``. The rule evaluation itself is pure and testable
 with hand-authored facts (no toolchain needed).
 """
 
@@ -337,8 +338,9 @@ def run_taint_analysis(
     Builds ``assign`` facts from Slither's data-dependency IR; *sources* and
     *sinks* (which variables are attacker-influenced / security-sensitive) are
     supplied by the caller (a later pass can derive them from the value-flow /
-    control-plane artefacts). No-ops with a ``skippedReason`` when Slither is
-    absent — the rule evaluation is covered directly by :func:`taint_flows`.
+    control-plane artefacts). The same facts read from the source are added, and
+    are all there is when Slither is absent. No-ops with a ``skippedReason`` when
+    neither gives an edge.
     """
     repo = Path(repo)
     result: dict = {"tool": "slither (data-dependency)", "ran": False,
@@ -346,18 +348,28 @@ def run_taint_analysis(
     if skip_tools:
         result["skippedReason"] = "skipped (--skip-tools)"
         return result
-    if not which("slither"):
+    from audit_core.logic.fact_extraction import dependency_facts
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    in_scope = gather_sources(repo)
+    from_source = dependency_facts(in_scope)
+    if which("slither"):
+        dfg, dfg_note = slither_dependency_graph(repo)
+    elif from_source:
+        dfg, dfg_note = [], "slither not found on PATH"
+    else:
         result["skippedReason"] = "slither not found on PATH"
         return result
-
-    dfg, dfg_note = slither_dependency_graph(repo)
-    assign = assign_facts_from_dfg(dfg)
+    if from_source and not dfg:
+        dfg_note += (
+            ". The graph was read from the source instead, which does not follow assembly "
+            "or values that travel through another contract"
+        )
+    assign = assign_facts_from_dfg([*dfg, *from_source])
     # The inter-procedural half. Without it `taint.dl`'s third rule has an empty
     # premise and the pass is a LOCAL dataflow analysis wearing an
     # inter-procedural name. (#3648)
-    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-
-    calls = call_facts_from_sources(gather_sources(repo))
+    calls = call_facts_from_sources(in_scope)
     graph_vars = {str(v) for row in assign for v in row}
     graph_vars |= {str(row[2]) for row in calls["param_of"]}
     src_facts, src_unmatched = _expand_against_graph(sources, graph_vars)
@@ -393,7 +405,8 @@ def run_taint_analysis(
     dfg_vars = {str(v) for row in assign for v in row}
     result["graphSize"] = len(dfg_vars)
     result["graphSample"] = sorted(dfg_vars)[:8]
-    result["graphSource"] = dfg_note or "slither . --print data-dependency"
+    result["graphSource"] = dfg_note or (
+        "slither . --print data-dependency, and the assignments in the source")
     if dfg_note:
         result["coverageLimitation"] = dfg_note
     # An operator reading "Inter-procedural Taint ... 9 flows" had no way to
@@ -593,7 +606,8 @@ def run_taint_scan(
         spec = derive_default_spec(gather_sources(Path(repo)))
         if spec.decidable:
             sources = [(n,) for n in spec.sources]
-            sinks = [(n,) for n in spec.sinks]
+            # The rule joins `sink(V, Label)`: without a label no flow is ever reported.
+            sinks = [(n, DEFAULT_SINK_LABEL) for n in spec.sinks]
             derived = spec.derivedFrom
         else:
             derived = (

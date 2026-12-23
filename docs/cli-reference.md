@@ -209,7 +209,7 @@ wrappers + triage orchestration. See [phases › p3](phases.md).
 | `triage-workflow` | `tw` | Dedup, cluster, FP-classify, writes `triage.json` |
 | `correlate` | none | Declarative triage promotion: findings ⋈ threat model (promote/needs-review/blocked with provenance), writes `correlation.json` |
 | `known-exploits` | `kem` | Match artifacts against known historical DeFi exploits (Euler, Curve, Nomad, Wormhole, …), writes `known-exploit-matches.json` |
-| `taint-scan` | none | Inter-procedural taint (source to sink) over Slither data-dependency IR, writes `taint.json` |
+| `taint-scan` | none | Inter-procedural taint (source to sink) over data dependencies from the source, and from Slither when present, writes `taint.json` |
 | `solql-query` | `solql` | SolQL-lite declarative detectors (reentrancy, missing access control, unchecked transfer) over the AST fact schema, each finding carrying the facts its rule fired on, writes `solql.json` and folds into `static-analysis.json` |
 | `negative-space` | `missing-checks` | The missing-mechanism family (stuck value, permanent lock, dead write, uninitialized read, unguarded sink, missing staleness check, unpausable mutation) derived by negation-as-failure, writes `negative-space.json` and folds into `static-analysis.json` |
 | `cross-referencing` | `xref` | Cross-reference findings vs threat model / custom rules, writes an enriched `triage.json` |
