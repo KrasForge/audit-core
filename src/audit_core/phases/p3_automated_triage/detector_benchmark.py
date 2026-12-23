@@ -87,7 +87,7 @@ def detected_shapes(source: str, name: str = "Case.sol") -> set[str]:
     from audit_core.phases.p3_automated_triage.scan_all import run_findings
 
     out: set[str] = set()
-    for _tool, findings in run_findings([(name, source)]):
+    for _tool, findings in run_findings([(name, source)], include_demoted=True):
         for f in findings:
             out.add(f.detector)
     return out

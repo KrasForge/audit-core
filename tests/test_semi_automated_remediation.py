@@ -516,7 +516,7 @@ def test_diff_scoped_rescan_keeps_finding_on_added_line(
         detector="lowlevel-call", file="src/Vault.sol", line=10,
         description="unchecked low-level call",
     )
-    monkeypatch.setattr(_RUN_FINDINGS, lambda sources: [("scan", [finding])])
+    monkeypatch.setattr(_RUN_FINDINGS, lambda sources, **_: [("scan", [finding])])
     hits, _note = diff_scoped_rescan(tmp_path, _RESCAN_ADD_DIFF)
     assert len(hits) == 1
 
@@ -529,7 +529,7 @@ def test_diff_scoped_rescan_drops_finding_on_context_line(
         detector="lowlevel-call", file="src/Vault.sol", line=9,
         description="sits on a context line, not an added one",
     )
-    monkeypatch.setattr(_RUN_FINDINGS, lambda sources: [("scan", [finding])])
+    monkeypatch.setattr(_RUN_FINDINGS, lambda sources, **_: [("scan", [finding])])
     hits, _note = diff_scoped_rescan(tmp_path, _RESCAN_ADD_DIFF)
     assert hits == []
 
@@ -544,6 +544,6 @@ def test_diff_scoped_rescan_drops_finding_in_removal_only_file(
         detector="lowlevel-call", file="src/Vault.sol", line=3,
         description="pre-existing, unrelated to the removal",
     )
-    monkeypatch.setattr(_RUN_FINDINGS, lambda sources: [("scan", [finding])])
+    monkeypatch.setattr(_RUN_FINDINGS, lambda sources, **_: [("scan", [finding])])
     hits, _note = diff_scoped_rescan(tmp_path, _RESCAN_REMOVAL_ONLY_DIFF)
     assert hits == []

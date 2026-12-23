@@ -103,6 +103,7 @@ def test_all_tools_registered() -> None:
         "engagement_source",
         "pack_verify",
         "engagement_mode",
+        "attribution",
         "scope_recon", "provenance_check", "target_profile",
         "effort_estimate", "deployment_set", "sbom",
         "engagement_terms", "build_targets", "intake",

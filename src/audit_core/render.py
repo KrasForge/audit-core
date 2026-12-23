@@ -5165,6 +5165,49 @@ def _render_metamorphic(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_attribution(d: dict) -> str:
+    """Render attribution.json: what each tool and lane contributed. (AUDIT-208)"""
+    tools = _as_list(d.get("tools"))
+    engagements = _as_list(d.get("engagements"))
+    parts = [_h1("Tool Attribution"),
+             f"**Engagements:** {len(engagements)} | "
+             f"**Rated findings:** {len(_as_list(d.get('findings')))} | "
+             f"**Zero-yield:** {', '.join(_as_list(d.get('zeroYield'))) or 'none'} | "
+             f"**Below chance:** {', '.join(_as_list(d.get('belowChance'))) or 'none'}"]
+    parts += [f"> {note}" for note in _as_list(d.get("notes"))]
+
+    def num(value: object) -> str:
+        return "" if value is None else str(value)
+
+    fired = [t for t in tools if t.get("hits")]
+    if fired:
+        parts += [_h2("Scanners"), _table(
+            ["Tool", "Fired / run", "Hits", "Findings near", "Only this tool",
+             "By chance", "Lift", "Upgraded", "Noise", "Seconds", "Verdict"],
+            [[t.get("tool", ""), f"{t.get('engagementsFired')} / {t.get('engagementsRun')}",
+              num(t.get("hits")), num(t.get("findingsNear")), num(t.get("findingsOnlyNear")),
+              num(t.get("expectedNear")), num(t.get("lift")), num(t.get("upgraded")),
+              num(t.get("noiseRatio")), num(t.get("seconds")), t.get("verdict", "")]
+             for t in fired])]
+    silent = [t.get("tool", "") for t in tools if not t.get("hits")]
+    if silent:
+        parts += [_h2(f"Ran and never fired ({len(silent)})"), ", ".join(silent)]
+    lanes = _as_list(d.get("lanes"))
+    if lanes:
+        parts += [_h2("Review lanes"), _table(
+            ["Lane", "Rated findings", "Only this lane", "High or critical"],
+            [[x.get("lane", ""), num(x.get("findings")), num(x.get("onlyThisLane")),
+              num(x.get("highOrCritical"))] for x in lanes])]
+    surface = [x for x in _as_list(d.get("surface"))
+               if x.get("verdict") in ("not-run", "emits-no-findings")]
+    if surface:
+        parts += [_h2(f"Not measurable from findings ({len(surface)})"), _table(
+            ["Tool", "Phase", "Engagements", "Why"],
+            [[x.get("tool", ""), x.get("phase", ""), num(x.get("engagementsRun")),
+              x.get("verdict", "")] for x in surface])]
+    return "\n\n".join(parts) + "\n"
+
+
 def _render_bugbench(d: dict) -> str:
     """Render bugbench.json — the score against real labelled bugs.
 
@@ -6912,6 +6955,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "metamorphic.json": _render_metamorphic,
     "scenario-seeds.json": _render_scenario_seeds,
     "bugbench.json": _render_bugbench,
+    "attribution.json": _render_attribution,
     "findings.json": _render_findings,
     "suspicious-sites.json": _render_suspicious_sites,
     "exploit-candidates.json": _render_exploit_candidates,

@@ -584,7 +584,8 @@ def diff_scoped_rescan_findings(
         return [], f"diff-scoped rescan unavailable (import failed): {exc}"
 
     try:
-        results = run_findings(sources)
+        # A fixed finding must be re-checked by the detector that raised it.
+        results = run_findings(sources, include_demoted=True)
     except Exception as exc:
         return [], f"diff-scoped rescan detector error: {exc}"
 

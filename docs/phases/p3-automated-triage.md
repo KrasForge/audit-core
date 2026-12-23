@@ -87,7 +87,7 @@ its severities, and its per-detector logic.
 
 ## Tools
 
-`set_phase("p3")` keeps the orchestration group visible (20 tools, or 40 counting the
+`set_phase("p3")` keeps the orchestration group visible (20 tools, or 41 counting the
 always-on `core` utilities) and hides the 74 scanners. `scan_all` deliberately lives in
 `p3` rather than `p3-scan`, so it stays visible and still runs every curated pass. Full
 schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI names in
@@ -217,10 +217,10 @@ A deduped, FP-classified, risk-ordered manual-review queue where:
   `file:line`. The label is a lead, not a verdict.
 - **Filter category-benign noise.** The classic case is a "reentrancy" hit on a function
   already inside a lock. `reentrancyLockScope` exists precisely to filter these.
-- **`scan_all` ≠ the whole scanner surface.** It runs 65 of the 72. Nine passes
+- **`scan_all` ≠ the whole scanner surface.** It runs 64 of the 74. Ten passes
   (`vyper_scan`, `code_hygiene_scan`, `process_defect_scan`, `pause_coverage_scan`,
   `spec_conformance_scan`, `taint_scan`, `interval_scan`, `conservation_scan`,
-  `effect_scan`) are held out to keep the
+  `effect_scan`, `pragma_scan`) are held out to keep the
   aggregate zero-FP. Run them as opt-in standalone passes when you actually want
   hygiene/advisory signal, or, for `interval_scan`, a soundness proof over
   arithmetic sites rather than a heuristic.

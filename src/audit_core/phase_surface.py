@@ -329,7 +329,6 @@ SATISFIED_BY: dict[str, tuple[str, ...]] = {
         "oracle_guard_scan",
         "oracle_scan",
         "permit_scan",
-        "pragma_scan",
         "precompile_crypto_scan",
         "proxy_scan",
         "randomness_scan",
@@ -374,4 +373,11 @@ SCAN_ALL_STANDALONE: tuple[str, ...] = (
     "spec_conformance_scan",
     "taint_scan",
     "vyper_scan",
+)
+
+#: Detectors ``audit-core attribution`` measured out of the sweep. (AUDIT-208)
+#: They run by name, and no phase waits for one: the reasons are in
+#: ``scan_all.DEMOTED``.
+SCAN_ALL_DEMOTED: tuple[str, ...] = (
+    "pragma_scan",
 )

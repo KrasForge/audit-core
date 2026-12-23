@@ -42,7 +42,7 @@ def test_cli_writes_every_pass_run(tmp_path, monkeypatch):
     assert set(registered_tools()) <= tools
     # findings from several different passes are present
     detectors = {f["detector"] for r in sa["runs"] for f in r["findings"]}
-    assert "floating-pragma" in detectors
+    assert "missing-zero-address-check" in detectors
     assert "weak-randomness" in detectors
     assert "fixed-gas-stipend" in detectors
 
