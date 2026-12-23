@@ -34,11 +34,29 @@ from audit_core.tool_defects import VERDICTS as _TOOL_DEFECT_VERDICTS
 _SIBLING_HELP = _SIBLING_SUFFIX
 
 
+#: Said when an explicit artefact path cannot be read. The flag names an
+#: artefact FILE; the misreading that produced #3779 was that `--scope` takes a
+#: source path to restrict a pass to, so the hint answers that directly rather
+#: than only reporting the miss.
+_SCOPE_PATH_HINT = (
+    "This flag names a scope.json artefact, not a source path to filter on. "
+    "To restrict a pass to part of the tree, write a scope.json whose "
+    "`inScope` lists those paths and pass that file."
+)
+
+
+def _explicit_load_failure(p: Path, label: str, why: str) -> str:
+    hint = f"\n{_SCOPE_PATH_HINT}" if label.startswith("scope") else ""
+    return f"error: cannot read the {label} given on the command line: {p} ({why}){hint}"
+
+
 def _load_json(
     explicit: Path | None,
     primary: Path | None,
     fallback: Path | None,
     label: str,
+    *,
+    require_explicit: bool = True,
 ) -> dict:
     """Try explicit path, then primary, then fallback. Return {} on miss.
 
@@ -51,22 +69,50 @@ def _load_json(
     ``fork-test`` and others with ``AttributeError: 'list' object has no
     attribute 'get'`` — a hard crash instead of the phase's documented graceful
     degradation. A non-mapping payload now warns and degrades to ``{}``. (#2294)
+
+    An **explicit** path that cannot be read is an error, not a miss. It used to
+    fall through to *primary*, so a path the operator named on the command line
+    was silently replaced by the phase's default artefact and the run continued
+    against a scope nobody asked for. On the reported run,
+    ``mutation-test --scope harness/vault/src`` (relative, so it did not exist
+    from the invocation directory: no warning at all) and
+    ``--scope <abs>/harness/vault/src`` (a directory: one ``warning:`` line on
+    stderr, then the same substitution) both produced byte-comparable plans over
+    the DEFAULT scope — which reads exactly like a registered flag that does
+    nothing. `_cmd_targets` had already reached this conclusion for its own
+    multi-scope list in #3040 and enforced it at the call site; the shared
+    loader is where it belongs, because every other subcommand's ``--scope`` /
+    ``--fingerprint`` / ``--triage`` path had the same hole. *require_explicit*
+    is the one opt-out, for a caller that surveys several paths and reports the
+    unreadable ones itself. (#3779)
+
+    A non-mapping explicit file is left to degrade to ``{}`` as #2294 specified:
+    that path already refuses to substitute a different file, so the operator
+    gets the empty result they can see rather than another file's contents.
     """
     for p in (explicit, primary, fallback):
-        if p is not None and p.exists():
-            try:
-                data = json.loads(p.read_text())
-            except (json.JSONDecodeError, OSError) as exc:
-                print(f"warning: failed to read {label}: {exc}", file=sys.stderr)
-                continue
-            if isinstance(data, dict):
-                return data
-            print(
-                f"warning: {label} is a {type(data).__name__}, not an object, "
-                f"ignoring it",
-                file=sys.stderr,
-            )
-            return {}
+        if p is None:
+            continue
+        strict = p is explicit and require_explicit
+        if not p.exists():
+            if strict:
+                sys.exit(_explicit_load_failure(p, label, "no such file"))
+            continue
+        try:
+            data = json.loads(p.read_text())
+        except (json.JSONDecodeError, OSError) as exc:
+            if strict:
+                sys.exit(_explicit_load_failure(p, label, str(exc)))
+            print(f"warning: failed to read {label}: {exc}", file=sys.stderr)
+            continue
+        if isinstance(data, dict):
+            return data
+        print(
+            f"warning: {label} is a {type(data).__name__}, not an object, "
+            f"ignoring it",
+            file=sys.stderr,
+        )
+        return {}
     return {}
 
 
@@ -1338,7 +1384,12 @@ def _cmd_targets(args: argparse.Namespace) -> None:
     scopes: list[dict] = []
     unreadable: list[str] = []
     for sp in scope_paths:
-        data = _load_json(sp, sp, None, f"scope ({sp})")
+        # `require_explicit=False`: this loop is the caller that surveys several
+        # named paths and reports the unreadable ones itself, below. The shared
+        # loader now exits on an unreadable explicit path (#3779); here that
+        # would kill a multi-target run over one bad entry, which is the
+        # behaviour #3040 deliberately chose against.
+        data = _load_json(sp, sp, None, f"scope ({sp})", require_explicit=False)
         if data:
             scopes.append(data)
         else:
@@ -2319,6 +2370,7 @@ def _cmd_source_level_arch_viz(args: argparse.Namespace) -> None:
 
 def _cmd_storage_layout_viz(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        capture_layout_baseline,
         run_storage_layout_viz,
     )
 
@@ -2367,6 +2419,18 @@ def _cmd_storage_layout_viz(args: argparse.Namespace) -> None:
         output_dir=fp_dir,
         skip_tools=args.skip_tools,
     )
+    # The second half of "storage layout extraction and upgrade baseline". The
+    # MCP tool has captured the baseline since #3312 and this handler never
+    # did, so `storage-layout-baseline.json` was reachable from ONE of the two
+    # entry points. That is worse than a plain gap: the mid-run repair protocol
+    # requires a fixed tool to be re-run through the CLI, because the MCP
+    # server is holding pre-fix modules — so the documented way to regenerate
+    # this artefact was the one way that cannot write it. The CLI run exited 0,
+    # rewrote visualizations.json and left the stale baseline untouched, which
+    # reads as "re-run, unchanged". (#3697)
+    capture_layout_baseline(
+        repo, scope, fingerprint, output_dir=fp_dir, skip_tools=args.skip_tools,
+    )
 
     viz_path = fp_dir / "visualizations.json"
     viz_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2408,6 +2472,7 @@ def _cmd_storage_layout_diff(args: argparse.Namespace) -> None:
     """Phase 1.7.2 ext — diff two storage layouts for upgrade safety. (#2725)"""
     from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
         diff_storage_layouts,
+        load_layout_argument,
     )
 
     repo: Path = args.repo.resolve()
@@ -2416,28 +2481,28 @@ def _cmd_storage_layout_diff(args: argparse.Namespace) -> None:
     output_dir = (
         args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
+    # A path or the JSON itself, same as the MCP tool takes. (#3713)
     layouts = []
-    for path in (args.base_layout, args.head_layout):
+    for value in (args.base_layout, args.head_layout):
         try:
-            layouts.append(json.loads(
-                Path(path).read_text(encoding="utf-8", errors="replace")))
-        except (json.JSONDecodeError, OSError, ValueError) as exc:
-            sys.exit(f"error: cannot read storage layout {path}: {exc}")
+            layouts.append(load_layout_argument(value))
+        except ValueError as exc:
+            sys.exit(f"error: {exc}")
 
     # The symbolic maps, when supplied: solc's storageLayout has no row for an
     # `sstore` to a computed slot, so drift there reads as a clean upgrade on the
     # declared diff alone. (#3352)
     slot_maps: list[dict | None] = []
-    for path in (getattr(args, "base_slot_map", None),
-                 getattr(args, "head_slot_map", None)):
-        if not path:
+    for value in (getattr(args, "base_slot_map", None),
+                  getattr(args, "head_slot_map", None)):
+        if not value:
             slot_maps.append(None)
             continue
         try:
-            slot_maps.append(json.loads(
-                Path(path).read_text(encoding="utf-8", errors="replace")))
-        except (json.JSONDecodeError, OSError, ValueError) as exc:
-            sys.exit(f"error: cannot read slot map {path}: {exc}")
+            loaded = load_layout_argument(value, what="slot map")
+        except ValueError as exc:
+            sys.exit(f"error: {exc}")
+        slot_maps.append(loaded if isinstance(loaded, dict) else None)
 
     result = diff_storage_layouts(
         layouts[0], layouts[1], args.base_commit, args.head_commit,
@@ -4700,6 +4765,7 @@ def _fold_scan_into_static_analysis(
     args: argparse.Namespace, findings, tool: str, *, limitation: str = "",
 ) -> None:
     from audit_core.phases.p3_automated_triage._sa_merge import (
+        merge_runs,
         stamp_coverage_limitation,
     )
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
@@ -4714,6 +4780,14 @@ def _fold_scan_into_static_analysis(
     existing = _read_json_or_none(sa_path)
     data = fold_into_static_analysis(
         existing, findings, tool, args.repo.resolve())
+    # The fold APPENDS, so re-running one detector left the artefact holding
+    # both its rows: the analyzer sweep learned to replace by tool in #3290 /
+    # #3313, and the uniform `*-scan` path never did. That is not a cosmetic
+    # duplicate — a mid-run fix re-run keeps the PRE-fix row beside the new one,
+    # with the pre-fix `coverageLimitation` still asserting why the detector was
+    # silent, and every consumer that sums a tool's findings counts both.
+    # `merge_runs` collapses by tool with the most recent row winning. (#3733)
+    data["runs"] = merge_runs(data.get("runs") or [], [])
     data["runs"] = stamp_coverage_limitation(
         data.get("runs") or [], tool, limitation)
     _emit(sa_path, data)
@@ -6707,7 +6781,6 @@ def _cmd_invariant_expressions_prepare(args: argparse.Namespace) -> None:
     from audit_core.phases.p2_threat_modeling.invariant_expressions import (
         prepare_invariant_expression_tasks,
     )
-    from audit_core.phases.p5_dynamic_analysis.invariant_suite import public_members
 
     repo: Path = args.repo.resolve()
     output_dir = (
@@ -6716,13 +6789,14 @@ def _cmd_invariant_expressions_prepare(args: argparse.Namespace) -> None:
     p2_dir = output_dir / "p2_threat_modeling"
     invariants = _load_json(args.invariants, p2_dir / "invariants.json", None,
                             "invariants.json")
-    fingerprint = _load_json(
-        None, output_dir / "p1_fingerprinting" / "fingerprint.json", None,
-        "fingerprint.json") or {}
-    target = args.target_type or str(fingerprint.get("primaryContract") or "")
+    # `fingerprint.primaryContract` used to pick ONE contract for the whole
+    # run and its members went onto every task. The repo goes down instead, so
+    # each task resolves its own locus; only an explicit `--target-type` still
+    # names a contract, and only for an invariant that records no locus. (#3745)
     result = prepare_invariant_expression_tasks(
-        invariants or {}, public_members=list(public_members(repo, target)),
-        output_dir=p2_dir, repo=repo,
+        invariants or {}, repo=repo,
+        fallback_contract=str(args.target_type or ""),
+        output_dir=p2_dir,
     )
     _emit(p2_dir / "invariant-expression-tasks.json", result,
           markdown=getattr(args, "markdown", False))
@@ -6754,7 +6828,6 @@ def _cmd_untested_invariant_expressions_prepare(args: argparse.Namespace) -> Non
         TASKS_FILE,
         prepare_untested_invariant_expression_tasks,
     )
-    from audit_core.phases.p5_dynamic_analysis.invariant_suite import public_members
 
     repo: Path = args.repo.resolve()
     output_dir = (
@@ -6764,15 +6837,12 @@ def _cmd_untested_invariant_expressions_prepare(args: argparse.Namespace) -> Non
     untested = _load_json(
         args.untested_invariants, p4_dir / "untested-invariants.json", None,
         "untested-invariants.json")
-    fingerprint = _load_json(
-        None, output_dir / "p1_fingerprinting" / "fingerprint.json", None,
-        "fingerprint.json") or {}
-    target = args.target_type or str(fingerprint.get("primaryContract") or "")
+    # Per-task resolution from the lane's own `source`, not one repo-wide
+    # contract. Same defect as the p2 half, same fix. (#3745)
     result = prepare_untested_invariant_expression_tasks(
-        untested or {}, public_members=list(public_members(repo, target)),
+        untested or {}, repo=repo,
+        fallback_contract=str(args.target_type or ""),
         output_dir=p4_dir,
-        # Read only by the typed 2.30 triage, off without a key. (#3919)
-        repo=repo,
     )
     _emit(p4_dir / TASKS_FILE, result,
           markdown=getattr(args, "markdown", False))
@@ -10170,12 +10240,17 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
              "Writes storage-layout-diff.json",
     )
     p_sld.add_argument("repo", type=Path, help="Path to the target repository")
+    # `str`, not `Path`: the argument is a path to the layout JSON *or* that
+    # JSON inline, and the help said "JSON from forge inspect" while the code
+    # read a file, so whichever form the caller chose from the help was the one
+    # that failed. (#3713)
     p_sld.add_argument(
-        "base_layout", type=Path,
-        help="JSON from `forge inspect <Contract> storageLayout` at the base rev",
+        "base_layout",
+        help="Base revision's storage layout: a path to the JSON from "
+             "`forge inspect <Contract> storageLayout`, or that JSON inline",
     )
     p_sld.add_argument(
-        "head_layout", type=Path,
+        "head_layout",
         help="The same, at the head (upgrade candidate) revision",
     )
     p_sld.add_argument("--base-commit", default="", dest="base_commit")
@@ -10189,13 +10264,15 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_sld.add_argument(
-        "--base-slot-map", type=Path, default=None, dest="base_slot_map",
-        help="Base revision's storageSlotMap JSON (from storage-slot-map). "
-             "Catches assembly-computed slot drift the declared layout cannot see",
+        "--base-slot-map", default=None, dest="base_slot_map",
+        help="Base revision's storageSlotMap (from storage-slot-map), as a path "
+             "or inline JSON. Catches assembly-computed slot drift the declared "
+             "layout cannot see",
     )
     p_sld.add_argument(
-        "--head-slot-map", type=Path, default=None, dest="head_slot_map",
-        help="Head revision's storageSlotMap JSON (from storage-slot-map)",
+        "--head-slot-map", default=None, dest="head_slot_map",
+        help="Head revision's storageSlotMap (from storage-slot-map), as a path "
+             "or inline JSON",
     )
     p_sld.set_defaults(func=_cmd_storage_layout_diff)
 
@@ -11889,7 +11966,13 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
              "mutation-results.json",
     )
     p_mt.add_argument("repo", type=Path, help="Path to the target repository")
-    p_mt.add_argument("--scope", type=Path, default=None)
+    p_mt.add_argument(
+        "--scope", type=Path, default=None,
+        help="scope.json to plan against (default: the p0 artefact). This is a "
+             "path to that FILE, not a source directory: to plan mutants over "
+             "one tree only, write a scope.json whose `inScope` names it and "
+             "pass that file",
+    )
     p_mt.add_argument(
         "--max-per-file", type=int, default=None, dest="max_per_file",
         help=("Cap on candidate mutants generated per file. Default: derived "
@@ -12548,8 +12631,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_iep.add_argument("repo", type=Path, help="Path to the target repository")
     p_iep.add_argument("--invariants", type=Path, default=None)
-    p_iep.add_argument("--target-type", type=Path, default=None, dest="target_type",
-                       help="Contract whose public members the expressions may name")
+    p_iep.add_argument("--target-type", type=str, default="", dest="target_type",
+                       help="Contract to resolve members from for an invariant "
+                            "that records no locus. Every other task resolves "
+                            "the contract its own locus names")
     p_iep.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_iep.add_argument("--output-dir", type=Path, default=None,
                        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
@@ -12595,7 +12680,9 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_uip.add_argument("--untested-invariants", type=Path, default=None,
                        dest="untested_invariants")
     p_uip.add_argument("--target-type", type=str, default="", dest="target_type",
-                       help="Contract whose public members the expressions may name")
+                       help="Contract to resolve members from for an invariant "
+                            "that records no source. Every other task resolves "
+                            "the contract its own source names")
     p_uip.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_uip.add_argument("--output-dir", type=Path, default=None,
                        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")

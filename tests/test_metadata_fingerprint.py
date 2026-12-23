@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 
 from audit_core.phases.p1_fingerprinting import metadata_fingerprint as mfmod
@@ -1093,3 +1094,65 @@ class TestOptimizerNotShared:
         assert all(fp.compilerVersion == "0.8.27" for fp in fps)
         assert all(fp.evmVersion == "cancun" for fp in fps)
         assert all(fp.optimizer.enabled and fp.optimizer.runs == 200 for fp in fps)
+
+
+class TestOptimizerIsNotMeasuredFromCbor:
+    """#3698: the CBOR footer cannot answer the optimizer question."""
+
+    def test_onchain_entry_leaves_the_optimizer_unmeasured(
+        self, tmp_path, monkeypatch,
+    ):
+        # The footer solc appends to deployed bytecode encodes the compiler
+        # version and the metadata hash, and nothing about the optimizer —
+        # those settings live only in the metadata JSON behind that hash. The
+        # field defaulted to `Optimizer()`, so every bytecode-only fingerprint
+        # serialised `{"enabled": false, "runs": 0}` next to a correctly
+        # recovered compiler version, and a reader could not tell "the
+        # optimizer was off" from "the footer does not say". On a target whose
+        # explorer record says optimization on / 200 runs, all 31 addresses
+        # claimed it off.
+        monkeypatch.setattr(mfmod, "which", lambda tool: tool == "cast")
+        monkeypatch.setattr(
+            mfmod, "_fetch_bytecode_cast", lambda a, r, p: BYTECODE_IPFS,
+        )
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.example",
+                    "addresses": {"vault": VALID_ADDRESS},
+                }
+            ]
+        }
+
+        fps = run_metadata_fingerprint(tmp_path, scope=scope, environment={})
+
+        assert len(fps) == 1
+        # The version IS recoverable and is still reported.
+        assert fps[0].compilerVersion == "0.8.20"
+        # The optimizer is not, and says so instead of reading as "off".
+        assert fps[0].optimizer is None
+        assert fps[0].optimizerSource == "not-encoded-in-cbor"
+        assert asdict(fps[0])["optimizer"] is None
+
+    def test_build_artifact_optimizer_is_still_a_reading(self, tmp_path):
+        # The fix must not blank a value that WAS measured: a build artifact
+        # carries the full metadata JSON, where the optimizer block is real.
+        art = tmp_path / "Vault.json"
+        art.write_text(json.dumps({
+            "rawMetadata": json.dumps({
+                "compiler": {"version": "0.8.15+commit.e14f2714"},
+                "language": "Solidity",
+                "settings": {
+                    "evmVersion": "london",
+                    "optimizer": {"enabled": True, "runs": 200},
+                },
+            }),
+        }))
+
+        fp = parse_foundry_artifact(art)
+
+        assert fp.optimizer is not None
+        assert fp.optimizer.enabled is True
+        assert fp.optimizer.runs == 200
+        assert fp.optimizerSource == "foundry-artifact"

@@ -24,6 +24,7 @@ from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
     detect_erc7201_collisions,
     diff_storage_layouts,
     erc7201_slot,
+    load_layout_argument,
     run_hardhat_storage_layout,
     run_oz_upgrades_validate,
     run_slither_storage_order,
@@ -267,21 +268,26 @@ class TestRunSlitherStorageOrder:
     def test_skip_not_installed(self, mock_w, tmp_path):
         assert run_slither_storage_order(tmp_path, tmp_path) is None
 
-    @patch(f"{MOD}.run")
+    # The printer now runs once per Solidity project root (#3774), so the
+    # invocation to stand in for is the sweep's rather than this module's own.
+    @patch("audit_core.slither_multiroot.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
     @patch(f"{MOD}.which", return_value=True)
-    def test_success(self, mock_w, mock_run, tmp_path):
+    def test_success(self, mock_w, mock_sweep_w, mock_run, tmp_path):
         out_dir = tmp_path / "viz"
         out_dir.mkdir()
-        mock_run.return_value = _ok("Vault:\n  slot 0: owner (address)")
+        mock_run.return_value = _ok(
+            "Vault:\n  slot 0: owner (address)\n. analyzed (1 contracts)")
 
         entry = run_slither_storage_order(tmp_path, out_dir)
         assert entry is not None
         assert entry.tool == "slither"
         assert entry.format == "text"
 
-    @patch(f"{MOD}.run", return_value=_empty())
+    @patch("audit_core.slither_multiroot.run", return_value=_empty())
+    @patch("audit_core.slither_multiroot.which", return_value=True)
     @patch(f"{MOD}.which", return_value=True)
-    def test_empty_output(self, mock_w, mock_run, tmp_path):
+    def test_empty_output(self, mock_w, mock_sweep_w, mock_run, tmp_path):
         assert run_slither_storage_order(tmp_path, tmp_path) is None
 
 
@@ -1646,3 +1652,550 @@ class TestVacuousDiagramSuppression:
 
     def test_missing_file_counts_as_empty(self, tmp_path):
         assert _looks_empty(tmp_path / "nope.svg")
+
+
+# ── #3712: a struct that grows is invisible to a top-level-only diff ───────
+
+
+def _struct_layout(members: list[dict], ast_id: int, *, container: str) -> dict:
+    """One variable of *container* kind over a struct with *members*.
+
+    ``container`` is ``mapping`` (``mapping(address => Item)``), ``array``
+    (``Item[]``) or ``inline`` (``Item item``).
+    """
+    st = f"t_struct(Item){ast_id}_storage"
+    if container == "mapping":
+        top = f"t_mapping(t_address,{st})"
+        top_info = {
+            "encoding": "mapping", "key": "t_address", "value": st,
+            "label": "mapping(address => struct C.Item)", "numberOfBytes": "32",
+        }
+    elif container == "array":
+        top = f"t_array({st})dyn_storage"
+        top_info = {
+            "encoding": "dynamic_array", "base": st,
+            "label": "struct C.Item[]", "numberOfBytes": "32",
+        }
+    else:
+        top = st
+        top_info = None
+    return {
+        "storage": [{
+            "contract": "src/C.sol:C", "label": "items", "offset": 0,
+            "slot": "0", "type": top,
+        }],
+        "types": {
+            k: v for k, v in {
+                "t_address": {
+                    "encoding": "inplace", "label": "address",
+                    "numberOfBytes": "20",
+                },
+                "t_uint256": {
+                    "encoding": "inplace", "label": "uint256",
+                    "numberOfBytes": "32",
+                },
+                top: top_info,
+                st: {
+                    "encoding": "inplace", "label": "struct C.Item",
+                    "members": members,
+                    "numberOfBytes": str(32 * len(members)),
+                },
+            }.items() if v is not None
+        },
+    }
+
+
+_ITEM_MEMBERS = [
+    {"label": "a", "offset": 0, "slot": "0", "type": "t_uint256"},
+    {"label": "b", "offset": 0, "slot": "1", "type": "t_address"},
+]
+
+
+def test_struct_growth_behind_a_mapping_is_reported_and_still_safe() -> None:
+    # The defect: `deployments` (mapping(address => DeploymentInfo)) kept its
+    # slot, its label and — after the AST id is normalised away — its type
+    # identifier, while the struct behind that identifier went from 160 to 192
+    # bytes. The diff compared only the `storage` entries, so it returned
+    # `diffs: []`, `safe: true`, "no changes detected" for an upgrade that
+    # changed the shape of every stored value. The growth IS safe here (each
+    # mapping value sits at its own keccak base with nothing after it), but the
+    # tool did not determine that, it never looked. (#3712)
+    grown = [*_ITEM_MEMBERS, {
+        "label": "c", "offset": 0, "slot": "2", "type": "t_uint256",
+    }]
+    report = diff_storage_layouts(
+        _struct_layout(_ITEM_MEMBERS, 100, container="mapping"),
+        _struct_layout(grown, 200, container="mapping"),
+    )
+    assert [d.change for d in report.diffs] == ["nested-grown"]
+    assert report.diffs[0].risk == "low"
+    assert "member(s) appended: c" in report.diffs[0].detail
+    assert report.newSlotCollisions == []
+    assert report.safe is True
+    assert report.notes != "no changes detected"
+
+
+def test_struct_growth_in_an_array_element_is_a_collision() -> None:
+    # Same source diff, different container, opposite verdict: array elements
+    # are contiguous from keccak256(base), so a wider element reinterprets every
+    # element after the first. This is the case that makes the false negative
+    # matter, and it read as `safe: true` too. (#3712)
+    grown = [*_ITEM_MEMBERS, {
+        "label": "c", "offset": 0, "slot": "2", "type": "t_uint256",
+    }]
+    report = diff_storage_layouts(
+        _struct_layout(_ITEM_MEMBERS, 100, container="array"),
+        _struct_layout(grown, 200, container="array"),
+    )
+    assert [d.change for d in report.diffs] == ["nested-type-changed"]
+    assert report.diffs[0].risk == "critical"
+    assert report.newSlotCollisions
+    assert report.safe is False
+
+
+def test_struct_growth_inline_is_a_collision() -> None:
+    # An inline struct is the layout: growing it shifts everything declared
+    # after it, and in an inheriting contract that is invisible from this
+    # contract's own layout. (#3712)
+    grown = [*_ITEM_MEMBERS, {
+        "label": "c", "offset": 0, "slot": "2", "type": "t_uint256",
+    }]
+    report = diff_storage_layouts(
+        _struct_layout(_ITEM_MEMBERS, 100, container="inline"),
+        _struct_layout(grown, 200, container="inline"),
+    )
+    assert [d.change for d in report.diffs] == ["nested-type-changed"]
+    assert report.safe is False
+
+
+def test_array_inside_a_mapping_value_is_an_array_context() -> None:
+    # mapping(address => Item[]): a mapping was crossed, but the struct sits in
+    # an array, so growth is NOT safe. Membership of "mapping" in the path is
+    # the wrong question; the last container is the right one. (#3712)
+    st_base, st_head = "t_struct(Item)100_storage", "t_struct(Item)200_storage"
+
+    def _layout_mapping_of_array(members: list[dict], st: str) -> dict:
+        arr = f"t_array({st})dyn_storage"
+        top = f"t_mapping(t_address,{arr})"
+        return {
+            "storage": [{
+                "contract": "src/C.sol:C", "label": "items", "offset": 0,
+                "slot": "0", "type": top,
+            }],
+            "types": {
+                "t_address": {
+                    "encoding": "inplace", "label": "address",
+                    "numberOfBytes": "20",
+                },
+                "t_uint256": {
+                    "encoding": "inplace", "label": "uint256",
+                    "numberOfBytes": "32",
+                },
+                top: {
+                    "encoding": "mapping", "key": "t_address", "value": arr,
+                    "label": "mapping(address => struct C.Item[])",
+                    "numberOfBytes": "32",
+                },
+                arr: {
+                    "encoding": "dynamic_array", "base": st,
+                    "label": "struct C.Item[]", "numberOfBytes": "32",
+                },
+                st: {
+                    "encoding": "inplace", "label": "struct C.Item",
+                    "members": members, "numberOfBytes": str(32 * len(members)),
+                },
+            },
+        }
+
+    grown = [*_ITEM_MEMBERS, {
+        "label": "c", "offset": 0, "slot": "2", "type": "t_uint256",
+    }]
+    report = diff_storage_layouts(
+        _layout_mapping_of_array(_ITEM_MEMBERS, st_base),
+        _layout_mapping_of_array(grown, st_head),
+    )
+    assert [d.change for d in report.diffs] == ["nested-type-changed"]
+    assert report.safe is False
+
+
+def test_a_retyped_struct_member_behind_a_mapping_is_a_collision() -> None:
+    # Not growth: an existing member changes width at a slot that already holds
+    # data. The keccak base does not help, the old value is reinterpreted. (#3712)
+    retyped = [
+        _ITEM_MEMBERS[0],
+        {"label": "b", "offset": 0, "slot": "1", "type": "t_uint256"},
+    ]
+    report = diff_storage_layouts(
+        _struct_layout(_ITEM_MEMBERS, 100, container="mapping"),
+        _struct_layout(retyped, 200, container="mapping"),
+    )
+    assert [d.change for d in report.diffs] == ["nested-type-changed"]
+    assert "member type" in report.diffs[0].detail
+    assert report.safe is False
+
+
+def test_a_renamed_struct_member_is_layout_preserving() -> None:
+    # A member rename at an unchanged slot/offset/type does not move storage.
+    # It gets the same `low` grading pass 2 already gives a renamed top-level
+    # variable, so it never flips `safe`. (#3712)
+    renamed = [
+        _ITEM_MEMBERS[0],
+        {"label": "owner", "offset": 0, "slot": "1", "type": "t_address"},
+    ]
+    report = diff_storage_layouts(
+        _struct_layout(_ITEM_MEMBERS, 100, container="mapping"),
+        _struct_layout(renamed, 200, container="mapping"),
+    )
+    assert [d.change for d in report.diffs] == ["nested-renamed"]
+    assert report.safe is True
+    assert report.newSlotCollisions == []
+
+
+def test_recompiling_the_same_struct_is_not_a_diff() -> None:
+    # The precision guard the nested walk must not break: every user-defined
+    # type identifier carries an AST id that moves on any recompile, and the
+    # types table is keyed by those identifiers. An unchanged struct compared
+    # across two builds must still be zero diffs. (#3712, guarding #2910)
+    report = diff_storage_layouts(
+        _struct_layout(_ITEM_MEMBERS, 100, container="mapping"),
+        _struct_layout(_ITEM_MEMBERS, 998877, container="mapping"),
+    )
+    assert report.diffs == []
+    assert report.safe is True
+    assert report.notes == "no changes detected"
+
+
+def test_a_self_referential_struct_terminates() -> None:
+    # solc allows a struct to reach itself through a mapping. The walk needs a
+    # cycle guard or it recurses until the interpreter stops it. (#3712)
+    st = "t_struct(Node)100_storage"
+    inner = f"t_mapping(t_address,{st})"
+    layout = {
+        "storage": [{
+            "contract": "src/C.sol:C", "label": "root", "offset": 0,
+            "slot": "0", "type": st,
+        }],
+        "types": {
+            "t_address": {
+                "encoding": "inplace", "label": "address",
+                "numberOfBytes": "20",
+            },
+            inner: {
+                "encoding": "mapping", "key": "t_address", "value": st,
+                "label": "mapping(address => struct C.Node)",
+                "numberOfBytes": "32",
+            },
+            st: {
+                "encoding": "inplace", "label": "struct C.Node",
+                "members": [
+                    {"label": "owner", "offset": 0, "slot": "0",
+                     "type": "t_address"},
+                    {"label": "children", "offset": 0, "slot": "1",
+                     "type": inner},
+                ],
+                "numberOfBytes": "64",
+            },
+        },
+    }
+    report = diff_storage_layouts(layout, layout)
+    assert report.diffs == []
+    assert report.safe is True
+
+
+def test_no_types_table_reports_nothing_nested() -> None:
+    # Some tools emit only the storage array. With no table to resolve against,
+    # inventing a shape difference would be a false positive. (#3712)
+    base = {"storage": [{
+        "contract": "src/C.sol:C", "label": "items", "offset": 0,
+        "slot": "0", "type": "t_struct(Item)100_storage",
+    }]}
+    head = {"storage": [{
+        "contract": "src/C.sol:C", "label": "items", "offset": 0,
+        "slot": "0", "type": "t_struct(Item)200_storage",
+    }]}
+    report = diff_storage_layouts(base, head)
+    assert report.diffs == []
+    assert report.safe is True
+
+
+# ── #3713: the layout argument is a path OR the JSON itself ───────────────
+
+
+def test_layout_argument_accepts_a_path_and_inline_json(tmp_path) -> None:
+    # The CLI read a file and the MCP tool json.loads-ed the same argument, so
+    # each rejected what the other accepted and the CLI help described the MCP
+    # behaviour. Both forms now decode through one loader. (#3713)
+    layout = {"storage": [{
+        "contract": "src/C.sol:C", "label": "owner", "offset": 0,
+        "slot": "0", "type": "t_address",
+    }]}
+    path = tmp_path / "layout.json"
+    path.write_text(json.dumps(layout), encoding="utf-8")
+    assert load_layout_argument(str(path)) == layout
+    assert load_layout_argument(path) == layout
+    assert load_layout_argument(json.dumps(layout)) == layout
+    assert load_layout_argument("  " + json.dumps(layout) + "\n") == layout
+
+
+def test_layout_argument_names_the_failure_the_caller_made(tmp_path) -> None:
+    # An unreadable path and unparseable JSON are different mistakes and must
+    # not be reported as each other. (#3713)
+    import pytest
+
+    with pytest.raises(ValueError, match="cannot read storage layout"):
+        load_layout_argument(str(tmp_path / "absent.json"))
+    with pytest.raises(ValueError, match="cannot parse storage layout JSON"):
+        load_layout_argument('{"storage": [')
+    bad = tmp_path / "bad.json"
+    bad.write_text("not json", encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot parse storage layout in"):
+        load_layout_argument(str(bad))
+    with pytest.raises(ValueError, match="cannot read slot map"):
+        load_layout_argument(str(tmp_path / "absent.json"), what="slot map")
+
+
+def test_the_cli_captures_the_upgrade_baseline_too(tmp_path, monkeypatch) -> None:
+    """`storage-layout-viz` must write BOTH of its artefacts on either surface.
+
+    The MCP tool has called `capture_layout_baseline` since #3312 and the CLI
+    handler never did, so `storage-layout-baseline.json` was reachable from one
+    entry point only. The mid-run repair protocol re-runs a fixed tool through
+    the CLI — the MCP server holds pre-fix modules — so the documented way to
+    regenerate this artefact was the one way that could not write it: the run
+    exited 0, rewrote visualizations.json, left a stale baseline in place, and
+    read as "re-run, unchanged". Name parity between the two surfaces is pinned
+    by test_cli_mcp_parity; this pins the artefacts. (#3697)
+    """
+    import sys
+
+    from audit_core.cli import main
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        BASELINE_FILENAME,
+    )
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "Impl.sol").write_text(
+        "pragma solidity ^0.8.20;\ncontract Impl { uint256 public a; }\n",
+    )
+    out = tmp_path / "out"
+    (out / "p0_scoping").mkdir(parents=True)
+    (out / "p0_scoping" / "scope.json").write_text(json.dumps({
+        "inScope": ["src/Impl.sol"],
+        "upgradeModel": "Beacon, InitializerBased",
+        "upgradeSurface": "detected",
+    }))
+    baseline = out / "p1_fingerprinting" / BASELINE_FILENAME
+    baseline.parent.mkdir(parents=True)
+    baseline.write_text('{"status": "stale"}')
+
+    monkeypatch.setenv("AUDIT_CORE_DIAGNOSTIC", "1")
+    monkeypatch.setattr(sys, "argv", [
+        "audit-core", "storage-layout-viz", str(repo),
+        "--output-dir", str(out), "--skip-tools",
+    ])
+    main()
+
+    written = json.loads(baseline.read_text())
+    assert written["status"] != "stale", "the CLI left the stale baseline in place"
+
+
+# ── the baseline is taken per project root, not at the repo root (#3697) ────
+
+
+def _monorepo(tmp_path: Path, *, framework: str = "hardhat") -> Path:
+    """A workspace with NO build config at the repo root and one per package.
+
+    The shape that reported this: an Nx + pnpm monorepo whose eleven Hardhat
+    packages each carry their own config, none at the top.
+    """
+    repo = tmp_path / "repo"
+    config = "foundry.toml" if framework == "foundry" else "hardhat.config.ts"
+    for pkg in ("pkg-a", "pkg-b"):
+        (repo / pkg / "contracts").mkdir(parents=True)
+        (repo / pkg / config).write_text("")
+    (repo / "pkg-a" / "contracts" / "Vault.sol").write_text(
+        "pragma solidity 0.8.26;\n"
+        "contract Vault { address owner; uint256[50] private __gap; }\n",
+    )
+    return repo
+
+
+_UPGRADEABLE = {"upgradeModel": "Beacon, InitializerBased",
+                "upgradeSurface": "detected",
+                "inScope": ["pkg-a/contracts/Vault.sol"]}
+
+
+def test_the_baseline_runs_forge_in_each_project_root_not_the_repo_root(
+    tmp_path: Path,
+) -> None:
+    """`forge inspect` ran once with ``cwd=repo``, where there is no project.
+
+    On a workspace with no build config at the top that directory holds nothing
+    to compile, so every contract "failed to inspect" and the baseline came back
+    empty for a target whose layouts a plain compile produces. (#3697)
+    """
+    from audit_core.phases.p1_fingerprinting import storage_layout_viz as mod
+
+    repo = _monorepo(tmp_path, framework="foundry")
+    seen: list[Path] = []
+
+    def fake_run(cmd, cwd, timeout=0, **kw):  # noqa: ANN001, ANN003
+        seen.append(Path(cwd))
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(
+            {"storage": [{"slot": "0", "label": "owner", "type": "t_address",
+                          "offset": 0}], "types": {}}), "")
+
+    with patch.object(mod, "which", lambda _b: "/usr/bin/forge"), \
+            patch.object(mod, "run", fake_run), \
+            patch.object(mod, "_git_commit", lambda _r: "deadbeef"):
+        out = mod.capture_layout_baseline(repo, dict(_UPGRADEABLE), {})
+
+    assert out["status"] == "captured", out["reason"]
+    assert "Vault" in out["layouts"]
+    assert repo not in seen, "still inspecting at the repo root, which has no project"
+    assert (repo / "pkg-a") in seen
+    assert out["roots"] == ["pkg-a", "pkg-b"]
+
+
+def _build_info(root: Path, *, via_ir: bool = True) -> None:
+    """A Hardhat build-info record: the exact standard-json the package built."""
+    directory = root / "artifacts" / "build-info"
+    directory.mkdir(parents=True)
+    (directory / "solc-0_8_26-abc.json").write_text(json.dumps({
+        "solcVersion": "0.8.26",
+        "input": {
+            "language": "Solidity",
+            "sources": {"contracts/Vault.sol": {"content": "contract Vault {}"}},
+            "settings": {
+                "evmVersion": "cancun",
+                "viaIR": via_ir,
+                "optimizer": {"enabled": True, "runs": 200},
+                "outputSelection": {"*": {"*": ["abi", "evm.bytecode.object"]}},
+            },
+        },
+    }))
+    (directory / "solc-0_8_26-abc.output.json").write_text("{}")
+
+
+_VAULT_LAYOUT = {
+    "storage": [
+        {"slot": "0", "label": "owner", "type": "t_address", "offset": 0},
+        {"slot": "1", "label": "__gap", "type": "t_array(t_uint256)50_storage",
+         "offset": 0},
+    ],
+    "types": {"t_array(t_uint256)50_storage": {"numberOfBytes": "1600"}},
+}
+
+
+def test_a_hardhat_package_is_baselined_from_its_own_build_info(
+    tmp_path: Path,
+) -> None:
+    """forge is the wrong instrument for a Hardhat target and was the only one.
+
+    The package's build-info is the standard-json it really compiled, so
+    re-running solc over it with ``outputSelection`` narrowed to
+    ``storageLayout`` reproduces the deployed layout with THAT package's
+    settings — no remapping to reconstruct and no `forge inspect` name
+    ambiguity from the workspace's symlinked ``node_modules``. (#3697)
+    """
+    from audit_core.phases.p1_fingerprinting import storage_layout_viz as mod
+
+    repo = _monorepo(tmp_path)
+    _build_info(repo / "pkg-a", via_ir=True)
+    payloads: list[dict] = []
+
+    def fake_solc(_solc, payload, _cwd):  # noqa: ANN001
+        payloads.append(payload)
+        return {"contracts": {
+            "contracts/Vault.sol": {"Vault": {"storageLayout": _VAULT_LAYOUT}},
+        }}
+
+    with patch.object(mod, "which", lambda _b: None), \
+            patch.object(mod, "_solc_standard_json", fake_solc), \
+            patch.object(mod, "_git_commit", lambda _r: "deadbeef"), \
+            patch("audit_core.runner.local_solc_binary",
+                  lambda _v: Path("/solc")):
+        out = mod.capture_layout_baseline(repo, dict(_UPGRADEABLE), {})
+
+    assert out["status"] == "captured", out["reason"]
+    assert out["layouts"]["Vault"] == _VAULT_LAYOUT
+    assert out["layoutSources"]["Vault"] == "pkg-a::contracts/Vault.sol"
+    assert not out["coverageLimitations"]
+    # The package's OWN settings survive; only the output selection is narrowed.
+    settings = payloads[0]["settings"]
+    assert settings["outputSelection"] == {"*": {"*": ["storageLayout"]}}
+    assert settings["viaIR"] is True
+    assert settings["optimizer"] == {"enabled": True, "runs": 200}
+    assert settings["evmVersion"] == "cancun"
+
+
+def test_an_uncovered_in_scope_contract_is_named_not_silently_dropped(
+    tmp_path: Path,
+) -> None:
+    """p9 reads a contract absent from `layouts` as "nothing to compare". (#3697)"""
+    from audit_core.phases.p1_fingerprinting import storage_layout_viz as mod
+
+    repo = _monorepo(tmp_path)
+    _build_info(repo / "pkg-a")
+    scope = dict(_UPGRADEABLE)
+    scope["inScope"] = ["pkg-a/contracts/Vault.sol", "Missing"]
+
+    with patch.object(mod, "which", lambda _b: None), \
+            patch.object(mod, "_solc_standard_json", lambda _s, _p, _c: {
+                "contracts": {"contracts/Vault.sol": {
+                    "Vault": {"storageLayout": _VAULT_LAYOUT}}}}), \
+            patch.object(mod, "_git_commit", lambda _r: "deadbeef"), \
+            patch("audit_core.runner.local_solc_binary", lambda _v: Path("/solc")):
+        out = mod.capture_layout_baseline(repo, scope, {})
+
+    assert out["status"] == "captured"
+    assert any("Missing" in limit for limit in out["coverageLimitations"])
+    assert "NOT covered" in out["reason"]
+
+
+def test_an_absent_compiler_is_reported_rather_than_read_as_no_layout(
+    tmp_path: Path,
+) -> None:
+    """"solc 0.8.26 is not installed" and "this contract has no storage" are
+    the same empty baseline unless the first one says so. (#3697)"""
+    from audit_core.phases.p1_fingerprinting import storage_layout_viz as mod
+
+    repo = _monorepo(tmp_path)
+    _build_info(repo / "pkg-a")
+
+    with patch.object(mod, "which", lambda _b: None), \
+            patch.object(mod, "_git_commit", lambda _r: ""), \
+            patch("audit_core.runner.local_solc_binary", lambda _v: None):
+        out = mod.capture_layout_baseline(repo, dict(_UPGRADEABLE), {})
+
+    assert out["status"] == "skipped"
+    assert any("solc 0.8.26 is not installed" in limit
+               for limit in out["coverageLimitations"])
+
+
+def test_a_single_project_repo_still_resolves_to_the_repo_root(
+    tmp_path: Path,
+) -> None:
+    """The narrow fix must not move a target that already worked. (#3697)"""
+    from audit_core.phases.p1_fingerprinting import storage_layout_viz as mod
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "foundry.toml").write_text("")
+    (repo / "src" / "Vault.sol").write_text("contract Vault { address a; }")
+    seen: list[Path] = []
+
+    with patch.object(mod, "which", lambda _b: "/usr/bin/forge"), \
+            patch.object(mod, "run", lambda cmd, cwd, timeout=0, **kw: (
+                seen.append(Path(cwd)),
+                subprocess.CompletedProcess(cmd, 1, "", "no such contract"),
+            )[1]), \
+            patch.object(mod, "_git_commit", lambda _r: ""):
+        out = mod.capture_layout_baseline(
+            repo, {"upgradeModel": "uups", "inScope": ["src/Vault.sol"]}, {},
+        )
+
+    assert seen == [repo]
+    assert out["roots"] == ["."]
+    assert out["status"] == "skipped"

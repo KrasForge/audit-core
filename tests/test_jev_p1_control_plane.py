@@ -19,6 +19,8 @@ from tests.jev_p1_stub import (  # noqa: F401 - fixtures are used by name
     keyless,
 )
 
+# `_requireOwner` is deliberately not `view`: the scan resolves view/pure guard
+# helpers itself, so only a helper it cannot prove leaves `setFeeTo` listed.
 _VAULT = {
     "src/V.sol": (
         "pragma solidity ^0.8.0;\n"
@@ -27,7 +29,7 @@ _VAULT = {
         "  mapping(address => bool) public isMinter;\n"
         "  modifier onlyOwner() { require(msg.sender == owner); _; }\n"
         "  modifier onlyGuardian() { require(msg.sender == guardian); _; }\n"
-        "  function _requireOwner() internal view { if (msg.sender != owner) revert(); }\n"
+        "  function _requireOwner() internal { if (msg.sender != owner) revert(); }\n"
         "  constructor(address g) { owner = msg.sender; guardian = g; }\n"
         "  function setFee(uint f) external onlyOwner { fee = f; }\n"
         "  function transferOwnership(address o) external onlyOwner { owner = o; }\n"

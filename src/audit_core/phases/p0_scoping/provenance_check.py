@@ -467,7 +467,23 @@ def check_build_reproducible(
     # (#3406)
     from audit_core.phases.p0_scoping.scope_recon import find_project_root
 
-    build_root = find_project_root(repo)[0]
+    # `find_project_root` returns the root and the framework as a matched PAIR:
+    # the second element is the framework detected AT the first. Taking `[0]`
+    # and keeping the caller's `framework` mixed two answers from different
+    # sources, and on a monorepo they disagree — the caller's string comes from
+    # `scope.target.framework` (one subproject), the root from live detection
+    # (whichever config the walk reached first). The observed case ran
+    # `npx hardhat compile` at a root holding only `foundry.toml`, with every
+    # `hardhat.config.ts` one level down; Hardhat exited HHE3 "No Hardhat config
+    # file found" and rc!=0 was written down as `buildStatus: "failed"` — a
+    # source-integrity claim about a target that builds fine. The command must
+    # match the config in the directory it runs from, so the detected half wins
+    # whenever detection found anything; `""` (no config anywhere) still falls
+    # back to the caller, which is the only case that reached here before.
+    # (#3707)
+    build_root, detected = find_project_root(repo)
+    if detected:
+        framework = detected
 
     # Attribute the cause BEFORE attempting: a build that could not have
     # succeeded regardless of source quality must not be reported as a compile

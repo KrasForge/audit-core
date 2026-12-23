@@ -461,7 +461,7 @@ class TestReadOnlyReentrancyInScope:
         entries = self._entries()
         monkeypatch.setattr(
             graph_analysis, "_scan_read_only_reentrancy",
-            lambda repo: list(entries),
+            lambda repo, *_a, **_kw: list(entries),
         )
         res = run_read_only_reentrancy_scan(
             tmp_path, {"inScope": ["src/Vault.sol"]},
@@ -475,7 +475,7 @@ class TestReadOnlyReentrancyInScope:
         entries = self._entries()
         monkeypatch.setattr(
             graph_analysis, "_scan_read_only_reentrancy",
-            lambda repo: list(entries),
+            lambda repo, *_a, **_kw: list(entries),
         )
         res = run_read_only_reentrancy_scan(tmp_path, {})
         assert res["summary"]["total"] == 2
@@ -815,7 +815,7 @@ class TestReadOnlyReentrancyScopeSubstring:
         ]
         monkeypatch.setattr(
             graph_analysis, "_scan_read_only_reentrancy",
-            lambda repo: list(entries),
+            lambda repo, *_a, **_kw: list(entries),
         )
         res = run_read_only_reentrancy_scan(
             tmp_path, {"inScope": ["src/Pool.sol"]},
@@ -1059,7 +1059,7 @@ class TestReadOnlyReentrancySummaryDeterminism:
         ]
         monkeypatch.setattr(
             graph_analysis, "_scan_read_only_reentrancy",
-            lambda repo: list(entries),
+            lambda repo, *_a, **_kw: list(entries),
         )
         summary = run_read_only_reentrancy_scan(tmp_path, {})["summary"]
         assert summary["viewFunctions"] == sorted(summary["viewFunctions"])
@@ -1344,3 +1344,143 @@ class TestCorrelationsReachTheArtifact:
         ):
             assert artifact in doc, artifact
         assert "reentrancyLockScope" in doc
+
+
+# ---------------------------------------------------------------------------
+# #3727 — an empty result that could not say whether anything was examined
+# ---------------------------------------------------------------------------
+
+#: A registry-style contract with no value flow at all: state, public views and
+#: state-writing externals are all present, and the only cross-contract call is
+#: an `external view` authorisation check. That call is a STATICCALL, so it
+#: cannot open a reentrancy window, and `_RE_EXTERNAL_CALL` correctly does not
+#: recognise it. Both scans are RIGHT to report zero on this shape; the defect
+#: was that zero was indistinguishable from never having parsed the file.
+REGISTRY_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.26;
+
+interface IPolicyRegistry {
+    function checkPolicy(string calldata p, address u) external view returns (bool);
+}
+
+contract Registry {
+    IPolicyRegistry public policyRegistry;
+    mapping(bytes32 => string) private records;
+    uint256 public recordCount;
+
+    function getRecord(bytes32 id) external view returns (string memory) {
+        return records[id];
+    }
+
+    function total() external view returns (uint256) {
+        return recordCount;
+    }
+
+    function addRecord(bytes32 id, string calldata doc) external {
+        if (!policyRegistry.checkPolicy("REG:add", msg.sender)) {
+            revert("not authorised");
+        }
+        records[id] = doc;
+        recordCount += 1;
+    }
+}
+"""
+
+
+@pytest.fixture()
+def registry_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "registry"
+    (repo / "contracts").mkdir(parents=True)
+    (repo / "contracts" / "Registry.sol").write_text(REGISTRY_SOL)
+    return repo
+
+
+class TestEmptyResultReportsItsCoverage:
+    """An empty finding list must say whether the scan examined anything.
+
+    Reported as two p1 scanners "seeing nothing" on a 42-contract target. Both
+    verdicts were target-property: the read-only-reentrancy scan needs a
+    value-moving external call to form the dirty-read window and this target has
+    none, and the return-value scan models ERC-20 bool returns and oracle quotes,
+    neither of which the target makes. What WAS wrong is that
+    ``read-only-reentrancy.json`` published the affected-view-function set under
+    a key that reads as an inventory, and ``composability-assumptions.json``
+    published ``byHandling: {}``, so a correct zero and an unparsed repo produced
+    byte-identical artifacts. (#3727)
+    """
+
+    def test_read_only_reentrancy_counts_what_it_parsed(
+        self, registry_repo: Path,
+    ) -> None:
+        summary = run_read_only_reentrancy_scan(registry_repo, {})["summary"]
+
+        # The correct negative is preserved: no widening.
+        assert summary["total"] == 0
+        assert summary["viewFunctions"] == []
+        assert summary["mutatingFunctions"] == []
+
+        # ...but the scan now says what it walked to get there.
+        inv = summary["inventoryExamined"]
+        assert inv["solFiles"] == 1
+        assert inv["contracts"] == 1
+        assert inv["publicViewFunctions"] == 2
+        assert inv["nonViewFunctions"] == 1
+        assert inv["stateWritingFunctions"] == 1
+        # The authorisation check is an `external view` call, not a value-moving
+        # one, so it is not a reentrancy window and must not be counted as one.
+        assert inv["externalCallWindows"] == 0
+        assert summary["examined"] is True
+        assert summary["decided"] is False
+        assert "NOT 'no read-only reentrancy risk'" in summary["coverage"]
+
+    def test_read_only_reentrancy_on_no_sources_is_not_examined(
+        self, tmp_path: Path,
+    ) -> None:
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        summary = run_read_only_reentrancy_scan(empty, {})["summary"]
+        assert summary["total"] == 0
+        assert summary["examined"] is False
+        assert summary["inventoryExamined"]["contracts"] == 0
+        assert "nothing was examined" in summary["coverage"]
+
+    def test_return_value_counts_sites_outside_its_vocabulary(
+        self, registry_repo: Path,
+    ) -> None:
+        summary = run_return_value_assumptions(registry_repo, {})["summary"]
+
+        # The correct negative is preserved: no widening.
+        assert summary["total"] == 0
+        assert summary["byHandling"] == {}
+
+        inv = summary["inventoryExamined"]
+        assert inv["sourceFiles"] == 1
+        # `policyRegistry.checkPolicy(...)` is seen as a call site and is then
+        # correctly left unclassified, rather than never being seen at all.
+        assert inv["callSitesConsidered"] >= 1
+        assert inv["callSitesInVocabulary"] == 0
+        assert inv["callSitesOutsideVocabulary"] == inv["callSitesConsidered"]
+        assert summary["examined"] is True
+        assert summary["decided"] is False
+        assert "NOT 'this codebase makes no cross-contract" in summary["coverage"]
+
+    def test_a_real_erc20_target_is_still_decided(
+        self, unsafe_repo: Path,
+    ) -> None:
+        # The honesty fields must not mark a scan that DID classify something as
+        # undecided, or the flag means nothing.
+        summary = run_return_value_assumptions(unsafe_repo, {})["summary"]
+        assert summary["total"] > 0
+        assert summary["decided"] is True
+        assert summary["inventoryExamined"]["callSitesInVocabulary"] > 0
+
+    def test_renderer_prints_coverage_under_an_empty_result(self) -> None:
+        from audit_core.render import render
+
+        md = render("read-only-reentrancy.json", {
+            "readOnlyReentrancy": [],
+            "summary": {"total": 0, "coverage": "nothing was examined"},
+        })
+        assert "No read-only reentrancy surfaces found" in md
+        assert "nothing was examined" in md

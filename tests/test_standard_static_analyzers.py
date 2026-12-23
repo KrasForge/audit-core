@@ -593,6 +593,28 @@ class TestParseSolhintJson:
     def test_empty(self):
         assert _parse_solhint_json("") == []
 
+    def test_update_notice_before_the_body_is_tolerated(self):
+        """solhint 6.x prints its self-update notice on STDOUT, ahead of the
+        JSON, so `json.loads` raised on character one and the run recorded
+        `solhint: 0 findings` while its raw log held hundreds. Any host one
+        release behind gets that silent zero. (#3729)"""
+        body = json.dumps([{
+            "filePath": "src/Vault.sol", "line": 4, "column": 1,
+            "severity": "Warning", "ruleId": "use-natspec",
+            "message": "Missing @title tag in contract 'Vault'",
+        }])
+        raw = (
+            "A new version of Solhint is available: 6.2.4\n"
+            "Please consider updating your Solhint package.\n" + body
+        )
+        findings = _parse_solhint_json(raw)
+        assert len(findings) == 1
+        assert findings[0].file == "src/Vault.sol"
+
+    def test_a_preamble_alone_is_still_no_findings(self):
+        # The tolerance must not invent a parse out of prose.
+        assert _parse_solhint_json("A new version of Solhint is available") == []
+
     def test_invalid_json(self):
         assert _parse_solhint_json("not json") == []
 
@@ -1261,6 +1283,73 @@ class TestRunAderyn:
 
         assert "-i" not in seen[0]
         assert result.pathFilters == []
+
+    def test_the_source_dir_is_derived_from_the_in_scope_list(self, tmp_path: Path):
+        """#3734: aderyn auto-detects `src/` and scans nothing on Hardhat.
+
+        aderyn prefers a Foundry `src/` whenever the root has one, whatever is
+        in it. A Hardhat root keeps its Solidity in `contracts/` and routinely
+        also carries a `src/` of generated TypeScript. aderyn resolved `Source`
+        to that `src/`, evaluated the `-i` list against an empty scope and
+        exited `No solidity files found in given scope!` having run 0 of 88
+        detectors. Every root of the reported monorepo is that shape, and 9 of
+        9 scanned nothing.
+        """
+        seen: list[list[str]] = []
+
+        def _fake(cmd, *a, **kw):
+            seen.append(list(cmd))
+            Path(cmd[cmd.index("--output") + 1]).write_text(_ADERYN_REPORT)
+            return _FakeResult(stdout="ok")
+
+        with patch(f"{MOD}.run", side_effect=_fake):
+            run_aderyn(
+                tmp_path,
+                ["contracts/Vault.sol", "contracts/libraries/Math.sol"],
+                output_dir=tmp_path,
+            )
+
+        assert "--src" in seen[0], "aderyn must be told where the sources live"
+        assert seen[0][seen[0].index("--src") + 1] == "contracts"
+        # `-i` fragments stay ROOT-relative; rebasing them onto --src misses.
+        assert seen[0][seen[0].index("-i") + 1] == (
+            "contracts/Vault.sol,contracts/libraries/Math.sol"
+        )
+
+    def test_a_foundry_layout_still_gets_src(self, tmp_path: Path):
+        """The directory is derived, never assumed to be `contracts`."""
+        seen: list[list[str]] = []
+
+        def _fake(cmd, *a, **kw):
+            seen.append(list(cmd))
+            Path(cmd[cmd.index("--output") + 1]).write_text(_ADERYN_REPORT)
+            return _FakeResult(stdout="ok")
+
+        with patch(f"{MOD}.run", side_effect=_fake):
+            run_aderyn(tmp_path, ["src/Vault.sol", "src/lib/Math.sol"],
+                       output_dir=tmp_path)
+
+        assert seen[0][seen[0].index("--src") + 1] == "src"
+
+    def test_no_common_parent_omits_the_flag(self, tmp_path: Path):
+        """`--src .` would drag every vendored tree into the compilation unit.
+
+        An in-scope set spanning several top-level directories has no single
+        source directory, so the run degrades to aderyn's own auto-detection
+        rather than to a worse scan.
+        """
+        seen: list[list[str]] = []
+
+        def _fake(cmd, *a, **kw):
+            seen.append(list(cmd))
+            Path(cmd[cmd.index("--output") + 1]).write_text(_ADERYN_REPORT)
+            return _FakeResult(stdout="ok")
+
+        with patch(f"{MOD}.run", side_effect=_fake):
+            run_aderyn(tmp_path, ["contracts/Vault.sol", "src/Math.sol"],
+                       output_dir=tmp_path)
+
+        assert "--src" not in seen[0]
 
 
 class TestRunWake:
@@ -5259,3 +5348,147 @@ class TestARecoveredPluginCrashReachesTheArtefact:
         row = StaticAnalysisRun(tool="slither", status="ok")
         _mark_if_plugins_dropped(row, _FakeResult(stderr="15 contracts"))
         assert row.coverageLimitation == ""
+
+
+class TestEveryProjectRootIsAnalysed:
+    """A staged multi-project repo analysed one tree and reported a big number.
+
+    `_find_solidity_project_root` answers with ONE directory, so every
+    solc-driven analyzer ran with cwd inside the first project root it found.
+    On a target holding 16 independent projects under `contracts/` the artefact
+    said "9 tools, 887 findings" while 106 of the 112 in-scope files had never
+    been compiled — every finding anchored inside `contracts/Fountain/`, and no
+    field recorded the other 15 trees. (#3729)
+    """
+
+    #: The vendored dependency tree is out of scope, as the engagement's own
+    #: scope.json says on the target that reported this.
+    SCOPE = {"outOfScope": ["contracts/Beta/@openzeppelin/"]}
+
+    @staticmethod
+    def _two_project_repo(tmp_path: Path) -> Path:
+        # Tree one carries a build manifest; tree two is a block-explorer
+        # export — no manifest at all, only the `@openzeppelin/` tree its bare
+        # imports resolve against.
+        _write(tmp_path / "contracts" / "Alpha" / "foundry.toml", "[profile.default]\n")
+        _write(tmp_path / "contracts" / "Alpha" / "src" / "Alpha.sol", "contract Alpha { }")
+        _write(tmp_path / "contracts" / "Beta" / "contracts" / "Beta.sol", "contract Beta { }")
+        _write(
+            tmp_path / "contracts" / "Beta" / "@openzeppelin" / "contracts" / "Ownable.sol",
+            "contract Ownable { }",
+        )
+        return tmp_path
+
+    def test_both_project_roots_are_detected(self, tmp_path: Path):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _find_solidity_project_roots,
+        )
+
+        repo = self._two_project_repo(tmp_path)
+        roots = _find_solidity_project_roots(repo)
+        assert roots == [repo / "contracts" / "Alpha", repo / "contracts" / "Beta"]
+
+    def test_the_nested_wrapper_shape_still_resolves_to_one_root(self, tmp_path: Path):
+        """#3301's shape must not regress: a `node_modules/` at the handed-over
+        root is a weaker signal than the `hardhat.config.js` below it."""
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _find_solidity_project_root,
+            _find_solidity_project_roots,
+        )
+
+        _write(tmp_path / "node_modules" / "@openzeppelin" / "ERC20.sol", "contract E { }")
+        _write(tmp_path / "code" / "hardhat.config.js", "module.exports = {};")
+        _write(tmp_path / "code" / "contracts" / "Vault.sol", "contract Vault { }")
+
+        assert _find_solidity_project_roots(tmp_path) == [tmp_path / "code"]
+        assert _find_solidity_project_root(tmp_path) == tmp_path / "code"
+
+    def test_every_analyzer_runs_once_per_root(self, tmp_path: Path):
+        repo = self._two_project_repo(tmp_path)
+
+        def _only_aderyn(name):
+            return "/usr/bin/aderyn" if name == "aderyn" else None
+
+        with patch(f"{MOD}.which", side_effect=_only_aderyn), \
+             patch(f"{MOD}.run_aderyn") as m_aderyn:
+            m_aderyn.side_effect = lambda root, files, **kw: StaticAnalysisRun(
+                tool="aderyn",
+                findings=[StaticAnalysisFinding(detector="d", file=f) for f in files],
+            )
+            result = run_standard_static_analyzers(
+                repo, self.SCOPE, {}, {}, {}, output_dir=tmp_path, skip_tools=False,
+            )
+
+        roots = [call.args[0] for call in m_aderyn.call_args_list]
+        assert roots == [repo / "contracts" / "Alpha", repo / "contracts" / "Beta"], (
+            "every project root must be analysed, not just the first"
+        )
+        assert [call.args[1] for call in m_aderyn.call_args_list] == [
+            ["src/Alpha.sol"], ["contracts/Beta.sol"],
+        ], "each root receives its OWN files, rebased onto that root"
+
+        rows = [r for r in result.runs if r.tool == "aderyn"]
+        assert len(rows) == 1, (
+            "the per-root runs must merge into one row per tool — "
+            "_sa_merge keys on `tool` and would keep only the last"
+        )
+        assert sorted(f.file for f in rows[0].findings) == [
+            "contracts/Alpha/src/Alpha.sol", "contracts/Beta/contracts/Beta.sol",
+        ], "findings must be re-anchored to repo-relative paths"
+
+    def test_a_single_project_repo_is_unchanged(self, tmp_path: Path):
+        _write(tmp_path / "foundry.toml", "[profile.default]\n")
+        _write(tmp_path / "src" / "Vault.sol", "contract Vault { }")
+
+        def _only_aderyn(name):
+            return "/usr/bin/aderyn" if name == "aderyn" else None
+
+        with patch(f"{MOD}.which", side_effect=_only_aderyn), \
+             patch(f"{MOD}.run_aderyn") as m_aderyn:
+            m_aderyn.return_value = StaticAnalysisRun(tool="aderyn")
+            run_standard_static_analyzers(
+                tmp_path, {}, {}, {}, {}, output_dir=tmp_path, skip_tools=False,
+            )
+
+        m_aderyn.assert_called_once()
+        assert m_aderyn.call_args.args[0] == tmp_path
+        assert m_aderyn.call_args.args[1] == ["src/Vault.sol"]
+
+    def test_a_root_that_errored_makes_the_merged_row_degraded(self, tmp_path: Path):
+        repo = self._two_project_repo(tmp_path)
+
+        def _only_aderyn(name):
+            return "/usr/bin/aderyn" if name == "aderyn" else None
+
+        def _fake(root, files, **kw):
+            if root.name == "Beta":
+                return StaticAnalysisRun(
+                    tool="aderyn", status="error", returnCode=101,
+                    error="could not find file",
+                )
+            return StaticAnalysisRun(tool="aderyn", status="ok")
+
+        with patch(f"{MOD}.which", side_effect=_only_aderyn), \
+             patch(f"{MOD}.run_aderyn", side_effect=_fake):
+            result = run_standard_static_analyzers(
+                repo, self.SCOPE, {}, {}, {}, output_dir=tmp_path, skip_tools=False,
+            )
+
+        row = next(r for r in result.runs if r.tool == "aderyn")
+        assert row.status == "error", "partial coverage is degraded, not clean"
+        assert "contracts/Beta" in row.coverageLimitation
+        assert "1 of 2 root(s) completed" in row.coverageLimitation
+
+    def test_out_of_scope_filters_are_rebased_onto_each_root(self):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _rebase_filters,
+        )
+
+        # Doubling the tree prefix (`<root>/(?:.*/)?contracts/Alpha/lib/`) is
+        # what `anchored_filters` produced from a repo-relative entry, and it
+        # can never match — so each tree's vendored `lib/` came back as
+        # findings once every root started running.
+        filters = ["contracts/Alpha/lib/oz/ERC20.sol", "test/", "/abs/path"]
+        assert _rebase_filters(filters, Path("/repo"), Path("/repo/contracts/Alpha")) == [
+            "lib/oz/ERC20.sol", "test/", "/abs/path",
+        ]

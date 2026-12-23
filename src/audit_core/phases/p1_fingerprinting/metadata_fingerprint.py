@@ -321,6 +321,11 @@ def parse_foundry_artifact(artifact_path: Path) -> ContractMetadataFingerprint:
             enabled=opt.get("enabled", False),
             runs=opt.get("runs", 0),
         )
+        # A reading, not a default: this artifact carries the full metadata
+        # JSON, where an absent `optimizer` key really does mean solc's default
+        # (off). Say so, because the same struct means "unmeasured" on the
+        # bytecode-only path. (#3698)
+        fp.optimizerSource = "foundry-artifact"
 
         meta_settings = settings.get("metadata") or {}
         bch = meta_settings.get("bytecodeHash", "")
@@ -390,6 +395,7 @@ def parse_hardhat_build_info(build_info_path: Path) -> list[ContractMetadataFing
                     compilerVersion=solc_version,
                     evmVersion=evm_version,
                     optimizer=Optimizer(enabled=opt_enabled, runs=opt_runs),
+                    optimizerSource="hardhat-build-info",
                     language="Solidity",
                     notes=f"{source_file}:{contract_name}",
                 )
@@ -401,11 +407,23 @@ def parse_hardhat_build_info(build_info_path: Path) -> list[ContractMetadataFing
             compilerVersion=solc_version,
             evmVersion=evm_version,
             optimizer=Optimizer(enabled=opt_enabled, runs=opt_runs),
+            optimizerSource="hardhat-build-info",
             language="Solidity",
         )
         results.append(fp)
 
     return results
+
+
+def _opt_label(opt: Optimizer | None) -> str:
+    """Optimizer settings for a raw-output line, or ``unknown`` when unmeasured.
+
+    ``None`` is not "off": it is a fingerprint whose optimizer settings were
+    never recoverable (the bytecode-only path). (#3698)
+    """
+    if opt is None:
+        return "unknown"
+    return f"{'on' if opt.enabled else 'off'}({opt.runs})"
 
 
 # ── local artifact discovery ───────────────────────────────────────────────
@@ -563,6 +581,12 @@ def run_metadata_fingerprint(
             # reported as bzzr0, not relabelled bzzr1. (#3069)
             cbor, swarm_key = _decode_cbor_metadata_typed(bytecode)
             fp.cbor = cbor
+            # The footer answers the compiler version and the metadata hash.
+            # It does not encode the optimizer settings — they are only in the
+            # metadata JSON behind that hash — so this entry's `optimizer`
+            # stays None (unmeasured) rather than serialising an unset struct
+            # as `{"enabled": false, "runs": 0}`. (#3698)
+            fp.optimizerSource = "not-encoded-in-cbor"
             if cbor.solcVersion:
                 fp.compilerVersion = cbor.solcVersion
                 fp.language = "Solidity"
@@ -625,8 +649,7 @@ def run_metadata_fingerprint(
                 artifact_lines.append(
                     f"{rel}: solc {art_fp.compilerVersion}, "
                     f"evm={art_fp.evmVersion}, "
-                    f"opt={'on' if art_fp.optimizer.enabled else 'off'}"
-                    f"({art_fp.optimizer.runs})"
+                    f"opt={_opt_label(art_fp.optimizer)}"
                 )
         save_raw(output_dir, "foundry-artifacts", "\n".join(artifact_lines))
 
@@ -642,8 +665,7 @@ def run_metadata_fingerprint(
                 info_lines.append(
                     f"{bi.name}: solc {bi_fp.compilerVersion}, "
                     f"evm={bi_fp.evmVersion}, "
-                    f"opt={'on' if bi_fp.optimizer.enabled else 'off'}"
-                    f"({bi_fp.optimizer.runs})"
+                    f"opt={_opt_label(bi_fp.optimizer)}"
                 )
         save_raw(output_dir, "hardhat-build-info", "\n".join(info_lines))
 

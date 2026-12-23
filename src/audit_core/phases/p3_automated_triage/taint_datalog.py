@@ -17,13 +17,19 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 from audit_core.logic import Datalog
 from audit_core.logic.datalog import Const
 from audit_core.logic.provenance import leaf_facts
 from audit_core.logic.rules import load as load_ruleset
 from audit_core.models import DfgFact, TaintFlowRow, TaintScan
-from audit_core.runner import run, slither_compile_flags, which
+from audit_core.runner import (
+    run,
+    slither_compile_flags,
+    stale_cache_retry_argv,
+    which,
+)
 
 RULESET = "taint"
 
@@ -243,7 +249,71 @@ def _expand_against_graph(
 _PER_FILE_LIMIT = 60
 
 
-def slither_dependency_graph(repo: Path) -> tuple[list[DfgFact], str]:
+def _first_party_first(rels: list[Path]) -> list[Path]:
+    """*rels* with vendored dependency trees moved to the back. (#3732)
+
+    The per-file fallback has a fixed budget, and it spent the whole of it on
+    code nobody asked about: the reported target's first 60 sources in path
+    order hold 35 stock OpenZeppelin files under
+    ``contracts/<project>/@openzeppelin/``, so the graph that came back was
+    ``Address.functionCall`` and friends, and not one contract of the audited
+    protocol. Ordering is the whole fix — nothing is dropped, so a repo whose
+    sources are ALL vendored still gets the same budget spent the same way.
+
+    A path-shape test rather than the engagement scope: ``gather_sources`` reads
+    ``inScope`` only as an override and never applies ``outOfScope``, and its
+    auto-discovery still looks in ``<repo>/audit-output`` while the default
+    output dir has been the sibling since #3509 — a separate defect, filed, and
+    not one to fix from inside this fallback.
+    """
+    from audit_core.phases.p0_scoping.scope_recon import is_npm_scope_dir
+
+    vendored_dirs = {"lib", "node_modules", "vendor", "dependencies"}
+
+    def is_vendored(rel: Path) -> bool:
+        return any(
+            part in vendored_dirs or is_npm_scope_dir(part)
+            for part in rel.parts[:-1]
+        )
+
+    return [r for r in rels if not is_vendored(r)] + [
+        r for r in rels if is_vendored(r)]
+
+
+class DependencyGraph(NamedTuple):
+    """The dependency IR for a repo, and WHICH of its roots it came from. (#3776)
+
+    The graph used to come back as ``(facts, note)``, where *note* was the only
+    record of coverage — prose, written for a human, and read by nobody
+    downstream. So a graph unioned from 3 of 11 project roots and a graph from
+    all 11 were the same value to :func:`run_taint_scan`, and a zero-flow
+    result over the first was reported as ``status: "run"``: analysed and
+    clean. Naming the covered and uncovered roots as *data* is what lets the
+    caller tell "no tainted flow exists" from "8 of these packages were never
+    looked at".
+    """
+
+    facts: list[DfgFact]
+    note: str
+    #: Every Solidity project root under the repo, as the repo labels it.
+    roots: tuple[str, ...] = ()
+    #: The roots that actually contributed at least one fact — whole-project
+    #: or via the per-file fallback.
+    analysedRoots: tuple[str, ...] = ()
+
+    @property
+    def uncoveredRoots(self) -> tuple[str, ...]:
+        """Roots that contributed nothing: UNKNOWN, never clean."""
+        covered = set(self.analysedRoots)
+        return tuple(r for r in self.roots if r not in covered)
+
+    @property
+    def partial(self) -> bool:
+        """Whether any root went unanalysed."""
+        return bool(self.uncoveredRoots)
+
+
+def slither_dependency_graph(repo: Path) -> DependencyGraph:
     """Slither's data-dependency IR for *repo*, and how it was obtained. (#3701)
 
     ``slither .`` is one invocation of one solc over the whole tree, and there
@@ -265,65 +335,197 @@ def slither_dependency_graph(repo: Path) -> tuple[list[DfgFact], str]:
     inheritance), so it is tried first and kept whenever it produced anything.
     Returns ``(facts, note)`` where *note* is empty when the whole-project run
     was enough.
+
+    **Once per project root, not once per repo.** ``slither .`` from the repo
+    root asks one compilation unit to be the whole engagement, and a staged
+    multi-project target has no such unit: the reported repo holds 26
+    independent Solidity projects under ``contracts/``, each with its own
+    remappings and its own vendored ``@openzeppelin/`` at its own version. The
+    root run compiled nothing, the fallback then spent its 60-file budget on the
+    first few trees in path order, and the graph never reached the perps
+    ``Vault`` every sink named — so all 20 sinks came back unmatched and the run
+    reported UNDECIDED. Same defect and same shape as #3729 in
+    ``standard_static_analyzers`` and #3729/mythril; this was its third copy.
+    A single-root repo runs exactly one ``slither .`` from that root, as before.
+    (#3732)
     """
     from audit_core.phases.p1_fingerprinting.graph_analysis import (
         parse_slither_data_dependency,
     )
+    from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+        _find_solidity_project_roots,
+        _root_label,
+    )
 
     repo = Path(repo)
-    proc = run(
-        ["slither", ".", "--print", "data-dependency", *slither_compile_flags(repo)],
-        cwd=repo, timeout=600,
-    )
-    text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    dfg = parse_slither_data_dependency(text)
-    if dfg:
-        return dfg, ""
+    roots = _find_solidity_project_roots(repo) or [repo]
+    merged: dict[tuple[str, str, str], DfgFact] = {}
+    compiled_roots: list[str] = []
+    blank_roots: list[Path] = []
+    for root in roots:
+        cmd = ["slither", ".", "--print", "data-dependency",
+               *slither_compile_flags(root)]
+        proc = run(cmd, cwd=root, timeout=600)
+        # The same one-shot recovery every `run_slither_json` caller has had
+        # since #3474. This path shells slither for a PRINTER, so it never went
+        # through that wrapper and never got the retry: a build cache poisoned
+        # by a coverage run makes crytic-compile die with `InvalidCompilation`,
+        # and this loop read the empty output as "the printer had nothing to
+        # say" and moved on. Same run, same tree: `slither` reported 9 of 9
+        # roots, `taint_scan` reported 3 of 11. (#3776)
+        retry = stale_cache_retry_argv(cmd, root, proc)
+        if retry is not None:
+            proc = run(retry, cwd=root, timeout=600)
+        text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        facts = parse_slither_data_dependency(text)
+        if facts:
+            compiled_roots.append(_root_label(repo, root))
+            for fact in facts:
+                merged.setdefault(
+                    (fact.contract, fact.function, fact.variable), fact)
+        else:
+            blank_roots.append(root)
 
+    # A root holding no Solidity at all is not "unanalysed": there is nothing
+    # in it to analyse, and counting it would make the coverage warning fire on
+    # every run of a target that has one. The reported monorepo's `api` package
+    # carries a `hardhat.config.ts` and zero `.sol` files, and a warning that
+    # is always on is a warning nobody reads. (#3776)
+    coverable = tuple(
+        _root_label(repo, r) for r in roots
+        if r not in blank_roots or _has_sources(r)
+    )
+    if merged and not blank_roots:
+        return DependencyGraph(list(merged.values()), "", coverable, coverable)
+
+    per_file, fallback_note, reached = _per_file_dependency_graph(
+        repo, blank_roots)
+    analysed = tuple(
+        label for label in coverable
+        if label in set(compiled_roots) | set(reached)
+    )
+    uncovered = [label for label in coverable if label not in set(analysed)]
+    for key, fact in per_file.items():
+        merged.setdefault(key, fact)
+    if not merged:
+        return DependencyGraph([], fallback_note or (
+            "`slither .` produced no data-dependency output in any of the "
+            f"{len(coverable)} project root(s), so the dependency graph is EMPTY"
+        ), coverable, analysed)
+    if not uncovered and not fallback_note:
+        # Every root that HAS Solidity in it produced a table. The blank roots
+        # were the Solidity-less ones, and a root with nothing in it to analyse
+        # is not a caveat: saying "the graph is INCOMPLETE and nothing is known
+        # about " with an empty list is worse than saying nothing. (#3776)
+        return DependencyGraph(list(merged.values()), "", coverable, analysed)
+    if not fallback_note:
+        return DependencyGraph(list(merged.values()), (
+            f"{len(compiled_roots)} of {len(coverable)} project root(s) produced "
+            f"a data-dependency table ({', '.join(compiled_roots)}); the rest "
+            f"produced none and no source of theirs compiled individually "
+            f"either, so the graph is INCOMPLETE and nothing is known about "
+            f"{', '.join(uncovered)}"
+        ), coverable, analysed)
+    note = fallback_note
+    if compiled_roots:
+        note = (
+            f"{len(compiled_roots)} of {len(coverable)} project root(s) compiled "
+            f"as a whole project ({', '.join(compiled_roots)}); for the rest, "
+            f"{note}"
+        )
+    if uncovered:
+        # The count alone left a reader unable to act: "for the rest, `slither
+        # .` produced no output" names the three roots that WORKED and leaves
+        # the eight that did not to be inferred by subtraction from a list the
+        # artefact does not carry. (#3776)
+        note = (
+            f"{note}. Slither says nothing about {', '.join(uncovered)}, "
+            f"which is UNKNOWN rather than clean"
+        )
+    return DependencyGraph(list(merged.values()), note, coverable, analysed)
+
+
+def _has_sources(root: Path) -> bool:
+    """Whether *root* holds any in-scope Solidity source at all. (#3776)"""
     from audit_core.phases.p1_fingerprinting.fork_delta import iter_source_paths
+
+    return bool(iter_source_paths(root))
+
+
+def _per_file_dependency_graph(
+    repo: Path, blank_roots: list[Path],
+) -> tuple[dict[tuple[str, str, str], DfgFact], str, set[str]]:
+    """The per-file fallback, over the roots whose project run produced nothing.
+
+    The ``_PER_FILE_LIMIT`` budget is shared across those roots round-robin, so
+    one large tree cannot consume it before a later one is reached — the failure
+    that left 21 of 26 roots untouched. Within a root, first-party sources go
+    first (:func:`_first_party_first`). (#3732)
+
+    Returns the facts, the note, and the LABELS of the roots the fallback
+    actually got something out of. Without that third element the caller can
+    count how many roots compiled as a project and no more, so a root the
+    fallback rescued and a root nothing ever reached are indistinguishable to
+    it. (#3776)
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import iter_source_paths
+    from audit_core.phases.p1_fingerprinting.graph_analysis import (
+        parse_slither_data_dependency,
+    )
     from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+        _root_label,
         slither_solcs_select_args,
     )
 
-    rels = iter_source_paths(repo)
-    capped = rels[:_PER_FILE_LIMIT]
+    if not blank_roots:
+        return {}, "", set()
+    per_root = [_first_party_first(iter_source_paths(root)) for root in blank_roots]
+    total = sum(len(r) for r in per_root)
+    queued: list[tuple[Path, Path]] = []
+    for i in range(max((len(r) for r in per_root), default=0)):
+        for root, rels in zip(blank_roots, per_root, strict=True):
+            if i < len(rels):
+                queued.append((root, rels[i]))
+    capped = queued[:_PER_FILE_LIMIT]
     if not capped:
-        return [], ""
+        return {}, "", set()
     merged: dict[tuple[str, str, str], DfgFact] = {}
+    reached: set[str] = set()
     compiled = 0
-    for rel in capped:
+    for root, rel in capped:
         per = run(
             ["slither", rel.as_posix(), "--print", "data-dependency",
-             "--solc-disable-warnings", *slither_solcs_select_args(repo / rel)],
-            cwd=repo, timeout=600,
+             "--solc-disable-warnings", *slither_solcs_select_args(root / rel)],
+            cwd=root, timeout=600,
         )
         per_text = (per.stdout or "") + "\n" + (per.stderr or "")
         facts = parse_slither_data_dependency(per_text)
         if not facts:
             continue
         compiled += 1
+        reached.add(_root_label(repo, root))
         for fact in facts:
             # A flat file inlines its dependencies, so the same contract's table
             # is printed by several units. Keyed on where the variable lives,
             # which is what makes it the same node.
             merged.setdefault((fact.contract, fact.function, fact.variable), fact)
     if not merged:
-        return [], (
+        return {}, (
             f"`slither .` produced no data-dependency output and neither did "
             f"any of the {len(capped)} in-scope source(s) analysed "
             f"individually, so the dependency graph is EMPTY"
-        )
+        ), set()
     note = (
         f"`slither .` produced no data-dependency output, so the graph was "
         f"unioned from {compiled} of {len(capped)} in-scope source(s) analysed "
         f"individually"
     )
-    if len(rels) > len(capped):
+    if total > len(capped):
         note += (
-            f". Only the first {_PER_FILE_LIMIT} of {len(rels)} sources were "
-            f"analysed, so the graph is INCOMPLETE"
+            f". Only {len(capped)} of {total} sources were analysed, so the "
+            f"graph is INCOMPLETE"
         )
-    return list(merged.values()), note
+    return merged, note, reached
 
 
 def _join(
@@ -384,12 +586,13 @@ def run_taint_analysis(
     in_scope = gather_sources(repo)
     from_source = dependency_facts(in_scope)
     if which("slither"):
-        dfg, dfg_note = slither_dependency_graph(repo)
+        graph = slither_dependency_graph(repo)
     elif from_source:
-        dfg, dfg_note = [], "slither not found on PATH"
+        graph = DependencyGraph([], "slither not found on PATH")
     else:
         result["skippedReason"] = "slither not found on PATH"
         return result
+    dfg, dfg_note = graph.facts, graph.note
     if from_source and not dfg:
         dfg_note += (
             ". The graph was read from the source instead, which does not follow assembly "
@@ -426,6 +629,27 @@ def run_taint_analysis(
         "slither . --print data-dependency, and the assignments in the source")
     if dfg_note:
         result["coverageLimitation"] = dfg_note
+    # Which project roots reached the graph, as data rather than as prose. This
+    # is what lets `run_taint_scan` refuse to call a zero-flow run clean when
+    # most of the codebase never entered the graph at all. (#3776)
+    #
+    # A root Slither could not compile still counts when its source gave
+    # dependencies: those are in the graph the join ran over.
+    read = {
+        root for root in graph.uncoveredRoots
+        if dependency_facts([(p, t) for p, t in in_scope
+                             if root == "." or p.startswith(f"{root}/")])
+    }
+    result["rootCoverage"] = {
+        "total": len(graph.roots),
+        "analysed": [r for r in graph.roots if r in read or r in graph.analysedRoots],
+        "uncovered": [r for r in graph.uncoveredRoots if r not in read],
+    }
+    if read:
+        result["coverageLimitation"] = (
+            f"{result.get('coverageLimitation', '')}. Slither gave nothing for "
+            f"{', '.join(sorted(read))}, so only the source was read there"
+        ).lstrip(". ")
     # An operator reading "Inter-procedural Taint ... 9 flows" had no way to
     # know the ceiling. State how many cross-call edges the run actually had:
     # zero means every reported flow is same-function, whatever the title says.
@@ -654,8 +878,22 @@ def run_taint_scan(
         {str(s[0]) for s in (sources or []) if s})
     all_sink_unmatched = bool(sinks) and len(un_sink) == len(
         {str(s[0]) for s in (sinks or []) if s})
+    # A zero-flow result is only clean if the codebase was actually looked at.
+    # On an 11-root monorepo where 8 roots never reached the dependency graph,
+    # `status: "run", flowCount: 0` is a statement about 3 packages presented
+    # as a statement about the protocol — the coverage was in a prose
+    # `coverageLimitation` no consumer reads. Flows that WERE found still stand
+    # (a found flow is a found flow, however partial the graph), so only the
+    # empty result is demoted. (#3776)
+    coverage = raw.get("rootCoverage") or {}
+    uncovered_roots = [str(r) for r in (coverage.get("uncovered") or [])]
+    covered_roots = [str(r) for r in (coverage.get("analysed") or [])]
+    partial_coverage = ran and not rows and bool(uncovered_roots)
     undecided = ran and (
-        not (sources or sinks) or all_src_unmatched or all_sink_unmatched
+        not (sources or sinks)
+        or all_src_unmatched
+        or all_sink_unmatched
+        or partial_coverage
     )
     unmatched_note = unmatched_name_note(
         un_src, un_sink, raw.get("graphSize"), raw.get("graphSample"))
@@ -666,6 +904,23 @@ def run_taint_scan(
         # letting it read as "no spec was supplied".
         note = derived
         skipped_reason = derived
+    elif partial_coverage:
+        # Reported ahead of the unmatched-name branch on purpose: when a root
+        # never reached the graph, the names declared in it CANNOT match, so
+        # blaming the caller's naming convention there sends them to rewrite
+        # arguments that were already right. The coverage is the explanation
+        # and the unmatched list is its symptom. (#3776)
+        total = int(coverage.get("total") or 0)
+        note = (
+            f"no source-to-sink flow was found, but only {len(covered_roots)} "
+            f"of {total} Solidity project root(s) reached the dependency graph "
+            f"({', '.join(covered_roots) or 'none'}). Nothing entered it from "
+            f"{', '.join(uncovered_roots)}, so no flow through those could have "
+            f"been found even in principle: this result is UNDECIDED, not clean"
+        )
+        if unmatched_note:
+            note = f"{note}. {unmatched_note}"
+        skipped_reason = note
     elif all_src_unmatched or all_sink_unmatched:
         note = (
             f"{unmatched_note}. Every supplied "
@@ -692,13 +947,34 @@ def run_taint_scan(
                 + SPEC_CONVENTION)
         skipped_reason = note
     else:
+        # Name the sinks the flows actually REACHED. Without them the note read
+        # "18 source-to-sink flow(s); sinks ['FastPriceFeed.prices', …] matched
+        # no variable" — a flow count and a list of sink names joined by a
+        # semicolon, where the list is the UNMATCHED half. Two phase leads read
+        # that list as the sinks the taint reached and drew opposite conclusions
+        # about coverage from it. The reached set is in hand right here. (#3775)
         note = f"{len(rows)} source-to-sink flow(s)"
+        # `row.sink` is the datalog LABEL ("sensitive"), not the variable the
+        # flow reached — naming it would have replaced one useless list with
+        # another. The reached node is `row.variable`, scoped
+        # `Contract.function:Contract.stateVar`; the part after the colon is
+        # the `Contract.stateVar` form the spec's sinks are written in, which
+        # is what makes "reached" and "unmatched" comparable at a glance.
+        reached = sorted({
+            str(r.variable).rsplit(":", 1)[-1] for r in rows if r.variable
+        })
+        if reached:
+            note = f"{note} reaching sink(s) {reached}"
         if derived:
             note = f"{note} (spec derived: {derived})"
         if unmatched_note:
             # A partially-unmatched spec still decided something, but the caller
-            # must know which half of their spec was inert.
-            note = f"{note}; {unmatched_note}"
+            # must know which half of their spec was inert — and must not read
+            # the inert half as the reached half.
+            note = (
+                f"{note}. SEPARATELY, and NOT among the sink(s) reached above: "
+                f"{unmatched_note}"
+            )
     # The three fields that tell a naming mistake from a degenerate graph were
     # computed by `run_taint_analysis` and then dropped on the floor here, so
     # the artefact carried the accusation ("your sinks matched nothing") without

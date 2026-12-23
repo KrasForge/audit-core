@@ -2588,6 +2588,86 @@ class TestErc165InheritedImplementation:
         assert any("0x01ffc9a7" in i for i in issues)
 
 
+# ── ERC-165 answered by the base, not by this file ────────────────────────
+
+class TestErc165DelegatedInterfaceId:
+    """The 0x01ffc9a7 check had no delegation escape. (#3697)
+
+    The canonical compliant override answers its own ids and hands the rest to
+    ``super.supportsInterface``; the base names 0x01ffc9a7 and the overriding
+    file never does. Matching only the literal reported five correct
+    delegating overrides on one target as non-compliant. The sibling
+    0xffffffff check had carried the same escape all along.
+    """
+
+    def test_pure_delegation_not_flagged(self):
+        src = _strip_comments(
+            "contract ProxyFactory is AccessControlUpgradeable,"
+            " ImplementationInitSelector {\n"
+            "    function supportsInterface(bytes4 interfaceId)\n"
+            "        public view override(AccessControlUpgradeable,"
+            " ImplementationInitSelector) returns (bool)\n"
+            "    {\n"
+            "        return super.supportsInterface(interfaceId);\n"
+            "    }\n"
+            "}\n"
+        )
+        assert _check_erc165("ProxyFactory.sol", src) == []
+
+    def test_own_id_plus_delegation_not_flagged(self):
+        src = _strip_comments(
+            "contract Sel is ERC165 {\n"
+            "    function supportsInterface(bytes4 interfaceId)\n"
+            "        public view override returns (bool)\n"
+            "    {\n"
+            "        return interfaceId == MY_ID ||"
+            " super.supportsInterface(interfaceId);\n"
+            "    }\n"
+            "}\n"
+        )
+        assert _check_erc165("Sel.sol", src) == []
+
+    def test_type_ierc165_interface_id_not_flagged(self):
+        # The other spelling of the constant satisfies the requirement too.
+        src = _strip_comments(
+            "contract Own is IERC165 {\n"
+            "    function supportsInterface(bytes4 interfaceId)"
+            " external pure returns (bool) {\n"
+            "        return interfaceId == type(IERC165).interfaceId;\n"
+            "    }\n"
+            "}\n"
+        )
+        issues = [d.issue for d in _check_erc165("Own.sol", src)]
+        assert not any("0x01ffc9a7" in i for i in issues)
+
+    def test_shadowing_base_without_calling_it_still_flagged(self):
+        # An override that replaces the base answer instead of extending it
+        # really does break detection. The escape is pinned to the *call*, not
+        # to the word `super`, so this must survive.
+        src = _strip_comments(
+            "contract Shadow is ERC165 {\n"
+            "    function supportsInterface(bytes4 interfaceId)"
+            " public view override returns (bool) {\n"
+            "        return interfaceId == 0xdeadbeef;\n"
+            "    }\n"
+            "}\n"
+        )
+        issues = [d.issue for d in _check_erc165("Shadow.sol", src)]
+        assert any("0x01ffc9a7" in i for i in issues)
+
+    def test_hardcoded_false_still_flagged(self):
+        src = _strip_comments(
+            "contract Deny is ERC165 {\n"
+            "    function supportsInterface(bytes4)"
+            " public pure override returns (bool) {\n"
+            "        return false;\n"
+            "    }\n"
+            "}\n"
+        )
+        issues = [d.issue for d in _check_erc165("Deny.sol", src)]
+        assert any("0x01ffc9a7" in i for i in issues)
+
+
 # ── source blanking is not repeated per checker ───────────────────────────
 
 class TestBlankingNotRepeatedPerFile:

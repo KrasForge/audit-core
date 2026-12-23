@@ -1356,3 +1356,76 @@ class TestDiffyscanInvocationP0:
             )
         assert verdict == "mismatch"
         assert "did not run to completion" not in evidence
+
+
+# ── #3707 — the build root and the build command must be a matched pair ──────
+
+
+def test_build_root_and_framework_come_from_the_same_detection(
+    tmp_path: Path,
+) -> None:
+    """A monorepo root must not be built with a *sibling* project's toolchain.
+
+    `check_build_reproducible` took `build_root` from `find_project_root` and
+    `framework` from the caller (`scope.target.framework`). On an 11-project
+    monorepo whose only root-level config was `foundry.toml`, those two
+    disagreed: the detected root was the repo root (foundry) while the caller
+    said "hardhat", so `npx hardhat compile` ran where no `hardhat.config.*`
+    exists, exited HHE3, and provenance.json recorded `buildStatus: "failed"` —
+    a false integrity claim about a target that compiles. (#3707)
+    """
+    import subprocess
+
+    (tmp_path / "foundry.toml").write_text("[profile.default]\nsrc = 'src'\n")
+    (tmp_path / "lib").mkdir()
+    # Present so the #3553 dependency gate passes for BOTH frameworks: without
+    # it the pre-fix run is stopped by "no node_modules" and the wrong build
+    # command is never reached, which would let this test pass for the wrong
+    # reason.
+    (tmp_path / "node_modules").mkdir()
+    api = tmp_path / "api"
+    api.mkdir()
+    (api / "hardhat.config.ts").write_text("export default {};\n")
+    (api / "package.json").write_text("{}\n")
+
+    calls: list[tuple[list[str], Path]] = []
+
+    def record(cmd: list[str], cwd: Path, timeout: int):
+        calls.append((cmd, cwd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=True):
+        with patch("audit_core.phases.p0_scoping.provenance_check._run", record):
+            reproducible, note = check_build_reproducible(tmp_path, "hardhat")
+
+    assert len(calls) == 1
+    cmd, cwd = calls[0]
+    # the command matches the config that actually sits in the directory it ran in
+    assert cmd[:2] == ["forge", "build"]
+    assert cwd == tmp_path
+    assert "hardhat" not in " ".join(cmd)
+    assert reproducible is False
+    assert "failed to compile" not in note
+    assert "compiles" in note
+
+
+def test_caller_framework_survives_when_detection_finds_nothing(
+    tmp_path: Path,
+) -> None:
+    """Preferring the detected framework must not discard the caller's when
+    there is nothing to detect — an empty tree still builds with whatever
+    `scope.target.framework` says. (#3707)
+    """
+    import subprocess
+
+    calls: list[list[str]] = []
+
+    def record(cmd: list[str], cwd: Path, timeout: int):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=True):
+        with patch("audit_core.phases.p0_scoping.provenance_check._run", record):
+            check_build_reproducible(tmp_path, "hardhat")
+
+    assert calls == [["npx", "hardhat", "compile"]]

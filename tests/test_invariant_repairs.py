@@ -75,7 +75,7 @@ def fake_solc(monkeypatch: pytest.MonkeyPatch) -> None:
         text = "".join(p.read_text() for p in Path(repo).rglob("ConsolidatedInvariants.t.sol"))
         return ("target.bad" not in text), "Error (9582): Member not found." * ("target.bad" in text)
     monkeypatch.setattr(suite_mod, "verify_build", verify)
-    monkeypatch.setattr(suite_mod, "can_build", lambda repo: True)
+    monkeypatch.setattr(suite_mod, "build_check_reason", lambda repo: "")
 
 
 @pytest.mark.usefixtures("fake_solc")
@@ -182,6 +182,7 @@ def test_a_target_that_does_not_build_offers_no_repairs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(suite_mod, "verify_build", lambda repo: (False, "Error (1): own bug"))
+    monkeypatch.setattr(suite_mod, "build_check_reason", lambda repo: "")
     a = Audit(tmp_path, GOOD)
     out = a.suite()
     assert "target itself does not build" in out["notes"]

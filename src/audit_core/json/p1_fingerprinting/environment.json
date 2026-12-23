@@ -1,11 +1,9 @@
 {
   "framework": "",
   "compilerVersions": [],
-  "optimizer": {
-    "enabled": false,
-    "runs": 0
-  },
-  "viaIR": false,
+  "optimizer": null,
+  "optimizerSource": "",
+  "viaIR": null,
   "buildSuccess": false,
   "buildStatus": "not-attempted",
   "buildWarnings": [],

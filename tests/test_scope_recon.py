@@ -28,7 +28,9 @@ from audit_core.phases.p0_scoping.scope_recon import (
     get_git_branch,
     get_git_commit,
     get_git_remote_url,
+    is_npm_scope_dir,
     run_scope_recon,
+    select_solidity_files,
 )
 
 
@@ -231,6 +233,75 @@ def test_detect_sol_files_excludes_lib_and_tests(tmp_path: Path) -> None:
     assert "src/Testable.sol" in files       # a component named test only
     assert "lib/oz/B.sol" not in files
     assert "src/test/A.t.sol" not in files
+
+
+def test_detect_sol_files_excludes_npm_scope_dirs(tmp_path: Path) -> None:
+    """#3697: an `@scope/` tree is vendored, exactly as `lib/` is.
+
+    The shape every deployed-only / explorer-sourced engagement arrives in: solc
+    standard-json unpacked under its own import paths, so OpenZeppelin lands in
+    `@openzeppelin/` rather than `lib/`. It was reported in scope, which made
+    ~27% of the target's `inScope` set stock upstream library code.
+    """
+    _write(tmp_path / "contracts" / "VaultNFT" / "VaultNFT.sol", "// first-party")
+    _write(
+        tmp_path / "contracts" / "VaultNFT" / "@openzeppelin"
+        / "contracts-upgradeable" / "proxy" / "utils" / "Initializable.sol",
+        "// vendored",
+    )
+    _write(tmp_path / "contracts" / "@uniswap" / "v3-core" / "Pool.sol", "// dep")
+    # Not scopes: a bare `@`, and a *file* whose name merely starts with `@`.
+    _write(tmp_path / "contracts" / "@" / "Odd.sol", "// still first-party")
+    _write(tmp_path / "contracts" / "@Weird.sol", "// still first-party")
+    in_scope, out_of_scope = select_solidity_files(tmp_path)
+    assert "contracts/VaultNFT/VaultNFT.sol" in in_scope
+    assert "contracts/@/Odd.sol" in in_scope
+    assert "contracts/@Weird.sol" in in_scope
+    vendored = [
+        "contracts/VaultNFT/@openzeppelin/contracts-upgradeable/proxy/utils"
+        "/Initializable.sol",
+        "contracts/@uniswap/v3-core/Pool.sol",
+    ]
+    for rel in vendored:
+        assert rel not in in_scope
+        assert rel in out_of_scope
+
+
+def test_npm_scope_excluded_on_the_relaxed_pass_too(tmp_path: Path) -> None:
+    """#3697: no project keeps its own source under `@scope/`.
+
+    The relaxed second pass exists for a project whose sources live under
+    `test/`; it must not readmit a vendored scope tree just because the strict
+    pass found nothing.
+    """
+    _write(tmp_path / "test" / "Vault.sol", "// audited source under test/")
+    _write(tmp_path / "test" / "@openzeppelin" / "contracts" / "Ownable.sol", "// dep")
+    in_scope, _ = select_solidity_files(tmp_path)
+    assert in_scope == ["test/Vault.sol"]
+
+
+def test_npm_scope_is_a_component_not_a_prefix() -> None:
+    """#3697: only a full path component of the form `@name` is a scope."""
+    assert is_npm_scope_dir("@openzeppelin")
+    assert is_npm_scope_dir("@layerzerolabs")
+    assert is_npm_scope_dir("@a")
+    assert not is_npm_scope_dir("@")
+    assert not is_npm_scope_dir("@@scope")
+    assert not is_npm_scope_dir("@-leading-dash")
+    assert not is_npm_scope_dir("contracts")
+    assert not is_npm_scope_dir("lib")
+
+
+def test_excluded_prefixes_records_a_top_level_npm_scope(tmp_path: Path) -> None:
+    """#3697: a committed root-level `@openzeppelin/` needs a filter-path prefix.
+
+    `select_solidity_files` never walks it, so without the prefix it reaches
+    p3's slither `--filter-paths` as if it were audited source.
+    """
+    _write(tmp_path / "contracts" / "A.sol", "// A")
+    _write(tmp_path / "@openzeppelin" / "contracts" / "Ownable.sol", "// dep")
+    _, out_of_scope = select_solidity_files(tmp_path)
+    assert "@openzeppelin/" in out_of_scope
 
 
 # ── dependency detection ───────────────────────────────────────────────────

@@ -173,18 +173,21 @@ class TestRunSlitherCallGraph:
         result = run_slither_call_graph(tmp_path, tmp_path)
         assert result is None
 
-    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run")
+    @patch("audit_core.slither_multiroot.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
     @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.which", return_value=True)
-    def test_success(self, mock_which, mock_run, tmp_path):
+    def test_success(self, mock_which, mock_sweep_which, mock_run, tmp_path):
         out_dir = tmp_path / "viz"
         out_dir.mkdir()
 
         # Simulate slither writing a .dot file into cwd *during* the run.
-        def _side_effect(cmd, cwd, timeout):
+        # cwd is the project root the sweep ran from, which for a single-root
+        # repo is still the repo. (#3774)
+        def _side_effect(cmd, cwd, timeout, **kwargs):
             (Path(cwd) / "all_contracts.call-graph.dot").write_text(
                 "digraph { X -> Y }"
             )
-            return _fake_run_ok("printed call-graph")
+            return _fake_run_ok("printed call-graph\n. analyzed (1 contracts)")
 
         mock_run.side_effect = _side_effect
 
@@ -195,15 +198,19 @@ class TestRunSlitherCallGraph:
         # The produced dot is cleaned up from the repo root afterwards. (#955)
         assert list(tmp_path.glob("*.dot")) == []
 
-    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run", return_value=_fake_run_empty())
+    @patch("audit_core.slither_multiroot.run", return_value=_fake_run_empty())
+    @patch("audit_core.slither_multiroot.which", return_value=True)
     @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.which", return_value=True)
-    def test_no_dot_files(self, mock_which, mock_run, tmp_path):
+    def test_no_dot_files(self, mock_which, mock_sweep_which, mock_run, tmp_path):
         result = run_slither_call_graph(tmp_path, tmp_path)
         assert result is None
 
-    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run")
+    @patch("audit_core.slither_multiroot.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
     @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.which", return_value=True)
-    def test_preexisting_dot_not_collected(self, mock_which, mock_run, tmp_path):
+    def test_preexisting_dot_not_collected(
+        self, mock_which, mock_sweep_which, mock_run, tmp_path,
+    ):
         # #955: a .dot already in the repo (not produced by this run) must not
         # be picked up as this printer's output.
         out_dir = tmp_path / "viz"
@@ -223,17 +230,18 @@ class TestRunSlitherInheritanceGraph:
         result = run_slither_inheritance_graph(tmp_path, tmp_path)
         assert result is None
 
-    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run")
+    @patch("audit_core.slither_multiroot.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
     @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.which", return_value=True)
     def test_inheritance_not_polluted_by_call_graph(
-        self, mock_which, mock_run, tmp_path,
+        self, mock_which, mock_sweep_which, mock_run, tmp_path,
     ):
         # #955: the call-graph printer's dots must not be re-collected into the
         # inheritance graph.
         out_dir = tmp_path / "viz"
         out_dir.mkdir()
 
-        def _side_effect(cmd, cwd, timeout):
+        def _side_effect(cmd, cwd, timeout, **kwargs):
             printer = cmd[cmd.index("--print") + 1]
             if printer == "call-graph":
                 (Path(cwd) / "all_contracts.call-graph.dot").write_text(
@@ -243,7 +251,7 @@ class TestRunSlitherInheritanceGraph:
                 (Path(cwd) / "inheritance-graph.dot").write_text(
                     "digraph { INHERITANCE }"
                 )
-            return _fake_run_ok("ok")
+            return _fake_run_ok("ok\n. analyzed (1 contracts)")
 
         mock_run.side_effect = _side_effect
 

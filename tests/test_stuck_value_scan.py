@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from audit_core.phases.p3_automated_triage.stuck_value_scan import (
+    find_stuck_value_issues,
     fold_into_static_analysis,
     scan_findings,
+    value_holding_names,
+    value_struct_names_across,
 )
 
 # ── BAD: credited value with no reachable outflow (must flag) ────────────────
@@ -385,3 +388,47 @@ contract MC {
 }
 """
         assert _candidate_names(src) == [], "accumulators are monotonic by design"
+
+
+class TestStructTypeResolvesAcrossFiles:
+    """`struct` in the interface, `mapping(K => struct)` in the contract. (#3766)
+
+    #3626 made a struct-valued mapping a value node when the struct declares a
+    numeric member, but resolved the struct against the *declaring text* only —
+    the contract body in `find_stuck_value_issues`, the single file in
+    `value_holding_names`. Solidity puts the struct in the imported interface
+    almost every time, so the ubiquitous layout was invisible while the
+    byte-identical inlined one was seen.
+    """
+
+    _IFACE = """\
+interface IStakeManagerLike {
+    struct DepositInfo { uint256 deposit; uint112 stake; }
+}
+"""
+    _MANAGER = """\
+contract StakeManagerLike is IStakeManagerLike {
+    mapping(address => DepositInfo) private deposits;
+
+    function balanceOf(address a) public view returns (uint256) {
+        return deposits[a].deposit;
+    }
+}
+"""
+
+    def test_value_holding_names_accepts_an_out_of_file_struct(self):
+        assert value_holding_names(self._MANAGER) == []
+        structs = value_struct_names_across([self._IFACE, self._MANAGER])
+        assert value_holding_names(
+            self._MANAGER, extra_structs=structs) == ["deposits"]
+
+    def test_scan_resolves_the_struct_from_a_sibling_source(self):
+        # Widening the vocabulary must not manufacture a finding: `deposits` is
+        # never credited by name (every write goes through a struct field), so
+        # the detector stays quiet either way. What changes is that the ledger
+        # is now a candidate the pass considered rather than one it could not
+        # see.
+        sources = [("IStakeManagerLike.sol", self._IFACE),
+                   ("StakeManagerLike.sol", self._MANAGER)]
+        assert find_stuck_value_issues(sources) == []
+        assert value_struct_names_across(t for _p, t in sources) >= {"DepositInfo"}

@@ -61,7 +61,11 @@ def test_environment_to_dict() -> None:
     d = env.to_dict()
     assert d["framework"] == "foundry"
     assert d["buildSuccess"] is True
-    assert isinstance(d["optimizer"], dict)
+    # An Environment nobody has measured serialises the optimizer as `null`, not
+    # as `{"enabled": false, "runs": 0}`. This assertion used to require the
+    # opposite, which is how the unset default read as a measurement all the way
+    # into fingerprint.json. (#3699)
+    assert d["optimizer"] is None
 
 
 def test_unknown_framework_returns_early(tmp_path: Path) -> None:
@@ -1103,3 +1107,380 @@ class TestBuildStatusTriState:
         assert "not attempted" not in render("environment.json", e.to_dict())
         e.buildStatus, e.buildSuccess = "ok", True
         assert "succeeded" in render("environment.json", e.to_dict())
+
+
+# ── the optimizer is measured or it is not; it is never a default (#3699) ───
+
+
+class TestOptimizerIsNeverADefault:
+    """`Environment.optimizer` defaulted to `Optimizer(enabled=False, runs=0)`.
+
+    Nothing on the no-build-system path ever assigned it, so environment.json
+    stated "the optimizer is off, 0 runs" about every target that has no
+    foundry.toml and no hardhat.config — and `surface_scan` copied that into
+    `fingerprint.compiler`. On the reported target every one of the 31 contracts
+    was compiled WITH the optimizer (runs=200, and runs=1 for the perps set),
+    so the artefact was not merely unmeasured, it was inverted. (#3699)
+    """
+
+    def test_no_build_system_leaves_the_optimizer_unmeasured(
+            self, tmp_path: Path) -> None:
+        _write(tmp_path / "contracts" / "A.sol",
+               "pragma solidity 0.8.15;\ncontract A {}\n")
+
+        env = run_environment_setup(tmp_path, {}, {})
+
+        assert env.framework == "unknown"
+        assert env.optimizer is None
+        assert env.optimizerSource == "not-measured-no-build-config"
+
+    def test_refused_build_is_a_different_unmeasured(self, tmp_path: Path) -> None:
+        # A foundry.toml IS present; the untrusted-build gate refused to run it,
+        # so no `forge config` was read. The operator can turn this one into a
+        # reading, which is why it does not share the no-build-config label.
+        (tmp_path / "foundry.toml").write_text("")
+        with _no_sandbox(), patch(
+            "audit_core.phases.p1_fingerprinting.environment_setup.which",
+            return_value="/usr/bin/forge",
+        ):
+            env = run_environment_setup(tmp_path, {}, {})
+
+        assert env.optimizer is None
+        assert env.optimizerSource == "not-measured-build-not-attempted"
+
+    def test_failed_forge_config_is_not_a_disabled_optimizer(
+            self, tmp_path: Path) -> None:
+        # `forge config --json` exiting non-zero handed back `{}`, and the
+        # settings extractor still wrote enabled=False/runs=200 out of it.
+        from audit_core.phases.p1_fingerprinting.environment_setup import (
+            _extract_foundry_compiler_settings,
+        )
+
+        env = Environment(framework="foundry")
+        with patch(
+            "audit_core.phases.p1_fingerprinting.environment_setup.run",
+            return_value=subprocess.CompletedProcess([], 1, "", "boom"),
+        ):
+            _extract_foundry_compiler_settings(env, tmp_path)
+
+        assert env.optimizer is None
+        assert env.optimizerSource == "not-measured-forge-config-failed"
+
+    def test_foundry_config_is_a_reading(self, tmp_path: Path) -> None:
+        from audit_core.phases.p1_fingerprinting.environment_setup import (
+            _extract_foundry_compiler_settings,
+        )
+
+        env = Environment(framework="foundry")
+        with patch(
+            "audit_core.phases.p1_fingerprinting.environment_setup.run",
+            return_value=subprocess.CompletedProcess(
+                [], 0,
+                '{"solc_version": "0.8.15", "optimizer": true, '
+                '"optimizer_runs": 200, "via_ir": false}', "",
+            ),
+        ):
+            _extract_foundry_compiler_settings(env, tmp_path)
+
+        assert env.optimizer is not None
+        assert env.optimizer.enabled is True
+        assert env.optimizer.runs == 200
+        assert env.optimizerSource == "foundry-config"
+
+    def test_hardhat_build_info_is_a_reading(self, tmp_path: Path) -> None:
+        from audit_core.phases.p1_fingerprinting.environment_setup import (
+            _extract_hardhat_compiler_settings,
+        )
+
+        bi = tmp_path / "artifacts" / "build-info"
+        bi.mkdir(parents=True)
+        (bi / "solc-0_8_20-abc.json").write_text(
+            '{"solcVersion": "0.8.20", "input": {"settings": '
+            '{"optimizer": {"enabled": true, "runs": 999}}}}'
+        )
+
+        env = Environment(framework="hardhat")
+        _extract_hardhat_compiler_settings(env, tmp_path)
+
+        assert env.optimizer is not None
+        assert env.optimizer.runs == 999
+        assert env.optimizerSource == "hardhat-build-info"
+
+
+# ── #3708 — the toolchain must run where its config is, on a monorepo too ────
+
+
+def _monorepo(tmp_path: Path, *, via_ir: dict[str, bool] | None = None) -> Path:
+    """An Nx/pnpm monorepo: no config at the root, one Hardhat project per package.
+
+    The shape of the reported monorepo target: a root `package.json`
+    naming hardhat as a devDependency, `nx.json` + `pnpm-workspace.yaml`, and
+    every `hardhat.config.ts` one level down under `contracts/`.
+    """
+    import json as _json
+
+    via_ir = via_ir or {}
+    (tmp_path / "package.json").write_text(
+        _json.dumps({"name": "monorepo", "devDependencies": {"hardhat": "3.11.1"}})
+    )
+    (tmp_path / "nx.json").write_text("{}")
+    (tmp_path / "pnpm-workspace.yaml").write_text("packages:\n  - contracts/*\n")
+    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    for pkg in ("alpha", "beta"):
+        d = tmp_path / "contracts" / pkg
+        _write(d / "hardhat.config.ts", "export default {};\n")
+        _write(d / "contracts" / "A.sol", "pragma solidity 0.8.26;\ncontract A {}\n")
+        settings: dict = {"optimizer": {"enabled": True, "runs": 200}}
+        if pkg in via_ir:
+            settings["viaIR"] = via_ir[pkg]
+        _write(
+            d / "artifacts" / "build-info" / "solc-0_8_26-abc.json",
+            _json.dumps({"solcVersion": "0.8.26", "input": {"settings": settings}}),
+        )
+    return tmp_path
+
+
+def _hardhat_aware_run(calls: list[tuple[list[str], str]]):
+    """A `run` double that answers HHE3 wherever no hardhat config exists."""
+
+    def _run(cmd, cwd=None, **kwargs):
+        calls.append((list(cmd), str(cwd)))
+        has_config = any(
+            (Path(cwd) / f"hardhat.config.{ext}").exists()
+            for ext in ("js", "ts", "cjs", "mjs")
+        )
+        if cmd[:2] == ["npx", "hardhat"] and not has_config:
+            return subprocess.CompletedProcess(
+                cmd, 1, "", "Error HHE3: No Hardhat config file found."
+            )
+        return subprocess.CompletedProcess(
+            cmd, 0, "Compiled 4 Solidity files\n\n  4 passing\n", ""
+        )
+
+    return _run
+
+
+def test_monorepo_builds_each_package_not_the_configless_root(
+    tmp_path: Path,
+) -> None:
+    """`_hardhat_build` ran `cwd=repo` unconditionally and nothing in the module
+    consulted `find_project_root` / `project_roots` / `scope.target.projectRoot`.
+    On a monorepo with no root config, `npx hardhat compile` at the root exited
+    HHE3 "No Hardhat config file found", and that non-zero exit was written down
+    as `buildStatus: "failed"` — a claim about source that compiles clean in
+    every package. (#3708)
+    """
+    repo = _monorepo(tmp_path)
+    calls: list[tuple[list[str], str]] = []
+
+    with _with_sandbox(), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.run",
+        _hardhat_aware_run(calls),
+    ), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.which",
+        return_value=True,
+    ):
+        env = run_environment_setup(repo, {"target": {"framework": "hardhat"}}, {})
+
+    compiles = [cwd for cmd, cwd in calls if cmd[:3] == ["npx", "hardhat", "compile"]]
+    assert compiles == [
+        str(repo / "contracts" / "alpha"), str(repo / "contracts" / "beta"),
+    ]
+    assert str(repo) not in compiles
+    assert env.buildStatus == "ok"
+    assert env.buildSuccess is True
+    # Both packages' suites are counted, not just the last one's.
+    assert env.testResults.passed == 8
+
+
+def test_no_build_config_anywhere_is_not_attempted_not_failed(
+    tmp_path: Path,
+) -> None:
+    """`detect_framework` reaches "hardhat" from a root package.json devDep with
+    no config file anywhere. Running the toolchain there could only fail, and
+    that failure was reported as the target's. A build that was never resolved
+    must report `not-attempted`. (#3708)
+    """
+    import json as _json
+
+    (tmp_path / "package.json").write_text(
+        _json.dumps({"name": "x", "devDependencies": {"hardhat": "3.11.1"}})
+    )
+    calls: list[tuple[list[str], str]] = []
+
+    with _with_sandbox(), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.run",
+        _hardhat_aware_run(calls),
+    ), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.which",
+        return_value=True,
+    ):
+        env = run_environment_setup(tmp_path, {}, {})
+
+    assert env.framework == "hardhat"
+    assert [cmd for cmd, _ in calls if cmd[:2] == ["npx", "hardhat"]] == []
+    assert env.buildStatus == "not-attempted"
+    assert "Build not attempted for hardhat" in env.notes
+
+
+def test_via_ir_is_null_when_project_roots_disagree(tmp_path: Path) -> None:
+    """`viaIR` was written per root, last-writer-wins, and defaulted to `False`
+    when nothing was read at all — so the artefact asserted a compile setting it
+    never measured, and `false` is the one answer that is wrong for every
+    package of a monorepo that does enable via-IR. (#3708)
+    """
+    repo = _monorepo(tmp_path, via_ir={"alpha": True, "beta": False})
+    calls: list[tuple[list[str], str]] = []
+
+    with _with_sandbox(), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.run",
+        _hardhat_aware_run(calls),
+    ), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.which",
+        return_value=True,
+    ):
+        env = run_environment_setup(repo, {"target": {"framework": "hardhat"}}, {})
+
+    assert env.viaIR is None
+    assert "contracts/alpha" in env.notes and "contracts/beta" in env.notes
+    assert env.to_dict()["viaIR"] is None
+    # ...and the optimizer, which every root agrees on, survives it. Deciding
+    # the two together discarded a unanimous reading because a different
+    # setting differed.
+    assert env.optimizer is not None and env.optimizer.runs == 200
+    assert env.optimizerSource == "hardhat-build-info"
+
+
+def test_agreeing_project_roots_still_report_the_reading(tmp_path: Path) -> None:
+    """The conflict rule must not swallow a measurement every root agrees on —
+    including the single-root case, which is every target that worked before.
+    (#3708)
+    """
+    repo = _monorepo(tmp_path, via_ir={"alpha": True, "beta": True})
+
+    with _with_sandbox(), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.run",
+        _hardhat_aware_run([]),
+    ), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.which",
+        return_value=True,
+    ):
+        env = run_environment_setup(repo, {"target": {"framework": "hardhat"}}, {})
+
+    assert env.viaIR is True
+    assert env.optimizer is not None and env.optimizer.runs == 200
+    assert env.optimizerSource == "hardhat-build-info"
+
+
+def test_a_root_level_config_still_wins_outright(tmp_path: Path) -> None:
+    """The descent must only fire when the root has no config of its own, so a
+    single-project repo — and a workspace whose root IS a project — builds
+    exactly where it always did. (#3708)
+    """
+    repo = _monorepo(tmp_path)
+    (repo / "hardhat.config.ts").write_text("export default {};\n")
+    calls: list[tuple[list[str], str]] = []
+
+    with _with_sandbox(), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.run",
+        _hardhat_aware_run(calls),
+    ), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.which",
+        return_value=True,
+    ):
+        run_environment_setup(repo, {"target": {"framework": "hardhat"}}, {})
+
+    compiles = [cwd for cmd, cwd in calls if cmd[:3] == ["npx", "hardhat", "compile"]]
+    assert compiles == [str(repo)]
+
+
+def test_a_package_with_no_solidity_is_not_built(tmp_path: Path) -> None:
+    """A workspace member carrying a hardhat config and no `.sol` is a
+    deploy/tooling or service package — the observed monorepo has two — and
+    building it can only add a failure that says nothing about the contracts.
+    (#3708)
+    """
+    repo = _monorepo(tmp_path)
+    _write(repo / "api" / "hardhat.config.ts", "export default {};\n")
+    calls: list[tuple[list[str], str]] = []
+
+    with _with_sandbox(), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.run",
+        _hardhat_aware_run(calls),
+    ), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.which",
+        return_value=True,
+    ):
+        run_environment_setup(repo, {"target": {"framework": "hardhat"}}, {})
+
+    compiles = [cwd for cmd, cwd in calls if cmd[:3] == ["npx", "hardhat", "compile"]]
+    assert str(repo / "api") not in compiles
+    assert len(compiles) == 2
+
+
+def test_workspace_installs_once_at_the_top(tmp_path: Path) -> None:
+    """`pnpm install` inside a member of a pnpm workspace is wrong; one install
+    at the workspace root populates every member. (#3708)
+    """
+    repo = _monorepo(tmp_path)
+    calls: list[tuple[list[str], str]] = []
+
+    with _with_sandbox(), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.run",
+        _hardhat_aware_run(calls),
+    ), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.which",
+        return_value=True,
+    ):
+        run_environment_setup(repo, {"target": {"framework": "hardhat"}}, {})
+
+    installs = [(cmd, cwd) for cmd, cwd in calls if cmd[1:2] == ["install"]]
+    assert installs == [(["pnpm", "install", "--ignore-scripts"], str(repo))]
+
+
+def test_one_failing_package_still_fails_the_build(tmp_path: Path) -> None:
+    """Aggregating across roots must not turn a real compile failure into an
+    "ok": `buildSuccess` is `all()` over every package. (#3708)
+    """
+    repo = _monorepo(tmp_path)
+    bad = str(repo / "contracts" / "beta")
+
+    def _run(cmd, cwd=None, **kwargs):
+        if cmd[:3] == ["npx", "hardhat", "compile"] and str(cwd) == bad:
+            return subprocess.CompletedProcess(cmd, 1, "", "CompilerError: boom")
+        return subprocess.CompletedProcess(cmd, 0, "Compiled 4 Solidity files\n", "")
+
+    with _with_sandbox(), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.run", _run,
+    ), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.which",
+        return_value=True,
+    ):
+        env = run_environment_setup(repo, {"target": {"framework": "hardhat"}}, {})
+
+    assert env.buildSuccess is False
+    assert env.buildStatus == "failed"
+
+
+def test_a_failing_package_is_named_in_the_note(tmp_path: Path) -> None:
+    """One "tallies are UNKNOWN" sentence per package, all identical, told a
+    reader nothing about WHICH package's tallies were unknown. (#3708)
+    """
+    repo = _monorepo(tmp_path)
+    bad = str(repo / "contracts" / "beta")
+
+    def _run(cmd, cwd=None, **kwargs):
+        if cmd[:3] == ["npx", "hardhat", "test"] and str(cwd) == bad:
+            return subprocess.CompletedProcess(cmd, 1, "", "Error: boom")
+        return subprocess.CompletedProcess(cmd, 0, "  4 passing\n", "")
+
+    with _with_sandbox(), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.run", _run,
+    ), patch(
+        "audit_core.phases.p1_fingerprinting.environment_setup.which",
+        return_value=True,
+    ):
+        env = run_environment_setup(repo, {"target": {"framework": "hardhat"}}, {})
+
+    assert "npx hardhat test in contracts/beta exited 1" in env.notes
+    assert "in contracts/alpha exited" not in env.notes

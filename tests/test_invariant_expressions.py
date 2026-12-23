@@ -615,6 +615,36 @@ class TestMalformedExpressionsAreRejectedNotStored:
         # ...but a bare predicate needs none: halmos wraps it in assertTrue.
         assert expression_defect("t.a() == t.b()") == ""
 
+    def test_expect_revert_is_the_assertion_an_authorization_scenario_carries(
+        self,
+    ):
+        """`vm.expectRevert()` is a Foundry assertion — it fails the test when
+        the next call does not revert — and the scenario it appears in is the
+        shape `_SCHEMA_HINT` prints as canonical. The gate looked only for
+        `assert*(` / `require(`, so it rejected its own documented example: on
+        the reporting target 40 of 41 proposals were refused and 87 of 95
+        invariants were authorization properties. `invariant_suite` renders the
+        shape into `function test_X() public { vm.prank(…); vm.expectRevert();
+        target.f(); }`, so nothing downstream ever needed the change. (#3712)"""
+        from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+            _SCHEMA_HINT,
+            expression_defect,
+        )
+
+        canonical = "vm.prank(notOwner); vm.expectRevert(); target.setFee(1);"
+        assert canonical in _SCHEMA_HINT["expression"], (
+            "the documented example moved; pin whatever the docs now print"
+        )
+        assert expression_defect(canonical) == ""
+        assert expression_defect(
+            "vm.prank(address(0xBAD)); vm.expectRevert(); "
+            "target.setUnbondingFee(100);"
+        ) == ""
+        # The gate still bites: a sequence that only reads state asserts
+        # nothing, whatever cheatcodes precede it.
+        assert "assertion" in expression_defect(
+            "vm.prank(bob); uint256 x = target.fee();")
+
     def test_a_new_record_is_inserted_without_the_bad_expression(self):
         """An invariant with a statement and no expression is honest (#3567)
         and stays on the worklist; storing the placeholder would retire it."""
@@ -625,3 +655,133 @@ class TestMalformedExpressionsAreRejectedNotStored:
         ]})
         assert out["inserted"][0]["expression"] == ""
         assert any("rejected" in s["reason"] for s in out["skipped"])
+
+
+class TestPublicMembersResolvePerLocus:
+    """#3745 — every task carried ONE contract's members, on every target.
+
+    `prepare_invariant_expression_tasks` built the list once from
+    `fingerprint.primaryContract` and handed the same list to every task, while
+    the instruction string told the author "name only members that exist (see
+    context.publicMembers)". On an eleven-root pnpm monorepo all 36 tasks
+    carried `TrackAndTrace`'s 29 members; the invariants were about
+    `ProxyTemplateRegistry`, `PolicyRegistry`, `ProxyFactory` and
+    `VersionedUpgradeableBeacon`, and `addTemplate`, `insertPolicy` and
+    `proxyOwner` appeared in no task at all. An author obeying the instruction
+    writes an expression against members of a contract it is not testing, p5
+    fails to compile it and drops it silently, which is the exact failure this
+    whole pass exists to prevent.
+    """
+
+    ALPHA = """pragma solidity 0.8.20;
+contract Alpha {
+    uint256 public alphaCount;
+    function alphaOnly(uint256 x) external { alphaCount = x; }
+}
+"""
+    BETA = """pragma solidity 0.8.20;
+contract Beta {
+    uint256 public betaTotal;
+    function betaOnly(uint256 x) external { betaTotal = x; }
+}
+"""
+
+    def _repo(self, tmp_path):
+        """Two contracts under two build roots, as a monorepo has them."""
+        for pkg, name, body in (("alpha", "Alpha", self.ALPHA),
+                                ("beta", "Beta", self.BETA)):
+            d = tmp_path / "contracts" / pkg / "contracts"
+            d.mkdir(parents=True)
+            (d / f"{name}.sol").write_text(body)
+        return tmp_path
+
+    def _art(self):
+        return _art([
+            {"id": "inv-a", "description": "only owner calls alphaOnly",
+             "category": "authorization", "related": ["owner", "Alpha.alphaOnly"]},
+            {"id": "inv-b", "description": "only owner calls betaOnly",
+             "category": "authorization",
+             # The shape `spec_reconstruction` writes, truncated at the first
+             # dot by `locus_from_related`.
+             "related": ["owner", "betaOnly (contracts/beta/contracts/Beta.sol)"]},
+            {"id": "inv-enum", "description": "an enum property",
+             "category": "state-machine", "related": ["Status.active"]},
+        ])
+
+    def _tasks(self, tmp_path):
+        out = prepare_invariant_expression_tasks(
+            self._art(), repo=self._repo(tmp_path))
+        return {t["invariantId"]: t for t in out["tasks"]}
+
+    def test_each_task_gets_its_own_contracts_members(self, tmp_path):
+        tasks = self._tasks(tmp_path)
+        assert tasks["inv-a"]["context"]["publicMembers"] == [
+            "alphaOnly", "alphaCount"]
+        assert tasks["inv-b"]["context"]["publicMembers"] == [
+            "betaOnly", "betaTotal"]
+
+    def test_no_task_offers_another_contracts_members(self, tmp_path):
+        tasks = self._tasks(tmp_path)
+        assert "alphaOnly" not in tasks["inv-b"]["context"]["publicMembers"]
+        assert "betaOnly" not in tasks["inv-a"]["context"]["publicMembers"]
+
+    def test_the_list_says_which_contract_it_came_from(self, tmp_path):
+        tasks = self._tasks(tmp_path)
+        assert tasks["inv-a"]["context"]["publicMembersOf"] == "Alpha"
+        assert tasks["inv-b"]["context"]["publicMembersOf"] == "Beta"
+
+    def test_an_unresolvable_locus_says_so_instead_of_substituting(self, tmp_path):
+        """A silent substitution is what made this invisible for ten runs."""
+        task = self._tasks(tmp_path)["inv-enum"]
+        assert task["context"]["publicMembers"] == []
+        assert task["context"]["publicMembersOf"] == ""
+        assert "EMPTY for this task" in task["instructions"]
+        assert "No other contract's members have been substituted" in (
+            task["instructions"])
+
+    def test_a_resolved_task_carries_no_warning(self, tmp_path):
+        assert "EMPTY" not in self._tasks(tmp_path)["inv-a"]["instructions"]
+
+    def test_target_type_covers_only_an_invariant_with_no_locus(self, tmp_path):
+        """The operator's explicit override, and nothing wider."""
+        repo = self._repo(tmp_path)
+        out = prepare_invariant_expression_tasks(
+            _art([{"id": "inv-none", "description": "d"},
+                  {"id": "inv-enum", "description": "d",
+                   "related": ["Status.active"]}]),
+            repo=repo, fallback_contract="Alpha")
+        tasks = {t["invariantId"]: t for t in out["tasks"]}
+        assert tasks["inv-none"]["context"]["publicMembersOf"] == "Alpha"
+        assert tasks["inv-enum"]["context"]["publicMembers"] == []
+
+
+class TestContractFromLocus:
+    """The three locus shapes the pipeline actually writes. (#3745)"""
+
+    def test_the_shapes(self):
+        from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+            contract_from_locus,
+        )
+
+        assert contract_from_locus("MochiVault") == "MochiVault"
+        assert contract_from_locus("MochiVault.borrow") == "MochiVault"
+        # What `spec_reconstruction` writes, and what survives the truncation
+        # `locus_from_related` applies to it.
+        assert contract_from_locus(
+            "grantRole (contracts/contracts-registry/contracts/"
+            "ProxyTemplateRegistry.sol)") == "ProxyTemplateRegistry"
+        assert contract_from_locus(
+            "grantRole (contracts/contracts-registry/contracts/"
+            "ProxyTemplateRegistry") == "ProxyTemplateRegistry"
+        # What a p4 review lane records in `source`.
+        assert contract_from_locus("Vault.sol:42") == "Vault"
+        assert contract_from_locus("src/Vault.sol:42") == "Vault"
+
+    def test_a_locus_that_names_no_contract_yields_nothing(self):
+        from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+            contract_from_locus,
+        )
+
+        assert contract_from_locus("") == ""
+        assert contract_from_locus("   ") == ""
+        assert contract_from_locus("the deposit path, generally") == ""

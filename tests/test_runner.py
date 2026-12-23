@@ -798,3 +798,118 @@ class TestPoisonedCacheIsDetectedNotEnumerated:
         (repo / "artifacts" / "build-info").mkdir(parents=True)
         (repo / "artifacts" / "build-info" / "x.json").write_text("not json")
         assert build_info_is_instrumented(repo) == ""
+
+
+class TestHardhat3SourceIdsResolveToDisk:
+    """#3776 — the #3474 length probe was inert on every Hardhat 3 project.
+
+    Hardhat 3 does not key a build-info source by its project-relative path: it
+    keys it by a *source name* whose first segment names the root it resolved
+    from, ``project/contracts/Vault.sol`` for the package's own files and
+    ``npm/<pkg>@<version>/…`` for a dependency. ``repo / rel`` therefore
+    resolved nothing, the probe examined zero files, and every Hardhat 3
+    build-info came back "not instrumented" -- so a coverage-poisoned cache
+    kept ``--ignore-compile`` and crytic-compile died on the synthetic
+    ``__NomicFoundationCoverage-<uuid>.sol`` source that has no file behind it.
+    On the reported 11-root monorepo that cost ``taint_scan`` 8 roots.
+    """
+
+    SRC = "contract A { function f() public {} }\n"
+
+    def _repo(self, tmp_path, recorded, *, extra=None):
+        repo = tmp_path / "pkg"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "A.sol").write_text(self.SRC)
+        sources = {
+            # Hardhat 3 lists dependencies first and they resolve nowhere, so
+            # a probe that counts them consumes its budget on nothing.
+            "npm/@openzeppelin/contracts@5.6.1/utils/Context.sol":
+                {"content": "// vendored\n"},
+            "project/contracts/A.sol": {"content": recorded},
+        }
+        sources.update(extra or {})
+        info = repo / "artifacts" / "build-info"
+        info.mkdir(parents=True)
+        (info / "solc-0_8_26-abc.json").write_text(json.dumps({
+            "solcVersion": "0.8.26", "input": {"sources": sources},
+        }))
+        # The v3 layout: the compiler output is a sibling, not a key.
+        (info / "solc-0_8_26-abc.output.json").write_text('{"contracts": {}}')
+        return repo
+
+    def test_a_coverage_instrumented_hardhat3_build_is_detected(self, tmp_path):
+        repo = self._repo(
+            tmp_path,
+            self.SRC + "// coverage probe\n" * 20,
+            extra={"__NomicFoundationCoverage-1fe87c59.sol":
+                   {"content": "// synthetic\n"}},
+        )
+        assert build_info_is_instrumented(repo) == "project/contracts/A.sol"
+
+    def test_a_clean_hardhat3_build_is_not_called_instrumented(self, tmp_path):
+        repo = self._repo(tmp_path, self.SRC)
+        assert build_info_is_instrumented(repo) == ""
+
+    def test_the_poisoned_cache_is_dropped_before_slither_trusts_it(
+        self, tmp_path,
+    ):
+        repo = self._repo(tmp_path, self.SRC + "// coverage probe\n" * 20)
+        os.utime(repo / "artifacts" / "build-info" / "solc-0_8_26-abc.json",
+                 (2 ** 31, 2 ** 31))
+        assert "--ignore-compile" not in slither_compile_flags(repo)
+        assert not (repo / "artifacts" / "build-info").exists()
+
+    def test_a_clean_hardhat3_build_is_still_trusted(self, tmp_path):
+        repo = self._repo(tmp_path, self.SRC)
+        os.utime(repo / "artifacts" / "build-info" / "solc-0_8_26-abc.json",
+                 (2 ** 31, 2 ** 31))
+        assert "--ignore-compile" in slither_compile_flags(repo)
+
+
+class TestHardhat3CompilerCache:
+    """Hardhat 3 writes ``compilers-v3`` and the resolver knew v2 only. (#3697)
+
+    The consequence is narrow and total: on a Hardhat 3 target the one compiler
+    guaranteed to be on the box — the exact version the project just built with
+    — is the one version audit-core reports as "not installed", so anything
+    that recompiles the project's own sources (the p1 storage-layout baseline,
+    the p3 solc-version pick, the p5 model checker) degrades on a host that has
+    everything it needs.
+    """
+
+    def _cache(self, home: Path, cache: str, version: str) -> Path:
+        directory = home / ".cache" / "hardhat-nodejs" / cache / "linux-amd64"
+        directory.mkdir(parents=True, exist_ok=True)
+        binary = directory / f"solc-linux-amd64-v{version}+commit.8a97fa7a"
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+        return binary
+
+    def test_a_hardhat_3_compiler_is_found_by_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from audit_core import runner
+
+        binary = self._cache(tmp_path, "compilers-v3", "0.8.26")
+        monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+        assert runner.local_solc_binary("0.8.26") == binary
+
+    def test_a_hardhat_3_compiler_is_enumerated(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The second copy of the same enumeration, fixed with the first."""
+        from audit_core import runner
+
+        self._cache(tmp_path, "compilers-v3", "0.8.26")
+        monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+        monkeypatch.setattr(runner, "_solcx_dir", lambda: tmp_path / "absent")
+        assert (0, 8, 26) in runner.installed_solc_versions()
+
+    def test_the_older_caches_still_resolve(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from audit_core import runner
+
+        binary = self._cache(tmp_path, "compilers-v2", "0.8.20")
+        monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+        assert runner.local_solc_binary("0.8.20") == binary

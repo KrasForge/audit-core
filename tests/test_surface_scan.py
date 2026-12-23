@@ -519,12 +519,16 @@ def test_run_surface_scan_null_target(tmp_path: Path) -> None:
 
 def test_run_surface_scan_null_optimizer(tmp_path: Path) -> None:
     """#1806: environment.json with an explicit ``"optimizer": null`` must not
-    crash when building the Compiler/Optimizer info."""
+    crash when building the Compiler/Optimizer info.
+
+    The no-crash contract is unchanged; what the null *means* is not. It used to
+    become ``enabled=False, runs=0``, i.e. an unmeasured setting reported as a
+    reading — the defect #3699 fixes. A null now stays null.
+    """
     _write(tmp_path / "src" / "Vault.sol", "pragma solidity ^0.8.0;\ncontract Vault {}\n")
     env = {"compilerVersions": ["0.8.20"], "optimizer": None}
     fp = run_surface_scan(tmp_path, {}, env, skip_tools=True)
-    assert fp.compiler.optimizer.enabled is False
-    assert fp.compiler.optimizer.runs == 0
+    assert fp.compiler.optimizer is None
 
 
 # ── dependency test files not counted as project tests (#1806) ──────────────
@@ -1402,3 +1406,129 @@ class TestComplexityMetricsSharesTheDenominator:
             output_dir=tmp_path / "out", skip_tools=False,
         )
         assert seen == [["src/A.sol", "src/B.sol"]]
+
+
+# ── compiler versions on a target with no build system (#3697) ──────────────
+
+
+def test_compiler_versions_fall_back_to_source_pragmas(tmp_path: Path) -> None:
+    # A staged snapshot of explorer-verified sources has no foundry.toml, no
+    # hardhat.config and no package.json, so `environment_setup` finds no build
+    # settings and environment.json carries `compilerVersions: []`. This copied
+    # that empty list through and reported a target with a `pragma solidity` in
+    # every file as having no compiler at all. (#3697)
+    _write(tmp_path / "contracts" / "A.sol",
+           "pragma solidity 0.8.15;\ncontract A {}\n")
+    _write(tmp_path / "contracts" / "B.sol",
+           "pragma solidity ^0.8.0;\ncontract B {}\n")
+
+    fp = run_surface_scan(tmp_path, {}, {}, skip_tools=True)
+
+    assert fp.compiler.versions == ["0.8.0", "0.8.15"]
+    # And it says which route answered: a pragma floor (`^0.8.0` → `0.8.0`) is a
+    # declaration, not the version a build used.
+    assert fp.compiler.versionsSource == "source-pragma"
+    assert fp.to_dict()["compiler"]["versionsSource"] == "source-pragma"
+
+
+def test_environment_compiler_versions_win_over_the_pragmas(tmp_path: Path) -> None:
+    # The fallback is a fallback: a real build environment still answers, and is
+    # labelled as such. (#3697)
+    _write(tmp_path / "contracts" / "A.sol",
+           "pragma solidity ^0.8.0;\ncontract A {}\n")
+
+    fp = run_surface_scan(
+        tmp_path, {}, {"compilerVersions": ["0.8.15"]}, skip_tools=True,
+    )
+
+    assert fp.compiler.versions == ["0.8.15"]
+    assert fp.compiler.versionsSource == "build-environment"
+
+
+def test_pragma_fallback_does_not_re_read_the_tree(tmp_path: Path) -> None:
+    # The versions are harvested inside the one `_scan_source_content` pass. A
+    # second walk to collect them would double this phase's file I/O, which is
+    # the contract #3195/#3574 already pin for the other per-file signals.
+    # (#3697)
+    import audit_core.phases.p1_fingerprinting.surface_scan as ss
+
+    src = tmp_path / "src"
+    _write(src / "A.sol", "pragma solidity 0.8.20;\ncontract A {}\n")
+
+    reads: list[str] = []
+    ss_path_read = Path.read_text
+
+    def _counting_read_text(self, *a, **kw):  # type: ignore[no-untyped-def]
+        reads.append(str(self))
+        return ss_path_read(self, *a, **kw)
+
+    try:
+        Path.read_text = _counting_read_text  # type: ignore[method-assign]
+        fp = ss.run_surface_scan(tmp_path, {}, {}, skip_tools=True)
+    finally:
+        Path.read_text = ss_path_read  # type: ignore[method-assign]
+
+    assert fp.compiler.versions == ["0.8.20"]
+    assert reads.count(str(src / "A.sol")) == 1
+
+
+# ── the optimizer is a build setting, and is often not measured (#3699) ─────
+
+
+def test_unmeasured_optimizer_is_not_reported_as_disabled(tmp_path: Path) -> None:
+    # A target with no build system has no build config for `environment_setup`
+    # to read, so environment.json carries no optimizer setting. This built
+    # `Optimizer(enabled=False, runs=0)` out of that absence and fingerprint.json
+    # asserted the optimizer was OFF — on the reported target that was the opposite
+    # of the truth for all 31 contracts (on, runs=200 / runs=1), and `runs=1` is
+    # a real gas/DoS signal a reviewer would never go looking for. There is no
+    # source-level fallback here the way there is for `versions`: a pragma
+    # declares a compiler version and says nothing about the optimizer. (#3699)
+    _write(tmp_path / "contracts" / "A.sol",
+           "pragma solidity 0.8.15;\ncontract A {}\n")
+
+    fp = run_surface_scan(tmp_path, {}, {"compilerVersions": []}, skip_tools=True)
+
+    assert fp.compiler.optimizer is None
+    assert fp.to_dict()["compiler"]["optimizer"] is None
+
+
+def test_optimizer_source_is_carried_from_the_environment(tmp_path: Path) -> None:
+    # A real build reading still lands, with the route that produced it, so a
+    # reader of fingerprint.json alone can tell a measurement from a default.
+    # (#3699)
+    _write(tmp_path / "contracts" / "A.sol",
+           "pragma solidity 0.8.15;\ncontract A {}\n")
+
+    fp = run_surface_scan(
+        tmp_path, {},
+        {
+            "compilerVersions": ["0.8.15"],
+            "optimizer": {"enabled": True, "runs": 200},
+            "optimizerSource": "foundry-config",
+        },
+        skip_tools=True,
+    )
+
+    assert fp.compiler.optimizer is not None
+    assert fp.compiler.optimizer.enabled is True
+    assert fp.compiler.optimizer.runs == 200
+    assert fp.compiler.optimizerSource == "foundry-config"
+
+
+def test_unmeasured_optimizer_carries_the_reason(tmp_path: Path) -> None:
+    # The label travels from environment.json rather than being re-derived, so
+    # "no build config exists" and "the build gate refused" stay distinguishable
+    # downstream. (#3699)
+    _write(tmp_path / "contracts" / "A.sol",
+           "pragma solidity 0.8.15;\ncontract A {}\n")
+
+    fp = run_surface_scan(
+        tmp_path, {},
+        {"compilerVersions": [], "optimizer": None,
+         "optimizerSource": "not-measured-no-build-config"},
+        skip_tools=True,
+    )
+
+    assert fp.compiler.optimizer is None
+    assert fp.compiler.optimizerSource == "not-measured-no-build-config"

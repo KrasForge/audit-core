@@ -250,7 +250,8 @@ def test_task_file_keyless_unchanged(keyless, tmp_path):
     )
 
     repo = write_repo(tmp_path, {"Index.sol": INDEX})
-    plain = prepare_invariant_expression_tasks(_blank_invariants())
+    # Same repo on both sides: member lists are resolved from it, key or no key.
+    plain = prepare_invariant_expression_tasks(_blank_invariants(), repo=repo)
     got = prepare_invariant_expression_tasks(_blank_invariants(), repo=repo,
                                              output_dir=tmp_path / "p2_threat_modeling")
     assert got == plain
