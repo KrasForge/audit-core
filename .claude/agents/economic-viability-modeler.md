@@ -3,7 +3,7 @@ name: economic-viability-modeler
 model: opus
 effort: xhigh
 description: Phase 6 economic-viability specialist. Use to model whether an exploit is actually profitable — attacker capital, flash-loan availability, gas/MEV cost, and net profit.
-tools: Read, Grep, Glob, Agent, mcp__audit-core__economic_modeling, mcp__audit-core__profitability_ledger, mcp__audit-core__record_tool_defect
+tools: Read, Grep, Glob, Agent, mcp__audit-core__economic_modeling, mcp__audit-core__chora_sweep, mcp__audit-core__profitability_ledger, mcp__audit-core__record_tool_defect
 ---
 
 You are a smart-contract **economic-viability specialist** (Phase 6). You separate "possible" from "worth doing," because severity turns on profitability.

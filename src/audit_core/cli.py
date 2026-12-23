@@ -5455,6 +5455,27 @@ def _cmd_reviewer_cards(args: argparse.Namespace) -> None:
     _emit(out / ARTIFACT, result, markdown=False)
 
 
+def _cmd_reviewer_decisions(args: argparse.Namespace) -> None:
+    import os
+
+    from audit_core.reviewer_decisions import KEY_VARIABLE, run_reviewer_decisions
+
+    repo = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    trusted = args.trusted_key or os.environ.get(KEY_VARIABLE, "")
+    if not trusted:
+        sys.exit(f"error: name the key that Modulo signs with, by --trusted-key or {KEY_VARIABLE}")
+    out = args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
+    receipts = _load_required_json(args.receipts, "receipts")
+    try:
+        result = run_reviewer_decisions(out, receipts, trusted=trusted,
+                                        engagement=args.engagement or repo.name)
+    except (OSError, ValueError) as exc:
+        sys.exit(f"error: {exc}")
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_token_usage(args: argparse.Namespace) -> None:
     from audit_core.token_usage import ARTIFACT, run_token_usage
 
@@ -6608,6 +6629,16 @@ def _cmd_economic_modeling(args: argparse.Namespace) -> None:
 
     out_path = p6_dir / "economic-modeling.json"
     _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_chora_sweep(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.chora_sweep import run_chora_sweep
+
+    repo: Path = args.repo.resolve()
+    output_dir = args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
+    p6_dir = output_dir / "p6_exploit_development"
+    result = run_chora_sweep(repo, p6_dir, market=args.market, runs=args.runs, skip_tools=args.skip_tools)
+    _emit(p6_dir / "chora-sweep.json", result, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_economic_paths(args: argparse.Namespace) -> None:
@@ -11773,6 +11804,26 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_rc.set_defaults(func=_cmd_reviewer_cards)
 
+    p_rdec = sub.add_parser(
+        "reviewer-decisions",
+        help="Apply the signed decisions of Modulo's Reviewer Inbox to the triaged findings. "
+             "Writes reviewer-decisions.json",
+    )
+    p_rdec.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rdec.add_argument("--receipts", type=Path, required=True,
+                        help="The answer of Modulo's GET /api/inbox/receipts?source=audit-core")
+    p_rdec.add_argument("--trusted-key", default="",
+                        help="SHA-256 of Modulo's public signing key (default: "
+                             "AUDIT_CORE_REVIEWER_KEY)")
+    p_rdec.add_argument("--engagement", default="",
+                        help="The name the cards were made with (default: the repository's "
+                             "folder name)")
+    p_rdec.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_rdec.set_defaults(func=_cmd_reviewer_decisions)
+
     # ── token-usage, release-benchmark (AUDIT-212) ───────────────────
     p_tu = sub.add_parser(
         "token-usage",
@@ -12497,6 +12548,20 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_em.set_defaults(func=_cmd_economic_modeling)
+
+    p_cs = sub.add_parser(
+        "chora-sweep",
+        help="Search a lending market for bad debt over many blocks, and reproduce it with Foundry",
+    )
+    p_cs.add_argument("repo", type=Path)
+    p_cs.add_argument("--market", type=Path, default=None, help="chora.market-v1 (defaults to chora-market.json in the p6 output)")
+    p_cs.add_argument("--runs", type=int, default=4000)
+    p_cs.add_argument("--skip-tools", action="store_true", dest="skip_tools")
+    p_cs.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_cs.set_defaults(func=_cmd_chora_sweep)
 
     # ── 6.8 economic-paths ────────────────────────────────────────────────
     p_ep = sub.add_parser(

@@ -63,6 +63,7 @@ TOOLS: tuple[tuple[str, str, str], ...] = (
     ("check_external_server_env", "", "p0"),
     ("checklist", "checklist", "p2"),
     ("checkpoint_scan", "checkpoint-scan", "p3"),
+    ("chora_sweep", "chora-sweep", "p6"),
     ("circom_scan", "circom-scan", "p3"),
     ("circomspect_analysis", "circomspect-analysis", "p3"),
     ("code_hygiene_scan", "code-hygiene-scan", "p3"),

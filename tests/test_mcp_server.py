@@ -233,7 +233,7 @@ def test_all_tools_registered() -> None:
         "merge_lane_shards",
         "test_results",
         "exploit_prep", "exploit_validation", "validated_findings",
-        "economic_modeling", "exploit_chains", "optimal_exploit_chains",
+        "economic_modeling", "chora_sweep", "exploit_chains", "optimal_exploit_chains",
         "economic_optimum",
         "profitability_ledger",
         # The Pareto frontier over the exploit set (#3367, #2095).
@@ -281,6 +281,7 @@ def test_all_tools_registered() -> None:
         "phase_status", "phase_waive",
         # release benchmark, runner and reviewer inbox (AUDIT-212)
         "token_usage", "release_benchmark", "runner_doctor", "reviewer_cards",
+        "reviewer_decisions",
     ]
     for name in expected:
         assert name in tools, f"missing tool: {name}"
