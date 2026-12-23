@@ -3459,9 +3459,11 @@ def _render_exploit_validation(d: dict) -> str:
         passing = sum(1 for r in poc_runs if r.get("status") == "passing")
         pending = sum(1 for r in poc_runs if r.get("status") == "not-implemented")
         parts.append(_h2(f"PoC Execution ({len(poc_runs)})"))
+        rejected = sum(1 for r in poc_runs if r.get("status") == "rejected")
         parts.append(
-            f"**Passing:** {passing} | **Still a scaffold:** {pending} | "
-            f"**Failing or undecided:** {len(poc_runs) - passing - pending}"
+            f"**Passing:** {passing} | **Green but rejected by a gate:** {rejected} | "
+            f"**Still a scaffold:** {pending} | **Failing or undecided:** "
+            f"{len(poc_runs) - passing - pending - rejected}"
         )
         parts.append(_table(
             ["ID", "Status", "Tests Executed", "Notes"],

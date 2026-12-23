@@ -6078,6 +6078,10 @@ def _cmd_exploit_validation(args: argparse.Namespace) -> None:
         output_dir=p6_dir,
         skip_tools=args.skip_tools,
         review_candidates=review_candidates,
+        actors=_load_json(None, output_dir / "p1_fingerprinting" / "actors.json",
+                          None, "actors.json"),
+        economics=_load_json(None, p6_dir / "economic-modeling.json",
+                             None, "economic-modeling.json"),
     )
 
     ev_path = p6_dir / "exploit-validation.json"
@@ -6401,6 +6405,7 @@ def _cmd_economic_modeling(args: argparse.Namespace) -> None:
         threat_model or {},
         scope or {},
         output_dir=p6_dir,
+        attacker_capital=args.attacker_capital,
     )
 
     out_path = p6_dir / "economic-modeling.json"
@@ -12097,6 +12102,12 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="exploit-prep.json (defaults to the p6 output)",
     )
     p_em.add_argument("--value-flow", type=Path, default=None, dest="value_flow")
+    p_em.add_argument(
+        "--attacker-capital", type=str, default=None, dest="attacker_capital",
+        help="What the attacker is assumed to hold, as raw units or Solidity "
+             "literals: '10 ether, 0x<token>=5000e6'. A PoC that deals itself more "
+             "is rejected. Kept across re-runs until set again",
+    )
     p_em.add_argument("--fingerprint", type=Path, default=None)
     p_em.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_em.add_argument("--scope", type=Path, default=None)

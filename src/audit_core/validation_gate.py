@@ -3,7 +3,8 @@
 One predicate for the whole pipeline. An exploitable finding is admitted to
 ``p6/validated-findings.json`` on mechanical proof only:
 
-* **EVM**: the PoC compiled and passed;
+* **EVM**: the PoC compiled and passed, and the cheatcode and capital linter
+  found nothing;
 * **pack**: a verified ``<pack>-dynamic`` / ``<pack>-prove`` receipt.
 
 Everything else needs a schema-checked non-exploit carve-out, or it stays
@@ -23,7 +24,7 @@ _LOSS_SEVERITIES = frozenset({"critical", "high", "medium"})
 _MIN_TEXT = 20
 
 #: Gate results 6B records per PoC run, all of which must be ``pass``.
-GATES: tuple[str, ...] = ()
+GATES: tuple[str, ...] = ("lint",)
 
 
 def carve_out_error(carve_out: object, *, severity: str = "") -> str:

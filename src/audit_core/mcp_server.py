@@ -5953,6 +5953,8 @@ async def exploit_validation(
     result = run_semi_automated_validation(
         r, ep, tm, scope, output_dir=p6, skip_tools=skip_tools,
         review_candidates=rc,
+        actors=_upstream(o, "p1_fingerprinting", "actors.json"),
+        economics=_upstream(o, "p6_exploit_development", "economic-modeling.json"),
     )
     return await _write_and_return(p6 / "exploit-validation.json", result.to_dict(), ctx)
 
@@ -5988,6 +5990,7 @@ async def validated_findings(
 @mcp.tool()
 async def economic_modeling(
     repo: str,
+    attacker_capital: str | None = None,
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -6004,6 +6007,10 @@ async def economic_modeling(
 
     Writes economic-modeling.json and scaffolds ERC harnesses and radCAD script.
     Requires exploit-prep.json, value-flow.json, fingerprint.json, threat-model.json, scope.json.
+
+    attacker_capital declares what the attacker is assumed to hold, as raw units
+    or Solidity literals: "10 ether, 0x<token>=5000e6". exploit_validation rejects
+    a PoC that deals itself more. It is kept across re-runs until set again.
     """
     from audit_core.phases.p6_exploit_development.economic_modeling import (
         run_economic_modeling,
@@ -6016,7 +6023,8 @@ async def economic_modeling(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
-    result = run_economic_modeling(r, ep, vf, fp, tm, scope, output_dir=p6)
+    result = run_economic_modeling(
+        r, ep, vf, fp, tm, scope, output_dir=p6, attacker_capital=attacker_capital)
     return await _write_and_return(p6 / "economic-modeling.json", result.to_dict(), ctx)
 
 
