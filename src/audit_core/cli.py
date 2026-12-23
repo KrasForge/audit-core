@@ -11599,8 +11599,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mm.add_argument(
         "--relation", type=str, default=None,
         help="Comma-separated subset of the relation families to derive "
-             "(split-equivalence, order-independence, replay-idempotence). "
-             "Default: all three.",
+             "(split-equivalence, order-independence, replay-idempotence, accrual-order). "
+             "Default: all.",
     )
     p_mm.add_argument(
         "--enable", action="store_true",
