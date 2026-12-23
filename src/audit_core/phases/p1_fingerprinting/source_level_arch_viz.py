@@ -21,10 +21,10 @@ from audit_core.runner import (
     log,
     run,
     save_raw,
-    slither_compile_flags,
     tool_skip_reason,
     which,
 )
+from audit_core.slither_multiroot import SlitherUnit, sweep_slither
 
 PHASE = "1.7.1"
 
@@ -341,17 +341,46 @@ def _run_slither_dot_printer(
         _log(f"slither not found, skipping {raw_label} printer")
         return None
 
-    before = set(repo.glob("*.dot"))
-    result = run(
-        ["slither", ".", "--print", printer, *slither_compile_flags(repo)],
-        cwd=repo,
-        timeout=300,
+    # Once per Solidity project root, not once per repo. `slither .` with
+    # cwd=repo is a single compilation unit and a staged multi-project target
+    # has none: on the 26-root explorer-export target that reported this, every
+    # DOT printer logged `. analyzed (0 contracts)`, produced no .dot at all and
+    # returned None — so `callGraphs` / `inheritanceGraphs` were EMPTY while the
+    # phase reported success. The dots land in whichever root slither ran from,
+    # so the before/after snapshot brackets each unit rather than the whole
+    # sweep, and every root's dots are concatenated into the one destination
+    # file this function has always returned. (#3774)
+    seen_dots: dict[Path, set[Path]] = {}
+    produced_dots: list[Path] = []
+
+    def _snapshot(root: Path, target: str) -> None:
+        # Not `root`: a per-file unit writes its dots BESIDE the source it was
+        # given, not into the cwd. And snapshotted BEFORE the run, or the files
+        # slither is about to write are counted as pre-existing. (#3774)
+        where = SlitherUnit.dot_dir(root, target)
+        seen_dots.setdefault(where, set(where.glob("*.dot")))
+
+    def _collect(unit: SlitherUnit) -> None:
+        where = unit.dotDir
+        known = seen_dots.setdefault(where, set(where.glob("*.dot")))
+        fresh = sorted(set(where.glob("*.dot")) - known)
+        seen_dots[where] = known | set(fresh)
+        produced_dots.extend(fresh)
+
+    sweep = sweep_slither(
+        repo, ["--print", printer],
+        # A DOT printer says nothing on stdout, so "did it analyse a contract"
+        # is the only honest signal that the unit compiled — the .dot files it
+        # wrote are collected separately and are not always one per unit.
+        before_unit=_snapshot, on_unit=_collect,
     )
-    combined = result.stdout + result.stderr
+    combined = sweep.text()
+    if sweep.coverageLimitation:
+        _log(f"{raw_label}: {sweep.coverageLimitation}")
+        combined = f"=== coverage: {sweep.coverageLimitation} ===\n{combined}"
     save_raw(output_dir, raw_label, combined)
 
-    # Only the .dot files that appeared during this run belong to this printer.
-    new_dots = sorted(set(repo.glob("*.dot")) - before)
+    new_dots = sorted(produced_dots)
     try:
         if not new_dots:
             _log(f"{raw_label} produced no .dot files")

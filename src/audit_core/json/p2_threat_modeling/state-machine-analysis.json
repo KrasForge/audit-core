@@ -42,5 +42,16 @@
   "totalTransitionsExtracted": 0,
   "nonEnumLifecycles": [],
   "shapesSearched": [],
+  "enumsWithoutMachines": [
+    {
+      "enum": "",
+      "declaredIn": "",
+      "file": "",
+      "members": [],
+      "usage": [],
+      "reason": ""
+    }
+  ],
+  "coverageLimitations": [],
   "notes": ""
 }

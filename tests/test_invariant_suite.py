@@ -270,6 +270,9 @@ class TestEmittedSolidityActuallyCompiles:
         import audit_core.phases.p5_dynamic_analysis.invariant_suite as mod
         monkeypatch.setattr(mod, "verify_build",
                             lambda repo: (False, "Error (8961): boom"))
+        # A patched `verify_build` simulates a build that RAN; say so, or the
+        # availability probe short-circuits it as not-attempted. (#3745)
+        monkeypatch.setattr(mod, "build_check_reason", lambda repo: "")
         dest = tmp_path / "t"
         result = run_invariant_suite(tmp_path, _art([CHECKABLE]), test_dir=dest)
         assert result.status == "compile-failed"
@@ -288,10 +291,98 @@ class TestEmittedSolidityActuallyCompiles:
     def test_a_verified_harness_is_stamped(self, tmp_path, monkeypatch):
         import audit_core.phases.p5_dynamic_analysis.invariant_suite as mod
         monkeypatch.setattr(mod, "verify_build", lambda repo: (True, ""))
+        # A patched `verify_build` simulates a build that RAN; say so, or the
+        # availability probe short-circuits it as not-attempted. (#3745)
+        monkeypatch.setattr(mod, "build_check_reason", lambda repo: "")
         result = run_invariant_suite(
             tmp_path, _art([CHECKABLE]), test_dir=tmp_path / "t")
         assert result.buildVerified is True
         assert result.status == "generated"
+        assert result.buildStatus == "verified"
+        assert result.buildNotAttemptedReason == ""
+
+
+class TestABuildThatNeverRanIsNotAVerifiedBuild:
+    """`buildVerified: true` for a build nobody ran. (#3745)
+
+    Found on an Nx/pnpm monorepo of Hardhat packages with no `foundry.toml`
+    anywhere in the tree. `forge` was installed, the compile check declined
+    (correctly -- a `forge build` in a non-Foundry tree fails for reasons that
+    have nothing to do with the harness), and the artefact then reported
+    `buildVerified: true, buildError: ""` over five generated files that
+    nothing had compiled and that in fact do not compile. `buildVerified` is
+    the field an operator reads to decide whether the emitted suite is real, so
+    the one state the tool could not express -- "not attempted" -- was the one
+    it was in.
+
+    The mechanism is that `verify_build` answers a different question:
+    "should the harness be rolled back?", which is `True` both for a build that
+    passed and for a build that was impossible. `build_check_reason` is the
+    seam that separates them.
+    """
+
+    @staticmethod
+    def _run(tmp_path, **kw):
+        return run_invariant_suite(
+            tmp_path, _art([CHECKABLE]), test_dir=tmp_path / "t", **kw)
+
+    def test_no_foundry_project_is_not_attempted_not_verified(
+        self, tmp_path, monkeypatch,
+    ):
+        """The regression proper: the reproducing shape, forge installed."""
+        import audit_core.runner as runner
+        monkeypatch.setattr(runner, "which", lambda name: "/usr/bin/forge")
+        result = self._run(tmp_path)
+        assert result.buildVerified is False
+        assert result.buildStatus == "not-attempted"
+        assert "foundry.toml" in result.buildNotAttemptedReason
+        # An empty `buildError` beside a false `buildVerified` is honest only
+        # while the third state carries the reason.
+        assert result.buildError == ""
+        assert "UNCOMPILED" in result.notes
+
+    def test_an_absent_forge_is_also_not_attempted(self, tmp_path, monkeypatch):
+        import audit_core.runner as runner
+        monkeypatch.setattr(runner, "which", lambda name: None)
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        result = self._run(tmp_path)
+        assert result.buildVerified is False
+        assert result.buildStatus == "not-attempted"
+        assert "forge" in result.buildNotAttemptedReason
+
+    def test_verify_false_is_not_attempted(self, tmp_path):
+        result = self._run(tmp_path, verify=False)
+        assert result.buildVerified is False
+        assert result.buildStatus == "not-attempted"
+        assert "verify=False" in result.buildNotAttemptedReason
+
+    def test_a_real_failure_is_failed_not_not_attempted(
+        self, tmp_path, monkeypatch,
+    ):
+        """The other two states stay distinct from the new one."""
+        import audit_core.phases.p5_dynamic_analysis.invariant_suite as mod
+        monkeypatch.setattr(mod, "build_check_reason", lambda repo: "")
+        monkeypatch.setattr(mod, "verify_build",
+                            lambda repo: (False, "Error (8961): boom"))
+        result = self._run(tmp_path)
+        assert result.status == "compile-failed"
+        assert result.buildStatus == "failed"
+        assert result.buildVerified is False
+        assert result.buildNotAttemptedReason == ""
+
+    def test_verify_build_still_keeps_the_harness(self, tmp_path):
+        """Positive control on the rollback decision, which does NOT change.
+
+        Deleting a good suite on a Hardhat-only target would be a worse defect
+        than the one being fixed, so `verify_build` still says "keep it".
+        """
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            verify_build,
+        )
+        assert verify_build(tmp_path) == (True, "")
+        result = self._run(tmp_path)
+        assert result.status == "generated"
+        assert (tmp_path / "t" / "ConsolidatedInvariants.t.sol").is_file()
 
 
 MULTI = {
@@ -476,6 +567,9 @@ class TestOneBadPropertyDoesNotCostTheRest:
     def test_the_good_properties_survive(self, tmp_path, monkeypatch):
         import audit_core.phases.p5_dynamic_analysis.invariant_suite as mod
         monkeypatch.setattr(mod, "verify_build", self._fail_on("INV_101"))
+        # A patched `verify_build` simulates a build that RAN; say so, or the
+        # availability probe short-circuits it as not-attempted. (#3745)
+        monkeypatch.setattr(mod, "build_check_reason", lambda repo: "")
         result = run_invariant_suite(
             tmp_path, _art([MULTI, SCENARIO]), target_type="Pool",
             test_dir=tmp_path / "t")
@@ -491,6 +585,9 @@ class TestOneBadPropertyDoesNotCostTheRest:
     ):
         import audit_core.phases.p5_dynamic_analysis.invariant_suite as mod
         monkeypatch.setattr(mod, "verify_build", self._fail_on("INV_101"))
+        # A patched `verify_build` simulates a build that RAN; say so, or the
+        # availability probe short-circuits it as not-attempted. (#3745)
+        monkeypatch.setattr(mod, "build_check_reason", lambda repo: "")
         result = run_invariant_suite(
             tmp_path, _art([MULTI, SCENARIO]), target_type="Pool",
             test_dir=tmp_path / "t")
@@ -502,6 +599,9 @@ class TestOneBadPropertyDoesNotCostTheRest:
         import audit_core.phases.p5_dynamic_analysis.invariant_suite as mod
         monkeypatch.setattr(mod, "verify_build",
                             lambda repo: (False, "Error (8961): boom"))
+        # A patched `verify_build` simulates a build that RAN; say so, or the
+        # availability probe short-circuits it as not-attempted. (#3745)
+        monkeypatch.setattr(mod, "build_check_reason", lambda repo: "")
         dest = tmp_path / "t"
         result = run_invariant_suite(
             tmp_path, _art([MULTI, SCENARIO]), target_type="Pool", test_dir=dest)
@@ -691,6 +791,9 @@ class TestEncodedWorkIsPreservedNotDeleted:
         import audit_core.phases.p5_dynamic_analysis.invariant_suite as mod
         monkeypatch.setattr(mod, "verify_build",
                             lambda repo: (False, "Error (8961): boom"))
+        # A patched `verify_build` simulates a build that RAN; say so, or the
+        # availability probe short-circuits it as not-attempted. (#3745)
+        monkeypatch.setattr(mod, "build_check_reason", lambda repo: "")
         return run_invariant_suite(
             tmp_path, _art([MULTI, SCENARIO]), target_type="Pool",
             test_dir=tmp_path / "t", output_dir=out)
@@ -793,6 +896,9 @@ class TestACrossPragmaTypeSkipsItsPropertyNotTheSuite:
         repo = self._tree(tmp_path)
         (repo / "contracts" / "IAmm.sol").unlink()  # only the 0.7.6 one remains
         monkeypatch.setattr(mod, "verify_build", lambda r: (True, ""))
+        # A patched `verify_build` simulates a build that RAN; say so, or the
+        # availability probe short-circuits it as not-attempted. (#3745)
+        monkeypatch.setattr(mod, "build_check_reason", lambda repo: "")
         cross = dict(MULTI)
         cross["id"] = "INV-777"
         cross["expression"] = "Amm(amm).reserve() > 0"
@@ -1292,3 +1398,142 @@ class TestAScaffoldSuiteDoesNotCloseClean3705:
         ws = mark_family_gap_undecided(SuiteWorkspace(harnessCoverage={}))
         assert ws.decided is True
         assert ws.undecidedReason == ""
+
+
+class TestTheImportedCopyIsTheOneTheProjectBuilds3737:
+    """#3737 — the suite imported a contract the build never compiles.
+
+    A target staged from a block explorer arrives as several independent
+    verified-source trees. The auditor keeps the pristine dump and builds a
+    curated copy beside it, with context-scoped remappings per cluster, so the
+    SAME contract is declared twice. `find_type_source` ranked candidates by
+    pragma and then by `os.walk` order, so it could import the pristine copy —
+    whose own `@openzeppelin/...` import resolves under no remapping context
+    from there. The harness then died on the dependency
+    (`Source "@openzeppelin/..." not found`), no subset search could recover
+    (the import is emitted whichever properties survive), and 119 encoded
+    properties were lost.
+    """
+
+    @staticmethod
+    def _tree(tmp_path):
+        (tmp_path / "foundry.toml").write_text(
+            '[profile.default]\nsrc = "harness"\ntest = "test"\n')
+        body = ("pragma solidity 0.8.15;\n"
+                'import {Base} from "@oz/Base.sol";\n'
+                "contract Vault is Base { "
+                "function totalDeposits() public view returns (uint256) {} }\n")
+        for rel in ("explorer-dump", "harness"):
+            d = tmp_path / rel
+            d.mkdir(parents=True)
+            (d / "Vault.sol").write_text(body)
+        return tmp_path
+
+    def test_the_in_build_declaration_wins(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            find_type_source,
+        )
+
+        repo = self._tree(tmp_path)
+        found = find_type_source(repo, "Vault", pragma="0.8.15")
+        assert found is not None
+        assert found.parent.name == "harness"
+
+    def test_a_project_with_no_such_root_is_left_alone(self, tmp_path):
+        """The preference reorders candidates; it never rejects one. A repo
+        whose sources sit outside every configured root must still resolve."""
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            find_type_source,
+        )
+
+        repo = self._tree(tmp_path)
+        (repo / "foundry.toml").write_text(
+            '[profile.default]\nsrc = "nonexistent"\n')
+        assert find_type_source(repo, "Vault", pragma="0.8.15") is not None
+
+
+class TestGhostAccessorsAreCheckedAgainstTheBoundContract3737:
+    """#3737 — the handler read members of a contract that was not the target.
+
+    A structural family ships the invariant AND the ghost accessors it needs,
+    and those accessors call `target.<member>(…)`, so they are a claim about
+    the contract under test exactly as much as the expression is. Only the
+    expression was checked. The family is instantiated against every source in
+    the repo concatenated, so on a target holding two unrelated protocols it
+    took a ledger name from one contract and a token accessor from another; the
+    suite bound `target` to a third and emitted a handler summing
+    `target.implementationToUpgradeTime(actor)` — a UUPS upgrade-delay
+    timestamp keyed by implementation address — as if it were a per-holder
+    ledger. Refuse and say so: a handler that is confidently wrong is worse
+    than an absent one, because an absent one cannot go green.
+    """
+
+    ACCESSOR = ("function ledgerTotal() public view returns (uint256 s) {\n"
+                "  s += target.MEMBER(actors[0]);\n}")
+
+    @staticmethod
+    def _tree(tmp_path):
+        src = tmp_path / "contracts"
+        src.mkdir(parents=True)
+        (src / "Pool.sol").write_text(
+            "pragma solidity 0.8.15;\n"
+            'import {Storage} from "./Storage.sol";\n'
+            "contract Pool is Storage { "
+            "function totalSupply() public view returns (uint256) {} }\n")
+        (src / "Storage.sol").write_text(
+            "pragma solidity 0.8.15;\n"
+            "contract Storage { mapping(address => uint256) public shares; }\n")
+        (src / "Elsewhere.sol").write_text(
+            "pragma solidity 0.8.15;\ncontract Elsewhere { "
+            "mapping(address => uint256) public upgradeTime; }\n")
+        return tmp_path
+
+    def _entry(self, member):
+        return {
+            "id": "INV-001", "description": "solvency", "category": "fam-solvency",
+            "expression": "(handler.heldTotal() >= handler.ledgerTotal())",
+            "evidence": "proven-violable", "locus": "Pool",
+            "handlerAccessors": [self.ACCESSOR.replace("MEMBER", member)],
+        }
+
+    def test_a_member_owned_by_another_contract_is_refused(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            foreign_accessor_members,
+        )
+
+        repo = self._tree(tmp_path)
+        foreign = foreign_accessor_members(
+            repo, [self._entry("upgradeTime")], "Pool", ["totalSupply"])
+        assert foreign == {"upgradeTime": "Elsewhere"}
+
+    def test_an_inherited_member_is_not_refused(self, tmp_path):
+        """The burden is on proving ABSENCE. `shares` is declared by a base the
+        target actually inherits, so the accessor resolves and the property is
+        kept — demoting it would trade one silent wrongness for another."""
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            foreign_accessor_members,
+        )
+
+        repo = self._tree(tmp_path)
+        assert foreign_accessor_members(
+            repo, [self._entry("shares")], "Pool", ["totalSupply"]) == {}
+
+    def test_a_member_no_contract_declares_is_not_refused(self, tmp_path):
+        """Nothing owns it, so nothing proves the target does not."""
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            foreign_accessor_members,
+        )
+
+        repo = self._tree(tmp_path)
+        assert foreign_accessor_members(
+            repo, [self._entry("ghostly")], "Pool", ["totalSupply"]) == {}
+
+    def test_the_refused_property_is_reported_not_deleted(self):
+        props, skipped = encodable(
+            [self._entry("upgradeTime")], ["totalSupply"],
+            foreign_accessors={"upgradeTime": "Elsewhere"})
+        assert props == []
+        assert len(skipped) == 1
+        assert skipped[0]["kind"] == "accessor-off-target"
+        assert "upgradeTime" in skipped[0]["reason"]
+        assert "Elsewhere" in skipped[0]["reason"]

@@ -225,11 +225,29 @@ class TestFrameworkIsPinned:
 _SLITHER_CALL = re.compile(r'\[\s*"slither"\s*,\s*"\."', re.MULTILINE)
 
 
+#: The other wired route. :func:`audit_core.slither_multiroot.sweep_slither`
+#: builds the command itself and appends the flags per project root, so a call
+#: site that goes through it is wired by construction — and #3774 moved twelve
+#: of the literal call sites onto it.
+_SWEEP_CALL = re.compile(r"\bsweep_slither\s*\(", re.MULTILINE)
+
+
 def _project_mode_call_sites() -> list[tuple[Path, int]]:
     sites = []
     for py in SRC.rglob("*.py"):
         text = py.read_text()
         for m in _SLITHER_CALL.finditer(text):
+            sites.append((py, text[:m.start()].count("\n") + 1))
+    return sites
+
+
+def _sweep_call_sites() -> list[tuple[Path, int]]:
+    sites = []
+    for py in SRC.rglob("*.py"):
+        if py.name == "slither_multiroot.py":
+            continue  # the implementation, not a caller
+        text = py.read_text()
+        for m in _SWEEP_CALL.finditer(text):
             sites.append((py, text[:m.start()].count("\n") + 1))
     return sites
 
@@ -241,7 +259,20 @@ class TestEveryCallSiteIsWired:
 
     def test_call_sites_are_found(self):
         # Guards the guard: a regex that matches nothing would pass vacuously.
-        assert len(_project_mode_call_sites()) >= 15
+        # Counted across BOTH wired routes. #3774 moved twelve literal
+        # `["slither", "."]` sites onto `sweep_slither`, which applies the flags
+        # per project root; asserting only on the literal form would have let
+        # this guard decay to three sites and pass vacuously again. 14 rather
+        # than the old 15 because #3774 also merged `control_plane_scan`'s two
+        # near-identical printer wrappers into one parameterised helper — a
+        # consolidation, not a lost invocation.
+        assert len(_project_mode_call_sites()) + len(_sweep_call_sites()) >= 14
+
+    def test_the_sweep_helper_itself_passes_the_flags(self):
+        # Every call site routed through the sweep is only as wired as the
+        # sweep is. It asks about the ROOT it is compiling, not about the repo.
+        text = (SRC / "slither_multiroot.py").read_text()
+        assert "slither_compile_flags(root)" in text
 
     @pytest.mark.parametrize(
         "path,line",

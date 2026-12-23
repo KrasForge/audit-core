@@ -11,7 +11,9 @@ import json
 import os
 import re
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
+from typing import NamedTuple
 
 from audit_core.models import Environment, Optimizer
 from audit_core.phases.p1_fingerprinting import compiler_prefetch
@@ -99,8 +101,14 @@ _MOCK_DECL_RE = re.compile(
 _MOCK_OWN_PATH_RE = re.compile(r"(?<![\w/])tests?/[\w./-]*mock", re.IGNORECASE)
 
 
-def _note_failure(env: Environment, label: str, rc: int, stderr: str) -> None:
+def _note_failure(
+    env: Environment, label: str, rc: int, stderr: str, where: str = "",
+) -> None:
     """Record that *label* exited non-zero, so "unknown" never reads as "clean".
+
+    *where* names the project root it ran in. Without it a monorepo emitted the
+    same sentence once per package with nothing to tell them apart, so a reader
+    could not see which package's tallies were the unknown ones. (#3708)
 
     ``_foundry_test``/``_hardhat_test``/``_soroban_test`` and the three coverage
     parsers used to parse whatever text came back and record nothing when the
@@ -112,7 +120,8 @@ def _note_failure(env: Environment, label: str, rc: int, stderr: str) -> None:
         return
     first = next((ln.strip() for ln in stderr.splitlines() if ln.strip()), "")
     env.notes += (
-        f"{label} exited {rc}. Its tallies are UNKNOWN, not zero"
+        f"{label}{f' in {where}' if where else ''} exited {rc}. Its tallies are "
+        "UNKNOWN, not zero"
         + (f" ({redact(_bound(first))[:200]})" if first else "") + ".\n"
     )
 
@@ -211,6 +220,232 @@ def _is_soroban_project(repo: Path) -> bool:
     return False
 
 
+# ── build-root resolution ───────────────────────────────────────────────────
+
+#: The config file that makes a directory a project of each EVM toolchain.
+#: Kept in step with `scope_recon._FRAMEWORK_CONFIGS`, which `project_roots`
+#: walks — this table only says which of those hits belong to which toolchain.
+_TOOLCHAIN_CONFIGS: dict[str, tuple[str, ...]] = {
+    "foundry": ("foundry.toml",),
+    "hardhat": ("hardhat.config.ts", "hardhat.config.js",
+                "hardhat.config.cjs", "hardhat.config.mjs"),
+}
+
+#: Cap on how many project roots this phase builds. Each root costs an install,
+#: a compile, a test run and a coverage run, each with its own multi-minute
+#: timeout, so an unbounded walk of a large monorepo turns Phase 1 into an
+#: overnight job. Twelve covers every layout seen in practice; roots past the
+#: cap are named in `notes`, so the truncation is never silent.
+_MAX_BUILD_ROOTS = 12
+
+#: Directories whose ``.sol`` files are dependencies or build output, never the
+#: package's own sources.
+_SOL_SKIP_DIRS = frozenset({
+    "node_modules", "lib", "libs", "vendor", "dependencies", "third_party",
+    "out", "cache", "artifacts", "typechain", "typechain-types", ".git",
+})
+
+
+def _has_toolchain_config(directory: Path, toolchain: str) -> bool:
+    """Whether *directory* itself carries a build config for *toolchain*."""
+    return any((directory / name).is_file()
+               for name in _TOOLCHAIN_CONFIGS.get(toolchain, ()))
+
+
+def _has_own_solidity(directory: Path) -> bool:
+    """Whether *directory* holds Solidity of its own (deps/build output aside)."""
+    for _parent, dirnames, filenames in os.walk(directory):
+        dirnames[:] = [d for d in dirnames
+                       if d.lower() not in _SOL_SKIP_DIRS and not d.startswith(".")]
+        if any(f.endswith(".sol") for f in filenames):
+            return True
+    return False
+
+
+def _build_roots(repo: Path, toolchain: str) -> list[Path]:
+    """Every directory to run *toolchain* from, shallowest first. (#3708)
+
+    `_foundry_build` / `_hardhat_build` / their install, test and coverage
+    siblings all ran with ``cwd=repo`` unconditionally, and nothing in this
+    module ever consulted `find_project_root`, `project_roots` or
+    `scope.target.projectRoot`. On any layout that puts the build project below
+    the repo root, the toolchain was invoked where its config does not exist:
+    an Nx/pnpm monorepo of 11 Hardhat packages, none of them at the root,
+    answered ``npx hardhat compile`` with ``HHE3: No Hardhat config file
+    found``, and the non-zero exit was written down as
+    ``buildStatus: "failed"`` — a claim about the *target's source* produced by
+    a tool that never reached a compiler. Every package compiles clean.
+
+    This is #3707 (`provenance_check`) and #3103 (`_find_soroban_workspace`)
+    one module over: the same "no manifest at the root" layout, the same fix.
+    The Soroban branch here already resolved its workspace; the EVM branches
+    never did.
+
+    Two rules keep it conservative:
+
+    * **A config at the repo root wins outright.** That is what
+      `find_project_root` does (root probe first) and what this module did
+      before, so every layout that resolved to ``repo`` still resolves to
+      ``repo`` and no currently-working target changes behaviour. Only a root
+      with no config of its own descends.
+    * **A descended root needs Solidity of its own.** A workspace member
+      carrying a `hardhat.config.ts` and no `.sol` is a deploy/tooling or
+      service package (the observed monorepo has two), and building it can only
+      add a failure that says nothing about the contracts. The filter is
+      skipped when it would empty the list, so it can never turn a resolvable
+      build into an unresolvable one.
+    """
+    if _has_toolchain_config(repo, toolchain):
+        return [repo]
+
+    from audit_core.phases.p0_scoping.scope_recon import project_roots
+
+    roots = [d for d in project_roots(repo) if _has_toolchain_config(d, toolchain)]
+    with_sources = [d for d in roots if _has_own_solidity(d)]
+    return with_sources or roots
+
+
+#: Files that make the repo root a JS workspace owner, i.e. a root whose single
+#: install populates every member package's dependencies.
+_WORKSPACE_MARKERS = ("pnpm-workspace.yaml", "nx.json", "lerna.json",
+                      "turbo.json", "rush.json")
+
+
+def _is_npm_workspace_root(repo: Path) -> bool:
+    """Whether one install at *repo* covers the packages below it."""
+    if any((repo / name).is_file() for name in _WORKSPACE_MARKERS):
+        return True
+    pkg = repo / "package.json"
+    if not pkg.is_file():
+        return False
+    try:
+        data = json.loads(pkg.read_text(errors="replace"))
+    except (json.JSONDecodeError, OSError, ValueError):
+        return False
+    return isinstance(data, dict) and bool(data.get("workspaces"))
+
+
+def _npm_install_roots(repo: Path, hardhat_roots: list[Path]) -> list[Path]:
+    """Where to run the package-manager install for *hardhat_roots*.
+
+    A workspace installs once at the top — running `pnpm install` inside a
+    member of a pnpm workspace is wrong and, with a frozen lockfile, fails —
+    while a repo that merely happens to hold several independent projects needs
+    one install each. (#3708)
+    """
+    if not hardhat_roots or hardhat_roots == [repo]:
+        return hardhat_roots
+    if _is_npm_workspace_root(repo):
+        return [repo]
+    return hardhat_roots
+
+
+class _BuildSettings(NamedTuple):
+    """One project root's compile settings, as read from its build config."""
+
+    root: Path
+    optimizer: Optimizer | None
+    optimizerSource: str
+    viaIR: bool | None
+
+
+def _record(
+    readings: list[_BuildSettings] | None, root: Path,
+    optimizer: Optimizer | None, source: str, via_ir: bool | None,
+) -> None:
+    """Note what *root*'s build config said, for `_reconcile_build_settings`."""
+    if readings is not None:
+        readings.append(_BuildSettings(root, optimizer, source, via_ir))
+
+
+def _reconcile_build_settings(
+    env: Environment, repo: Path, readings: list[_BuildSettings],
+) -> None:
+    """Collapse per-root compile settings into the artefact's single scalars.
+
+    `optimizer` and `viaIR` are one scalar each, and a monorepo has one build
+    config per package. Writing them per root left last-writer-wins: the
+    artefact stated one package's settings as the whole target's, and which
+    package won depended on directory order.
+
+    There is no correct scalar when the packages disagree, so say so rather
+    than pick. Agreement (the single-root case included, which is every target
+    that worked before) carries the reading through unchanged; disagreement
+    leaves the field ``None`` — NOT MEASURED, the state `optimizer` already had
+    words for (#3699) — and puts the per-package breakdown in `notes` so
+    nothing is lost.
+
+    The two fields are reconciled INDEPENDENTLY. Deciding them together read
+    the observed monorepo, where all nine packages enable the optimizer at 200
+    runs and only three enable via-IR, as unmeasured on both — discarding a
+    unanimous reading because a different setting happened to differ. (#3708)
+    """
+    measured = [r for r in readings if r.optimizer is not None or r.viaIR is not None]
+    if not measured:
+        # Keep whichever "why not" label the roots produced; they are all
+        # `not-measured-*`, and the first is as true as the last.
+        for reading in readings:
+            if reading.optimizerSource:
+                env.optimizerSource = reading.optimizerSource
+                break
+        env.optimizer = None
+        env.viaIR = None
+        return
+
+    opts = [r for r in measured if r.optimizer is not None]
+    vias = [r for r in measured if r.viaIR is not None]
+    opt_agrees = bool(opts) and all(r.optimizer == opts[0].optimizer for r in opts)
+    via_agrees = bool(vias) and all(r.viaIR == vias[0].viaIR for r in vias)
+
+    env.optimizer = opts[0].optimizer if opt_agrees else None
+    env.viaIR = vias[0].viaIR if via_agrees else None
+    if opt_agrees:
+        env.optimizerSource = opts[0].optimizerSource
+    elif opts:
+        env.optimizerSource = "conflicting-multi-root"
+
+    if opt_agrees and via_agrees:
+        return
+
+    detail = "; ".join(
+        f"{_root_label(repo, r.root)}: "
+        f"optimizer={'unmeasured' if r.optimizer is None else r.optimizer.enabled}"
+        f"/{'' if r.optimizer is None else r.optimizer.runs} "
+        f"viaIR={'unmeasured' if r.viaIR is None else r.viaIR}"
+        for r in measured
+    )
+    disputed = " and ".join(
+        n for n, ok in (("optimizer", opt_agrees), ("viaIR", via_agrees)) if not ok
+    )
+    env.notes += (
+        f"Project roots disagree on {disputed}, so it is reported as not "
+        f"measured. Per root: {detail}.\n"
+    )
+
+
+def _root_label(repo: Path, root: Path) -> str:
+    """*root* relative to *repo* — ``"the repo root"`` for *repo* itself."""
+    if root == repo:
+        return "the repo root"
+    try:
+        return str(root.relative_to(repo))
+    except ValueError:                          # pragma: no cover - defensive
+        return str(root)
+
+
+def _raw_name(repo: Path, root: Path, base: str) -> str:
+    """Raw-capture file name for *base* run at *root*.
+
+    Single-root runs keep the historical name, so an existing consumer of
+    ``raw/hardhat-compile.txt`` is unaffected; a multi-root run suffixes each
+    package so eleven compiles do not overwrite one file ten times.
+    """
+    if root == repo:
+        return base
+    rel = str(root.relative_to(repo)).replace(os.sep, "-")
+    return f"{base}-{rel}"
+
+
 # ── Foundry helpers ─────────────────────────────────────────────────────────
 
 def _parse_foundry_config(repo: Path) -> dict:
@@ -223,25 +458,48 @@ def _parse_foundry_config(repo: Path) -> dict:
         return {}
 
 
-def _extract_foundry_compiler_settings(env: Environment, repo: Path) -> None:
+def _extract_foundry_compiler_settings(
+    env: Environment, repo: Path, readings: list[_BuildSettings] | None = None,
+) -> None:
     cfg = _parse_foundry_config(repo)
 
     solc = cfg.get("solc_version") or cfg.get("solc")
     if solc:
-        env.compilerVersions = [solc]
+        # Append rather than assign: with more than one project root this used
+        # to keep only the LAST root's pin, so a monorepo pinning 0.8.19 in one
+        # package and 0.8.26 in another reported whichever ran last. (#3708)
+        if solc not in env.compilerVersions:
+            env.compilerVersions.append(solc)
+
+    # `forge config --json` failing — no forge on PATH, an unparseable
+    # foundry.toml — hands back `{}`, and the branches below then wrote
+    # `enabled=False` from `cfg.get("optimizer", False)`: a default serialised
+    # as a reading. Nothing was read, so leave the field unmeasured. (#3699)
+    if not cfg:
+        env.optimizerSource = "not-measured-forge-config-failed"
+        _record(readings, repo, None, "not-measured-forge-config-failed", None)
+        return
 
     profile = cfg.get("optimizer", cfg.get("optimizer_runs"))
     if isinstance(profile, dict):
-        env.optimizer.enabled = profile.get("enabled", False)
-        env.optimizer.runs = profile.get("runs", 200)
+        env.optimizer = Optimizer(
+            enabled=profile.get("enabled", False),
+            runs=profile.get("runs", 200),
+        )
     elif isinstance(cfg.get("optimizer"), bool):
-        env.optimizer.enabled = cfg["optimizer"]
-        env.optimizer.runs = cfg.get("optimizer_runs", 200)
+        env.optimizer = Optimizer(
+            enabled=cfg["optimizer"],
+            runs=cfg.get("optimizer_runs", 200),
+        )
     else:
-        env.optimizer.enabled = cfg.get("optimizer", False)
-        env.optimizer.runs = cfg.get("optimizer_runs", 200)
+        env.optimizer = Optimizer(
+            enabled=cfg.get("optimizer", False),
+            runs=cfg.get("optimizer_runs", 200),
+        )
+    env.optimizerSource = "foundry-config"
 
     env.viaIR = cfg.get("via_ir", False)
+    _record(readings, repo, env.optimizer, "foundry-config", env.viaIR)
 
 
 def _foundry_install(env: Environment, repo: Path, output_dir: Path | None) -> None:
@@ -312,7 +570,7 @@ def _foundry_build(env: Environment, repo: Path) -> str:
     return _combine(r)
 
 
-def _foundry_test(env: Environment, repo: Path) -> str:
+def _foundry_test(env: Environment, repo: Path, where: str = "") -> str:
     _log("forge test -vvv")
     r = run(
         ["forge", "test", "-vvv", "--no-match-test", "DOESNOTEXIST_PLACEHOLDER_xyz"],
@@ -322,7 +580,7 @@ def _foundry_test(env: Environment, repo: Path) -> str:
     )
 
     combined = _combine(r)
-    _note_failure(env, "forge test", r.returncode, r.stderr or "")
+    _note_failure(env, "forge test", r.returncode, r.stderr or "", where)
 
     # Forge prints one "N passed; M failed; K skipped" line PER suite. Sum ONLY
     # those per-suite "Suite result:" lines — the final grand-total line
@@ -366,10 +624,10 @@ def _foundry_test(env: Environment, repo: Path) -> str:
     return combined
 
 
-def _foundry_coverage(env: Environment, repo: Path) -> str:
+def _foundry_coverage(env: Environment, repo: Path, where: str = "") -> str:
     _log("forge coverage")
     r = run(["forge", "coverage"], cwd=repo, timeout=600)
-    _note_failure(env, "forge coverage", r.returncode, r.stderr or "")
+    _note_failure(env, "forge coverage", r.returncode, r.stderr or "", where)
 
     # Reuse `parse_forge_coverage`, which already applies the `-1` branchless
     # sentinel (#1827/#925). Re-implementing the row loop here meant a fully
@@ -437,7 +695,12 @@ def _hardhat_install(
 _MAX_BUILD_INFO_FILES = 50
 
 
-def _extract_hardhat_compiler_settings(env: Environment, repo: Path) -> None:
+def _extract_hardhat_compiler_settings(
+    env: Environment, repo: Path, readings: list[_BuildSettings] | None = None,
+) -> None:
+    #: Whether THIS root contributed a compiler version, which is what decides
+    #: the config fallback below on a multi-root target. (#3708)
+    found_here = False
     build_info = repo / "artifacts" / "build-info"
     if build_info.is_dir():
         for bi_file in build_info_input_files(build_info)[:_MAX_BUILD_INFO_FILES]:
@@ -456,9 +719,14 @@ def _extract_hardhat_compiler_settings(env: Environment, repo: Path) -> None:
                 opt = settings.get("optimizer")
                 if not isinstance(opt, dict):
                     opt = {}
-                env.optimizer.enabled = opt.get("enabled", False)
-                env.optimizer.runs = opt.get("runs", 200)
+                env.optimizer = Optimizer(
+                    enabled=opt.get("enabled", False),
+                    runs=opt.get("runs", 200),
+                )
+                env.optimizerSource = "hardhat-build-info"
                 env.viaIR = settings.get("viaIR", False)
+                _record(readings, repo, env.optimizer,
+                        "hardhat-build-info", env.viaIR)
 
             # Normalise BEFORE the membership test: the old code compared the
             # unsplit `0.8.20+commit.abc` against a list holding `0.8.20`, so
@@ -468,8 +736,14 @@ def _extract_hardhat_compiler_settings(env: Environment, repo: Path) -> None:
             ver = solc_ver.split("+")[0] if isinstance(solc_ver, str) else ""
             if ver and ver not in env.compilerVersions:
                 env.compilerVersions.append(ver)
+                found_here = True
 
-    if not env.compilerVersions:
+    # `if not env.compilerVersions` guarded this before, which is the right
+    # question for one project and the wrong one for several: once the first
+    # package contributed a version the list was non-empty, so every later
+    # package's config fallback was skipped and its pin never recorded. Ask
+    # whether THIS root produced anything. (#3708)
+    if not found_here:
         for ext in ("js", "ts", "cjs", "mjs"):
             cfg_file = repo / f"hardhat.config.{ext}"
             if cfg_file.exists():
@@ -513,14 +787,14 @@ def _hardhat_build(
 
 
 def _hardhat_test(
-    env: Environment, repo: Path, node_env: dict | None = None
+    env: Environment, repo: Path, node_env: dict | None = None, where: str = "",
 ) -> str:
     _log("npx hardhat test")
     r = run(["npx", "hardhat", "test"], cwd=repo, timeout=600, env=node_env,
             env_passthrough=FORK_ENV)
 
     combined = _combine(r)
-    _note_failure(env, "npx hardhat test", r.returncode, r.stderr or "")
+    _note_failure(env, "npx hardhat test", r.returncode, r.stderr or "", where)
 
     m_pass = re.search(r"(\d+)\s+passing", combined)
     m_fail = re.search(r"(\d+)\s+failing", combined)
@@ -657,13 +931,13 @@ def _parse_istanbul_table(text: str) -> list[tuple[str, float, float]]:
 
 
 def _hardhat_coverage(
-    env: Environment, repo: Path, node_env: dict | None = None
+    env: Environment, repo: Path, node_env: dict | None = None, where: str = "",
 ) -> str:
     _log("npx hardhat coverage")
     r = run(["npx", "hardhat", "coverage"], cwd=repo, timeout=900, env=node_env)
 
     combined = _combine(r)
-    _note_failure(env, "npx hardhat coverage", r.returncode, r.stderr or "")
+    _note_failure(env, "npx hardhat coverage", r.returncode, r.stderr or "", where)
 
     for path, pct_stmts, pct_branch in _parse_istanbul_table(combined):
         if pct_stmts == 0.0:
@@ -751,9 +1025,16 @@ def _extract_soroban_compiler_settings(env: Environment, repo: Path) -> None:
     if r.returncode == 0 and r.stdout:
         env.compilerVersions = [r.stdout.strip()]
 
-    # Soroban doesn't use a Solidity optimizer, but record edition/profile
-    env.optimizer = Optimizer(enabled=False, runs=0)
-    env.viaIR = False
+    # Soroban doesn't use a Solidity optimizer. That used to be written as
+    # `Optimizer(enabled=False, runs=0)`, which reads as "the optimizer was
+    # measured and it is off" rather than "this field does not apply here".
+    # (#3699)
+    env.optimizer = None
+    env.optimizerSource = "not-applicable-non-evm"
+    # Same reasoning for viaIR, which is a Solidity codegen setting and does not
+    # apply to a Rust/wasm target either. `False` read as "measured, and off".
+    # (#3699, #3708)
+    env.viaIR = None
 
 
 def _soroban_test(env: Environment, repo: Path) -> str:
@@ -1017,15 +1298,50 @@ def _declared_compiler_versions(repo: Path, scope: dict) -> list[str]:
     # Fall back to the in-scope sources' own pragmas — the common case, since a
     # repo that does not pin `evm_version` or `solc_version` still declares a
     # floating range per file.
-    for f in _evm_source_files(repo, scope)[:400]:
+    for v in pragma_declared_versions(_evm_source_files(repo, scope)):
+        _add(v)
+    return versions
+
+
+def pragma_versions_in(text: str) -> list[str]:
+    """Concrete solc versions named by one source's ``pragma solidity`` line.
+
+    Text-level so a caller that is ALREADY reading the file can harvest the
+    pragma in its own pass — `surface_scan` reads each in-scope source exactly
+    once and a second walk to answer this would break that contract. (#3697)
+    """
+    out: list[str] = []
+    pragma = _PRAGMA_RE.search(text)
+    if pragma:
+        for candidate in _VERSION_RE.findall(pragma.group(1)):
+            v = ".".join(candidate)
+            if v not in out:
+                out.append(v)
+    return out
+
+
+def pragma_declared_versions(files: Iterable[Path], limit: int = 400) -> list[str]:
+    """Concrete solc versions named by the sources' own ``pragma solidity`` lines.
+
+    Shared with `surface_scan`, which needs the same answer for a target that
+    has NO build system at all — a staged snapshot of explorer-verified sources,
+    where `fingerprint.compiler.versions` used to come out `[]` although every
+    file states its pragma. Kept as one implementation so the two producers
+    cannot drift. (#3697)
+
+    These are *declared* bounds, not the version a build used: ``^0.8.0``
+    yields ``0.8.0``, which is the floor of a range, so a caller must label
+    where the answer came from rather than present it as a build setting.
+    """
+    versions: list[str] = []
+    for f in list(files)[:limit]:
         try:
             text = f.read_text(errors="replace")
         except OSError:
             continue
-        pragma = _PRAGMA_RE.search(text)
-        if pragma:
-            for candidate in _VERSION_RE.findall(pragma.group(1)):
-                _add(".".join(candidate))
+        for v in pragma_versions_in(text):
+            if v not in versions:
+                versions.append(v)
     return versions
 
 
@@ -1307,6 +1623,9 @@ def run_environment_setup(
     skip_coverage: bool = False,
 ) -> Environment:
     env = Environment()
+    # Unmeasured until a build config or a compilation record says otherwise;
+    # every writer below sets `optimizer` and `optimizerSource` together. (#3699)
+    env.optimizerSource = "not-measured-no-build-config"
 
     # `(… or {})`: `dict.get`'s default only covers an absent key, so a
     # scope.json carrying `"target": null` used to abort the phase with an
@@ -1375,55 +1694,106 @@ def run_environment_setup(
                 "tallies are likewise UNKNOWN, not zero."
             ),
         )
-    if want_build and gate.allowed:
+    if want_build and not gate.allowed:
+        # A build framework IS present here; the gate refused to run it. That is
+        # a different "unmeasured" from having no build config at all, and the
+        # operator can turn this one into a reading. (#3699)
+        env.optimizerSource = "not-measured-build-not-attempted"
+    # Where each EVM toolchain is actually invoked. `[repo]` for every layout
+    # that carries its config at the root — i.e. unchanged for those — and the
+    # config-bearing packages for a monorepo that does not. An EVM toolchain
+    # with NO root at all was previously run at `repo` anyway, producing "no
+    # config file found" and a `buildStatus: "failed"` that described the tool's
+    # own misdirection as a defect in the target's source. (#3708)
+    foundry_roots = _build_roots(repo, "foundry") if is_foundry else []
+    hardhat_roots = _build_roots(repo, "hardhat") if is_hardhat else []
+    for toolchain, roots in (("foundry", foundry_roots), ("hardhat", hardhat_roots)):
+        if len(roots) > _MAX_BUILD_ROOTS:
+            dropped = [_root_label(repo, r) for r in roots[_MAX_BUILD_ROOTS:]]
+            env.notes += (
+                f"{len(roots)} {toolchain} project roots found; only the first "
+                f"{_MAX_BUILD_ROOTS} were built. Not built: "
+                f"{', '.join(dropped)}.\n"
+            )
+            del roots[_MAX_BUILD_ROOTS:]
+
+    # A detected toolchain with no config anywhere is UNMEASURABLE, not broken.
+    # `detect_framework` reaches "hardhat" from a root `package.json` devDep
+    # alone, which is exactly the Nx monorepo that has no root config, and
+    # running the toolchain anyway is what manufactured the false failure.
+    # Say so and do not invoke it. (#3708)
+    if is_foundry and not foundry_roots:
+        env.notes += (
+            "Build not attempted for foundry: no foundry.toml at the repo root "
+            "or in any project directory below it. buildStatus stays "
+            "not-attempted; this says nothing about whether the target "
+            "compiles.\n"
+        )
+        is_foundry = False
+    if is_hardhat and not hardhat_roots:
+        env.notes += (
+            "Build not attempted for hardhat: no hardhat.config.{ts,js,cjs,mjs} "
+            "at the repo root or in any project directory below it. buildStatus "
+            "stays not-attempted; this says nothing about whether the target "
+            "compiles.\n"
+        )
+        is_hardhat = False
+
+    if want_build and gate.allowed and (is_foundry or is_hardhat or is_soroban):
         with _scrubbed_environ(gate):
             # Built inside the scrub so the override prepends to the *scrubbed*
             # PATH the child would otherwise inherit. (#3108)
             node_env = _path_env(node_bin)
+            #: One entry per project root whose build config stated compile
+            #: settings; collapsed into the artefact's single scalars below.
+            readings: list[_BuildSettings] = []
 
             # install dependencies (npm lifecycle scripts suppressed)
-            if is_foundry:
-                _foundry_install(env, repo, output_dir)
-            if is_hardhat:
-                _hardhat_install(env, repo, output_dir, node_env)
+            for root in foundry_roots:
+                _foundry_install(env, root, output_dir)
+            for root in _npm_install_roots(repo, hardhat_roots):
+                _hardhat_install(env, root, output_dir, node_env)
 
             # build — track each toolchain's result so a mixed repo's
-            # buildSuccess reflects ALL toolchains, not just the last. (#1800)
-            soroban_ok = foundry_ok = hardhat_ok = None
+            # buildSuccess reflects ALL toolchains, not just the last, and a
+            # monorepo's reflects ALL its packages, not just the last. (#1800)
+            oks: list[bool] = []
             if is_soroban:
                 save_raw(output_dir, "soroban-build",
                          redact(_soroban_build(env, repo)))
-                soroban_ok = env.buildSuccess
+                oks.append(env.buildSuccess)
                 _extract_soroban_compiler_settings(env, repo)
-            if is_foundry:
-                save_raw(output_dir, "forge-build",
-                         redact(_foundry_build(env, repo)))
-                foundry_ok = env.buildSuccess
-                _extract_foundry_compiler_settings(env, repo)
-            if is_hardhat:
-                save_raw(output_dir, "hardhat-compile",
-                         redact(_hardhat_build(env, repo, node_env)))
-                hardhat_ok = env.buildSuccess
-                _extract_hardhat_compiler_settings(env, repo)
-            oks = [ok for ok in (soroban_ok, foundry_ok, hardhat_ok)
-                   if ok is not None]
+            for root in foundry_roots:
+                save_raw(output_dir, _raw_name(repo, root, "forge-build"),
+                         redact(_foundry_build(env, root)))
+                oks.append(env.buildSuccess)
+                _extract_foundry_compiler_settings(env, root, readings)
+            for root in hardhat_roots:
+                save_raw(output_dir, _raw_name(repo, root, "hardhat-compile"),
+                         redact(_hardhat_build(env, root, node_env)))
+                oks.append(env.buildSuccess)
+                _extract_hardhat_compiler_settings(env, root, readings)
             if oks:
                 env.buildSuccess = all(oks)
                 # Reconcile the tri-state with the same all-toolchains rule the
                 # bool uses, so the two can never disagree. (#3111, #3127)
                 env.buildStatus = "ok" if env.buildSuccess else "failed"
+            if foundry_roots or hardhat_roots:
+                _reconcile_build_settings(env, repo, readings)
 
             # tests
             if not skip_tests:
                 if is_soroban:
                     save_raw(output_dir, "cargo-test",
                              redact(_soroban_test(env, repo)))
-                if is_foundry:
-                    save_raw(output_dir, "forge-test",
-                             redact(_foundry_test(env, repo)))
-                if is_hardhat:
-                    save_raw(output_dir, "hardhat-test",
-                             redact(_hardhat_test(env, repo, node_env)))
+                for root in foundry_roots:
+                    save_raw(output_dir, _raw_name(repo, root, "forge-test"),
+                             redact(_foundry_test(env, root,
+                                                  _root_label(repo, root))))
+                for root in hardhat_roots:
+                    save_raw(output_dir, _raw_name(repo, root, "hardhat-test"),
+                             redact(_hardhat_test(env, root, node_env,
+                                                  _root_label(repo, root))))
 
             # coverage
             if not skip_coverage:
@@ -1431,11 +1801,20 @@ def run_environment_setup(
                     save_raw(output_dir, "cargo-tarpaulin",
                              redact(_soroban_coverage(env, repo)))
                 elif is_foundry:
-                    save_raw(output_dir, "forge-coverage",
-                             redact(_foundry_coverage(env, repo)))
+                    for root in foundry_roots:
+                        save_raw(
+                            output_dir, _raw_name(repo, root, "forge-coverage"),
+                            redact(_foundry_coverage(
+                                env, root, _root_label(repo, root))),
+                        )
                 elif is_hardhat:
-                    save_raw(output_dir, "hardhat-coverage",
-                             redact(_hardhat_coverage(env, repo, node_env)))
+                    for root in hardhat_roots:
+                        save_raw(
+                            output_dir,
+                            _raw_name(repo, root, "hardhat-coverage"),
+                            redact(_hardhat_coverage(
+                                env, root, node_env, _root_label(repo, root))),
+                        )
 
     # submodule notes
     submodules = provenance.get("submodules") or []       # explicit null (#2768)

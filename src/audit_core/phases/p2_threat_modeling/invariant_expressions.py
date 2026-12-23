@@ -99,8 +99,21 @@ _INSTRUCTIONS = (
 _PLACEHOLDER_RE = re.compile(r"<[^<>\n]*[ |][^<>\n]*>")
 
 #: An expression asserts something, or it cannot fail. `assertGe(...)`,
-#: `assertTrue(...)`, a bare `assert(...)`, or `require(...)`.
-_ASSERTION_RE = re.compile(r"\b(?:assert\w*|require)\s*\(")
+#: `assertTrue(...)`, a bare `assert(...)`, `require(...)` — or the Foundry
+#: cheatcode `vm.expectRevert(...)`, which is an assertion too: it fails the
+#: test when the next call does NOT revert. Leaving it out rejected the exact
+#: shape this module's own `_SCHEMA_HINT` prints as the canonical authorization
+#: form (`vm.prank(notOwner); vm.expectRevert(); target.setFee(1);`), and
+#: authorization is the largest invariant category `spec_reconstruction` emits —
+#: 87 of 95 on the target that reported it, so an author following the
+#: documentation got a 0% apply rate and a skip reason that reads like their own
+#: mistake. p5 has always handled the shape: `invariant_suite` files it as a
+#: `scenario` and splices it verbatim into `function test_X() public { … }`
+#: (Foundry only, since echidna and halmos have no cheatcodes), and
+#: `invariant_harness._ASSERTION_CALL_RE` already lists `expectRevert` for the
+#: same question. This gate was the one copy with the narrower vocabulary.
+#: (#3712)
+_ASSERTION_RE = re.compile(r"\b(?:assert\w*|require|expectRevert)\s*\(")
 
 _DELIMITERS = (("(", ")"), ("{", "}"), ("[", "]"))
 
@@ -155,10 +168,12 @@ def expression_defect(expression: str) -> str:
     if ";" in expr and not _ASSERTION_RE.search(expr):
         return (
             "a multi-statement expression must carry its own assertion (no "
-            "`assert*(` and no `require(` found), because the harness splices "
-            "it in as written rather than wrapping it. Either end it with an "
-            "`assert*` over what it computed, or state the property as a "
-            "single boolean predicate the harness can wrap"
+            "`assert*(`, no `require(` and no `vm.expectRevert(` found), "
+            "because the harness splices it in as written rather than "
+            "wrapping it. Either end it with an `assert*` over what it "
+            "computed, use `vm.expectRevert()` before the call that must "
+            "fail, or state the property as a single boolean predicate the "
+            "harness can wrap"
         )
     return ""
 
@@ -193,12 +208,116 @@ def locus_from_related(related: list[str]) -> str:
     return ""
 
 
+#: A trailing Solidity identifier, which is what a locus ends in once the path,
+#: the calling function and any line number are stripped off it.
+_IDENT_RE = re.compile(r"[A-Za-z_]\w*\Z")
+
+
+def contract_from_locus(locus: str) -> str:
+    """The contract a *locus* names, or ``""`` when it names none. Pure. (#3745)
+
+    A locus reaches this module in three shapes and the contract sits in a
+    different place in each. ``MochiVault`` is what `locus_from_related` gives
+    for ``MochiVault.borrow``. ``grantRole (contracts/pkg/contracts/Reg.sol)``
+    is what `spec_reconstruction` writes for an authorization invariant, and
+    `locus_from_related` truncates it at the first dot, so it commonly arrives
+    as ``grantRole (contracts/pkg/contracts/Reg``. ``Vault.sol:42`` is what a
+    p4 review lane records in `source`. All three END in the contract, so the
+    parse is a series of right-hand strips. Anything that does not reduce to a
+    bare identifier -- a prose note, an enum member, an empty locus -- yields
+    ``""`` rather than a guess, and the caller says so in the task.
+    """
+    text = str(locus or "").strip()
+    if not text:
+        return ""
+    text = text.rsplit("/", 1)[-1]
+    text = text.rsplit("(", 1)[-1]
+    text = text.split(":", 1)[0]
+    text = text.strip().rstrip(")").strip()
+    if text.endswith(".sol"):
+        text = text[:-4]
+    text = text.split(".", 1)[0].strip()
+    return text if _IDENT_RE.match(text) else ""
+
+
+def members_for_locus(
+    repo: Path | None,
+    locus: str,
+    *,
+    cache: dict[str, list[str]] | None = None,
+) -> tuple[str, list[str]]:
+    """``(contract, its public members)`` for *locus*. (#3745)
+
+    ``contract`` is what the locus names even when the lookup finds nothing, so
+    the caller can tell "this locus names no contract" from "it names one whose
+    source declares no public member" and write the right sentence into the
+    task. *cache* is per-call, because a run asks about the same handful of
+    contracts once per invariant and each miss walks the whole tree.
+    """
+    contract = contract_from_locus(locus)
+    if not contract or repo is None:
+        return contract, []
+    if cache is not None and contract in cache:
+        return contract, list(cache[contract])
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import public_members
+    found = list(public_members(Path(repo), contract))
+    if cache is not None:
+        cache[contract] = found
+    return contract, found
+
+
+#: Told to the agent when no member list could be resolved. The old text was
+#: one string for one cause ("EMPTY for this run"), because the list was one
+#: global list; per-locus resolution has three distinct causes and the next
+#: action differs between them.
+def member_note(
+    repo: Path | None,
+    locus: str,
+    contract: str,
+    members: list[str],
+    *,
+    where: str,
+) -> str:
+    """What to append to a task's instructions about its member list. Pure.
+
+    Empty when *members* is non-empty. Otherwise it names the cause and states
+    that nothing was substituted, which is the half that was missing: the tool
+    used to hand every task the SAME contract's members with no marking at all,
+    so an agent obeying "name only members that exist" wrote a PolicyRegistry
+    invariant against TrackAndTrace members and p5 dropped every one. (#3745)
+    """
+    if members:
+        return ""
+    if repo is None:
+        return (
+            "\n\nNOTE: context.publicMembers is EMPTY for this run, so the "
+            "member list you would normally check an expression against is "
+            f"not available. {where} before naming any member, and leave "
+            "`expression` empty rather than guessing."
+        )
+    if not contract:
+        return (
+            "\n\nNOTE: context.publicMembers is EMPTY for this task, because "
+            f"its locus ({locus!r}) does not name a contract. No other "
+            f"contract's members have been substituted. {where} before naming "
+            "any member, and leave `expression` empty rather than guessing."
+        )
+    return (
+        "\n\nNOTE: context.publicMembers is EMPTY for this task. Its locus "
+        f"names `{contract}`, and no public or external member could be read "
+        f"from that name in this repo. No other contract's members have been "
+        f"substituted. {where} before naming any member, and leave "
+        "`expression` empty rather than guessing."
+    )
+
+
 def prepare_invariant_expression_tasks(
     invariants: dict,
     *,
-    public_members: list[str] | None = None,
-    output_dir: Path | None = None,
     repo: Path | None = None,
+    public_members: list[str] | None = None,
+    fallback_contract: str = "",
+    output_dir: Path | None = None,
 ) -> dict:
     """Prepare invariant-expression tasks (posture-B *prepare* step).
 
@@ -209,9 +328,22 @@ def prepare_invariant_expression_tasks(
     With the typed model on (and *repo* to read contracts from), each task is
     pre-scored and the predicates are ordered first; see
     :func:`jev_triage_tasks`. (#3876)
+
+    *repo* is what makes ``context.publicMembers`` PER TASK: each task's member
+    list is read from the contract its own locus names. *public_members* is the
+    fallback for a caller that has no repo to resolve against, and it is a
+    fallback only -- with a repo, a task whose contract cannot be resolved gets
+    an empty list and a note saying so, never another contract's members.
+
+    *fallback_contract* is the operator's own `--target-type`: it supplies a
+    contract for an invariant that records NO locus at all, and it is used
+    nowhere else. It deliberately does not cover a locus that exists and
+    does not resolve, because that is the case where a substitution is both
+    wrong and invisible.
     """
     rows = _rows(invariants)
-    members = list(public_members or [])
+    fallback = list(public_members or [])
+    cache: dict[str, list[str]] = {}
 
     tasks: list[InvariantExpressionTask] = []
     already = 0
@@ -223,6 +355,24 @@ def prepare_invariant_expression_tasks(
             already += 1
             continue
         related = [str(x) for x in (r.get("related") or []) if str(x)]
+        locus = str(r.get("locus") or "") or locus_from_related(related)
+        # The list is what the instructions point the author at, so it has to
+        # be THIS invariant's contract. It used to be one repo-wide list built
+        # from `fingerprint.primaryContract`, handed unchanged to every task:
+        # on an eleven-root monorepo all 36 tasks carried `TrackAndTrace`'s 29
+        # members while the invariants were about ProxyTemplateRegistry,
+        # PolicyRegistry, ProxyFactory and VersionedUpgradeableBeacon, and
+        # `addTemplate` / `insertPolicy` / `proxyOwner` appeared nowhere. An
+        # agent obeying "name only members that exist" therefore writes an
+        # expression that cannot compile, which is exactly the failure this
+        # whole pass exists to prevent. (#3745)
+        contract, members = members_for_locus(
+            repo, locus or fallback_contract, cache=cache)
+        if not members and repo is None:
+            # A caller with no repo cannot resolve anything, so its list is all
+            # there is -- but it is not attributed to this locus, and
+            # `publicMembersOf` stays empty to say exactly that.
+            members, contract = list(fallback), ""
         tasks.append(InvariantExpressionTask(
             invariantId=inv_id,
             description=str(r.get("description") or ""),
@@ -232,7 +382,7 @@ def prepare_invariant_expression_tasks(
             # on every target — and the task could not say which contract the
             # invariant concerns. The information was already there in
             # `related`, as `MochiVault.borrow`. (#3574)
-            locus=str(r.get("locus") or "") or locus_from_related(related),
+            locus=locus,
             targetFields=["expression"],
             context={
                 "evidence": r.get("evidence"),
@@ -244,15 +394,17 @@ def prepare_invariant_expression_tasks(
                 # writer. Prefer the members of the contracts this invariant
                 # actually names. (#3574)
                 "publicMembers": members,
+                # Which contract the list above was read from, so a
+                # substitution can never again be invisible. Empty means the
+                # list is not attributed to this invariant's own contract:
+                # either none was resolved (and `instructions` says why), or it
+                # is a caller-supplied fallback. (#3745)
+                "publicMembersOf": contract if members else "",
                 "related": related,
             },
-            instructions=_INSTRUCTIONS + (
-                "" if members else
-                "\n\nNOTE: context.publicMembers is EMPTY for this run, so the "
-                "member list you would normally check an expression against is "
-                "not available. Read the contracts named in context.related "
-                "before naming any member, and leave `expression` empty rather "
-                "than guessing."
+            instructions=_INSTRUCTIONS + member_note(
+                repo, locus, contract, members,
+                where="Read the contracts named in context.related",
             ),
         ))
 

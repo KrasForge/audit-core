@@ -175,6 +175,42 @@ class TestStorageBaseline:
         baseline = capture_layout_baseline(tmp_path, {}, {"upgradeModel": "none"})
         assert diff_against_baseline(tmp_path, baseline)["status"] == "notApplicable"
 
+    def test_an_undetermined_upgrade_model_is_skipped_not_not_applicable(
+        self, tmp_path: Path,
+    ) -> None:
+        """"Nobody has answered yet" is a missing input, not an immutable
+        target.
+
+        ``fingerprint["upgradeModel"]`` is written by ``surface_scan`` (1.2) and
+        the phase-order gate does not sequence it before this tool (1.7.2), so a
+        run in the other order read ``""`` and called the target not-upgradeable.
+        ``notApplicable`` then propagates into p9 as "an immutable target's
+        layout may shift freely" — a false upgrade-safety pass. (#3697)
+        """
+        out = capture_layout_baseline(tmp_path, {}, {})
+        assert out["status"] == "skipped"
+        assert "could not run" in out["reason"]
+        assert "surface_scan" in out["reason"]
+
+    def test_the_p0_scope_answers_when_the_p1_fingerprint_has_not(
+        self, tmp_path: Path,
+    ) -> None:
+        """scope.json is a p0 artefact, so the gate DOES guarantee it. (#3697)"""
+        scope = {"upgradeModel": "Beacon, InitializerBased",
+                 "upgradeSurface": "detected"}
+        out = capture_layout_baseline(tmp_path, scope, {}, skip_tools=True)
+        assert out["status"] == "skipped"
+        assert "--skip-tools" in out["reason"]
+
+    def test_a_scanned_scope_that_found_nothing_is_still_not_applicable(
+        self, tmp_path: Path,
+    ) -> None:
+        """The tri-state's negative arm must keep its old meaning. (#3412)"""
+        out = capture_layout_baseline(
+            tmp_path, {"upgradeModel": "", "upgradeSurface": "none-found"}, {},
+        )
+        assert out["status"] == "notApplicable"
+
     def test_the_baseline_is_written_where_p9_looks(self, tmp_path: Path) -> None:
         out_dir = tmp_path / "p1"
         capture_layout_baseline(

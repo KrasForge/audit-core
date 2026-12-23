@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
 
 from audit_core.keccak import keccak256
@@ -20,7 +21,8 @@ from audit_core.models import (
     StorageSlotDiff,
     Visualizations,
 )
-from audit_core.runner import log, run, save_raw, slither_compile_flags, which
+from audit_core.runner import log, run, save_raw, which
+from audit_core.slither_multiroot import sweep_slither
 
 PHASE = "1.7.2"
 
@@ -95,10 +97,54 @@ def _find_source_root(repo: Path, environment: dict | None = None) -> Path:
     return repo
 
 
-def _is_upgradeable(fingerprint: dict) -> bool:
-    """Check if the target uses an upgradeable proxy pattern."""
-    model = (fingerprint.get("upgradeModel") or "").lower()
-    return bool(model) and model != "none"
+def _upgrade_claim(value: object) -> bool | None:
+    """What one ``upgradeModel`` string claims: yes / explicitly-no / nothing."""
+    model = str(value or "").strip().lower()
+    if not model:
+        return None
+    return model != "none"
+
+
+def _upgrade_signal(fingerprint: dict, scope: dict | None = None) -> bool | None:
+    """Tri-state upgradeability: True, False, or ``None`` for "not determined".
+
+    Two things were wrong with reading ``fingerprint["upgradeModel"]`` alone.
+
+    The field's only p1 writer is ``surface_scan`` (1.2), and the phase-order
+    gate is phase-granular, so it does not sequence 1.2 before this tool
+    (1.7.2). On a run where 1.7.2 went first the field was ``""`` — not because
+    the target is immutable, but because nothing had written it yet — and the
+    caller reported that as ``notApplicable``. On a nine-package beacon-proxy
+    monorepo that silently dropped the storage baseline, which is the one
+    mechanical upgrade-safety check p9 can make. (#3697)
+
+    The ordered input was there the whole time: ``scope.json`` is a **p0**
+    artefact, so the gate does guarantee it, and #3412 already put the
+    tri-state on it — ``upgradeModel`` plus ``upgradeSurface`` of ``detected``
+    / ``none-found`` / ``unknown``. Read both. Either one naming a surface wins,
+    because "none found" is the weaker claim and this module's own reason
+    string already says to take a baseline anyway. ``None`` is returned only
+    when neither artefact has said anything, and that is "could not run", not
+    "does not apply".
+    """
+    claims = [_upgrade_claim((fingerprint or {}).get("upgradeModel")),
+              _upgrade_claim((scope or {}).get("upgradeModel"))]
+    if any(claim is True for claim in claims):
+        return True
+    surface = str((scope or {}).get("upgradeSurface") or "").strip().lower()
+    if any(claim is False for claim in claims) or surface == "none-found":
+        return False
+    return None
+
+
+def _is_upgradeable(fingerprint: dict, scope: dict | None = None) -> bool:
+    """Whether the target uses an upgradeable proxy pattern.
+
+    "Not determined" collapses to False here, which is right for rendering —
+    the layout view just omits the upgrade annotation. A caller that must not
+    confuse it with "immutable" reads :func:`_upgrade_signal` instead.
+    """
+    return _upgrade_signal(fingerprint, scope) is True
 
 
 def _scope_contracts(scope: dict) -> list[str]:
@@ -542,21 +588,29 @@ def run_slither_storage_order(
         _log("slither not found, skipping variable-order printer")
         return None
 
-    result = run(
-        ["slither", ".", "--print", "variable-order",
-         *slither_compile_flags(repo)],
-        cwd=repo,
-        timeout=300,
-    )
-    combined = result.stdout + result.stderr
+    # Once per Solidity project root, not once per repo. `slither .` with
+    # cwd=repo is a single compilation unit, and a staged multi-project target
+    # has none: on the 26-root explorer-export target that reported this,
+    # crytic-compile found no build system at the repo root, slither printed
+    # `. analyzed (0 contracts)`, the rc-!=0 guard below then returned None —
+    # and `storageMaps` carried NO slither entry at all while the upgrade
+    # baseline read as if the tool simply had nothing to add. Per root, with
+    # the per-file fallback inside a root that compiles nothing. (#3774)
+    sweep = sweep_slither(repo, ["--print", "variable-order"])
+    combined = sweep.text()
+    if sweep.coverageLimitation:
+        _log(f"variable-order: {sweep.coverageLimitation}")
+        combined = f"=== coverage: {sweep.coverageLimitation} ===\n{combined}"
     save_raw(output_dir, "slither-variable-order", combined)
 
     # Same contract as the OZ runner: a compilation failure, a missing binary
     # (rc 127) or the 300 s timeout (rc 124) all leave a non-empty stderr, and
     # recording that as a "slither variable-order" storage map hands the
-    # auditor a stack trace where a variable order should be. (#3166)
-    if result.returncode != 0:
-        _log(f"slither variable-order failed (rc={result.returncode}), skipping")
+    # auditor a stack trace where a variable order should be. (#3166) The
+    # question is now "did any unit analyse a contract", because a sweep in
+    # which one of 26 roots failed still holds 25 real variable orders.
+    if not sweep.produced:
+        _log("slither variable-order analysed no contract in any root, skipping")
         return None
 
     if combined.strip():
@@ -1060,6 +1114,254 @@ def _types_map(raw: object) -> dict:
     return types if isinstance(types, dict) else {}
 
 
+# ── nested (types-table) shape comparison ─────────────────────────────────
+#
+# A layout entry's ``type`` is a *name*; the shape behind it lives in the
+# layout's ``types`` table. The diff compared only the entries in ``storage``
+# and the name on each, so anything that changed inside a user-defined type was
+# invisible: a struct that gained a member kept the same normalised identifier
+# (``_normalise_type`` strips the AST id, which is what makes a recompile not a
+# diff) and the same top-level slot, so ``deployments`` at slot 3 growing from a
+# 160-byte to a 192-byte struct value came back as "no changes detected",
+# ``safe: true``. Growth behind a *mapping* happens to be safe — each value sits
+# at its own ``keccak256(key . base)`` with nothing allocated after it — but the
+# tool never determined that, and the identical growth in an array element or
+# inline in the layout is a real collision that read exactly as clean. Resolve
+# each entry through the ``types`` table and compare the SHAPE. (#3712)
+
+# Depth cap and a visit set: a struct may reach itself through a mapping or a
+# dynamic array (solc allows the recursion), so the walk needs both a cycle
+# guard and a bound on pathological nesting.
+_NESTED_MAX_DEPTH = 16
+
+
+def _info_bytes(info: dict) -> int | None:
+    """``numberOfBytes`` off a resolved types-table entry."""
+    try:
+        nbytes = int(str(info.get("numberOfBytes") or "0").strip())
+    except (TypeError, ValueError):
+        return None
+    return nbytes if nbytes > 0 else None
+
+
+def _behind_mapping(indirection: tuple[str, ...]) -> bool:
+    """True when the LAST container reached before this type is a mapping.
+
+    Appending to a struct is layout-safe only where nothing is allocated after
+    it. A mapping value qualifies: it lives at ``keccak256(key . base)`` and the
+    next value is a keccak image away, so a wider struct grows into unallocated
+    space (modulo preimage resistance). An array element does not: elements are
+    contiguous from ``keccak256(base)``, so a wider element reinterprets every
+    element after the first. ``mapping(k => Item[])`` is therefore an ARRAY
+    context even though a mapping was crossed on the way, which is why this
+    asks about the last container rather than about membership.
+    """
+    if "mapping" not in indirection:
+        return False
+    last = len(indirection) - 1 - indirection[::-1].index("mapping")
+    return "array" not in indirection[last + 1:]
+
+
+def _compare_members(
+    bmem: list,
+    hmem: list,
+    btypes: dict,
+    htypes: dict,
+    path: str,
+    indirection: tuple[str, ...],
+    seen: set,
+    depth: int,
+) -> list[tuple[str, str, tuple[str, ...]]]:
+    """Compare two struct member lists positionally.
+
+    Members are matched by position and compared on ``(slot, offset, type)``.
+    A member *label* change at an unchanged slot/offset/type is layout
+    preserving, so it is reported as a rename rather than a collision — the
+    same grading pass 2 already gives a renamed top-level variable.
+    """
+    out: list[tuple[str, str, tuple[str, ...]]] = []
+    common = min(len(bmem), len(hmem))
+    for i in range(common):
+        b, h = bmem[i], hmem[i]
+        if not isinstance(b, dict) or not isinstance(h, dict):
+            continue
+        blabel, hlabel = str(b.get("label", "")), str(h.get("label", ""))
+        bslot, hslot = str(b.get("slot", "")), str(h.get("slot", ""))
+        boff = int(b.get("offset", 0) or 0)
+        hoff = int(h.get("offset", 0) or 0)
+        btyp, htyp = str(b.get("type", "")), str(h.get("type", ""))
+        mpath = f"{path}.{hlabel or blabel}"
+        if (bslot, boff) != (hslot, hoff):
+            out.append((
+                "layout",
+                f"{mpath}: member moved from slot {bslot}+{boff} to "
+                f"{hslot}+{hoff}",
+                indirection,
+            ))
+            continue
+        if _normalise_type(btyp) != _normalise_type(htyp):
+            out.append((
+                "layout", f"{mpath}: member type {btyp} -> {htyp}",
+                indirection,
+            ))
+            continue
+        if blabel != hlabel:
+            out.append((
+                "rename",
+                f"{path}.{blabel} -> {hlabel} (same slot {bslot}+{boff}, "
+                f"same type)",
+                indirection,
+            ))
+        out += _compare_resolved(
+            btyp, htyp, btypes, htypes, mpath, indirection, seen, depth + 1,
+        )
+    if len(hmem) > common:
+        added = ", ".join(
+            str(m.get("label", "")) for m in hmem[common:] if isinstance(m, dict)
+        )
+        out.append((
+            "append",
+            f"{path}: member(s) appended: {added} (struct grows from "
+            f"{len(bmem)} to {len(hmem)} members)",
+            indirection,
+        ))
+    elif len(bmem) > common:
+        removed = ", ".join(
+            str(m.get("label", "")) for m in bmem[common:] if isinstance(m, dict)
+        )
+        out.append((
+            "layout", f"{path}: member(s) removed: {removed}", indirection,
+        ))
+    return out
+
+
+def _compare_resolved(
+    btyp: str,
+    htyp: str,
+    btypes: dict,
+    htypes: dict,
+    path: str,
+    indirection: tuple[str, ...],
+    seen: set,
+    depth: int,
+) -> list[tuple[str, str, tuple[str, ...]]]:
+    """Structurally compare two type identifiers through their ``types`` tables.
+
+    Returns ``(kind, message, indirection)`` triples, where *indirection* is the
+    chain of containers crossed to reach the change (``("mapping",)``,
+    ``("mapping", "array")``, ...). ``kind`` is ``layout`` for a change that
+    moves or reinterprets storage, ``append`` for members added at the end of a
+    struct (safe or not depending on where the struct sits — see
+    ``_behind_mapping``), and ``rename`` for a label-only change.
+
+    A missing types table on either side yields nothing: the identifier
+    comparison the caller already did is then the whole of the available answer,
+    and inventing a difference from an absent table would be a false positive.
+    """
+    out: list[tuple[str, str, tuple[str, ...]]] = []
+    if depth > _NESTED_MAX_DEPTH:
+        return out
+    key = (_normalise_type(btyp), _normalise_type(htyp), path)
+    if key in seen:
+        return out
+    seen.add(key)
+    binfo = btypes.get(str(btyp)) if isinstance(btypes, dict) else None
+    hinfo = htypes.get(str(htyp)) if isinstance(htypes, dict) else None
+    if not isinstance(binfo, dict) or not isinstance(hinfo, dict):
+        return out
+
+    benc = str(binfo.get("encoding", ""))
+    henc = str(hinfo.get("encoding", ""))
+    if benc != henc:
+        return [(
+            "layout", f"{path}: encoding {benc or '?'} -> {henc or '?'}",
+            indirection,
+        )]
+
+    if benc == "mapping":
+        bkey, hkey = str(binfo.get("key", "")), str(hinfo.get("key", ""))
+        if _normalise_type(bkey) != _normalise_type(hkey):
+            out.append((
+                "layout", f"{path}: mapping key type {bkey} -> {hkey}",
+                indirection,
+            ))
+        return out + _compare_resolved(
+            str(binfo.get("value", "")), str(hinfo.get("value", "")),
+            btypes, htypes, f"{path}[value]",
+            indirection + ("mapping",), seen, depth + 1,
+        )
+
+    if binfo.get("base") is not None and hinfo.get("base") is not None:
+        # Array. The element recursion carries the real cause; the array's own
+        # ``numberOfBytes`` change is that same event restated, so it is not
+        # reported separately. A changed array *length* is already in the
+        # identifier (``_normalise_type`` keeps it) and was caught by the
+        # caller.
+        return out + _compare_resolved(
+            str(binfo.get("base", "")), str(hinfo.get("base", "")),
+            btypes, htypes, f"{path}[]",
+            indirection + ("array",), seen, depth + 1,
+        )
+
+    bmem, hmem = binfo.get("members"), hinfo.get("members")
+    if isinstance(bmem, list) and isinstance(hmem, list):
+        return out + _compare_members(
+            bmem, hmem, btypes, htypes, path, indirection, seen, depth,
+        )
+
+    bbytes, hbytes = _info_bytes(binfo), _info_bytes(hinfo)
+    if bbytes is not None and hbytes is not None and bbytes != hbytes:
+        out.append((
+            "layout", f"{path}: {bbytes} -> {hbytes} bytes", indirection,
+        ))
+    return out
+
+
+def _nested_type_diffs(
+    b: dict, h: dict, btypes: dict, htypes: dict,
+) -> tuple[list[StorageSlotDiff], list[str]]:
+    """Diffs for a variable whose type NAME is unchanged but whose shape moved.
+
+    Returns the diff rows plus the collision strings among them. A struct that
+    grew behind a mapping is reported at ``low`` risk and keeps ``safe`` true —
+    it really is a layout-preserving change, and flagging it unsafe would make
+    the tool cry wolf on the commonest legitimate upgrade. Any other shape
+    change reinterprets storage that already holds data and is ``critical``.
+    """
+    label = h.get("label", "") or b.get("label", "")
+    findings = _compare_resolved(
+        str(b.get("type", "")), str(h.get("type", "")),
+        btypes, htypes, label, (), set(), 0,
+    )
+    rows: list[StorageSlotDiff] = []
+    collisions: list[str] = []
+    contract = h.get("contract", "") or b.get("contract", "")
+    for kind, message, indirection in findings:
+        if kind == "rename":
+            change, risk = "nested-renamed", "low"
+        elif kind == "append" and _behind_mapping(indirection):
+            change, risk = "nested-grown", "low"
+        else:
+            change, risk = "nested-type-changed", "critical"
+        rows.append(StorageSlotDiff(
+            slot=h.get("slot", ""), oldSlot=b.get("slot", ""),
+            newSlot=h.get("slot", ""),
+            contract=contract,
+            oldLabel=b.get("label", ""), newLabel=h.get("label", ""),
+            oldType=b.get("type", ""), newType=h.get("type", ""),
+            oldOffset=int(b.get("offset", 0) or 0),
+            newOffset=int(h.get("offset", 0) or 0),
+            change=change, risk=risk, detail=message,
+        ))
+        if risk == "critical":
+            prefix = f"{contract}: " if contract else ""
+            collisions.append(
+                f"{prefix}slot {h.get('slot', '')}: nested shape change: "
+                f"{message}"
+            )
+    return rows, collisions
+
+
 def _gap_elem_type(typ: object) -> str:
     """Array type with the length stripped, for comparing two ``__gap`` types.
 
@@ -1211,9 +1513,45 @@ def detect_erc7201_collisions(
     return collisions
 
 
+def load_layout_argument(
+    value: str | Path, *, what: str = "storage layout",
+) -> dict | list:
+    """Decode a layout/slot-map argument given EITHER as JSON or as a path.
+
+    The two entry points disagreed about which one they took, so each rejected
+    what the other accepted: the MCP tool ``json.loads``-ed its argument (a path
+    died with "Expecting value: line 1 column 1") while the CLI ``read_text``-ed
+    the same argument (inline JSON died with "No such file or directory:
+    '{\"storage\":[...'"), and the CLI's own help string described the MCP
+    behaviour. A real ``forge inspect`` layout is several KB, so inlining it
+    into a tool call is the worse of the two forms and was the only one the MCP
+    tool would take. Accept both everywhere. (#3713)
+
+    The form is decided by the first non-space character, not by trying one and
+    falling back: a JSON layout is always an object or an array, and no path
+    starts with ``{`` or ``[``, so the dispatch is exact and an error message
+    always names the failure the caller actually made.
+    """
+    text = str(value)
+    stripped = text.strip()
+    if stripped[:1] in ("{", "["):
+        try:
+            return json.loads(stripped)
+        except ValueError as exc:
+            raise ValueError(f"cannot parse {what} JSON: {exc}") from exc
+    try:
+        raw = Path(text).read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise ValueError(f"cannot read {what} {text}: {exc}") from exc
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"cannot parse {what} in {text}: {exc}") from exc
+
+
 def diff_storage_layouts(
-    base_layout: dict,
-    head_layout: dict,
+    base_layout: dict | list,
+    head_layout: dict | list,
     base_commit: str = "",
     head_commit: str = "",
     *,
@@ -1233,9 +1571,16 @@ def diff_storage_layouts(
     reconciled as ``renamed`` (identical type — a cosmetic, layout-preserving
     change) or ``type-changed`` (a genuine slot collision). A pure rename is
     never reported as a ``newSlotCollision``.
+
+    A variable whose type NAME is unchanged is then resolved through the
+    layout's ``types`` table and compared by SHAPE, which is how a struct
+    growing a member is seen at all (``nested-*`` changes; see
+    ``_nested_type_diffs``). (#3712)
     """
     base_slots = _parse_storage_json(base_layout)
     head_slots = _parse_storage_json(head_layout)
+    nested_base_types = _types_map(base_layout)
+    nested_head_types = _types_map(head_layout)
 
     def _lkey(s: dict) -> tuple[str, str]:
         return (s.get("contract", ""), s["label"])
@@ -1284,10 +1629,20 @@ def diff_storage_layouts(
 
         if _normalise_type(b["type"]) != _normalise_type(h["type"]):
             change, risk = "type-changed", "critical"
-        elif b["slot"] != h["slot"] or b["offset"] != h["offset"]:
-            change, risk = "shifted", "high"
         else:
-            continue  # identical — no change
+            # Same type NAME on both sides. The shape behind that name can
+            # still have moved, and until #3712 nothing looked: an identical
+            # identifier at an identical slot returned "no changes detected"
+            # even when the struct it names had grown a member.
+            nested, nested_collisions = _nested_type_diffs(
+                b, h, nested_base_types, nested_head_types,
+            )
+            diffs.extend(nested)
+            collisions.extend(nested_collisions)
+            if b["slot"] != h["slot"] or b["offset"] != h["offset"]:
+                change, risk = "shifted", "high"
+            else:
+                continue  # identical — no change beyond any nested rows above
 
         diffs.append(StorageSlotDiff(
             slot=h["slot"], oldSlot=b["slot"], newSlot=h["slot"],
@@ -1336,6 +1691,14 @@ def diff_storage_layouts(
                 change, risk = "type-changed", "critical"
             else:
                 change, risk = "renamed", "low"
+                # Second copy of the #3712 blindness: a variable RENAMED
+                # across the upgrade keeps its type name, so the same
+                # shape change was invisible on this path too.
+                nested, nested_collisions = _nested_type_diffs(
+                    b, hm, nested_base_types, nested_head_types,
+                )
+                diffs.extend(nested)
+                collisions.extend(nested_collisions)
             diffs.append(StorageSlotDiff(
                 slot=hm["slot"], oldSlot=b["slot"], newSlot=hm["slot"],
                 contract=hm.get("contract", b.get("contract", "")),
@@ -1501,6 +1864,10 @@ def diff_storage_layouts(
         notes_parts.append(f"{len(diffs)} diffs ({critical} critical, {high} high)")
     if collisions:
         notes_parts.append(f"{len(collisions)} slot collisions")
+    nested_rows = sum(1 for d in diffs if d.change.startswith("nested-"))
+    if nested_rows:
+        notes_parts.append(
+            f"{nested_rows} shape change(s) inside a user-defined type")
     if gap_exhausted:
         notes_parts.append(f"{len(gap_exhausted)} gap slots consumed")
     if gap_undersized:
@@ -1555,7 +1922,7 @@ def run_storage_layout_viz(
         )
 
     source_root = _find_source_root(repo, environment)
-    upgradeable = _is_upgradeable(fingerprint)
+    upgradeable = _is_upgradeable(fingerprint, scope)
     contract_names = _scope_contract_names(scope, repo)
     framework = _detect_framework(scope, environment)
 
@@ -1702,6 +2069,199 @@ def run_storage_layout_viz(
 
 BASELINE_FILENAME = "storage-layout-baseline.json"
 
+#: Where a build system writes the solc standard-json record of a compilation
+#: (Hardhat 2/3 and forge both do; ``build_info_input_files`` tells the input
+#: half from the ``.output.json`` sidecar).
+_BUILD_INFO_DIRS = ("artifacts/build-info", "out/build-info")
+
+#: Compilation jobs to recompile per project root. A root has one per distinct
+#: compiler/settings group, so a handful covers every layout it can produce and
+#: bounds the cost on an artefacts directory that has accumulated.
+_BASELINE_BUILD_INFO_PER_ROOT = 8
+
+#: Recompiling for ``storageLayout`` alone skips codegen entirely — the nine
+#: packages of the target that reported this took 0.5 s in total — so this
+#: bound only ever catches a pathological input.
+_BASELINE_SOLC_TIMEOUT = 300
+
+
+def _rel_root(repo: Path, root: Path) -> str:
+    """*root* named relative to *repo*, or ``"."`` for the repo itself."""
+    try:
+        rel = root.resolve().relative_to(repo.resolve())
+    except (ValueError, OSError):
+        return str(root)
+    return str(rel) or "."
+
+
+def _baseline_roots(repo: Path) -> list[Path]:
+    """Every project root to extract a storage layout from, shallowest first.
+
+    The extraction ran once, with ``cwd=repo``. That is the right place for a
+    single-project target and nowhere at all for a workspace: the target that
+    reported this is an Nx + pnpm monorepo with eleven Hardhat packages and NO
+    build config at the repo root, so the one invocation ran in a directory
+    holding nothing to compile, every contract "failed to inspect", and the
+    baseline came back empty for a target whose layouts a plain compile
+    produces in half a second. Same shape as #3707 (`provenance_check` took its
+    build root from one place and its framework from another) and #3708
+    (`environment_setup` ran the build with ``cwd=repo``): a tool asking one
+    directory a question the target answers eleven times. (#3697)
+
+    A repo carrying a build config of its own is still probed first and a
+    single-project target still resolves to exactly ``[repo]``, so nothing that
+    worked before resolves differently.
+    """
+    from audit_core.phases.p0_scoping.scope_recon import project_roots
+
+    return project_roots(repo) or [repo]
+
+
+def _forge_layouts(
+    root: Path, names: list[str],
+) -> tuple[dict[str, dict], list[str]]:
+    """``forge inspect <name> storageLayout`` for each of *names*, in *root*."""
+    layouts: dict[str, dict] = {}
+    failed: list[str] = []
+    for name in names:
+        proc = run(
+            ["forge", "inspect", name, "storageLayout", "--json"],
+            cwd=root, timeout=180,
+        )
+        raw = (proc.stdout or "").strip()
+        if proc.returncode != 0 or not raw:
+            failed.append(name)
+            continue
+        try:
+            layouts[name] = json.loads(raw)
+        except ValueError:
+            failed.append(name)
+    return layouts, failed
+
+
+def _solc_standard_json(solc: Path, payload: dict, cwd: Path) -> dict | None:
+    """``solc --standard-json`` over *payload*, or ``None`` when it did not answer.
+
+    Fed on stdin: every source in a build-info record carries its ``content``
+    inline under the name the compilation used, so solc resolves the whole unit
+    from the payload and never touches the filesystem. That is what makes this
+    work where `forge inspect` does not — no import remapping to reconstruct,
+    no pnpm symlink forest to glob.
+    """
+    try:
+        proc = subprocess.run(
+            [str(solc), "--standard-json"],
+            cwd=cwd, input=json.dumps(payload), capture_output=True,
+            text=True, timeout=_BASELINE_SOLC_TIMEOUT,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    try:
+        parsed = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _build_info_layouts(
+    root: Path, names: list[str], label: str,
+) -> tuple[dict[str, dict], dict[str, str], list[str]]:
+    """Storage layouts recompiled from *root*'s own build-info record.
+
+    Returns ``(layouts, provenance, notes)``.
+
+    `forge inspect` is the wrong instrument for a Hardhat target and was the
+    only one here. On the reported monorepo it cannot even be pointed at a
+    package: each one's ``node_modules`` symlinks its siblings back into the
+    tree, so forge globs the same contract under several paths and exits
+    "Multiple contracts found with the name `Timestamp`" before compiling
+    anything.
+
+    The project's own build-info is the answer already on disk. It is the exact
+    standard-json input the package compiled — every source inlined, the real
+    remappings, the real ``evmVersion`` / ``optimizer`` / ``viaIR`` — so
+    re-running solc over it with ``outputSelection`` narrowed to
+    ``storageLayout`` reproduces the layout the package actually deploys, using
+    THAT package's settings rather than a whole-repo guess. (#3697)
+
+    The settings are copied and narrowed rather than rewritten: a baseline
+    compiled with settings the target does not use is a baseline of a contract
+    the target does not deploy.
+    """
+    from audit_core.runner import build_info_input_files, local_solc_binary
+
+    wanted = set(names)
+    layouts: dict[str, dict] = {}
+    provenance: dict[str, str] = {}
+    notes: list[str] = []
+    for rel in _BUILD_INFO_DIRS:
+        directory = root / rel
+        if not directory.is_dir():
+            continue
+        for record in build_info_input_files(
+            directory,
+        )[:_BASELINE_BUILD_INFO_PER_ROOT]:
+            if not wanted - set(layouts):
+                return layouts, provenance, notes
+            try:
+                data = json.loads(record.read_text(errors="replace"))
+            except (OSError, ValueError):
+                continue
+            payload = data.get("input") if isinstance(data, dict) else None
+            version = str((data or {}).get("solcVersion") or "").strip()
+            if not isinstance(payload, dict) or not version:
+                continue
+            solc = local_solc_binary(version)
+            if solc is None:
+                notes.append(
+                    f"{label}: solc {version} is not installed, so this "
+                    f"package's storage layout could not be recompiled from "
+                    f"its build-info (fix: solc-select install {version})"
+                )
+                continue
+            settings = dict(payload.get("settings") or {})
+            settings["outputSelection"] = {"*": {"*": ["storageLayout"]}}
+            out = _solc_standard_json(
+                solc, {**payload, "settings": settings}, root,
+            )
+            if out is None:
+                notes.append(
+                    f"{label}: solc {version} produced no parseable output for "
+                    f"{record.name}, so this package contributes no layout"
+                )
+                continue
+            found = 0
+            for source, contracts in (out.get("contracts") or {}).items():
+                if not isinstance(contracts, dict):
+                    continue
+                for cname, entry in contracts.items():
+                    if cname not in wanted or cname in layouts:
+                        continue
+                    layout = (
+                        entry.get("storageLayout")
+                        if isinstance(entry, dict) else None
+                    )
+                    if not isinstance(layout, dict) or not isinstance(
+                        layout.get("storage"), list,
+                    ):
+                        continue
+                    layouts[cname] = layout
+                    provenance[cname] = f"{label}::{source}"
+                    found += 1
+            if not found:
+                errors = [
+                    str(e.get("formattedMessage") or e.get("message") or "")
+                    for e in (out.get("errors") or [])
+                    if isinstance(e, dict) and e.get("severity") == "error"
+                ]
+                if errors:
+                    notes.append(
+                        f"{label}: recompiling {record.name} for storageLayout "
+                        f"reported {len(errors)} solc error(s), first: "
+                        f"{errors[0].strip().splitlines()[0][:160]}"
+                    )
+    return layouts, provenance, notes
+
 
 def capture_layout_baseline(
     repo: Path,
@@ -1713,16 +2273,24 @@ def capture_layout_baseline(
 ) -> dict:
     """Extract and persist the audited commit's storage layout. (#3312)
 
-    Runs ``forge inspect <Contract> storageLayout`` per in-scope contract. The
-    result is the **audited-commit baseline** a later fix-branch run diffs
-    against.
+    Extracts a layout per in-scope contract **once per project root**
+    (:func:`_baseline_roots`), by ``forge inspect`` where forge is the build
+    system and by recompiling the root's own build-info for ``storageLayout``
+    where it is not (:func:`_build_info_layouts`). The result is the
+    **audited-commit baseline** a later fix-branch run diffs against.
 
     Three honest outcomes, never a silent empty:
 
     * ``notApplicable`` — the target is immutable, so a layout shift is not a
       defect and there is nothing to baseline. Connext, for instance.
-    * ``skipped`` — ``forge`` is absent or the extraction produced nothing.
+    * ``skipped`` — the upgrade question was never answered, or the extraction
+      produced nothing.
     * ``captured`` — a real baseline, with the contracts it covers.
+
+    ``coverageLimitations`` names every in-scope contract the baseline does
+    NOT cover, plus each root it could not compile and why. A partial baseline
+    is normal; a partial baseline that does not say which part is missing turns
+    p9's "nothing to compare" into a silent pass.
     """
     repo = Path(repo)
     scope = scope or {}
@@ -1732,7 +2300,26 @@ def capture_layout_baseline(
         "commit": "", "reason": "", "tool": "forge inspect storageLayout",
     }
 
-    if not _is_upgradeable(fingerprint):
+    signal = _upgrade_signal(fingerprint, scope)
+    if signal is None:
+        # Neither artefact has answered the question yet, which is a missing
+        # INPUT and not a property of the target. Reporting it as
+        # `notApplicable` made p9 skip the upgrade-safety diff with "an
+        # immutable target's layout may shift freely" — a false pass. `skipped`
+        # routes to `diff_against_baseline`'s honest "not checked". (#3697)
+        result["reason"] = (
+            "no upgrade determination was available when this ran. scope.json "
+            "records no upgradeModel and no upgradeSurface, and "
+            "fingerprint.json records no upgradeModel. surface_scan (phase "
+            "1.2) is the only writer of the fingerprint field, and the "
+            "phase-order gate does not sequence it before this tool. Run "
+            "surface_scan, then run this tool again. This is 'could not run', "
+            "NOT 'the target is immutable'"
+        )
+        _write_baseline(output_dir, result)
+        return result
+
+    if not signal:
         result["status"] = "notApplicable"
         # "Not upgradeable" is a stronger claim than a pattern scan can make.
         # It said exactly that for a clone factory whose implementations are
@@ -1756,46 +2343,85 @@ def capture_layout_baseline(
         result["reason"] = "skipped (--skip-tools)"
         _write_baseline(output_dir, result)
         return result
-    if not which("forge"):
-        result["reason"] = (
-            "forge not found on PATH, so no baseline was captured and a later "
-            "upgrade-safety diff will have nothing to compare against"
-        )
-        _write_baseline(output_dir, result)
-        return result
-
-    names = _scope_contract_names(scope, repo)
+    names = _scope_contract_names(scope, repo)[:60]
+    roots = _baseline_roots(repo)
+    result["roots"] = [_rel_root(repo, root) for root in roots]
+    have_forge = bool(which("forge"))
     layouts: dict[str, dict] = {}
-    failed: list[str] = []
-    for name in names[:60]:
-        proc = run(
-            ["forge", "inspect", name, "storageLayout", "--json"],
-            cwd=repo, timeout=180,
-        )
-        raw = (proc.stdout or "").strip()
-        if proc.returncode != 0 or not raw:
-            failed.append(name)
-            continue
-        try:
-            layouts[name] = json.loads(raw)
-        except ValueError:
-            failed.append(name)
+    provenance: dict[str, str] = {}
+    notes: list[str] = []
+    tools: list[str] = []
 
+    for root in roots:
+        missing = [name for name in names if name not in layouts]
+        if not missing:
+            break
+        label = _rel_root(repo, root)
+        has_build_info = any((root / d).is_dir() for d in _BUILD_INFO_DIRS)
+        # forge where forge is the build system, and where there is no compiled
+        # record to read instead — that second case is the bare source snapshot
+        # this tool has always handled, and it keeps working unchanged.
+        if have_forge and ((root / "foundry.toml").is_file() or not has_build_info):
+            got, _failed = _forge_layouts(root, missing)
+            if got:
+                tools.append("forge inspect storageLayout")
+            for name, layout in got.items():
+                layouts.setdefault(name, layout)
+                provenance.setdefault(name, f"{label}::forge")
+            missing = [name for name in missing if name not in layouts]
+        if not missing or not has_build_info:
+            continue
+        got, got_where, root_notes = _build_info_layouts(root, missing, label)
+        notes += root_notes
+        if got:
+            tools.append("solc --standard-json over each project's build-info")
+        for name, layout in got.items():
+            layouts.setdefault(name, layout)
+        for name, where in got_where.items():
+            provenance.setdefault(name, where)
+
+    uncovered = [name for name in names if name not in layouts]
     result["contracts"] = sorted(layouts)
     result["layouts"] = layouts
+    result["layoutSources"] = provenance
     result["commit"] = _git_commit(repo)
+    if tools:
+        result["tool"] = ", ".join(dict.fromkeys(tools))
+    # Every contract the baseline does NOT cover, by name. An in-scope contract
+    # silently absent from `layouts` is a hole in p9's upgrade-safety diff that
+    # reads there as "nothing to compare", i.e. as a pass. (#3697)
+    limitations = list(notes)
+    if uncovered:
+        limitations.append(
+            f"{len(uncovered)} of {len(names)} in-scope contract(s) have no "
+            f"storage layout in this baseline, so a later upgrade-safety diff "
+            f"cannot cover them: {', '.join(uncovered[:12])}"
+            + (", …" if len(uncovered) > 12 else "")
+        )
+    if not have_forge and not any(
+        (root / d).is_dir() for root in roots for d in _BUILD_INFO_DIRS
+    ):
+        limitations.append(
+            "forge is not on PATH and no project root holds a build-info "
+            "record, so there was no way to extract a layout at all"
+        )
+    result["coverageLimitations"] = limitations
+
     if layouts:
         result["status"] = "captured"
         result["reason"] = (
-            f"baseline captured for {len(layouts)} contract(s) at "
+            f"baseline captured for {len(layouts)} contract(s) across "
+            f"{len(roots)} project root(s) at "
             f"{result['commit'] or 'an unrecorded commit'}"
-            + (f"; {len(failed)} contract(s) could not be inspected: "
-               f"{', '.join(failed[:6])}" if failed else "")
+            + (f"; {len(uncovered)} in-scope contract(s) NOT covered: "
+               f"{', '.join(uncovered[:6])}" if uncovered else "")
         )
     else:
         result["reason"] = (
-            "forge inspect produced no layout for any in-scope contract"
-            + (f" ({len(failed)} attempted)" if failed else " (none attempted)")
+            f"no storage layout could be extracted for any of the "
+            f"{len(names)} in-scope contract(s) from any of the "
+            f"{len(roots)} project root(s)"
+            + (f": {limitations[0]}" if limitations else "")
             + ". No baseline, so a later upgrade-safety diff cannot run"
         )
     _write_baseline(output_dir, result)

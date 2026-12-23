@@ -140,6 +140,7 @@ def find_project_root(repo: Path) -> tuple[Path, str]:
                 p for p in entries
                 if p.name.lower() not in _PROJECT_SKIP_DIRS
                 and not p.name.startswith(".")
+                and not is_npm_scope_dir(p.name)
             ]
         hits = [(d, fw) for d in children if (fw := _framework_at(d))]
         if hits:
@@ -178,6 +179,7 @@ def project_roots(repo: Path) -> list[Path]:
                 p for p in entries
                 if p.name.lower() not in _PROJECT_SKIP_DIRS
                 and not p.name.startswith(".")
+                and not is_npm_scope_dir(p.name)
             ]
         found += [d for d in children if _framework_at(d)]
         level = children
@@ -258,6 +260,38 @@ _BUILD_OUTPUT_DIRS = {"out", "cache", "artifacts", "typechain", "typechain-types
 #: by default and wrong when they are the only place source exists. (#3498)
 _ALWAYS_NON_SOURCE = {"lib", "node_modules", "mock", "mocks"}
 
+#: An npm *scope* directory component: `@` followed by a package namespace.
+#: A bare `@` is not a scope, and a *file* whose name merely starts with `@`
+#: is not one either — only a full path component of the form `@name`.
+_NPM_SCOPE_RE = re.compile(r"^@[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def is_npm_scope_dir(name: str) -> bool:
+    """True when the directory component *name* is an npm package scope.
+
+    A scope directory is only ever a package namespace — `@openzeppelin/`,
+    `@uniswap/`, `@chainlink/`, `@aave/`, `@layerzerolabs/` — and never a name a
+    project gives its own source tree, so a path component of this shape is
+    vendored by construction.
+
+    The vendored-directory sets only knew the `lib/` and `node_modules/`
+    conventions, so an npm-scope tree was classified as first-party in-scope
+    source. That is the default shape of every deployed-only / explorer-sourced
+    engagement, where the source arrives as solc standard-json and unpacks under
+    its own import paths: on the target that reported this, 12 of 45 "in-scope"
+    files were stock OpenZeppelin under `contracts/<name>/@openzeppelin/`, while
+    the nine sibling trees that vendored under `lib/` were excluded correctly. A
+    Hardhat repo that commits its `@openzeppelin` tree hits the same thing. The
+    cost is downstream and known: a vendored tree inflates the p3 scan surface,
+    the effort estimate and the coverage denominator.
+
+    `semi_automated_scoping._DEP_PREFIXES` already treated a leading `@` as a
+    dependency marker when resolving *import strings*, so the two halves of
+    Phase 0 disagreed about the same package: 0B called it a dependency and 0.1
+    called it audited source. (#3697)
+    """
+    return bool(_NPM_SCOPE_RE.match(name))
+
 
 def _configured_source_dirs(repo: Path) -> list[str]:
     """Source directories declared by foundry.toml / hardhat.config.*.
@@ -303,9 +337,16 @@ def _excluded_sol(rel: str, *, relaxed: bool = False) -> bool:
     The relaxed pass is the second chance a `test/`-rooted project gets: see
     :func:`select_solidity_files`. (#3498)
     """
-    parts = {p.lower() for p in Path(rel).parts}
+    components = Path(rel).parts
+    parts = {p.lower() for p in components}
     non_source = _ALWAYS_NON_SOURCE if relaxed else _NON_SOURCE_DIRS
-    return bool(parts & non_source or parts & _BUILD_OUTPUT_DIRS)
+    if parts & non_source or parts & _BUILD_OUTPUT_DIRS:
+        return True
+    # An npm scope is vendored whatever the layout, so it is excluded on the
+    # relaxed pass too — the relaxed pass exists for a project whose own source
+    # sits under `test/`, and no project's own source sits under `@scope/`.
+    # `[:-1]` keeps the filename out: only a *directory* component is a scope.
+    return any(is_npm_scope_dir(p) for p in components[:-1])
 
 
 def _duplicate_of_excluded(
@@ -443,7 +484,16 @@ def _excluded_prefixes(repo: Path) -> set[str]:
     for every file beneath them. (#2964)
     """
     out: set[str] = set()
-    for name in sorted(_NON_SOURCE_DIRS | _BUILD_OUTPUT_DIRS):
+    names = sorted(_NON_SOURCE_DIRS | _BUILD_OUTPUT_DIRS)
+    # A top-level npm scope (`@openzeppelin/` committed beside `contracts/`) is
+    # the same case as `lib/`: never walked, so never enumerated, so without a
+    # prefix it reaches p3's filter-paths as if it were audited source. (#3697)
+    try:
+        names += [p.name for p in repo.iterdir()
+                  if p.is_dir() and is_npm_scope_dir(p.name)]
+    except OSError:
+        pass
+    for name in names:
         if name == ".git":
             continue
         if (repo / name).is_dir() and any((repo / name).rglob("*.sol")):

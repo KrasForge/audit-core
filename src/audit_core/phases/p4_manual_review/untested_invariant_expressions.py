@@ -52,6 +52,8 @@ from audit_core.models import (
 from audit_core.phases.p2_threat_modeling.invariant_expressions import (
     expression_defect,
     jev_triage_tasks,
+    member_note,
+    members_for_locus,
 )
 from audit_core.runner import log
 
@@ -107,9 +109,10 @@ def _rows(untested: object) -> list[dict]:
 def prepare_untested_invariant_expression_tasks(
     untested: dict,
     *,
-    public_members: list[str] | None = None,
-    output_dir: Path | None = None,
     repo: Path | None = None,
+    public_members: list[str] | None = None,
+    fallback_contract: str = "",
+    output_dir: Path | None = None,
 ) -> dict:
     """Prepare p4 invariant-expression tasks (posture-B *prepare* step).
 
@@ -121,9 +124,17 @@ def prepare_untested_invariant_expression_tasks(
     (row 2.30) and the predicates are ordered first; the artifact position is
     kept beside the encodability answer as ``heuristicValue``. The expression
     itself stays the agent's. (#3919)
+
+    *repo* resolves ``context.publicMembers`` per task, from the contract the
+    lane named in `source`. This module is deliberately the same shape as the
+    p2 one, and it carried the same defect for the same reason: one repo-wide
+    list built from `fingerprint.primaryContract` went to every task, so on any
+    target with more than one contract most tasks named members that do not
+    exist on the contract under test. (#3745)
     """
     rows = _rows(untested)
-    members = list(public_members or [])
+    fallback = list(public_members or [])
+    cache: dict[str, list[str]] = {}
 
     tasks: list[InvariantExpressionTask] = []
     already = 0
@@ -134,25 +145,27 @@ def prepare_untested_invariant_expression_tasks(
         if str(r.get("expression") or "").strip():
             already += 1
             continue
+        # A p4 invariant records where the reviewer saw it, in `source`.
+        locus = str(r.get("source") or "")
+        contract, members = members_for_locus(
+            repo, locus or fallback_contract, cache=cache)
+        if not members and repo is None:
+            members, contract = list(fallback), ""
         tasks.append(InvariantExpressionTask(
             invariantId=inv_id,
             description=str(r.get("description") or ""),
             category=str(r.get("category") or ""),
-            # A p4 invariant records where the reviewer saw it, in `source`.
-            locus=str(r.get("source") or ""),
+            locus=locus,
             targetFields=["expression"],
             context={
                 "recordedBy": "p4 review lane",
                 "notes": r.get("notes"),
                 "publicMembers": members,
+                "publicMembersOf": contract if members else "",
             },
-            instructions=_INSTRUCTIONS + (
-                "" if members else
-                "\n\nNOTE: context.publicMembers is EMPTY for this run, so the "
-                "member list you would normally check an expression against is "
-                "not available. Read the contract named in `locus` before "
-                "naming any member, and leave `expression` empty rather than "
-                "guessing."
+            instructions=_INSTRUCTIONS + member_note(
+                repo, locus, contract, members,
+                where="Read the contract named in `locus`",
             ),
         ))
 

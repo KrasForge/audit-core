@@ -14,7 +14,8 @@ from pathlib import Path
 
 from audit_core import jev
 from audit_core.models import Actor, Actors
-from audit_core.runner import log, run, save_raw, slither_compile_flags, which
+from audit_core.runner import log, run, save_raw, which
+from audit_core.slither_multiroot import sweep_slither
 
 PHASE = "1.2.2"
 
@@ -71,6 +72,61 @@ _INLINE_AUTH_PATTERN = re.compile(
     r"\b_checkRole\b|\b_checkOwner\b|\bhasRole\s*\(|\b_authorizeUpgrade\b|"
     r"\bonlyRole\b|\b_onlyRole\b",
 )
+
+# An access check written as an internal helper CALL in the body rather than as
+# a modifier on the header. GMX-v1 and its forks state the idiom explicitly —
+# "we have this validation as a function instead of a modifier to reduce
+# contract size" — so `function setPriceFeed(...) external { _onlyGov(); ... }`
+# carries no modifier and no inline `msg.sender` comparison of its own, and read
+# as a permissionless setter. On a GMX fork that is most of the configuration
+# surface, and Phase 2 spent whole review lanes on the false "anyone to setX"
+# boundaries that came out of it.
+#
+# Resolution is by CALLEE BODY, not by name: guessing that anything spelled
+# `_onlyX` authorizes would suppress a real finding on a target that happens to
+# name a helper that way. A callee qualifies only when it is declared in the
+# same file, is `internal`/`private`, is `view`/`pure`, and inspects
+# `msg.sender`. The call site must be a STATEMENT (its result discarded) —
+# a `view` call whose return value is thrown away can do exactly one thing,
+# which is revert, so the pair "statement call + view + reads msg.sender" is a
+# caller check by construction. `_validate(cond, code)`, the generic assertion
+# helper in the same contracts, never reads `msg.sender` and so never qualifies.
+# (#3777)
+_AUTH_HELPER_VIS_RE = re.compile(r"\b(?:internal|private)\b")
+_AUTH_HELPER_VIEW_RE = re.compile(r"\b(?:view|pure)\b")
+#: A call standing alone as a statement: at the start of the body or right after
+#: `;`/`{`/`}`. `emit E(...)`, `return f(...)` and `x = f(...)` do not match,
+#: because the captured word must sit immediately before the `(`.
+_STATEMENT_CALL_RE = re.compile(r"(?:^|[;{}])\s*(\w+)\s*\(", re.MULTILINE)
+
+
+def evm_auth_check_helpers(text: str) -> set[str]:
+    """Names of same-file ``internal``/``private`` ``view``/``pure`` functions
+    whose body inspects ``msg.sender``. Pure. (#3777)
+
+    These are access-check helpers: called as a statement they can only revert.
+    Same-file resolution only — a helper inherited from a base contract in
+    another file is still invisible here.
+    """
+    helpers: set[str] = set()
+    for m in _EXT_FUNC_RE.finditer(text or ""):
+        name, header = m.group(1), m.group(3)
+        if not _AUTH_HELPER_VIS_RE.search(header):
+            continue
+        if not _AUTH_HELPER_VIEW_RE.search(header):
+            continue
+        body = _function_body_from(text, m.start())
+        if body and "msg.sender" in body:
+            helpers.add(name)
+    return helpers
+
+
+def calls_auth_check_helper(body: str, helpers: set[str]) -> bool:
+    """True when ``body`` invokes one of ``helpers`` as a statement. Pure. (#3777)"""
+    if not helpers:
+        return False
+    return any(m.group(1) in helpers for m in _STATEMENT_CALL_RE.finditer(body))
+
 
 # Initializers
 INIT_PATTERN = re.compile(
@@ -551,6 +607,118 @@ def evm_missing_auth_functions(text: str) -> list[str]:
     return found
 
 
+# ── What the actor extractor cannot see (#3698) ─────────────────────────────
+#
+# Every discovery path in `_build_actors` keys off a NAME: an access-control
+# modifier, a `*_ROLE` constant, an upgrade/timelock/pause keyword. A protocol
+# whose authorization is written some other way is therefore invisible to it,
+# and `actors.json` said nothing about that — `coverageLimitation` was `""`
+# whenever a source file had been read, which downstream reads as "the actor
+# model is complete".
+#
+# The ERC-4337 EntryPoint is the case that exposed it: an ownerless, adminless
+# singleton whose five mutually-distrusting roles are established by an in-body
+# `msg.sender` comparison (`require(msg.sender == address(this))`) or by
+# calldata field position (`userOp.sender` is the account,
+# `paymasterAndData[0:20]` the paymaster, `initCode[0:20]` the factory,
+# `beneficiary` a bare parameter). The scan found exactly one actor — `owner`,
+# from the `BasePaymaster` reference base class the target ships for
+# integrators — and declared no limitation, so Phase 2 modelled a principal-
+# agent attack by an owner the audited contract does not have.
+#
+# Teaching the extractor those shapes is a design change with its own
+# precision question. Saying that it cannot see them is not: the disclosure
+# below is emitted whenever the EVM path runs, because it is unconditionally
+# true of a name-driven extractor, and it is quantified with the functions that
+# actually do authorize by sender comparison so a reader can go look.
+
+#: A direct `msg.sender` comparison in a function body, in either operand
+#: order. Deliberately narrower than `_INLINE_AUTH_PATTERN`, which also matches
+#: `hasRole(` / `_checkRole` — those ARE discovered, as role actors.
+_SENDER_COMPARE_RE = re.compile(
+    r"msg\.sender\s*[=!]=|[=!]=\s*msg\.sender\b")
+
+
+def evm_sender_compare_functions(text: str) -> list[str]:
+    """Functions that authorize by comparing ``msg.sender`` in their body and
+    carry no access-control modifier. Pure. (#3698)
+
+    These are real privilege boundaries that `_build_actors` cannot represent,
+    because it discovers actors from modifier and role NAMES. Counting them is
+    a disclosure, not a finding: nothing here is reported as a vulnerability.
+    """
+    found: list[str] = []
+    for m in _EXT_FUNC_RE.finditer(text or ""):
+        name, header = m.group(1), m.group(3)
+        if _guarded_header(header):
+            continue
+        body = _function_body_from(text, m.start())
+        if not body or not _SENDER_COMPARE_RE.search(body):
+            continue
+        if name not in found:
+            found.append(name)
+    return found
+
+
+#: Emitted on every EVM control-plane scan. `actors` is a list of what the
+#: extractor could NAME, and an empty or modifier-only list is UNKNOWN rather
+#: than "there are no other actors". (#3698)
+ACTOR_DISCOVERY_LIMITATION = (
+    "actors are discovered by name: access-control modifiers, *_ROLE "
+    "constants, and upgrade/timelock/pause keywords. A role established by an "
+    "in-body msg.sender comparison, or by calldata field position (a "
+    "caller-supplied address the protocol treats as a role), is NOT modelled. "
+    "A short or modifier-only actor list is UNKNOWN, not 'the protocol has no "
+    "other actors'. Check the actor list against the protocol's own role "
+    "vocabulary before Phase 2 consumes it."
+)
+
+
+#: The Soroban half of the same disclosure. That path discovers actors from
+#: `require_auth` call sites, `is_/only_/check_/assert_` admin-check NAMES and
+#: upgrade/pause keywords, and it set `coverageLimitation` nowhere at all — not
+#: even for the "no source file was read" case the EVM path already covered.
+#: Same defect, second copy. (#3698)
+SOROBAN_ACTOR_DISCOVERY_LIMITATION = (
+    "actors are discovered by name: require_auth call sites, admin-check "
+    "helpers (is_*/only_*/check_*/assert_*), and upgrade/pause keywords. A "
+    "role established by an inline address comparison, or carried in a "
+    "caller-supplied argument, is NOT modelled. A short actor list is "
+    "UNKNOWN, not 'the contract has no other actors'."
+)
+
+
+def _actor_coverage_limitation(
+    source_files_read: int,
+    sender_compare_fns: list[str],
+    actors: list[Actor],
+) -> str:
+    """The honest coverage note for ``actors.json``. Pure. (#3698)"""
+    parts: list[str] = []
+    if not source_files_read:
+        parts.append(
+            "missingAuthFunctions was not computed: no in-scope source file "
+            "was read. Empty is UNKNOWN, not clean"
+        )
+    parts.append(ACTOR_DISCOVERY_LIMITATION)
+    if sender_compare_fns:
+        shown = ", ".join(sorted(sender_compare_fns)[:8])
+        more = "" if len(sender_compare_fns) <= 8 else ", …"
+        parts.append(
+            f"{len(sender_compare_fns)} function(s) authorize by a direct "
+            f"msg.sender comparison with no modifier and so appear under no "
+            f"actor: {shown}{more}."
+        )
+    named = [a.name for a in actors]
+    if named and all(a.type != "scope-defined" for a in actors):
+        parts.append(
+            f"No actor came from scope.json; every one of {named} was inferred "
+            f"from source. An actor found only in a base or reference contract "
+            f"may not be a role of the in-scope system at all."
+        )
+    return " ".join(parts)
+
+
 def _strip_cfg_test_modules(text: str) -> str:
     """Remove ``#[cfg(test)] mod <name> { ... }`` blocks by brace-matching the
     body, so non-test code *after* an inline test module is preserved rather than
@@ -695,6 +863,7 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         (m.group(1), _enclosing_contract(text, m.start()))
         for m in FUNC_WITH_ONLY_MOD_PATTERN.finditer(text)
     }
+    auth_helpers = evm_auth_check_helpers(text)
     for m in SETTER_PATTERN.finditer(text):
         name = m.group(1)
         # `guarded_names` / `only_guarded` are collected across the WHOLE file
@@ -717,6 +886,9 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
             continue
         body = _function_body_from(text, m.start())
         if not body or _INLINE_AUTH_PATTERN.search(body):
+            continue
+        # …or an access check invoked as an internal helper call. (#3777)
+        if calls_auth_check_helper(body, auth_helpers):
             continue
         result.unprotected_setters.append(name)
 
@@ -1120,33 +1292,30 @@ def _detect_trust_boundaries(
 
 # ── optional tool runners ──────────────────────────────────────────────────
 
-def _run_slither_vars_and_auth(repo: Path) -> str | None:
-    """Run slither --print vars-and-auth."""
-    if not which("slither"):
-        _log("slither not found, skipping vars-and-auth")
-        return None
-    _log("slither --print vars-and-auth")
-    r = run(
-        ["slither", ".", "--print", "vars-and-auth", "--no-fail",
-         *slither_compile_flags(repo)],
-        cwd=repo,
-        timeout=300,
-    )
-    return (r.stdout or "") + "\n" + (r.stderr or "")
+def _run_slither_printer(repo: Path, printer: str) -> str | None:
+    """Run ``slither --print <printer>`` over EVERY Solidity project root.
 
-
-def _run_slither_modifiers(repo: Path) -> str | None:
-    """Run slither --print modifiers."""
+    This used to be one ``slither .`` with ``cwd=repo``. On the staged
+    multi-project target that reported it — 26 explorer-export trees under
+    ``contracts/``, no build manifest anywhere — crytic-compile found no build
+    system at the repo root, so the raw sidecar this phase saved read
+    ``. analyzed (0 contracts)`` in full: not one contract's modifiers or
+    ``msg.sender`` conditions were ever printed, on both printers, and nothing
+    in ``actors.json`` said so. :func:`sweep_slither` runs the printer once per
+    project root and falls back to per-file inside a root that compiles nothing,
+    which is the only unit a manifest-less tree has. (#3774)
+    """
     if not which("slither"):
+        _log(f"slither not found, skipping {printer}")
         return None
-    _log("slither --print modifiers")
-    r = run(
-        ["slither", ".", "--print", "modifiers", "--no-fail",
-         *slither_compile_flags(repo)],
-        cwd=repo,
-        timeout=300,
-    )
-    return (r.stdout or "") + "\n" + (r.stderr or "")
+    _log(f"slither --print {printer} (per project root)")
+    sweep = sweep_slither(repo, ["--print", printer, "--no-fail"])
+    if sweep.coverageLimitation:
+        _log(f"{printer}: {sweep.coverageLimitation}")
+    text = sweep.text()
+    if sweep.coverageLimitation:
+        text = f"=== coverage: {sweep.coverageLimitation} ===\n{text}"
+    return text
 
 
 def _run_surya_describe(repo: Path, source_root: Path) -> str | None:
@@ -1608,14 +1777,17 @@ def run_control_plane_scan(
 
     # Optional tool runs (enrichment — does not change core results)
     if not skip_tools:
-        save_raw(output_dir, "slither-vars-and-auth", _run_slither_vars_and_auth(repo))
-        save_raw(output_dir, "slither-modifiers", _run_slither_modifiers(repo))
+        save_raw(output_dir, "slither-vars-and-auth",
+                 _run_slither_printer(repo, "vars-and-auth"))
+        save_raw(output_dir, "slither-modifiers",
+                 _run_slither_printer(repo, "modifiers"))
         save_raw(output_dir, "surya-describe", _run_surya_describe(repo, source_root))
 
     # #3561: this used to fall through to the dataclass default, so every EVM
     # target reported a definite `missingAuthFunctions: []` that downstream reads
     # as "every state-changing function is guarded".
     missing_auth: list[str] = []
+    sender_compare: list[str] = []
     for f in source_files:
         try:
             text = f.read_text(encoding="utf-8", errors="ignore")
@@ -1624,11 +1796,16 @@ def run_control_plane_scan(
         for fn in evm_missing_auth_functions(text):
             if fn not in missing_auth:
                 missing_auth.append(fn)
-    limitation = "" if source_files else (
-        "missingAuthFunctions was not computed: no in-scope source file was "
-        "read. Empty is UNKNOWN, not clean"
-    )
+        # Disclosure only — see `_actor_coverage_limitation`. (#3698)
+        for fn in evm_sender_compare_functions(text):
+            if fn not in sender_compare:
+                sender_compare.append(fn)
+    limitation = _actor_coverage_limitation(len(source_files), sender_compare, actors)
     _log(f"missing-auth functions: {len(missing_auth)}")
+    _log(
+        f"{len(sender_compare)} function(s) authorize by msg.sender comparison "
+        f"and are not modelled as actors"
+    )
 
     result = Actors(
         actors=actors,
@@ -1773,10 +1950,17 @@ def _run_soroban_control_plane_scan(
     ]
     save_raw(output_dir, "soroban-control-plane", "\n".join(lines))
 
+    soroban_limitation = SOROBAN_ACTOR_DISCOVERY_LIMITATION
+    if not source_files:
+        soroban_limitation = (
+            "missingAuthFunctions was not computed: no in-scope Rust source "
+            "file was read. Empty is UNKNOWN, not clean. "
+        ) + soroban_limitation
+
     return Actors(
         actors=actors,
         trustBoundaries=trust_boundaries,
         authModel=auth_model,
         missingAuthFunctions=missing_auth,
-        coverageLimitation=limitation,
+        coverageLimitation=soroban_limitation,
     )

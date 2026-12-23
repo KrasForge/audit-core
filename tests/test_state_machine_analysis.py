@@ -2027,3 +2027,88 @@ class TestAViewFunctionIsNotATransition:
         sol.write_text(src)
         rows = _extract_transitions([sol], tmp_path, {"state"}, {"S"})
         assert rows and rows[0]["mutability"] == "view"
+
+
+class TestAnEnumThatBuildsNoMachineSaysWhy:
+    """A registry monorepo reported `totalEnumsFound: 7` beside `machines: 0`,
+    with no per-enum reason and no coverage limitation -- indistinguishable
+    from a crash. The enum-typed state lived in struct fields of mapped
+    structs, which machine assembly (which iterates state VARIABLES) never
+    sees. (#3701)"""
+
+    _IFACE = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+interface IThing {
+    /// @param owner The contract address that owns the record.
+    enum DocumentStatus { None, Active, Deleted }
+    enum SCOPE { CREATE, WRITE }
+
+    struct Document {
+        bytes32 hash;
+        DocumentStatus status;
+    }
+}
+"""
+
+    _IMPL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {IThing} from "./interfaces/IThing.sol";
+
+contract Thing is IThing {
+    mapping(bytes32 => Document) internal documents;
+
+    function createDocument(bytes32 h, SCOPE scope) external {
+        Document storage d = documents[h];
+        if (d.status != DocumentStatus.None) { revert(); }
+        d.status = DocumentStatus.Active;
+    }
+}
+"""
+
+    def _report(self, tmp_path):
+        c = tmp_path / "contracts"
+        (c / "interfaces").mkdir(parents=True)
+        (c / "interfaces" / "IThing.sol").write_text(self._IFACE)
+        (c / "Thing.sol").write_text(self._IMPL)
+        return run_state_machine_analysis(tmp_path)
+
+    def test_every_unbuilt_enum_is_named_with_a_reason(self, tmp_path):
+        rep = self._report(tmp_path)
+        assert rep.totalEnumsFound == 2
+        assert not [m for m in rep.machines if m.enumName in
+                    ("DocumentStatus", "SCOPE")]
+        by_enum = {u.enum: u for u in rep.enumsWithoutMachines}
+        assert set(by_enum) == {"DocumentStatus", "SCOPE"}
+        assert all(u.reason for u in by_enum.values())
+        assert by_enum["DocumentStatus"].members == ["None", "Active", "Deleted"]
+
+    def test_the_reason_distinguishes_held_state_from_a_bare_parameter(
+        self, tmp_path,
+    ):
+        by_enum = {u.enum: u for u in
+                   self._report(tmp_path).enumsWithoutMachines}
+        assert "struct-field" in by_enum["DocumentStatus"].usage
+        assert by_enum["SCOPE"].usage == ["function-parameter"]
+        assert "struct field" in by_enum["DocumentStatus"].reason
+        assert "function parameter" in by_enum["SCOPE"].reason
+
+    def test_the_uncovered_lifecycle_is_a_stated_coverage_limitation(
+        self, tmp_path,
+    ):
+        rep = self._report(tmp_path)
+        assert rep.coverageLimitations
+        assert any("DocumentStatus" in x for x in rep.coverageLimitations)
+        assert "produced no machine" in rep.notes
+
+    def test_an_enum_declared_in_an_interface_is_not_attributed_to_natspec(
+        self, tmp_path,
+    ):
+        """`contract\\s+(\\w+)` matched the NatSpec "The contract address", so
+        the enum was recorded as declared in a contract named `address`."""
+        by_enum = {u.enum: u for u in
+                   self._report(tmp_path).enumsWithoutMachines}
+        assert by_enum["DocumentStatus"].declaredIn == "IThing"

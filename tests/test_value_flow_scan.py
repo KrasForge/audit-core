@@ -3867,3 +3867,84 @@ class TestOneArtifactNeverStatesBothHalves:
         _reconcile_deadline_claims(mev, sig)
         assert entry.risk == "medium"
         assert entry.note == _NO_DEADLINE_NOTE
+
+
+class TestStructLedgerWhoseInterfaceIsOutOfScope:
+    """The struct-NAME gather must reach past the scope filter. (#3767)
+
+    #3766 made `extract_custody` resolve struct value types over the corpus, but
+    the corpus `run_value_flow_scan` hands it is the SCOPE-FILTERED file set. The
+    two halves of Solidity's standard idiom land on opposite sides of that
+    filter: an engagement scopes `contracts/core/StakeManager.sol` and leaves
+    `contracts/interfaces/IStakeManager.sol` out, so the gather supplied nothing
+    and `mapping(address => DepositInfo) deposits` — the ERC-4337 EntryPoint's
+    entire native-ETH ledger — stayed invisible on exactly the scoped runs the
+    widening was written for. `valueCustody.ledgers` came back with only
+    `nonceSequenceNumber`.
+    """
+
+    _IFACE = """
+pragma solidity ^0.8.28;
+interface IStakeManager {
+    struct DepositInfo { uint256 deposit; uint112 stake; }
+}
+"""
+    _MANAGER = """
+pragma solidity ^0.8.28;
+import "../interfaces/IStakeManager.sol";
+
+abstract contract StakeManager is IStakeManager {
+    mapping(address => DepositInfo) private deposits;
+
+    function balanceOf(address account) public view returns (uint256) {
+        return deposits[account].deposit;
+    }
+
+    function depositTo(address account) public payable {
+        DepositInfo storage info = deposits[account];
+        info.deposit = info.deposit + msg.value;
+    }
+}
+"""
+
+    def _repo(self, tmp_path):
+        core = tmp_path / "contracts" / "core"
+        iface = tmp_path / "contracts" / "interfaces"
+        core.mkdir(parents=True)
+        iface.mkdir(parents=True)
+        (iface / "IStakeManager.sol").write_text(self._IFACE)
+        (core / "StakeManager.sol").write_text(self._MANAGER)
+        return tmp_path
+
+    def test_ledger_survives_when_only_the_implementation_is_in_scope(
+        self, tmp_path,
+    ):
+        repo = self._repo(tmp_path)
+        result = run_value_flow_scan(
+            repo,
+            scope={
+                "inScope": ["contracts/core/StakeManager.sol"],
+                "outOfScope": ["contracts/interfaces/"],
+            },
+            fingerprint={},
+            environment={},
+            skip_tools=True,
+        )
+        led = {x["name"]: x for x in result.valueCustody.ledgers}
+        assert "deposits" in led
+        # The row comes from the IN-SCOPE file. Nothing is ever read out of the
+        # out-of-scope interface except the type name.
+        assert led["deposits"]["file"] == "contracts/core/StakeManager.sol"
+        # And no out-of-scope declaration leaks in as a fact.
+        assert all(
+            x["file"] == "contracts/core/StakeManager.sol"
+            for x in result.valueCustody.ledgers
+        )
+
+    def test_scoping_the_interface_in_does_not_change_the_answer(self, tmp_path):
+        """The scope boundary must not decide what a TYPE means."""
+        repo = self._repo(tmp_path)
+        wide = run_value_flow_scan(
+            repo, scope={}, fingerprint={}, environment={}, skip_tools=True,
+        )
+        assert "deposits" in {x["name"] for x in wide.valueCustody.ledgers}

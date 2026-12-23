@@ -840,8 +840,30 @@ class ChainChecks:
 class Environment(_Artefact):
     framework: str = ""
     compilerVersions: list[str] = field(default_factory=list)
-    optimizer: Optimizer = field(default_factory=Optimizer)
-    viaIR: bool = False
+    #: ``None`` means NOT MEASURED. The optimizer is a *build* setting: only a
+    #: build config (`forge config --json`) or a compilation record (Hardhat
+    #: build-info) states it, and a source tree does not — no pragma encodes it.
+    #: This defaulted to ``Optimizer()``, so a target with no build system (a
+    #: staged snapshot of explorer-verified sources), and equally a target whose
+    #: build the untrusted-build gate refused, serialised
+    #: ``{"enabled": false, "runs": 0}`` from a dataclass default: "the
+    #: optimizer was off" and "nothing read the setting" were the same artefact
+    #: bytes, and `surface_scan` copied them into `fingerprint.compiler`.
+    #: (#3699)
+    optimizer: Optimizer | None = None
+    #: Where `optimizer` came from — ``"foundry-config"``,
+    #: ``"hardhat-build-info"``, ``"not-applicable-non-evm"``, or one of the
+    #: ``"not-measured-*"`` labels naming why no build setting was read.
+    optimizerSource: str = ""
+    #: ``None`` means NOT MEASURED — the same distinction `optimizer` above got
+    #: in #3699, which viaIR was left out of. It is a *build* setting stated by
+    #: a build config or a compilation record and by nothing in the source, so
+    #: on a target whose build was never resolved, never attempted, or whose
+    #: project roots disagree, ``False`` is a claim nothing supports. It was
+    #: also the one answer that is wrong for every package of a monorepo that
+    #: does set it. Truthiness is how all five consumers read the field, so
+    #: ``None`` reaches them exactly as the old default did. (#3708)
+    viaIR: bool | None = None
     buildSuccess: bool = False
     # Why `buildSuccess` is False: "ok" | "failed" | "not-attempted".
     # The bool alone cannot distinguish "the target does not compile" from
@@ -873,7 +895,18 @@ class ContractMetadataFingerprint:
     chainId: int = 0
     compilerVersion: str = ""
     evmVersion: str = ""
-    optimizer: Optimizer = field(default_factory=Optimizer)
+    #: ``None`` means NOT MEASURED, which is the on-chain case: the CBOR footer
+    #: solc appends to deployed bytecode encodes the compiler version and the
+    #: metadata hash and NOTHING about the optimizer — those settings live only
+    #: in the full metadata JSON behind that hash. This defaulted to
+    #: ``Optimizer()`` and every bytecode-only fingerprint serialised
+    #: ``{"enabled": false, "runs": 0}``, so "the optimizer was off" and "the
+    #: footer cannot answer" were the same artefact. (#3698)
+    optimizer: Optimizer | None = None
+    #: Where `optimizer` came from — ``"foundry-artifact"``,
+    #: ``"hardhat-build-info"``, or ``"not-encoded-in-cbor"`` when the entry was
+    #: recovered from deployed bytecode and the settings are unrecoverable.
+    optimizerSource: str = ""
     metadataHash: str = ""
     metadataHashType: str = ""
     cbor: CborMetadata = field(default_factory=CborMetadata)
@@ -1033,8 +1066,25 @@ class Scope:
 @dataclass
 class Compiler:
     versions: list[str] = field(default_factory=list)
-    optimizer: Optimizer = field(default_factory=Optimizer)
-    viaIR: bool = False
+    #: Where `versions` came from: ``"build-environment"`` (environment.json,
+    #: i.e. a build config or an actual compile) or ``"source-pragma"`` (the
+    #: in-scope sources' own ``pragma solidity`` lines). Empty when nothing
+    #: declared a version. A pragma-derived list is a declared *floor*
+    #: (``^0.8.0`` → ``0.8.0``), not the version a build used, and a reader
+    #: cannot tell the two apart from the list alone. (#3697)
+    versionsSource: str = ""
+    #: ``None`` means NOT MEASURED, carried through from `environment.json`.
+    #: There is no source-level fallback for this the way there is for
+    #: `versions`: a `pragma solidity` line declares a compiler version and says
+    #: nothing about optimizer settings, so on a target with no build system
+    #: this field has no answer and must not report one. (#3699)
+    optimizer: Optimizer | None = None
+    #: `environment.json`'s `optimizerSource`, verbatim, so a reader of the
+    #: fingerprint alone can tell a reading from an unmeasured field. (#3699)
+    optimizerSource: str = ""
+    #: ``None`` means NOT MEASURED, carried through from `environment.json`
+    #: alongside `optimizer`. (#3708)
+    viaIR: bool | None = None
 
 
 @dataclass
@@ -1787,7 +1837,14 @@ class StorageSlotDiff:
     oldOffset: int = 0
     newOffset: int = 0
     change: str = ""  # added | removed | type-changed | shifted | renamed
+    #                 # | nested-type-changed | nested-grown | nested-renamed
     risk: str = ""
+    # Where inside a user-defined type the change is, for the ``nested-*``
+    # changes. The top-level fields describe the *variable*, and on a nested
+    # change every one of them is identical on both sides (that is exactly why
+    # the change was invisible), so without this the row cannot say what moved.
+    # (#3712)
+    detail: str = ""
 
 
 @dataclass
@@ -3230,10 +3287,25 @@ class InvariantSuite(_Artefact):
     verifiedProperties: int = 0
     targetType: str = ""
     testDir: str = ""
-    #: True when `forge build` was run against the emitted harness and passed.
-    #: The generator compiles what it wrote because the files land in the
-    #: target's own test tree, where a build error breaks every other test.
+    #: True when `forge build` was actually run against the emitted harness and
+    #: passed. The generator compiles what it wrote because the files land in
+    #: the target's own test tree, where a build error breaks every other test.
+    #: **Never true for a build that did not happen** -- read `buildStatus`,
+    #: which is the field with three states instead of two. (#3745)
     buildVerified: bool = False
+    #: `verified` / `failed` / `not-attempted`. The compile check declines to
+    #: run when there is no `forge` and when the target has no `foundry.toml`
+    #: (a `forge build` in a non-Foundry tree fails for reasons that have
+    #: nothing to do with the harness), and that third state used to be
+    #: reported as `buildVerified: true` with an empty `buildError` -- so on a
+    #: Hardhat monorepo the artefact claimed a verified build for five
+    #: generated files that nothing had compiled and nothing could compile.
+    #: "Not attempted" is not "passed"; it is the operator's cue that the
+    #: emitted suite is unchecked source. (#3745)
+    buildStatus: str = "not-attempted"
+    #: Why the compile check did not run, when `buildStatus` is
+    #: `not-attempted`. Empty in the other two states.
+    buildNotAttemptedReason: str = ""
     buildError: str = ""
     #: Properties that encoded into real assertion bodies and were then thrown
     #: away because the harness did not compile. Non-zero means the phase LOST
@@ -5596,7 +5668,9 @@ class ExploitChain:
     #: `enabler-unlocks-extractor`, `max-member-severity`,
     #: `max-member-severity (linkage unverified)`,
     #: `max-member-severity (composition unevidenced)`,
-    #: `max-member-severity (transition unchecked)`. (#3607, #3761, #3762)
+    #: `max-member-severity (transition unchecked)`,
+    #: `max-member-severity (chain membership decided by id order)`.
+    #: (#3607, #3761, #3762, #3765)
     severityBasis: str = ""
     #: Whether the chain carries NO evidence of composition: not one transition
     #: verified, and not one step upstream of the terminal one states a
@@ -9035,6 +9109,24 @@ class StateMachineRisk:
 
 
 @dataclass
+class EnumWithoutMachine:
+    """A discovered enum that produced no state machine, and why. (#3701)
+
+    ``usage`` names the declaration shapes the extractor could see the type in
+    (``struct-field``, ``mapping-value``, ``function-parameter``, …), so a
+    reader can tell "this enum holds no contract state" apart from "the
+    extractor could not see the state it holds".
+    """
+
+    enum: str = ""
+    declaredIn: str = ""
+    file: str = ""
+    members: list[str] = field(default_factory=list)
+    usage: list[str] = field(default_factory=list)
+    reason: str = ""
+
+
+@dataclass
 class StateMachine:
     """A reconstructed state machine from a single enum + state variable."""
 
@@ -9080,6 +9172,15 @@ class StateMachineReport(_Artefact):
     #: The shapes actually searched, so "none detected" is readable against how
     #: hard anyone looked.
     shapesSearched: list[str] = field(default_factory=list)
+    #: Every discovered enum that produced NO machine, with the reason. Machine
+    #: assembly iterates state VARIABLES, so an enum whose state lives in a
+    #: struct field or a mapping value contributes nothing — and used to be
+    #: dropped in silence, leaving `totalEnumsFound: 7` beside `machines: 0`
+    #: with no way to tell coverage from a crash. Entries are
+    #: `{enum, declaredIn, file, members, usage, reason}`. (#3701)
+    enumsWithoutMachines: list[EnumWithoutMachine] = field(default_factory=list)
+    #: What this extraction does not cover on THIS target, in plain words.
+    coverageLimitations: list[str] = field(default_factory=list)
     notes: str = ""
 
 

@@ -224,3 +224,42 @@ class TestLedgerClassification:
         assert "state_lastBatchNonces" in s["counterOrConfig"]
         # Every row still carries its classification for downstream filtering.
         assert all("classification" in x for x in r["ledgers"])
+
+
+class TestStructLedgerDeclaredInAnotherFile:
+    """`extract_custody` resolves struct value types corpus-wide. (#3766)
+
+    Third copy of the per-file struct resolution. `mapping(address =>
+    DepositInfo) deposits` is the ERC-4337 EntryPoint's entire native-ETH
+    ledger, and `DepositInfo` is declared in `IStakeManager.sol`, so the
+    `ledgers` list came back without the only ledger the contract has.
+    """
+
+    _IFACE = """
+interface IStakeManagerLike {
+  struct DepositInfo { uint256 deposit; uint112 stake; }
+}
+"""
+    _MANAGER = """
+contract StakeManagerLike is IStakeManagerLike {
+  mapping(address => DepositInfo) private deposits;
+  function balanceOf(address a) public view returns (uint256) {
+    return deposits[a].deposit;
+  }
+}
+"""
+
+    def test_ledger_is_listed_when_its_struct_lives_in_the_interface(self):
+        alone = extract_custody([("StakeManagerLike.sol", self._MANAGER)])
+        assert [x["name"] for x in alone["ledgers"]] == []
+
+        both = extract_custody([
+            ("IStakeManagerLike.sol", self._IFACE),
+            ("StakeManagerLike.sol", self._MANAGER),
+        ])
+        led = {x["name"]: x for x in both["ledgers"]}
+        assert "deposits" in led
+        # Credited and debited only through a struct field, so it is correctly
+        # classified as unwritten rather than promoted to a value-ledger: the
+        # fix restores the ROW, it does not invent accounting evidence.
+        assert led["deposits"]["classification"] == "unwritten"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import patch
 
 from audit_core.logic.fact_extraction import dependency_facts
@@ -76,7 +77,8 @@ def test_the_source_adds_what_slither_leaves_out(tmp_path):
     (tmp_path / "contracts").mkdir()
     (tmp_path / "contracts/Vault.sol").write_text(SOURCE)
     with patch.object(taint_datalog, "which", return_value="slither"), \
-            patch.object(taint_datalog, "slither_dependency_graph", return_value=([], "")):
+            patch.object(taint_datalog, "slither_dependency_graph",
+                         return_value=taint_datalog.DependencyGraph([], "")):
         flows = taint_datalog.run_taint_scan(tmp_path).flows
     assert "Vault.deposit:Base.balances" in {f.variable for f in flows}
 
@@ -85,3 +87,29 @@ def test_nothing_to_read_is_still_a_skip(tmp_path):
     with patch.object(taint_datalog, "which", return_value=None):
         scan = taint_datalog.run_taint_scan(tmp_path)
     assert scan.status == "skipped" and "slither not found" in scan.skippedReason
+
+
+def _two_roots(tmp_path: Path, second: str) -> Path:
+    for name, body in (("a", SOURCE), ("b", second)):
+        (tmp_path / name / "src").mkdir(parents=True)
+        (tmp_path / name / "foundry.toml").write_text("[profile.default]\n")
+        (tmp_path / name / "src" / f"{name}.sol").write_text(body)
+    return tmp_path
+
+
+def _coverage(repo: Path) -> dict:
+    graph = taint_datalog.DependencyGraph([], "", ("a", "b"), ("a",))
+    with patch.object(taint_datalog, "which", return_value="/usr/bin/slither"), \
+            patch.object(taint_datalog, "slither_dependency_graph", return_value=graph):
+        return taint_datalog.run_taint_analysis(repo, sources=[("x",)], sinks=[("y", "s")])
+
+
+def test_a_root_slither_missed_counts_when_its_source_was_read(tmp_path: Path) -> None:
+    out = _coverage(_two_roots(tmp_path, SOURCE.replace("Vault", "Other")))
+    assert out["rootCoverage"] == {"total": 2, "analysed": ["a", "b"], "uncovered": []}
+    assert "only the source was read there" in out["coverageLimitation"]
+
+
+def test_a_root_that_gave_nothing_at_all_stays_uncovered(tmp_path: Path) -> None:
+    out = _coverage(_two_roots(tmp_path, "pragma solidity ^0.8.0;\ninterface I { function f() external; }\n"))
+    assert out["rootCoverage"]["uncovered"] == ["b"]

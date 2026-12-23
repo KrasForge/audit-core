@@ -32,7 +32,8 @@ from audit_core.phases.p1_fingerprinting.source_level_arch_viz import (
     run_surya_graph,
     run_surya_inheritance,
 )
-from audit_core.runner import log, run, save_raw, slither_compile_flags, which
+from audit_core.runner import log, run, save_raw, which
+from audit_core.slither_multiroot import SlitherUnit, sweep_slither
 
 PHASE = "3.1.4"
 
@@ -288,21 +289,41 @@ def run_slither_cfg(
         _log("slither not found, skipping CFG extraction")
         return []
 
-    # Slither writes .dot files into the cwd. Snapshot the pre-existing set so
-    # stale/unrelated .dot files aren't copied and misattributed to slither, and
-    # so the generated files can be cleaned up afterwards. (#1861)
-    before = set(repo.glob("*.dot"))
+    # Once per Solidity project root, not once per repo. `slither .` with
+    # cwd=repo is a single compilation unit and a staged multi-project target
+    # has none: on the 26-root explorer-export target that reported this, the
+    # printer logged `. analyzed (0 contracts)`, wrote no .dot, and `cfgs` came
+    # back EMPTY from a phase that reported success. Slither writes .dot into
+    # its cwd, which is now the root it ran from, so the snapshot brackets each
+    # unit rather than the whole sweep — stale/unrelated dots are still never
+    # copied, and the generated ones are still cleaned up. (#1861, #3774)
+    seen_dots: dict[Path, set[Path]] = {}
+    produced_dots: list[Path] = []
 
-    result = run(
-        ["slither", ".", "--print", "cfg", *slither_compile_flags(repo)],
-        cwd=repo,
-        timeout=300,
+    def _snapshot(root: Path, target: str) -> None:
+        # Not `root`: a per-file unit writes its dots BESIDE the source it was
+        # given, not into the cwd. And snapshotted BEFORE the run, or the files
+        # slither is about to write are counted as pre-existing. (#3774)
+        where = SlitherUnit.dot_dir(root, target)
+        seen_dots.setdefault(where, set(where.glob("*.dot")))
+
+    def _collect(unit: SlitherUnit) -> None:
+        where = unit.dotDir
+        known = seen_dots.setdefault(where, set(where.glob("*.dot")))
+        fresh = sorted(set(where.glob("*.dot")) - known)
+        seen_dots[where] = known | set(fresh)
+        produced_dots.extend(fresh)
+
+    sweep = sweep_slither(
+        repo, ["--print", "cfg"], before_unit=_snapshot, on_unit=_collect,
     )
-    combined = result.stdout + result.stderr
+    combined = sweep.text()
+    if sweep.coverageLimitation:
+        _log(f"slither cfg: {sweep.coverageLimitation}")
+        combined = f"=== coverage: {sweep.coverageLimitation} ===\n{combined}"
     save_raw(output_dir, "slither-cfg", combined)
 
-    # Only the .dot files this run newly created belong to slither's CFG output.
-    dot_files = sorted(set(repo.glob("*.dot")) - before)
+    dot_files = sorted(produced_dots)
     if not dot_files:
         _log("slither cfg produced no .dot files")
         return []
@@ -358,20 +379,28 @@ def run_slither_dfg(
         _log("slither not found, skipping DFG extraction")
         return []
 
-    result = run(
-        ["slither", ".", "--print", "data-dependency",
-         *slither_compile_flags(repo)],
-        cwd=repo,
-        timeout=300,
-    )
-    combined = result.stdout + result.stderr
+    # Once per Solidity project root. This is the same `--print
+    # data-dependency` shape that made `taint_scan` report UNDECIDED (#3732):
+    # `slither .` from cwd=repo compiles nothing on a manifest-less
+    # multi-project export, and the dependency text a reviewer opens to trace a
+    # variable was `. analyzed (0 contracts)` in full. (#3774)
+    sweep = sweep_slither(repo, ["--print", "data-dependency"])
+    combined = sweep.text()
+    if sweep.coverageLimitation:
+        _log(f"slither data-dependency: {sweep.coverageLimitation}")
+        combined = f"=== coverage: {sweep.coverageLimitation} ===\n{combined}"
     save_raw(output_dir, "slither-dfg", combined)
 
     # The useful dependency info is in stdout.
-    text = result.stdout.strip()
+    text = "\n".join(
+        f"=== slither: {u.label} :: {u.target} ===\n{u.stdout.strip()}"
+        for u in sweep.units if u.stdout.strip()
+    ).strip()
     if not text:
         _log("slither data-dependency produced no output")
         return []
+    if sweep.coverageLimitation:
+        text = f"=== coverage: {sweep.coverageLimitation} ===\n{text}"
 
     dfg_dir = output_dir / "dfg"
     dfg_dir.mkdir(parents=True, exist_ok=True)

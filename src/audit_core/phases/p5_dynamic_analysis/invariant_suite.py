@@ -767,6 +767,7 @@ def encodable(
     ghost_hints: Mapping[str, str] | None = None,
     declared_types: frozenset[str] | None = None,
     instance_map: Mapping[str, str] | None = None,
+    foreign_accessors: Mapping[str, str] | None = None,
 ) -> tuple[list[Property], list[dict]]:
     """Split consolidated entries into encodable properties and skipped ones.
 
@@ -781,6 +782,12 @@ def encodable(
     *instance_map* is ``{name: contract type}`` for the target's own
     contract-typed state variables (:func:`instance_types`), which is what makes
     a property stated *across* a multi-contract protocol bindable at all.
+
+    *foreign_accessors* is ``{member: owning contract}`` from
+    :func:`foreign_accessor_members` — ghost-accessor members that belong to
+    some other contract entirely. A property whose accessors name one is
+    dropped, because the handler generated from it asserts a real relation
+    between two quantities of the target's that do not exist. (#3737)
     """
     props: list[Property] = []
     skipped: list[dict] = []
@@ -796,6 +803,34 @@ def encodable(
             kind, reason = expressionless_skip(e)
             skipped.append({
                 "id": inv_id, "reason": reason, "kind": kind,
+                "evidence": str(e.get("evidence") or ""),
+            })
+            continue
+        # The ghost accessors are a claim about the contract under test too, so
+        # they are checked against it before anything is emitted. (#3737)
+        off_target: Mapping[str, str] = foreign_accessors or {}
+        elsewhere = sorted({
+            (m, off_target[m])
+            for acc in (e.get("handlerAccessors") or [])
+            if isinstance(acc, str)
+            for m in _TARGET_MEMBER_RE.findall(acc)
+            if off_target.get(m)
+        })
+        if elsewhere:
+            named = ", ".join(f"{m} (declared by {owner})" for m, owner in elsewhere)
+            skipped.append({
+                "id": inv_id,
+                "kind": "accessor-off-target",
+                "reason": f"REFUSED, not unencodable: the ghost accessors this "
+                          f"property needs read {named}, which the contract "
+                          f"under test does not have. The accessor was "
+                          f"instantiated against the whole repository's source, "
+                          f"so it named a member of a different contract; "
+                          f"asserting over it would state a real relation "
+                          f"between quantities that are not the target's. "
+                          f"Re-state the property against a member of the bound "
+                          f"contract, or bind the suite to the contract that "
+                          f"owns these",
                 "evidence": str(e.get("evidence") or ""),
             })
             continue
@@ -1607,6 +1642,15 @@ def find_type_source(
     unit with ``Found incompatible versions``, no subset could fix it (the
     import is emitted regardless of which properties are kept), and 19 encoded
     properties were deleted. (#3484)
+
+    A declaration inside the project's own build then wins over one outside it,
+    for the same reason at the resolution layer rather than the version layer:
+    a ``.sol`` file the build never compiles resolves its own imports under no
+    remapping context, so importing that copy fails on the *dependency* — the
+    harness never gets far enough to be wrong about anything. A target staged
+    from a block explorer as several verified-source trees carries the same
+    contract twice, once pristine and once in the buildable harness tree, and
+    ``os.walk`` order decided which one the suite imported. (#3737)
     """
     matches = _declaring_files(repo, type_name)
     if not matches:
@@ -1614,8 +1658,33 @@ def find_type_source(
     if pragma:
         compatible = [p for p in matches if pragma_compatible(pragma, source_pragma(p))]
         if compatible:
-            return compatible[0]
-    return matches[0]
+            matches = compatible
+    return _prefer_in_build(repo, matches)
+
+
+def _prefer_in_build(repo: Path, matches: Sequence[Path]) -> Path:
+    """The first *matches* entry the project actually compiles, else the first.
+
+    No configured root, or no match under one, leaves the choice exactly where
+    it was: the preference can only reorder candidates, never reject them.
+    (#3737)
+    """
+    from audit_core.runner import foundry_source_roots
+
+    roots = foundry_source_roots(repo)
+    if not roots:
+        return matches[0]
+    in_build = [p for p in matches if any(_under(p, root) for root in roots)]
+    return in_build[0] if in_build else matches[0]
+
+
+def _under(path: Path, root: Path) -> bool:
+    """Whether *path* lives inside *root*."""
+    try:
+        Path(path).resolve().relative_to(Path(root).resolve())
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _declaring_files(repo: Path, type_name: str) -> list[Path]:
@@ -1779,6 +1848,131 @@ def find_member_owner(repo: Path, member: str) -> str:
     return ""
 
 
+#: `contract X is A, B {` / `abstract contract X is A {` — the base list, which
+#: is what says whether a member declared elsewhere is reachable on X.
+_CONTRACT_DECL_RE = re.compile(
+    r"^\s*(?:abstract\s+contract|contract|interface|library)\s+(\w+)\b",
+    re.MULTILINE)
+_BASES_RE_TMPL = (
+    r"(?:abstract\s+contract|contract)\s+{}\s+is\s+([^{{]+)\{{")
+#: A base name in an inheritance list, dropping any constructor arguments.
+_BASE_NAME_RE = re.compile(r"([A-Za-z_]\w*)\s*(?:\([^)]*\))?")
+
+
+def contract_family(repo: Path, contract: str, depth: int = 4) -> frozenset[str]:
+    """*contract* plus every base it inherits, transitively, by NAME. (#3737)
+
+    Names only, and only as far as the repo can resolve them: a base vendored
+    under ``lib/`` is not walked, so the closure is a LOWER bound. Every caller
+    therefore has to treat "not in the family" as "not proven to be in it".
+    """
+    seen: set[str] = set()
+    frontier = [contract] if contract else []
+    for _ in range(max(depth, 0)):
+        nxt: list[str] = []
+        for name in frontier:
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            source = find_type_source(repo, name)
+            if source is None:
+                continue
+            try:
+                text = source.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            m = re.search(_BASES_RE_TMPL.format(re.escape(name)), text)
+            if m:
+                nxt += _BASE_NAME_RE.findall(m.group(1))
+        frontier = nxt
+        if not frontier:
+            break
+    return frozenset(seen)
+
+
+def member_owners(repo: Path, member: str) -> frozenset[str]:
+    """Every **contract** declaring *member*, by name. (#3737)
+
+    Interfaces and libraries are deliberately not owners: an interface says
+    that somebody implements the member, not who, so it can never carry the
+    burden of proving that the target does not.
+    """
+    if not member:
+        return frozenset()
+    pattern = re.compile(
+        "|".join(p.format(name=re.escape(member)) for p in _MEMBER_DECL))
+    out: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        for name in sorted(filenames):
+            if not name.endswith(".sol"):
+                continue
+            path = Path(dirpath) / name
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for hit in pattern.finditer(text):
+                decl = None
+                for d in _CONTRACT_DECL_RE.finditer(text, 0, hit.start()):
+                    decl = d
+                if decl and not decl.group(0).lstrip().startswith(
+                        ("interface", "library")):
+                    out.add(decl.group(1))
+    return frozenset(out)
+
+
+def foreign_accessor_members(
+    repo: Path, entries: Sequence[Mapping], target: str,
+    members: Sequence[str] = (),
+) -> dict[str, str]:
+    """Ghost-accessor members that belong to a contract the target is NOT.
+
+    A structural family ships the invariant *and* the handler accessors it
+    needs, and those accessors call ``target.<member>(…)`` — so they are a
+    claim about the contract under test exactly as much as the expression is.
+    Only the expression was ever checked against it. The family instantiates
+    against ``"\\n".join(every source in the repo)``
+    (:mod:`invariant_consolidation`), which on a target staged as several
+    unrelated protocols reads a ledger name out of one contract and a token
+    accessor out of another; ``unbound_members`` then validates both against
+    that same repo-wide blob and finds them, because they *are* declared —
+    somewhere. The suite bound ``target`` to a third contract and emitted a
+    handler summing ``target.implementationToUpgradeTime(actor)``, a UUPS
+    upgrade-delay timestamp keyed by implementation address, as if it were a
+    per-holder ledger. That is not a weaker property than intended, it is a
+    different one about nothing, and it is worse than no property at all.
+
+    So the check is here, where the bound contract is finally known, and it
+    REFUSES rather than guesses better: a member is reported only when some
+    contract in the repo provably declares it and no contract in the target's
+    own inheritance closure does. A member nobody declares, or one whose owner
+    could be a base this walk cannot resolve, is left alone — the burden is on
+    proving absence, and demoting a good property would trade one silent
+    wrongness for another. (#3737)
+    """
+    if not target:
+        return {}
+    known = set(members)
+    wanted: set[str] = set()
+    for e in entries:
+        if not isinstance(e, Mapping):
+            continue
+        for acc in e.get("handlerAccessors") or []:
+            if isinstance(acc, str):
+                wanted |= set(_TARGET_MEMBER_RE.findall(acc))
+    wanted -= known
+    if not wanted:
+        return {}
+    family = contract_family(repo, target)
+    out: dict[str, str] = {}
+    for member in sorted(wanted):
+        owners = member_owners(repo, member)
+        if owners and not (owners & family):
+            out[member] = sorted(owners)[0]
+    return out
+
+
 def infer_target_from_members(repo: Path, props: Sequence[Property]) -> str:
     """Type ``target`` from the members the encoded properties actually call.
 
@@ -1834,6 +2028,7 @@ def build(
     discharge: Mapping | None = None,
     declared_types: frozenset[str] | None = None,
     instance_map: Mapping[str, str] | None = None,
+    foreign_accessors: Mapping[str, str] | None = None,
     emit_binding: bool = True,
     discharge_priorities: Mapping[str, tuple[float, Mapping]] | None = None,
 ) -> tuple[InvariantSuite, dict[str, str]]:
@@ -1870,7 +2065,8 @@ def build(
     entries = [e for e in raw if isinstance(e, Mapping)] if isinstance(raw, list) else []
     gated, gate = gate_entries(entries, discharge, priorities=discharge_priorities)
     props, skipped = encodable(
-        gated, members, type_hints, ghost_hints, declared_types, instance_map)
+        gated, members, type_hints, ghost_hints, declared_types, instance_map,
+        foreign_accessors)
     # A dropped property is REPORTED, not deleted: `skipped` is what tells a
     # reader that the suite decided not to check something and why, and a
     # degenerate candidate vanishing without trace reads as one that was never
@@ -2049,11 +2245,27 @@ def _skip_kinds(skipped: Sequence[Mapping]) -> dict[str, int]:
     return out
 
 
-def can_build(repo: Path) -> bool:
-    """Whether :func:`verify_build` compiles anything here or just passes."""
+def build_check_reason(repo: Path) -> str:
+    """Why the compile check cannot run here, or ``""`` when it can.
+
+    Split out of :func:`verify_build` so the two questions stop sharing one
+    answer. ``verify_build`` returns "do not roll the harness back", and it
+    says that both when the build passed and when no build was possible —
+    which is correct for a rollback decision and a lie as a *report*. The
+    caller stamped the same ``buildVerified: true`` for both, so on a Hardhat
+    monorepo with no ``foundry.toml`` anywhere the artefact claimed a verified
+    build for five files nothing had compiled. (#3745)
+    """
     from audit_core.runner import which
 
-    return bool(which("forge")) and (Path(repo) / "foundry.toml").is_file()
+    if not which("forge"):
+        return ("`forge` is not installed, so the generated harness was never "
+                "compiled")
+    if not (repo / "foundry.toml").is_file():
+        return (f"there is no foundry.toml at {repo}, so there is no Foundry "
+                f"project to build in and the generated harness was never "
+                f"compiled")
+    return ""
 
 
 def verify_build(repo: Path) -> tuple[bool, str]:
@@ -2063,6 +2275,9 @@ def verify_build(repo: Path) -> tuple[bool, str]:
     ``(True, "")`` because the alternative — refusing to emit — would make the
     tool useless on a Hardhat-only box. The compile check is a guard against
     *this* generator's output, not a build requirement for the target.
+
+    That ``True`` means "keep the files", **not** "the files compile". Ask
+    :func:`build_check_reason` before reporting a verified build.
     """
     from audit_core.runner import run
 
@@ -2070,7 +2285,7 @@ def verify_build(repo: Path) -> tuple[bool, str]:
     # `forge build` in a non-Foundry tree fails for reasons that have nothing
     # to do with the emitted harness. Reporting that as "your harness is
     # broken" would delete a perfectly good suite on a Hardhat-only target.
-    if not can_build(repo):
+    if build_check_reason(repo):
         return True, ""
     proc = run(["forge", "build"], cwd=repo, timeout=900)
     if proc.returncode == 0:
@@ -2201,6 +2416,7 @@ def _compile_failed(
 ) -> InvariantSuite:
     """The artefact when not one property survived the compile check."""
     result.status = "compile-failed"
+    result.buildStatus = "failed"
     result.verifiedProperties = 0
     result.testDir = ""
     result.files = []
@@ -2435,6 +2651,14 @@ def run_invariant_suite(
             target_import = relative_import(dest, source)
 
     members = public_members(repo, inferred)
+    # A ghost accessor that reads a member of some OTHER contract is refused
+    # here, where the bound contract is finally known. (#3737)
+    foreign = foreign_accessor_members(repo, entries, inferred, members)
+    if foreign:
+        log(PHASE, f"refusing {len(foreign)} ghost-accessor member(s) that "
+                   f"{inferred} does not have: "
+                   + ", ".join(f"{m} ({owner})" for m, owner in sorted(
+                       foreign.items())))
     # Every non-target type a multi-contract property casts to has to be in
     # scope, or the expression binds and then dies at "Identifier not found".
     extra_imports: list[tuple[str, str]] = []
@@ -2488,6 +2712,7 @@ def run_invariant_suite(
             exclude_ids=exclude | frozenset(cross_pragma),
             type_hints=type_hints, ghost_hints=ghost_hints, discharge=discharge,
             declared_types=declared, instance_map=instances,
+            foreign_accessors=foreign,
             emit_binding=emit_binding,
             discharge_priorities=priorities,
         )
@@ -2525,6 +2750,31 @@ def run_invariant_suite(
     # times and ends holding the LAST attempt, which on total failure is the
     # empty one. The full encoded harness is what a human needs to repair.
     encoded_sources = dict(sources)
+
+    # Three states, not two. `verify_build` answers "do not roll the harness
+    # back", and it answers True both when the build passed and when no build
+    # was possible; stamping `buildVerified` off that answer reported a
+    # verified build for a harness nothing had compiled. A Hardhat monorepo
+    # with no `foundry.toml` anywhere is the reproducing case: `forge` exists,
+    # the check declines, and the artefact read `buildVerified: true,
+    # buildError: ""` over five uncompilable files. (#3745)
+    unavailable = build_check_reason(repo) if verify else (
+        "the caller disabled the compile check (verify=False), so the "
+        "generated harness was never compiled"
+    )
+    if unavailable:
+        result.buildStatus = "not-attempted"
+        result.buildNotAttemptedReason = unavailable
+        result.compileGate = invariant_repairs.compile_gate(
+            result.encoded, [], compiled=False)
+        result.notes = result.notes.rstrip().rstrip(".") + (
+            f". The harness is UNCOMPILED: {unavailable}. Nothing has checked "
+            f"that these files build, so read them as generated source to "
+            f"review, not as a verified suite"
+        )
+        log(PHASE, f"compile check NOT ATTEMPTED: {unavailable}")
+        log(PHASE, result.notes)
+        return result
 
     if verify:
         ok, error = verify_build(repo)
@@ -2565,6 +2815,7 @@ def run_invariant_suite(
                 return failed
             result.testDir = str(dest)
             result.buildVerified = True
+            result.buildStatus = "verified"
             result.lostProperties = len(rejected)
             result.repairs = repairs
             result.compileGate = invariant_repairs.compile_gate(
@@ -2590,7 +2841,8 @@ def run_invariant_suite(
             return result
         result.buildVerified = True
         result.compileGate = invariant_repairs.compile_gate(
-            result.encoded, [], compiled=can_build(repo))
+            result.encoded, [], compiled=True)
+        result.buildStatus = "verified"
 
     log(PHASE, result.notes)
     return result

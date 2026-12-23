@@ -490,12 +490,19 @@ def test_auth_slither_gates_view_getters(tmp_path: Path) -> None:
     # slither's report goes to the file named by --json, not to stdout: under
     # `--json -` it folded its own diagnostics into the payload, so a crash
     # before the payload existed left both streams empty. (#3311)
+    # The `analyzed (N contracts)` line is how the multi-root sweep tells a
+    # project root that compiled from one that did not; without it the sweep
+    # correctly treats this as a root that produced nothing. (#3774)
     def fake_run(cmd, cwd=None, timeout=0, env=None, **kwargs):
         if "--json" in cmd:
             Path(cmd[cmd.index("--json") + 1]).write_text(slither_json)
-        return CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+        return CompletedProcess(
+            cmd, returncode=0, stdout=". analyzed (1 contracts)", stderr="")
 
-    with patch("audit_core.runner.run", side_effect=fake_run):
+    with patch("audit_core.runner.run", side_effect=fake_run), \
+         patch("audit_core.slither_multiroot.which", return_value=True), \
+         patch("audit_core.slither_multiroot.slither_compile_flags",
+               return_value=[]):
         entries = _auth_slither(tmp_path, [tmp_path])
     by_func = {e.function: e for e in entries}
     assert "getBalance" not in by_func            # view getter not flooded
@@ -718,10 +725,18 @@ def test_slither_upgradeability_errored_run_not_passed(tmp_path: Path) -> None:
 def test_slither_upgradeability_clean_run_passed(tmp_path: Path) -> None:
     # #1087: a genuine clean execution (both tools rc 0, no error markers) is
     # reported as passed.
-    def fake_run(cmd, cwd, timeout=0, env=None):
-        return CompletedProcess(cmd, returncode=0, stdout="INFO:Slither:0 results", stderr="")
+    def fake_run(cmd, cwd, timeout=0, env=None, **kwargs):
+        return CompletedProcess(
+            cmd, returncode=0,
+            stdout="INFO:Slither:0 results\n. analyzed (1 contracts)", stderr="")
 
+    # The detector run is a per-project-root sweep now (#3774), so it is the
+    # sweep's `run` that has to be stood in for as well.
     with patch(f"{_MOD}.which", side_effect=_only_slither), \
+         patch("audit_core.slither_multiroot.which", return_value=True), \
+         patch("audit_core.slither_multiroot.slither_compile_flags",
+               return_value=[]), \
+         patch("audit_core.slither_multiroot.run", side_effect=fake_run), \
          patch(f"{_MOD}.run", side_effect=fake_run):
         checks = check_upgradeability(
             tmp_path, skip_tools=False,
@@ -783,15 +798,19 @@ def test_two_step_role_accept_pending_owner_counts_as_accept(tmp_path: Path) -> 
 def test_collect_slither_lines_reads_stderr(tmp_path: Path) -> None:
     # #1918: slither logs its detector output to stderr (Python logging), so
     # findings must be collected from stderr, not only stdout.
-    def fake_run(cmd, cwd, timeout=0, env=None):
+    def fake_run(cmd, cwd, timeout=0, env=None, **kwargs):
         if cmd and cmd[0] == "slither" and "--detect" in cmd:
             return CompletedProcess(
-                cmd, returncode=0, stdout="",
+                cmd, returncode=0, stdout=". analyzed (1 contracts)",
                 stderr="Contract.foo() is missing a modifier",
             )
         return CompletedProcess(cmd, returncode=0, stdout="INFO:Slither:done", stderr="")
 
     with patch(f"{_MOD}.which", side_effect=_only_slither), \
+         patch("audit_core.slither_multiroot.which", return_value=True), \
+         patch("audit_core.slither_multiroot.slither_compile_flags",
+               return_value=[]), \
+         patch("audit_core.slither_multiroot.run", side_effect=fake_run), \
          patch(f"{_MOD}.run", side_effect=fake_run):
         checks = check_upgradeability(
             tmp_path, skip_tools=False,
@@ -2792,3 +2811,157 @@ class TestAnEmptySynthesisLeadsSaysWhy:
             [])
         assert "2 entry/entries" in note
         assert "wiring break" in note
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  #3697 / #3773 — 4A .sol selection: npm-scope trees, and the engagement
+#  scope Phase 0 established
+# ═══════════════════════════════════════════════════════════════════════
+
+from audit_core.phases.p4_manual_review.automated_review_prep import (  # noqa: E402
+    _is_excluded_sol,
+    _sol_files,
+)
+
+
+def test_npm_scope_dirs_are_not_first_party_sources(tmp_path: Path) -> None:
+    # #3697: `_SOL_EXCLUDE_DIRS` is a set of literal directory NAMES that knew
+    # only `lib`/`node_modules`, but an npm scope is a SHAPE. On an
+    # explorer-sourced target whose standard-json unpacks under its own import
+    # paths, 14 stock OpenZeppelin files reached review-prep.json as first-party
+    # source and 13 of its rows were anchored in them — a reviewer sent into
+    # battle-tested upstream library code.
+    _write(tmp_path / "contracts" / "VaultNFT" / "src" / "Vault.sol",
+           "contract Vault { function f() external { t.safeTransfer(a, b); } }")
+    _write(tmp_path / "contracts" / "VaultNFT" / "@openzeppelin" / "contracts"
+           / "token" / "ERC20.sol",
+           "contract ERC20 { function f() external { t.safeTransfer(a, b); } }")
+    _write(tmp_path / "contracts" / "VaultNFT" / "lib" / "dep" / "D.sol",
+           "contract D { function f() external { t.safeTransfer(a, b); } }")
+
+    assert [p.name for p in _sol_files(tmp_path, _sol_dirs(tmp_path))] == ["Vault.sol"]
+    assert [s.file for s in _scan_transfer_py(tmp_path, _sol_dirs(tmp_path))] == [
+        "contracts/VaultNFT/src/Vault.sol",
+    ]
+
+
+def test_npm_scope_is_a_component_not_a_prefix(tmp_path: Path) -> None:
+    # The predicate matches a whole path COMPONENT of the form `@name`: a bare
+    # `@` directory, a `@@doubled` one and a *file* merely named `@Weird.sol`
+    # are all first-party source and must survive. (#3697)
+    _write(tmp_path / "contracts" / "@" / "Odd.sol", "contract Odd {}")
+    _write(tmp_path / "contracts" / "@@doubled" / "Two.sol", "contract Two {}")
+    _write(tmp_path / "contracts" / "@Weird.sol", "contract Weird {}")
+    _write(tmp_path / "contracts" / "@uniswap" / "v3" / "Pool.sol",
+           "contract Pool {}")
+
+    kept = {str(p.relative_to(tmp_path)) for p in _sol_files(tmp_path,
+                                                             _sol_dirs(tmp_path))}
+    assert kept == {
+        "contracts/@/Odd.sol",
+        "contracts/@@doubled/Two.sol",
+        "contracts/@Weird.sol",
+    }
+
+
+def test_sol_selection_honours_scope_out_of_scope(tmp_path: Path) -> None:
+    # #3773: 4A walked `contracts/` under a directory-name heuristic and never
+    # consulted scope.json, so its file set could silently disagree with the
+    # scope Phase 0 established and the client signed off. 4B has resolved from
+    # `scope` since #2376; 4A took the same dict and used it only to choose the
+    # Soroban-vs-EVM path.
+    _write(tmp_path / "contracts" / "Vault.sol", "contract Vault {}")
+    _write(tmp_path / "contracts" / "Legacy.sol", "contract Legacy {}")
+    scope = {"outOfScope": ["contracts/Legacy.sol -- deprecated, not deployed"]}
+
+    assert [p.name for p in _sol_files(tmp_path, _sol_dirs(tmp_path), scope)] == [
+        "Vault.sol",
+    ]
+    # …and with no scope in hand the heuristic still decides, unchanged.
+    assert len(_sol_files(tmp_path, _sol_dirs(tmp_path))) == 2
+
+
+def test_sol_selection_honours_the_in_scope_allowlist(tmp_path: Path) -> None:
+    # An inScope list that names paths states the whole audited surface, so a
+    # file it does not name is not reviewed. (#3773)
+    _write(tmp_path / "contracts" / "Vault.sol", "contract Vault {}")
+    _write(tmp_path / "contracts" / "Other.sol", "contract Other {}")
+    scope = {"inScope": ["contracts/Vault.sol"]}
+    assert [p.name for p in _sol_files(tmp_path, _sol_dirs(tmp_path), scope)] == [
+        "Vault.sol",
+    ]
+
+
+def test_prose_in_scope_narrows_nothing_rather_than_blanking_review(
+    tmp_path: Path,
+) -> None:
+    # scope.json is untrusted upstream input. An engagement that writes its
+    # inScope as prose ("all contracts in the repo") names no path, so the
+    # allowlist rule must not fire: dropping every file would trade a leak for
+    # a blackout, and a blank 4A reads as a target with nothing to review.
+    # A non-dict scope is ignored for the same reason. (#3773, #3723)
+    _write(tmp_path / "contracts" / "Vault.sol", "contract Vault {}")
+    _write(tmp_path / "contracts" / "Other.sol", "contract Other {}")
+    for scope in ({"inScope": ["all contracts in the repo"]},
+                  {"inScope": ["Vault"]},          # a contract name, not a path
+                  {"inScope": [None, 7]},
+                  {},
+                  None):
+        assert len(_sol_files(tmp_path, _sol_dirs(tmp_path), scope)) == 2
+
+
+def test_auth_slither_results_honour_the_same_exclusions(tmp_path: Path) -> None:
+    # 4A.2 is the one 4A path that never applied `_is_excluded_sol`: slither is
+    # pointed at the whole project, and its elements went into authSurface
+    # unfiltered. It is also the PREFERRED path whenever slither is installed,
+    # so the vendored, mock and out-of-scope functions the fallback drops were
+    # carried on exactly the runs that used the better tool. (#3773)
+    slither_json = json.dumps({
+        "results": {"printers": [{"additional_fields": {"elements": [
+            {"name": "setFee", "modifiers": [{"name": "onlyOwner"}],
+             "state_variables_written": [{"name": "fee"}],
+             "source_mapping": {"filename_relative": "contracts/V.sol"},
+             "visibility": "external"},
+            {"name": "transferOwnership", "modifiers": [{"name": "onlyOwner"}],
+             "state_variables_written": [{"name": "_owner"}],
+             "source_mapping": {"filename_relative":
+                                "contracts/@openzeppelin/access/Ownable.sol"},
+             "visibility": "public"},
+            {"name": "mockSet", "modifiers": [{"name": "onlyOwner"}],
+             "state_variables_written": [{"name": "x"}],
+             "source_mapping": {"filename_relative":
+                                "contracts/test/MockVault.sol"},
+             "visibility": "external"},
+            {"name": "oldSet", "modifiers": [{"name": "onlyOwner"}],
+             "state_variables_written": [{"name": "y"}],
+             "source_mapping": {"filename_relative": "contracts/Legacy.sol"},
+             "visibility": "external"},
+        ]}}]},
+    })
+
+    def fake_run(cmd, cwd=None, timeout=0, env=None, **kwargs):
+        if "--json" in cmd:
+            Path(cmd[cmd.index("--json") + 1]).write_text(slither_json)
+        return CompletedProcess(
+            cmd, returncode=0, stdout=". analyzed (1 contracts)", stderr="")
+
+    scope = {"outOfScope": ["contracts/Legacy.sol"]}
+    with patch("audit_core.runner.run", side_effect=fake_run), \
+         patch("audit_core.slither_multiroot.which", return_value=True), \
+         patch("audit_core.slither_multiroot.slither_compile_flags",
+               return_value=[]):
+        entries = _auth_slither(tmp_path, [tmp_path], scope)
+    assert [e.function for e in entries] == ["setFee"]
+
+
+def test_is_excluded_sol_reports_each_reason(tmp_path: Path) -> None:
+    # The single decision point every 4A walker and rg post-filter shares.
+    repo = tmp_path
+    assert _is_excluded_sol(repo / "contracts" / "@openzeppelin" / "A.sol", repo)
+    assert _is_excluded_sol(repo / "contracts" / "lib" / "A.sol", repo)
+    assert _is_excluded_sol(repo / "contracts" / "MockA.sol", repo)
+    assert not _is_excluded_sol(repo / "contracts" / "A.sol", repo)
+    assert _is_excluded_sol(repo / "contracts" / "A.sol", repo,
+                            {"outOfScope": ["contracts/A.sol"]})
+    assert not _is_excluded_sol(repo / "contracts" / "A.sol", repo,
+                                {"outOfScope": ["contracts/B.sol"]})

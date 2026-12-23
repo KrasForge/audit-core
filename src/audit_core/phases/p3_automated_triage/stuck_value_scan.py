@@ -22,6 +22,7 @@ without the intent signal. Folds into triage. (#1980)
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from audit_core.logic import Datalog
@@ -132,6 +133,25 @@ def value_struct_names(text: str) -> set[str]:
         body = m.group(2)
         if _NUMERIC_MEMBER_RE.search(";" + body):
             out.add(m.group(1))
+    return out
+
+
+def value_struct_names_across(texts: Iterable[str]) -> set[str]:
+    """Union of :func:`value_struct_names` over a whole corpus. Pure.
+
+    A struct is a **type definition**, not a value-flow fact, and Solidity's
+    ubiquitous layout puts it in a different file from the mapping that uses it:
+    ``struct DepositInfo`` in ``IStakeManager.sol``, ``mapping(address =>
+    DepositInfo) private deposits`` in ``StakeManager.sol``. Resolving the value
+    type against the *declaring file alone* therefore made the ledger of the
+    ERC-4337 EntryPoint — its entire native-ETH accounting surface — invisible,
+    while the byte-identical contract with the struct inlined was seen. Callers
+    that hold the corpus resolve against this instead. (#3766)
+    """
+    out: set[str] = set()
+    for text in texts:
+        if isinstance(text, str):
+            out |= value_struct_names(text)
     return out
 
 
@@ -332,7 +352,9 @@ def _decl_line(text: str, contract: _Contract, name: str) -> int:
     return _line_of(text, contract.start)
 
 
-def value_holding_names(text: str) -> list[str]:
+def value_holding_names(
+    text: str, *, extra_structs: Iterable[str] = (),
+) -> list[str]:
     """Every value-holding state variable, selected by **type** alone.
 
     The whole value surface — including a plain per-holder ledger like
@@ -345,6 +367,11 @@ def value_holding_names(text: str) -> list[str]:
     the narrow set, so a contract whose entire value surface is a per-holder
     ledger reported "0 value node(s)" — a vacuous map that read as a clean
     survey. (#3306)
+
+    *extra_structs* are value-holding struct names resolved from OUTSIDE *text*
+    — a caller that holds the whole corpus passes
+    :func:`value_struct_names_across` so that a mapping to a struct declared in
+    an imported interface still resolves. (#3766)
     """
     # Contract scope only. The scalar pattern no longer demands a visibility
     # keyword (#3625), so a local `uint256 amount = x;` would otherwise read as
@@ -353,7 +380,7 @@ def value_holding_names(text: str) -> list[str]:
     scoped = blank_member_bodies(text)
     # Struct bodies are blanked by `blank_member_bodies`, so resolve the
     # struct-valued mappings against the ORIGINAL text. (#3626)
-    structs = value_struct_names(text)
+    structs = value_struct_names(text) | set(extra_structs)
     names: list[str] = []
     seen: set[str] = set()
     for rx in (_MAPPING_DECL_RE, _SCALAR_DECL_RE):
@@ -371,7 +398,9 @@ def value_holding_names(text: str) -> list[str]:
     return names
 
 
-def _candidate_names(text: str) -> list[str]:
+def _candidate_names(
+    text: str, *, extra_structs: Iterable[str] = (),
+) -> list[str]:
     """Value-holding state-variable names worth checking for a missing drain.
 
     A strict subset of :func:`value_holding_names`: the name filter keeps a
@@ -379,7 +408,10 @@ def _candidate_names(text: str) -> list[str]:
     *does* have a withdraw path and flagging it would be noise. Deliberate for
     this template — see ``_VALUE_NAME_RE``.
     """
-    return [n for n in value_holding_names(text) if _VALUE_NAME_RE.search(n)]
+    return [
+        n for n in value_holding_names(text, extra_structs=extra_structs)
+        if _VALUE_NAME_RE.search(n)
+    ]
 
 
 # The credited-but-no-drain decision is delegated to the shared negative-space
@@ -421,9 +453,16 @@ def find_stuck_value_issues(sources: list[tuple[str, str]]) -> list[StuckValueIs
         for contract in _contracts(text):
             by_name.setdefault(contract.name, contract)
 
+    # Struct types resolve against the whole corpus, not the contract body the
+    # candidate names are read from: `struct UserInfo` almost always lives in an
+    # interface or a types file, and resolving per body dropped every ledger
+    # written that way. (#3766)
+    corpus_structs = value_struct_names_across(t for _p, t in stripped)
+
     for path, text in stripped:
         for contract in _contracts(text):
-            names = _candidate_names(contract.body)
+            names = _candidate_names(
+                contract.body, extra_structs=corpus_structs)
             # Egress may live anywhere in the inheritance closure; an unrelated
             # contract that merely shares the file is not part of it. (#2575)
             scope = _related_text(contract.name, by_name) or contract.body

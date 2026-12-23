@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 from audit_core.artifact_io import write_text
@@ -1015,6 +1015,52 @@ def _aderyn_pragma_offenders(raw: str) -> list[str]:
     return offenders
 
 
+def _aderyn_src_dir(sol_files: list[str]) -> str:
+    """The root-relative directory to hand aderyn as ``--src``, or ``""``.
+
+    aderyn AUTO-DETECTS its source directory and prefers the Foundry `src/`
+    when one exists, whatever is in it. A Hardhat project keeps its Solidity in
+    `contracts/` and routinely also carries a `src/` of something else —
+    generated TypeScript typings, a frontend. aderyn then resolves `Source` to
+    that `src/`, finds no Solidity in it, evaluates the `-i` in-scope list
+    against an empty scope and exits with `No solidity files found in given
+    scope!`, having run 0 of its 88 detectors. Every root of the reported
+    monorepo is that shape: sources in `<root>/contracts/`, a `<root>/src/types`
+    of `.ts`, and 9 of 9 roots scanned nothing. (#3733)
+
+    The directory is DERIVED from the in-scope list rather than assumed, so a
+    Foundry root still gets `src` and a `contracts/`-layout root gets
+    `contracts`: it is the longest common parent of the files aderyn was asked
+    to report on. When that parent is the root itself — files at the top level,
+    or an in-scope set spanning several top-level directories — the answer is
+    `""` and the flag is omitted, because `--src .` would put every vendored
+    tree under `node_modules/` into the compilation unit. A target this cannot
+    resolve therefore degrades to aderyn's own auto-detection rather than to a
+    worse scan.
+    """
+    parents: list[tuple[str, ...]] = []
+    for f in sol_files:
+        if not f:
+            continue
+        p = PurePosixPath(str(f).replace("\\", "/"))
+        if p.is_absolute():
+            # A path that is not root-relative cannot say where the root's
+            # sources live; withhold rather than guess.
+            return ""
+        parents.append(p.parent.parts)
+    if not parents:
+        return ""
+    common = list(parents[0])
+    for other in parents[1:]:
+        keep = 0
+        while keep < len(common) and keep < len(other) and common[keep] == other[keep]:
+            keep += 1
+        common = common[:keep]
+        if not common:
+            return ""
+    return "/".join(common)
+
+
 def run_aderyn(
     repo: Path,
     sol_files: list[str] | None = None,
@@ -1065,6 +1111,7 @@ def run_aderyn(
     and the tree must stay clean when it is absent too. (#3708)
     """
     includes = [str(f) for f in (sol_files or []) if f]
+    src_dir = _aderyn_src_dir(includes)
     excludes: list[str] = []
     cmd = ["aderyn", "."]
     raw_json = ""
@@ -1074,6 +1121,13 @@ def run_aderyn(
 
         for _ in range(_ADERYN_MAX_PRAGMA_RETRIES + 1):
             cmd = ["aderyn", "."]
+            if src_dir:
+                # Where this root's in-scope sources actually live. aderyn's own
+                # auto-detection picks `src/` whenever one exists and scans
+                # nothing when that `src/` holds no Solidity; see
+                # `_aderyn_src_dir`. `-i` fragments stay ROOT-relative and still
+                # match with `--src` set. (#3733)
+                cmd += ["--src", src_dir]
             if includes:
                 # `-i` takes comma-delimited path fragments; a repo-relative
                 # file path is itself a valid fragment, so the in-scope set is
@@ -1539,6 +1593,39 @@ def _solhint_finding_from_msg(msg: dict, filepath: str) -> StaticAnalysisFinding
     )
 
 
+def _json_array_in(raw: str) -> list | None:
+    """The first top-level JSON ARRAY in *raw*, ignoring any preamble. (#3729)
+
+    solhint 6.x prints its self-update notice — "A new version of Solhint is
+    available: 6.2.4" — on **stdout**, ahead of the JSON body, so
+    ``json.loads(stdout)`` raised on the very first character and the parser
+    returned no findings. The run then recorded ``solhint: 0 findings`` while
+    its own raw log held hundreds of lint diagnostics, and the row's ``error``
+    field carried the dropped JSON verbatim. Nothing about the target caused
+    it: any host whose solhint is one release behind gets a silent zero.
+    The hardhat counterpart of this preamble already has a parser (#2282).
+    """
+    if not isinstance(raw, str):
+        # Callers hand this whatever a subprocess produced, including None.
+        return None
+    starts = [0]
+    # Only the first few candidates: a whole solhint payload holds thousands of
+    # `[`, and re-parsing 64 KB at each of them costs more than the findings are
+    # worth. A preamble is one or two lines of prose and the body starts at the
+    # first bracket after it.
+    at = raw.find("[")
+    while at >= 0 and len(starts) < 4:
+        starts.append(at)
+        at = raw.find("[", at + 1)
+    for start in starts:
+        try:
+            data = json.loads(raw[start:])
+        except (json.JSONDecodeError, TypeError):
+            continue
+        return data if isinstance(data, list) else None
+    return None
+
+
 def _parse_solhint_json(raw: str) -> list[StaticAnalysisFinding]:
     """Parse solhint ``--formatter json`` output.
 
@@ -1554,12 +1641,8 @@ def _parse_solhint_json(raw: str) -> list[StaticAnalysisFinding]:
       ``{filePath, messages: [{severity: <int>, ...}]}``.
     """
     findings: list[StaticAnalysisFinding] = []
-    try:
-        data = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
-        return findings
-
-    if not isinstance(data, list):
+    data = _json_array_in(raw)
+    if data is None:
         return findings
 
     for entry in data:
@@ -2834,10 +2917,78 @@ _C4UDIT_SEV_MAP: dict[str, str] = {
     "GAS": "Informational",
 }
 
+#: The format c4udit ACTUALLY prints. Its report is not a stream of tagged
+#: lines: it is an `Issues found:` section of c4-common-issues code headers,
+#: each governing an indented block of instances, and the instance rows use
+#: `::` between file and line and ` => ` before the offending source::
+#:
+#:     Issues found:
+#:      G001:
+#:       contracts/Timestamp.sol::366 => for (uint256 i = 0; i < howMany; i++) {
+#:
+#: `_C4UDIT_LINE_RE` above wants `[GAS] path:123 description` and matches none
+#: of it — wrong severity form (a bare `G001:` header, not a bracketed inline
+#: tag), wrong separator (`::`, not `:`) and a description behind ` => `. So a
+#: 10.5 KB report full of hits parsed to zero and the wrapper logged
+#: `c4udit: 0 findings` with `status: ok`: the only one of the nine analyzers
+#: whose failure on this target was indistinguishable from a clean scan. Same
+#: class as the taint_scan slither-data-dependency parser that matched a format
+#: slither never emits. The bracketed form is kept below in case some build
+#: emits it. (#3734)
+_C4UDIT_BLOCK_HEAD_RE = re.compile(r"^\s*(?P<code>[A-Z]\d{3}):\s*$")
+_C4UDIT_INSTANCE_RE = re.compile(
+    r"^\s+(?P<file>\S+)::(?P<line>\d+)\s*=>\s?(?P<code_line>.*)$"
+)
+
+#: c4-common-issues namespaces its codes by first letter: `G` gas optimization,
+#: `N` non-critical, `L` low risk. `M`/`H` are not in the catalogue c4udit
+#: implements but cost nothing to honour, and an unknown letter falls through to
+#: Informational rather than being dropped.
+_C4UDIT_CODE_SEV: dict[str, str] = {
+    "G": "Informational",
+    "N": "Informational",
+    "L": "Low",
+    "M": "Medium",
+    "H": "High",
+}
+
 
 def _parse_c4udit_text(raw: str) -> list[StaticAnalysisFinding]:
     """Parse c4udit text output into findings."""
     findings: list[StaticAnalysisFinding] = []
+
+    # The real grammar: a code header line, then its indented instance rows.
+    code = ""
+    for line in raw.splitlines():
+        head = _C4UDIT_BLOCK_HEAD_RE.match(line)
+        if head:
+            code = head.group("code")
+            continue
+        if not code:
+            continue
+        inst = _C4UDIT_INSTANCE_RE.match(line)
+        if not inst:
+            # A blank line ends the block; anything else non-indented does too.
+            if not line.strip():
+                code = ""
+            continue
+        canon_sev = _C4UDIT_CODE_SEV.get(code[0], "Informational")
+        # The plain-text report carries no issue title, only the offending
+        # source line, so the code is kept in the description as well as in the
+        # detector: a reader of `description` alone would otherwise see a bare
+        # `for (uint256 i = 0; …)` with nothing saying what is wrong with it.
+        snippet = inst.group("code_line").strip()
+        findings.append(StaticAnalysisFinding(
+            detector=f"c4udit-{code}",
+            severity=_normalize_severity("c4udit", canon_sev),
+            # #1030 traceability: keep c4udit's native code, not the bucket.
+            rawSeverity=code,
+            file=inst.group("file"),
+            line=int(inst.group("line")),
+            description=(f"{code}: {snippet}" if snippet else code)[:500],
+            confidence="",
+        ))
+
     for m in _C4UDIT_LINE_RE.finditer(raw):
         native_sev = m.group("sev")  # c4udit native tag: GAS / NC / LOW
         canon_sev = _C4UDIT_SEV_MAP.get(native_sev, "Informational")
@@ -3685,8 +3836,112 @@ _SOL_PROJECT_MANIFESTS: tuple[str, ...] = (
 )
 
 
+def _is_dependency_root(d: Path) -> bool:
+    """True when *d* is where a bare import like ``@openzeppelin/..`` resolves.
+
+    A block explorer's "download source" export carries no build manifest at
+    all: ``Vault/contracts/*.sol`` beside ``Vault/@openzeppelin/**``, one such
+    tree per deployed contract. solc resolves the bare import from the
+    directory that HOLDS the scope directory, so that directory is the project
+    root and nothing else in the tree says so. Requiring an actual ``.sol``
+    under the scope keeps an unrelated ``@types``-style directory from
+    promoting a directory to a root. (#3729)
+    """
+    try:
+        children = sorted(d.iterdir())
+    except OSError:
+        return False
+    for child in children:
+        if not child.is_dir():
+            continue
+        if child.name != "node_modules" and not child.name.startswith("@"):
+            continue
+        try:
+            next(iter(child.rglob("*.sol")))
+        except (StopIteration, OSError):
+            continue
+        return True
+    return False
+
+
+def _find_solidity_project_roots(repo: Path) -> list[Path]:
+    """EVERY independent Solidity project root under *repo*, shallowest first.
+
+    :func:`_find_solidity_project_root` answers "which ONE directory do the
+    analyzers run from", and on a staged multi-project engagement that question
+    has no single answer. The reported target holds 16 independent projects
+    under ``contracts/``, each with its own ``lib/`` or its own
+    ``@openzeppelin/`` copy. The singular helper returned the first of them, so
+    every solc-driven analyzer ran with ``cwd`` inside ONE tree: slither's file
+    list was the 6 files of ``contracts/Fountain``, and the other 15 trees —
+    the whole perps core and the whole liquid-staking system, 106 of 112
+    in-scope files — were never compiled. The artefact still read "9 tools, 887
+    findings", because the findings a single tree produces are plenty to look
+    like coverage. 5% of the target was analysed and nothing said so. (#3729)
+
+    A manifest is authoritative and stops the descent. A dependency-only root
+    (:func:`_is_dependency_root`) is a *candidate*: the walk continues below it
+    and the candidate is dropped if a manifest turns up underneath, so the
+    #3301 wrapper shape (``node_modules/`` at the handed-over root, the real
+    ``hardhat.config.js`` one level down in ``code/``) still resolves to
+    ``code/`` rather than to the wrapper.
+
+    A repo whose own root is a project root returns ``[repo]`` — the ordinary
+    single-project case, byte-identical to the previous behaviour, and a
+    monorepo with a root manifest is deliberately NOT split.
+    """
+    from collections import deque
+    skip = {"node_modules", "lib", "out", "artifacts", "cache", "target",
+            ".git", "forge-out", "audit-output"}
+    manifest_roots: list[Path] = []
+    candidates: list[Path] = []
+    queue: deque[tuple[Path, int]] = deque([(repo, 0)])
+    while queue:
+        d, depth = queue.popleft()
+        if any((d / m).exists() for m in _SOL_PROJECT_MANIFESTS):
+            manifest_roots.append(d)
+            continue
+        if _is_dependency_root(d):
+            candidates.append(d)
+        if depth < 3:
+            try:
+                for child in sorted(d.iterdir()):
+                    if child.is_dir() and child.name not in skip \
+                            and not child.name.startswith(".") \
+                            and not child.name.startswith("@"):
+                        queue.append((child, depth + 1))
+            except OSError:
+                continue
+    roots = list(manifest_roots)
+    for cand in candidates:
+        # A manifest anywhere below the candidate is the better answer, and a
+        # candidate below another candidate is the same project seen twice.
+        if any(_is_under(r, cand) for r in manifest_roots):
+            continue
+        if any(other != cand and _is_under(cand, other) for other in candidates):
+            continue
+        roots.append(cand)
+    roots.sort(key=lambda r: (len(r.parts), str(r)))
+    return roots
+
+
+def _is_under(child: Path, parent: Path) -> bool:
+    """Whether *child* is *parent* or lies beneath it. Pure."""
+    try:
+        child.relative_to(parent)
+    except ValueError:
+        return False
+    return True
+
+
 def _find_solidity_project_root(repo: Path) -> Path:
-    """Deepest-but-shallowest directory under *repo* holding a Solidity manifest.
+    """The ONE project root under *repo*, for a caller that can only take one.
+
+    Prefer a manifest root over a dependency-only one, which keeps this
+    identical to the breadth-first "shallowest manifest wins" answer it has
+    returned since #3301. Callers that can cover several roots should use
+    :func:`_find_solidity_project_roots` instead — see there for what the
+    single answer costs on a multi-project repo. (#3729)
 
     The Solidity counterpart of :func:`_find_cargo_workspace_root`, and the fix
     for the same nested-root defect on the EVM side (#3301). Every Solidity
@@ -3705,23 +3960,11 @@ def _find_solidity_project_root(repo: Path) -> Path:
     Breadth-first so the shallowest project root wins, capped at depth 3, and
     vendored/build directories are never descended into. Falls back to *repo*.
     """
-    from collections import deque
-    skip = {"node_modules", "lib", "out", "artifacts", "cache", "target",
-            ".git", "forge-out", "audit-output"}
-    queue: deque[tuple[Path, int]] = deque([(repo, 0)])
-    while queue:
-        d, depth = queue.popleft()
-        if any((d / m).exists() for m in _SOL_PROJECT_MANIFESTS):
-            return d
-        if depth < 3:
-            try:
-                for child in sorted(d.iterdir()):
-                    if child.is_dir() and child.name not in skip \
-                            and not child.name.startswith("."):
-                        queue.append((child, depth + 1))
-            except OSError:
-                continue
-    return repo
+    roots = _find_solidity_project_roots(repo)
+    for root in roots:
+        if any((root / m).exists() for m in _SOL_PROJECT_MANIFESTS):
+            return root
+    return roots[0] if roots else repo
 
 
 def _rebase_paths(rel_files: list[str], repo: Path, root: Path) -> list[str]:
@@ -3741,6 +3984,199 @@ def _rebase_paths(rel_files: list[str], repo: Path, root: Path) -> list[str]:
         except ValueError:
             out.append(f)
     return out
+
+
+def _root_label(repo: Path, root: Path) -> str:
+    """*root* named the way the repo names it — ``.`` for the repo itself."""
+    try:
+        rel = root.resolve().relative_to(repo.resolve())
+    except ValueError:
+        return str(root)
+    return rel.as_posix() or "."
+
+
+def _partition_by_root(
+    rel_files: list[str], repo: Path, roots: list[Path],
+) -> list[tuple[Path, list[str]]]:
+    """Split *rel_files* into one bucket per owning project root. (#3729)
+
+    The deepest root that contains a file owns it; a file under no root falls
+    back to *repo*, which is where the analyzers ran before roots existed. A
+    root with no in-scope file of its own gets no bucket — running nine
+    analyzers over a tree the engagement did not scope costs minutes and
+    produces only findings the scope filter then drops.
+
+    With a single root this returns exactly one bucket holding every file, so
+    the ordinary single-project target keeps the previous behaviour, including
+    the empty-file-list case (a bytecode-only engagement still gets its one
+    run).
+    """
+    ordered = sorted(roots, key=lambda r: (-len(r.parts), str(r)))
+    buckets: dict[Path, list[str]] = {r: [] for r in roots}
+    unowned: list[str] = []
+    for rel in rel_files:
+        target = (repo / rel).resolve()
+        for root in ordered:
+            if _is_under(target, root.resolve()):
+                buckets[root].append(rel)
+                break
+        else:
+            unowned.append(rel)
+    out = [(root, files) for root, files in buckets.items() if files]
+    if unowned:
+        existing = dict(out)
+        if repo in existing:
+            existing[repo].extend(unowned)
+        else:
+            out.append((repo, unowned))
+    if not out:
+        # Nothing in scope to partition: keep one run from the single root the
+        # pass would have used anyway, so an address-only target is unchanged.
+        return [(roots[0] if roots else repo, [])]
+    return sorted(out, key=lambda item: (len(item[0].parts), str(item[0])))
+
+
+def _rebase_filters(filters: list[str], repo: Path, root: Path) -> list[str]:
+    """Re-express repo-relative ``--filter-paths`` entries against *root*.
+
+    ``anchored_filters`` prefixes each entry with the directory the tool runs
+    from (#3576), and the entries come from ``scope.outOfScope``, which is
+    repo-relative — so under a nested root the regex read
+    ``<repo>/contracts/Fountain/(?:.*/)?contracts/Fountain/lib/…``, with the
+    tree named twice, and matched nothing. That merely under-excluded while one
+    root ran; once every root runs, an unmatched filter means each tree's
+    vendored ``lib/`` and ``@openzeppelin/`` come back as findings. An entry
+    that does not point into *root* is kept verbatim: a bare ``test/`` still has
+    to apply, and an entry naming a different tree simply never matches. (#3729)
+    """
+    if root == repo:
+        return list(filters)
+    try:
+        prefix = root.resolve().relative_to(repo.resolve()).as_posix()
+    except ValueError:
+        return list(filters)
+    out: list[str] = []
+    for f in filters:
+        if not f or f.startswith("/"):
+            out.append(f)
+            continue
+        if f.startswith(prefix + "/"):
+            rest = f[len(prefix) + 1:]
+            if rest:
+                out.append(rest)
+            continue
+        out.append(f)
+    return out
+
+
+def _anchor_run_paths(run: StaticAnalysisRun, repo: Path, root: Path) -> None:
+    """Rewrite a run's finding paths from *root*-relative to repo-relative.
+
+    A tool that ran inside ``contracts/Perps_Vault`` reports
+    ``contracts/core/Vault.sol``. Every consumer downstream — the scope filter
+    in ``_sa_merge.drop_out_of_scope_findings``, the triage queue, the p4 review
+    lanes — resolves a finding's ``file`` against the REPO root, so an
+    unanchored path names a file that does not exist, and across 16 trees
+    several of those paths collide with each other. Anchoring is what makes a
+    per-root run mergeable at all. (#3729)
+
+    Existence decides, rather than a prefix test: a tool that already emitted a
+    repo-relative or absolute path keeps it.
+    """
+    if root == repo:
+        return
+    try:
+        prefix = root.resolve().relative_to(repo.resolve())
+    except ValueError:
+        return
+    for f in run.findings:
+        path = (f.file or "").strip()
+        if not path:
+            continue
+        if path.startswith("/"):
+            try:
+                f.file = Path(path).resolve().relative_to(repo.resolve()).as_posix()
+            except ValueError:
+                pass
+            continue
+        if (root / path).exists():
+            f.file = (prefix / path).as_posix()
+        elif not (repo / path).exists():
+            f.file = (prefix / path).as_posix()
+
+
+def _merge_runs_by_root(
+    rooted: list[tuple[str, StaticAnalysisRun]], root_count: int,
+) -> list[StaticAnalysisRun]:
+    """Fold one run per (tool, root) into one run per tool. (#3729)
+
+    ``_sa_merge.merge_runs`` keys ``static-analysis.json``'s rows by ``tool``,
+    so handing it 16 rows called ``slither`` would keep the LAST one and discard
+    the other 15 — the same silent coverage loss, one layer down. Merging here
+    keeps every finding and keeps the honest verdict with it: a tool that
+    errored on any root has partial coverage, which is ``error`` (degraded), not
+    ``ok``. Which roots failed is named in ``coverageLimitation``, because "8 of
+    16 project roots compiled" is the number a reader needs and no other field
+    carries it.
+    """
+    order: list[str] = []
+    groups: dict[str, list[tuple[str, StaticAnalysisRun]]] = {}
+    for label, row in rooted:
+        if row.tool not in groups:
+            order.append(row.tool)
+            groups[row.tool] = []
+        groups[row.tool].append((label, row))
+
+    merged: list[StaticAnalysisRun] = []
+    for tool in order:
+        rows = groups[tool]
+        if root_count <= 1 and len(rows) == 1:
+            merged.append(rows[0][1])
+            continue
+        first = rows[0][1]
+        out = StaticAnalysisRun(
+            tool=tool,
+            command=first.command,
+            pathFilters=list(first.pathFilters),
+            findings=[f for _, r in rows for f in r.findings],
+        )
+        codes = [r.returnCode for _, r in rows if r.returnCode]
+        out.returnCode = codes[0] if codes else first.returnCode
+        statuses = {r.status for _, r in rows}
+        out.status = (
+            "error" if "error" in statuses
+            else "skipped" if statuses == {"skipped"}
+            else "ok"
+        )
+        out.error = "; ".join(
+            f"[{label}] {r.error.strip()}" for label, r in rows if r.error.strip()
+        )[:2000]
+        out.skippedReason = "; ".join(
+            f"[{label}] {r.skippedReason.strip()}"
+            for label, r in rows if r.skippedReason.strip()
+        )[:2000]
+        counted = [r.analysedTargets for _, r in rows if r.analysedTargets is not None]
+        totals = [r.totalTargets for _, r in rows if r.totalTargets is not None]
+        out.analysedTargets = sum(counted) if counted else None
+        out.totalTargets = sum(totals) if totals else None
+        ok_roots = [label for label, r in rows if r.status == "ok"]
+        limits = [
+            f"[{label}] {r.coverageLimitation.strip()}"
+            for label, r in rows if r.coverageLimitation.strip()
+        ]
+        note = (
+            f"Multi-project repo: this tool ran once per Solidity project root, "
+            f"{len(ok_roots)} of {len(rows)} root(s) completed"
+        )
+        if len(ok_roots) < len(rows):
+            failed = [label for label, r in rows if r.status != "ok"]
+            note += (
+                f". No detector ran over {', '.join(failed[:8])}, so those "
+                f"root(s) are UNDECIDED rather than clean"
+            )
+        out.coverageLimitation = ". ".join([note, *limits])[:4000]
+        merged.append(out)
+    return merged
 
 
 def run_semgrep_rust(
@@ -4951,81 +5387,126 @@ def run_standard_static_analyzers(
         # root, so they see the build config and can resolve remappings. Mirrors
         # the Soroban branch's ``cargo_root``; see _find_solidity_project_root
         # for why a silent 0-finding run was the alternative. (#3301)
-        sol_root = _find_solidity_project_root(repo)
-        if sol_root != repo:
-            _log(f"detected Solidity project root: {sol_root}")
-        # ``sol_files`` are relative to *repo*; the file-list tools run with
-        # cwd=sol_root, so rebase them or every path argument misses.
-        sol_files_rooted = _rebase_paths(sol_files, repo, sol_root)
-
-        # Layer 1: general-purpose
-        if which("slither"):
-            runs.append(run_slither(sol_root, path_filters, output_dir=output_dir, scope=scope))
-        else:
-            _log("slither not found, skipping")
-
-        if which("aderyn"):
-            runs.append(run_aderyn(sol_root, sol_files_rooted, output_dir=output_dir))
-        else:
-            _log("aderyn not found, skipping")
-
-        if which("wake"):
-            runs.append(run_wake(sol_root, sol_files_rooted, output_dir=output_dir))
-        else:
-            _log("wake not found, skipping")
-
-        if which("solhint"):
-            runs.append(run_solhint(sol_root, sol_files_rooted, output_dir=output_dir))
-        else:
-            _log("solhint not found, skipping")
-
-        # Layer 3: research / specialized
         #
-        # mythril is NOT run here. It is symbolic execution — minutes per
-        # contract against seconds for everything above, and self-capped at 10
-        # targets because it cannot cover a codebase — so bundling it made this
-        # whole pass as slow as its slowest member and pushed it past the MCP
-        # foreground limit, delaying the fast analyzers triage actually keys
-        # off. It is its own registered p3 pass now: `mythril_analysis` /
-        # `audit-core mythril-analysis`, folding into the same
-        # static-analysis.json. Still ledger-tracked, so it cannot silently sit
-        # out — only deliberately deferred. (#3334)
+        # Once per root, not once in total. A staged multi-project engagement
+        # has one root PER DEPLOYED CONTRACT — 16 of them on the target that
+        # reported this — and taking the first meant every analyzer ran inside
+        # one tree while the artefact reported "9 tools, 887 findings". 106 of
+        # 112 in-scope files were never compiled, and no field said so. (#3729)
+        sol_roots = _find_solidity_project_roots(repo) or [repo]
+        buckets = _partition_by_root(sol_files, repo, sol_roots)
+        for sol_root, bucket_files in buckets:
+            if sol_root != repo:
+                _log(
+                    f"detected Solidity project root: {sol_root} "
+                    f"({len(bucket_files)} in-scope .sol)"
+                )
+        if len(buckets) > 1:
+            _log(
+                f"multi-project repo: {len(buckets)} Solidity project roots, "
+                f"running every analyzer once per root"
+            )
+        # The per-root raw logs overwrite each other under one `raw/` name, so
+        # the roster of what was actually analysed is written where a reader
+        # looking at those logs will find it.
+        save_raw(output_dir, "solidity-project-roots", "\n".join(
+            f"{_root_label(repo, r)}\t{len(files)} in-scope .sol"
+            for r, files in buckets
+        ) or "(none)")
 
-        # Layer 2: competition / specialised
-        if which("4naly3er"):
-            runs.append(run_4naly3er(
-                sol_root, sol_files_rooted, output_dir=output_dir))
-        else:
-            _log("4naly3er not found, skipping")
+        rooted_runs: list[tuple[str, StaticAnalysisRun]] = []
+        for index, (sol_root, bucket_files) in enumerate(buckets):
+            label = _root_label(repo, sol_root)
+            first_root = index == 0
+            # ``sol_files`` are relative to *repo*; the file-list tools run with
+            # cwd=sol_root, so rebase them or every path argument misses.
+            sol_files_rooted = _rebase_paths(bucket_files, repo, sol_root)
+            root_filters = _rebase_filters(path_filters, repo, sol_root)
+            root_runs: list[StaticAnalysisRun] = []
 
-        if which("c4udit"):
-            runs.append(run_c4udit(
-                sol_root, sol_files_rooted, output_dir=output_dir))
-        else:
-            _log("c4udit not found, skipping")
+            # Layer 1: general-purpose
+            if which("slither"):
+                root_runs.append(run_slither(
+                    sol_root, root_filters, output_dir=output_dir, scope=scope))
+            elif first_root:
+                _log("slither not found, skipping")
 
-        if which("pyrometer"):
-            runs.append(run_pyrometer(sol_root, sol_files_rooted, output_dir=output_dir))
-        else:
-            _log("pyrometer not found, skipping")
+            if which("aderyn"):
+                root_runs.append(run_aderyn(
+                    sol_root, sol_files_rooted, output_dir=output_dir))
+            elif first_root:
+                _log("aderyn not found, skipping")
 
-        # Slitherin runs as a slither plugin — need slither present
-        if which("slither"):
-            runs.append(run_slitherin(sol_root, path_filters, output_dir=output_dir))
+            if which("wake"):
+                root_runs.append(run_wake(
+                    sol_root, sol_files_rooted, output_dir=output_dir))
+            elif first_root:
+                _log("wake not found, skipping")
 
-        # AI-native analyzers
-        if which("olympix"):
-            runs.append(run_olympix(sol_root, output_dir=output_dir))
-        else:
-            _log("olympix not found, skipping")
+            if which("solhint"):
+                root_runs.append(run_solhint(
+                    sol_root, sol_files_rooted, output_dir=output_dir))
+            elif first_root:
+                _log("solhint not found, skipping")
 
-        # Layer 4: meta-frameworks
-        if which("semgrep"):
-            runs.append(run_semgrep(sol_root, output_dir=output_dir, scope=scope))
-            custom_rule_sets.append("p/smart-contracts")
-        else:
-            _log("semgrep not found, skipping")
+            # Layer 3: research / specialized
+            #
+            # mythril is NOT run here. It is symbolic execution — minutes per
+            # contract against seconds for everything above, and self-capped at
+            # 10 targets because it cannot cover a codebase — so bundling it
+            # made this whole pass as slow as its slowest member and pushed it
+            # past the MCP foreground limit, delaying the fast analyzers triage
+            # actually keys off. It is its own registered p3 pass now:
+            # `mythril_analysis` / `audit-core mythril-analysis`, folding into
+            # the same static-analysis.json. Still ledger-tracked, so it cannot
+            # silently sit out — only deliberately deferred. (#3334)
 
+            # Layer 2: competition / specialised
+            if which("4naly3er"):
+                root_runs.append(run_4naly3er(
+                    sol_root, sol_files_rooted, output_dir=output_dir))
+            elif first_root:
+                _log("4naly3er not found, skipping")
+
+            if which("c4udit"):
+                root_runs.append(run_c4udit(
+                    sol_root, sol_files_rooted, output_dir=output_dir))
+            elif first_root:
+                _log("c4udit not found, skipping")
+
+            if which("pyrometer"):
+                root_runs.append(run_pyrometer(
+                    sol_root, sol_files_rooted, output_dir=output_dir))
+            elif first_root:
+                _log("pyrometer not found, skipping")
+
+            # Slitherin runs as a slither plugin — need slither present
+            if which("slither"):
+                root_runs.append(run_slitherin(
+                    sol_root, root_filters, output_dir=output_dir))
+
+            # AI-native analyzers
+            if which("olympix"):
+                root_runs.append(run_olympix(sol_root, output_dir=output_dir))
+            elif first_root:
+                _log("olympix not found, skipping")
+
+            # Layer 4: meta-frameworks
+            if which("semgrep"):
+                root_runs.append(run_semgrep(
+                    sol_root, output_dir=output_dir, scope=scope))
+                if "p/smart-contracts" not in custom_rule_sets:
+                    custom_rule_sets.append("p/smart-contracts")
+            elif first_root:
+                _log("semgrep not found, skipping")
+
+            for row in root_runs:
+                # Anchor before merging: a finding the tool reported as
+                # `src/Vault.sol` names a different file in each of 16 trees.
+                _anchor_run_paths(row, repo, sol_root)
+                rooted_runs.append((label, row))
+
+        runs.extend(_merge_runs_by_root(rooted_runs, len(buckets)))
     # ── normalize wrapped-tool lints into the code-hygiene class (#1592) ──
     # Route the already-produced Slither / Solhint / SMTChecker hygiene lints
     # (dead-code, unused-*, events-*, deprecated-standards, assert targets, style
