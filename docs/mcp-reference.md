@@ -334,7 +334,7 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `add_untested_invariant` | 4C: Record an untested invariant, writes `untested-invariants.json`. Carry `expression` when you can: it is the only form Phase 5 can fuzz |
 | `prepare_untested_invariant_expressions` | 4C: Prepare expression-authoring tasks for the invariants a review lane recorded (prepare step) |
 | `apply_untested_invariant_expressions` | 4C: Apply proposed expressions onto `untested-invariants.json` (apply step) |
-| `promote_to_exploit_candidate` | 4C: Promote a finding to exploit candidate, writes `exploit-candidates.json`. `pocPath` binds a PoC you wrote yourself, anywhere in the target's test tree |
+| `promote_to_exploit_candidate` | 4C: Promote a finding to exploit candidate, writes `exploit-candidates.json`. `pocPath` binds a PoC you wrote yourself, anywhere in the target's test tree. `bugCondition` lets `exploit_prep` search for the triggering input |
 | `surface_sweep` | 4: Enumerate every downstream consequence of each attacker-controlled / privileged entrypoint |
 | `lane_briefing` | 4: Per-lane briefing derived from this target's source, with the `file:line` that produced each lead |
 | `lane_convergence` | 4: Cluster findings that several lanes reached independently, so convergence is visible |

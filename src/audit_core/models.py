@@ -5126,6 +5126,11 @@ class ExploitCandidate:
     trustedAdmin: bool = False
     #: A ``validation_gate`` carve-out, for a finding with no exploit to run.
     nonExploit: dict = field(default_factory=dict)
+    #: The reviewer's bug condition, and what the search for an input made of it:
+    #: ``status`` (solved | not-found | undecided | skipped), ``reason``, ``call``,
+    #: ``inputs``. Only a call that ``forge`` replayed is ``solved``.
+    bugCondition: dict = field(default_factory=dict)
+    solvedInput: dict = field(default_factory=dict)
     economicsTemplate: EconomicsTemplate = field(default_factory=EconomicsTemplate)
     # Phase 4 → Phase 6 promotion annotations (from exploit-candidates.json).
     # ``promoted`` marks a candidate the auditor explicitly promoted; the
@@ -7790,6 +7795,10 @@ class ReviewExploitCandidate:
     pocPath: str = ""
     trustedAdmin: bool = False
     nonExploit: dict = field(default_factory=dict)
+    #: What is true once the bug has happened, for exploit prep to find an input for:
+    #: ``contract``, ``function``, ``condition``, and optionally ``deploy``, ``setup`` and
+    #: ``imports``. See :mod:`audit_core.symbolic_poc`.
+    bugCondition: dict = field(default_factory=dict)
 
 
 @dataclass

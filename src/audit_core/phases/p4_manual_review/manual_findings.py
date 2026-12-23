@@ -747,6 +747,7 @@ def _promote_to_exploit_candidate_locked(
     pocPath: str | None = None,
     trustedAdmin: bool | None = None,
     nonExploit: dict | None = None,
+    bugCondition: dict | None = None,
 ) -> ReviewExploitCandidates:
     """Append an exploit candidate to ``exploit-candidates.json``.
 
@@ -765,7 +766,13 @@ def _promote_to_exploit_candidate_locked(
         "pocPath": pocPath,
         "trustedAdmin": trustedAdmin,
         "nonExploit": nonExploit,
+        "bugCondition": bugCondition,
     }
+    if bugCondition:
+        from audit_core.symbolic_poc import condition_error
+
+        if problem := condition_error(bugCondition):
+            raise ValueError(f"bugCondition: {problem}")
     if nonExploit:
         # Refused here, where the author can fix it, and not two phases later.
         from audit_core.validation_gate import carve_out_error

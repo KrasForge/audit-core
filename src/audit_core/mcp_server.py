@@ -4388,6 +4388,7 @@ async def promote_to_exploit_candidate(
     pocPath: str | None = None,
     trustedAdmin: bool | None = None,
     nonExploit: dict | None = None,
+    bugCondition: dict | None = None,
     lane_shard: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
@@ -4406,6 +4407,13 @@ async def promote_to_exploit_candidate(
     to run: {"category": "informational" | "qa_gas" | "trusted_admin_design",
     "reason": ..., "demonstration": ...}. Without a passing PoC or a valid carve-out
     a finding stays in `unproven`.
+
+    bugCondition lets exploit_prep search for the triggering input with Halmos:
+    {"contract": "Vault", "function": "withdraw", "condition": a Solidity expression
+    over `target` that is true once the bug has happened}. Optional: "deploy", the
+    expression that creates the target; "setup", statements to run after it; "imports",
+    lines they need. The search covers one call by `attacker`, an address with no role,
+    which the condition and the setup can name.
 
     Under `lane_shard`, `findingId` may be the shard-local key (`L-002`) of a
     finding the same lane recorded: the global id does not exist until
@@ -4431,6 +4439,7 @@ async def promote_to_exploit_candidate(
         pocPath=pocPath,
         trustedAdmin=trustedAdmin,
         nonExploit=nonExploit,
+        bugCondition=bugCondition,
     )
     return await _recorded(
         p4 / "exploit-candidates.json", result.to_dict(), lane_shard, ctx)

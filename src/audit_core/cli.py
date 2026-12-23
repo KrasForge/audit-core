@@ -8226,6 +8226,7 @@ def _cmd_promote_candidate(args: argparse.Namespace) -> None:
         pocPath=getattr(args, "poc_path", None),
         trustedAdmin=args.trusted_admin,
         nonExploit=args.non_exploit,
+        bugCondition=args.bug_condition,
     )
     _emit_recorded(p4 / "exploit-candidates.json", result.to_dict(), lane=lane_shard,
                    markdown=getattr(args, "markdown", False))
@@ -13347,6 +13348,13 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help='JSON carve-out for a finding with no exploit to run: '
              '{"category": "informational|qa_gas|trusted_admin_design", '
              '"reason": "...", "demonstration": "..."}',
+    )
+    p_pc.add_argument(
+        "--bug-condition", type=json.loads, default=None, dest="bug_condition",
+        help='JSON that exploit-prep uses to search for a triggering input: '
+             '{"contract": "Vault", "function": "withdraw", '
+             '"condition": "target.debt() > target.assets()"}; optional: '
+             '"deploy", "setup", "imports"',
     )
     p_pc.add_argument(
         "--markdown", dest="markdown_local", action="store_true",

@@ -30,7 +30,7 @@ the `unknown` residue *is* a smaller, sharper manual queue.
 | `monitor_compile.py` | I2 | Lowers a pattern to a Forta / Defender / Tenderly config, under graceful degradation. |
 | `invariant_monitor.py` | I3 | Lowers a p2 / F3 / G4 invariant `P` to a per-block monitor firing on `¬P`. |
 | `exploit_monitor.py` | I4 | Lowers a p6 PoC / H2 counterexample sequence to a correlated CEP detection pattern. |
-| `symbolic_poc.py` | J1 | Directed symbolic PoC-input synthesis. Halmos solves `!bug_condition` for the triggering calldata, then seeds p6. |
+| `symbolic_poc.py` | J1 | Finds the input that triggers a suspected bug. A promoted finding states its `bugCondition`, Halmos searches for the call that reaches it, and `forge` replays that call before `exploit_prep` puts it in the scaffold. |
 | `concolic.py` | J2 | Concolic coverage extension: on a plateau, solves each blocking branch (interval fragment, else halmos/hevm) into a fuzz seed. |
 | `reaudit_seam.py` | D4 | The incremental re-audit seam: diff, then invalidated facts, then invalidated derivations, then finding delta. The sound passes re-derive through it. |
 | `reaudit_equivalence.py` | D5 | The reproducibility gate: the incremental delta equals a from-scratch recompute, set-for-set. |
