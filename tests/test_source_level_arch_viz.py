@@ -1507,8 +1507,11 @@ class TestPerFileToolDiagnosticsAndSkipNotes:
             assert binary in result.notes
         assert "not found on PATH" in result.notes
 
+    @patch("audit_core.runner.which", return_value=None)
     @patch(f"{_MOD}.which", return_value=False)
-    def test_skip_note_is_replaced_not_stacked_on_rerun(self, mock_which, tmp_path):
+    def test_skip_note_is_replaced_not_stacked_on_rerun(
+        self, mock_which, mock_runner_which, tmp_path,
+    ):
         # notes is carried forward by merge_visualizations, so appending
         # unconditionally would stack an identical line per re-run. (#3250)
         _make_sol(tmp_path, "src/Vault.sol")
