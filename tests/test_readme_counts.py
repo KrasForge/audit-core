@@ -86,6 +86,32 @@ def test_tool_surface_doc_counts_match_source() -> None:
     )
 
 
+def test_no_document_states_another_total() -> None:
+    """Each pinned file above was added after it had drifted. Three others still
+    said 249 tools, one of them twenty lines below a correct 276."""
+    import re
+
+    totals = {"tools": _mcp_tool_count(), "sub": _cli_subcommand_count()}
+    said = re.compile(r"\b(\d{3}) (?:core )?(?:(?:MCP )?(tools)|(?:CLI )?(sub)c(?:ommand|md)s)\b")
+    wrong = [
+        f"{path.relative_to(_ROOT)}: {m.group(0)}"
+        for path in [_README, _AGENTS, _ROOT / "CLAUDE.md", *sorted((_ROOT / "docs").rglob("*.md"))]
+        for m in said.finditer(path.read_text(encoding="utf-8"))
+        if int(m.group(1)) != totals[m.group(2) or m.group(3)]]
+    assert not wrong, f"stale totals, the live ones are {totals}: {wrong}"
+
+
+def test_no_document_places_a_pack_in_this_repository() -> None:
+    from audit_core.pack_api import KNOWN_PACKS
+
+    names = "|".join(["<pack>", *KNOWN_PACKS])
+    import re
+
+    wrong = [str(path.relative_to(_ROOT)) for path in sorted((_ROOT / "docs").rglob("*.md"))
+             if re.search(rf"src/audit_core/(?:{names})/", path.read_text(encoding="utf-8"))]
+    assert not wrong, f"the packs ship from audit-packs: {wrong}"
+
+
 # ── per-group tables in the MCP reference (#2662, #2663, #2699, #2704) ──────
 # The headline "N MCP tools" was pinned, but the per-phase section headers and
 # the `p3-scan:*` sub-group lists were not — so docs/mcp-reference.md carried a

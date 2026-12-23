@@ -433,7 +433,7 @@ model), always opt-in and skipped with a `skippedReason` when the key is absent.
 **CLI or MCP: which do I use?**
 Same pipeline, two front-ends. The **CLI** (`audit-core`, 275 subcommands) is for
 scripting and the automated sweep (`audit-core run`). The **MCP server**
-(`audit-core-mcp`, 249 tools) is for driving from an LLM agent like Claude Code,
+(`audit-core-mcp`, 276 tools) is for driving from an LLM agent like Claude Code,
 which sequences tools and reads artifacts. In Claude Code you drive the MCP
 surface through slash commands ([Claude Code](claude-code.md)).
 

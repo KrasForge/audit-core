@@ -28,7 +28,7 @@ exposing a family of `<pack>-*` CLI subcommands:
 
 ## The engine + packs model
 
-Every pack is built from the same seams, so all 11 share a **common verb vocabulary**.
+Every pack is built from the same seams, so all 12 share a **common verb vocabulary**.
 Learn it once and it transfers across ecosystems.
 
 | Verb | Phase | What it does |
@@ -48,7 +48,7 @@ Learn it once and it transfers across ecosystems.
 On top of that core, each pack registers wrapped external tools as their own verbs,
 such as `solana-sec3`, `cairo-caracal` and `ton-misti`, plus any pack-specific interface
 parser (`soroban-spec`, `stylus-abi`, `cardano-blueprint`, …). The pack surface is
-about 14 verbs per pack, roughly 150 across all 11.
+about 14 verbs per pack, roughly 150 across all 12.
 
 Two invariants hold everywhere:
 

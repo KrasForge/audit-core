@@ -1,12 +1,11 @@
 ---
 name: add-pack
-description: Use when adding a new non-EVM ecosystem / language pack (Rust/Move/Cairo/Sway/Aiken/FunC/…) to audit-core — the `src/audit_core/<pack>/` module layout, the single `register(subparsers)` that adds `<pack>-*` subcommands, the graceful-degradation tool wrappers, and the `pack_bridge` that folds `<pack>-detect` findings into the shared p7–p10 severity → report → remediate → monitor pipeline.
+description: Use when adding a new non-EVM ecosystem / language pack (Rust/Move/Cairo/Sway/Aiken/FunC/…) to audit-core — the `active/<pack>/` module layout, the single `register(subparsers)` that adds `<pack>-*` subcommands, the graceful-degradation tool wrappers, and the `pack_bridge` that folds `<pack>-detect` findings into the shared p7–p10 severity → report → remediate → monitor pipeline.
 ---
 
 # Add an ecosystem pack
 
-> **Packs live in the `audit-packs` repository, not here.** Work there: below, read `src/audit_core/<pack>/` as
-> `active/<pack>/`. Describe the pack in `audit_packs/registry.py`, add its `audit_core.packs` entry point, and run
+> **Packs live in the `audit-packs` repository, not here.** Work there. Describe the pack in `audit_packs/registry.py`, add its `audit_core.packs` entry point, and run
 > `python scripts/lock.py`. A detector hit bridges to a p6 **candidate**; only a `pack-verify` receipt validates it.
 
 audit-core is an **engine + packs** design. The 11-phase pipeline is EVM/Solidity-native;
@@ -15,11 +14,11 @@ for a non-EVM target an **ecosystem pack** supplies the language-specific front 
 findings into the *reused* p7 → p10 back half. Adding a pack means building that front half
 and wiring it to the shared pipeline — nothing about p7–p10 changes.
 
-Read the two existing reference packs before you start: `src/audit_core/solana/` (the flagship,
-IDL interface) and `src/audit_core/cairo/` (ABI interface). Match their structure and naming
+Read the two existing reference packs before you start: `active/solana/` (the flagship,
+IDL interface) and `active/cairo/` (ABI interface). Match their structure and naming
 exactly — do not invent module or verb names.
 
-## 1. Create `src/audit_core/<pack>/` with the standard modules
+## 1. Create `active/<pack>/` with the standard modules
 
 Mirror an existing pack. The load-bearing modules (names are the real ones from `solana/` and
 `cairo/`):
@@ -45,7 +44,7 @@ Mirror an existing pack. The load-bearing modules (names are the real ones from 
   (`prover.py` — Kani BMC, a real prover, property harnesses, or an honest stub), plus any
   harness generator (`snforge.py`, trident, drink, multitest, sandbox, fuzz-gen).
 - **`source.py`** + **`templates/`** — source loading and JSON init templates. Ship templates as
-  wheel data (`src/audit_core/<pack>/templates/**/*.json` under `pyproject.toml`).
+  wheel data (`active/<pack>/templates/**/*.json` under `pyproject.toml`).
 
 The p1 **`skeleton`** signature matcher is brace-based, so it already covers brace-family packs
 (Rust, Cairo, Move, Sway, Aiken, TON FunC + Tact) — a new brace-language pack gets the
@@ -62,16 +61,15 @@ one-command `<pack>-run`. `<pack>-run` chains fingerprint → threat-model → d
 exploit-gen → prove and calls `bridge_findings` at the end (each step in its own
 `try/except` so one failure doesn't abort the pipeline).
 
-Wire the pack into the core parser in `src/audit_core/cli.py` → `_register_language_packs(sub)`:
+Core does not import the pack. It finds it through the `audit_core.packs` entry point, whose
+value is a `PackDescriptor` (`src/audit_core/pack_api.py`) with the pack's name, import root,
+output directory, tier and PoC runners. `_register_language_packs` in `src/audit_core/cli.py`
+then calls the `register` of each installed pack. In this repository, add the name to
+`ACTIVE_PACKS` or `COLD_PACKS` in `pack_api.py`, so that a pack that is not installed can be
+told apart from a misspelt one. A descriptor for another `PACK_BRIDGE_API` is refused.
 
-```python
-from audit_core.<pack>.cli import register as _register_<pack>
-_register_<pack>(sub)
-```
-
-Packs are gated behind `include_packs=True`, so `build_parser(include_packs=False)` still
-counts only the core EVM surface in isolation (the README/AGENTS capability-count guard
-introspects the parser). Nothing else in `build_parser` changes.
+`build_parser(include_packs=False)` counts only the core commands (the README capability-count
+guard reads that parser).
 
 ## 3. Wrap real analyzers with the graceful-degradation contract
 
