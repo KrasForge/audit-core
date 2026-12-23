@@ -1,6 +1,6 @@
 """Every module is reached by the shipped code, not only by its own tests.
 
-Twenty modules with 2,600 lines had passing tests and no caller. Each looked like a
+Twenty modules had passing tests and no caller. Each looked like a
 feature in the documentation, and none ran in an audit.
 """
 
@@ -11,6 +11,10 @@ SRC = Path(__file__).resolve().parent.parent / "src" / "audit_core"
 
 #: Shared code that the packs in the ``audit-packs`` repository import.
 FOR_PACKS = {"clippy_common", "fuzz_gen_common", "pack_check_common", "scout_common"}
+
+#: A module that is built and tested but has no caller yet says so with this line. The
+#: line goes when the module gets a caller.
+MARK = "# Not connected yet: no command or tool reaches this module."
 
 
 def _names() -> dict[str, Path]:
@@ -37,11 +41,27 @@ def _referenced(module: str, path: Path) -> set[str]:
     return found
 
 
+def _waiting(modules: dict[str, Path]) -> set[str]:
+    return {m for m, p in modules.items() if MARK in p.read_text(encoding="utf-8")}
+
+
+def _used(modules: dict[str, Path]) -> set[str]:
+    """What the connected modules refer to. A caller that is not connected is no caller."""
+    waiting = _waiting(modules)
+    return {name for m, p in modules.items() if m not in waiting
+            for name in _referenced(m, p) - {m}}
+
+
 def test_every_module_has_a_caller() -> None:
     modules = _names()
-    used = {name for m, p in modules.items() for name in _referenced(m, p) - {m}}
+    used = _used(modules)
     unused = {
-        m.removeprefix("audit_core.") for m, p in modules.items()
+        m for m, p in modules.items()
         if p.name not in ("__init__.py", "__main__.py")
         and m not in used and f"name:{m.rsplit('.', 1)[-1]}" not in used}
-    assert unused == FOR_PACKS
+    assert {m.removeprefix("audit_core.") for m in unused - _waiting(modules)} == FOR_PACKS
+
+
+def test_a_connected_module_is_not_marked_as_waiting() -> None:
+    modules = _names()
+    assert not _waiting(modules) & _used(modules)

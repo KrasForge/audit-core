@@ -30,7 +30,10 @@ the `unknown` residue *is* a smaller, sharper manual queue.
 | `monitor_compile.py` | I2 | Lowers a pattern to a Forta / Defender / Tenderly config, under graceful degradation. |
 | `invariant_monitor.py` | I3 | Lowers a p2 / F3 / G4 invariant `P` to a per-block monitor firing on `¬P`. |
 | `exploit_monitor.py` | I4 | Lowers a p6 PoC / H2 counterexample sequence to a correlated CEP detection pattern. |
+| `symbolic_poc.py` | J1 | Directed symbolic PoC-input synthesis. Halmos solves `!bug_condition` for the triggering calldata, then seeds p6. |
 | `concolic.py` | J2 | Concolic coverage extension: on a plateau, solves each blocking branch (interval fragment, else halmos/hevm) into a fuzz seed. |
+| `reaudit_seam.py` | D4 | The incremental re-audit seam: diff, then invalidated facts, then invalidated derivations, then finding delta. The sound passes re-derive through it. |
+| `reaudit_equivalence.py` | D5 | The reproducibility gate: the incremental delta equals a from-scratch recompute, set-for-set. |
 
 ## How it wires into the pipeline
 
@@ -48,7 +51,8 @@ bidirectional:
   the CLI/MCP `derive_invariants` entry points do not pass samples or seeds yet,
   so an out-of-the-box run still derives from the syntactic path alone. The seam
   is reachable from the library API only (#3079).
-- **H2 feeds p6**: a model-check counterexample becomes a runnable PoC scaffold. Wired at last (#3362): `exploit_prep` reads the
+- **H2/J1 feeds p6**: a model-check counterexample or a solved symbolic witness becomes
+  a runnable PoC scaffold. Wired at last (#3362): `exploit_prep` reads the
   `pocSeeds` block of `design-model-check.json` and ingests each as a candidate.
 - **H feeds p5**: a held design-level property becomes a `model-verified` seed, and
   H4 lowers the property set onto the code so `consolidate_invariants` and
@@ -69,6 +73,9 @@ bidirectional:
   "safe".
 - **Provenance travels.** A synthesized invariant, a lowered monitor and a solved
   PoC each cite the property, finding or counterexample they came from.
+- **Incremental is proven-equivalent.** The re-audit seam (D4) re-derives sound
+  and heuristic detectors uniformly, and the D5 gate proves the incremental
+  result equals a full recompute, so incremental can be the PR default.
 
 See [ADR-006](adr-006-semantics-oriented-layer.md) for the full rationale and the
 per-child breakdown, and [the logic layer](logic-layer.md) / [ADR-004] for the
