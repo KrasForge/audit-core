@@ -836,7 +836,7 @@ def run_scribble(
     invs = list(invariants) if invariants is not None else invariants_from_artefacts(
         invariants_data or {})
     if seed_library:
-        invs = _augment_with_library(invs, text)
+        invs = _augment_with_library(invs, text, contract)
 
     state_vars = extract_state_vars(text)
     verdicts = p4_verdicts(manual_findings, untested_invariants)

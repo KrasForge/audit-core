@@ -53,14 +53,15 @@ property comes from a confirmed finding and needs no taxonomy at all. (#3304)
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from audit_core.specir import Term, ge, get, le, lit, var
 from audit_core.specir_lower import lower
+from audit_core.specir_resolve import getters
 
 #: A ``mapping(address => …)`` whose leaf value is numeric — a per-holder
 #: ledger. Nested mappings (``holder => asset => amount``) are included: the
-#: aggregate accessor sums the leaf either way.
+#: aggregate accessor reads the row of the custodied asset.
 _LEDGER_RE = re.compile(
     r"\bmapping\s*\(\s*address\s*=>\s*"
     r"(?:mapping\s*\(\s*address\s*=>\s*)?uint\d*\s*\)[\s)]*"
@@ -111,6 +112,9 @@ class StructuralFacts:
     #: suite. (#3304)
     token_accessor: str = ""
     holds_native: bool = False
+    #: How many keys the first ledger's getter takes: 1 for ``holder => amount``, 2 for
+    #: ``holder => asset => amount``.
+    ledger_keys: int = 1
 
     @property
     def any(self) -> bool:
@@ -243,15 +247,18 @@ def extract_facts(source_text: str) -> StructuralFacts:
     )
 
 
-def _ledger_total_accessor(ledgers: tuple[str, ...]) -> str:
+def _ledger_total_accessor(facts: StructuralFacts) -> str:
     """A handler accessor summing every ledger over the handler's actor set.
 
     The sum is what makes the property a *ground* term: Foundry cannot assert
     ``forall r. ledger(r) <= held``, but it can assert
     ``held >= ledgerTotal()`` where the handler maintains the sum.
     """
+    # The zero address is the usual key for the native asset.
+    asset = f"address(target.{facts.token_accessor}())" if facts.token_accessor else "address(0)"
+    keys = "actors[i]" if facts.ledger_keys == 1 else f"actors[i], {asset}"
     body = "\n".join(
-        f"      s += target.{name}(actors[i]);" for name in ledgers[:1]
+        f"      s += target.{name}({keys});" for name in facts.ledgers[:1]
     )
     return (
         "  /// @notice Sum of the ledger across every actor the handler drives.\n"
@@ -336,12 +343,16 @@ def fund_actors_accessor(token_accessor: str) -> str:
     )
 
 
+def _length_getter(name: str) -> str:
+    return f"get{name[0].upper()}{name[1:]}Length"
+
+
 def _list_len_accessor(name: str) -> str:
     return (
         f"  /// @notice Longest per-holder `{name}` list across the actor set.\n"
         f"  function maxListLen() public view returns (uint256 m) {{\n"
         "    for (uint256 i = 0; i < actors.length; i++) {\n"
-        f"      uint256 n = target.get{name[0].upper()}{name[1:]}Length(actors[i]);\n"
+        f"      uint256 n = target.{_length_getter(name)}(actors[i]);\n"
         "      if (n > m) m = n;\n"
         "    }\n"
         "  }"
@@ -379,7 +390,7 @@ def families_for(facts: StructuralFacts) -> list[FamilyInvariant]:
             term=ge(get("handler", "heldTotal"), get("handler", "ledgerTotal")),
             handler_accessors=(
                 _held_total_accessor(facts),
-                _ledger_total_accessor(facts.ledgers),
+                _ledger_total_accessor(facts),
             ),
             bound_to=facts.ledgers[:1],
         ))
@@ -433,7 +444,36 @@ def families_for(facts: StructuralFacts) -> list[FamilyInvariant]:
     return out
 
 
-def derive(source_text: str) -> tuple[StructuralFacts, list[FamilyInvariant]]:
+def callable_facts(
+    facts: StructuralFacts, source_text: str, target: str = "",
+) -> StructuralFacts:
+    """*facts* with only the members that a handler can call on *target*.
+
+    The handler reads the ledger, the list length and the token through ``target.x()``. The
+    facts name what the source declares, which includes private mappings and members of a
+    struct, and there is a list-length getter only if the author wrote one. One call to a member that is not there fails the build of the target's whole
+    test folder.
+    """
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import _primary_contract
+
+    known = getters(source_text, target or _primary_contract(source_text, ""))
+    if known is None:
+        return facts
+    flat = tuple(n for n in facts.ledgers if (n, 1) in known)
+    nested = tuple(n for n in facts.ledgers if (n, 2) in known)
+    return replace(
+        facts,
+        ledgers=flat + nested,
+        ledger_keys=1 if flat else 2,
+        per_holder_lists=tuple(
+            n for n in facts.per_holder_lists if (_length_getter(n), 1) in known),
+        token_accessor=facts.token_accessor if (facts.token_accessor, 0) in known else "",
+    )
+
+
+def derive(
+    source_text: str, target: str = "",
+) -> tuple[StructuralFacts, list[FamilyInvariant]]:
     """Facts + the families they instantiate, for one target's source."""
-    facts = extract_facts(source_text)
+    facts = callable_facts(extract_facts(source_text), source_text, target)
     return facts, families_for(facts)
