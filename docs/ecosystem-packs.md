@@ -7,7 +7,8 @@ detect, exploit-gen, dynamic and prove) and then hands its findings to the *reus
 p7 to p10 back half of severity, report, remediation and monitoring. Route to a pack
 whenever the target is not EVM or Solidity, and keep `/audit` for Solidity.
 
-There are 12 packs, each self-contained under `src/audit_core/<pack>/` and each
+The packs live in their own repository, `audit-packs`, and appear on the `audit-core` CLI once it is
+installed next to audit-core. There are 12 packs, each self-contained and each
 exposing a family of `<pack>-*` CLI subcommands:
 
 | Pack | Prefix | Language / framework | Chain(s) |

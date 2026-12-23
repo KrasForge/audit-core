@@ -115,7 +115,7 @@ slash commands intentionally name only the load-bearing tools.
 ## Working with the tool surface
 
 - **267 MCP tools + 266 core CLI subcommands**, plus per-ecosystem pack
-  subcommands, which is 428 counting packs. Pick the *phase* by where you are,
+  subcommands when `audit-packs` is installed. Pick the *phase* by where you are,
   then run the full applicable surface within that phase rather than
   hand-picking a favourite few. Every source-level detector is a `*_scan` MCP tool
   and `*-scan` CLI subcommand that folds into
@@ -188,8 +188,8 @@ slash commands intentionally name only the load-bearing tools.
   function's *full* body from the real source only when you actually need it.
   Covers Solidity plus the brace-based packs (Rust, Cairo, Move, Sway, Aiken,
   TON FunC + Tact) and Circom circuits.
-- **Ecosystem packs** (non-EVM) are self-contained under `src/audit_core/<pack>/`
-  and expose `<pack>-*` subcommands (Solana, Cairo, Move, CosmWasm, ink!,
+- **Ecosystem packs** (non-EVM) live in the separate `audit-packs` repository, are
+  found through the `audit_core.packs` entry points, and expose `<pack>-*` subcommands (Solana, Cairo, Move, CosmWasm, ink!,
   Soroban, Stylus, Sway, TON, Cardano, rust_wasm): fingerprint, detect,
   threat-model, exploit-gen, dynamic, and (where tooling exists) SAST / interface
   parsing / fuzz-gen. Route to a pack when the target is not Solidity.

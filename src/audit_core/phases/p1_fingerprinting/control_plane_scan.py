@@ -1728,23 +1728,32 @@ def _run_soroban_control_plane_scan(
     # #[contractimpl] functions that mutate state / move value without a
     # require_auth call — feeds the Phase 2 missing-require_auth trust boundary
     # (which additionally gates on authModel mentioning require_auth). (#1268)
-    from audit_core.soroban import source as _sb
-    from audit_core.soroban.detectors import SourceFile
+    #
     # `_scan_rs_file` strips `#[cfg(test)] mod … { … }` before analysing, but
     # this list re-read every file RAW — so a test module's helper functions
     # reappeared as production functions missing `require_auth`, seeding a
     # Phase-2 trust boundary from test code. Strip the same blocks here. (#3007)
-    sb_sources: list[SourceFile] = []
-    for f in source_files:
-        try:
-            sb_sources.append(SourceFile(
-                str(f.relative_to(repo)),
-                _strip_cfg_test_modules(f.read_text(errors="replace")),
-            ))
-        except OSError:
-            continue
-    missing_auth = _sb.missing_auth_functions(sb_sources)
-    _log(f"missing require_auth functions: {missing_auth}")
+    from audit_core.pack_api import PackUnavailable, pack_module
+    missing_auth: list[str] = []
+    limitation = ""
+    try:
+        source_file = pack_module("soroban", "detectors").SourceFile
+        _sb = pack_module("soroban", "source")
+    except PackUnavailable as exc:
+        limitation = f"missing require_auth functions NOT MEASURED: {exc}"
+        _log(limitation)
+    else:
+        sb_sources = []
+        for f in source_files:
+            try:
+                sb_sources.append(source_file(
+                    str(f.relative_to(repo)),
+                    _strip_cfg_test_modules(f.read_text(errors="replace")),
+                ))
+            except OSError:
+                continue
+        missing_auth = _sb.missing_auth_functions(sb_sources)
+        _log(f"missing require_auth functions: {missing_auth}")
 
     _log(f"actors discovered: {[a.name for a in actors]}")
     _log(f"auth model: {auth_model}")
@@ -1769,4 +1778,5 @@ def _run_soroban_control_plane_scan(
         trustBoundaries=trust_boundaries,
         authModel=auth_model,
         missingAuthFunctions=missing_auth,
+        coverageLimitation=limitation,
     )

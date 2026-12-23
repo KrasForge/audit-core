@@ -9,6 +9,8 @@ Audit a **non-EVM** target using the matching **audit-core ecosystem pack**, the
 
 The pack steps are **CLI subcommands** (`<pack>-*`), not MCP tools — run them via Bash: `audit-core <pack>-<verb> <repo>` (if the `audit-core` console script isn't on PATH, use `PYTHONPATH=src python3 -m audit_core.cli <pack>-<verb> <repo>`). The bridge and everything downstream are MCP tools. Every step degrades gracefully when a binary is missing — note skips, don't stop.
 
+The packs come from the `audit-packs` repository. If `audit-core <pack>-doctor` is an unknown command, install it (`pip install -e ../audit-packs`) before anything else.
+
 1. `<pack>-doctor` — which pack tools are installed (sets expectations for what will run vs. degrade).
 2. `<pack>-fingerprint` — parse the pack's interface / IDL / modules, program identifiers, entry points.
 3. `<pack>-threat-model` — the pack's vuln taxonomy + threat model for this target.

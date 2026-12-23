@@ -1,8 +1,0 @@
-{
-  "tool": "aiken check",
-  "ran": false,
-  "ok": false,
-  "skippedReason": "",
-  "testsPassed": 0,
-  "testsFailed": 0
-}

@@ -8,7 +8,7 @@ The surface is large by design, so **do not enumerate it. Pick by phase.**
 
 | Surface | Handle | Size | Driven by |
 |---|---|---|---|
-| CLI | `audit-core <subcommand>` | **266 core subcommands** (428 with the 12 packs; 540 counting dash-aliases + packs) | humans, CI, `subprocess` |
+| CLI | `audit-core <subcommand>` | **266 core subcommands** (more when `audit-packs` is installed) | humans, CI, `subprocess` |
 | MCP | `mcp__audit-core__<tool>` | **267 tools** | an LLM agent (Claude Code) |
 
 The two headline counts, `266 CLI subcommands` and `267 MCP tools`, are not
@@ -76,7 +76,7 @@ applies it automatically, and any outward-facing path can use it.
 ## The MCP server
 
 `audit-core-mcp` (or `python -m audit_core.mcp_server`) is a FastMCP server that
-registers 221 tools named `mcp__audit-core__*`, one per CLI subcommand,
+registers 267 tools named `mcp__audit-core__*`, one per CLI subcommand,
 calling the same orchestrator functions. Start it with an output dir and,
 optionally, pre-gated / pre-terse:
 

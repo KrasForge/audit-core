@@ -348,7 +348,7 @@ def circuit_public_inputs_from_source(repo: Path) -> int | None:
     a public-input mismatch — one of the most severe ZK findings — about a
     verifier that is correct, which is the #2944 failure in a new place.
     """
-    from audit_core.circom.circuit import parse_sources
+    from audit_core.pack_api import PackUnavailable, pack_module
     from audit_core.phases.p1_fingerprinting.fork_delta import (
         gather_circuit_sources,
     )
@@ -356,7 +356,12 @@ def circuit_public_inputs_from_source(repo: Path) -> int | None:
     sources = gather_circuit_sources(Path(repo))
     if not sources:
         return None
-    circuit = parse_sources(sources)
+    try:
+        circuit = pack_module("circom", "circuit").parse_sources(sources)
+    except PackUnavailable:
+        # Undecidable without the circuit parser, and `None` is this function's
+        # word for that: the caller records the arity as unknown.
+        return None
     if circuit.main is None:
         return None
     if len(circuit.mains) > 1:
