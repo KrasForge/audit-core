@@ -25,7 +25,7 @@ external tool like any other: opt-in, keyed by an env var, and skipped with a
 
 Every external tool is **optional**: a subcommand no-ops with a `skippedReason` when its
 binary is absent, so the pipeline runs on a bare machine and gets richer as you install
-tools. Run `audit-core doctor` to see what is available.
+tools. Run `audit-core tools` to see what is available.
 
 ## Highlights
 
@@ -45,7 +45,7 @@ Requires Python 3.11+. The only hard dependency is `mcp`.
 ```bash
 git clone https://github.com/KrasForge/audit-core && cd audit-core
 pip install -e .
-audit-core doctor        # report which external tools are installed
+audit-core tools         # report which external tools are installed
 ```
 
 External analysis tools (Slither, Aderyn, Foundry, Echidna, Medusa, Halmos, …) are all
