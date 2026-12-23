@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 275 subcommands (275 core), plus
+The complete `audit-core` command surface: 276 subcommands (276 core), plus
 those of `audit-packs` when it is installed. This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -70,7 +70,7 @@ parallel skins over the same phase modules. A result is identical whichever way
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is 276 tools; the extra CLI subcommands are the ecosystem-pack commands, which
+is 277 tools; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -417,6 +417,7 @@ run hygiene. These are where a run usually starts and ends.
 | `token-usage` | none | Add up the tokens of an audit's agent sessions (`<output-dir>` + `<transcripts>…`, `--since`, `--until`, `--prices`), writes `token-usage.json` |
 | `release-benchmark` | none | Recall, precision and cost per verified High/Medium of a release (`<ground-truth>` + `<runs>`, `--release`, `--surface`, `--history`, `--record`, `--check`) |
 | `reviewer-cards` | none | One triage card per finding for a human reviewer's inbox, writes `reviewer-cards.json` (`--engagement`) |
+| `reviewer-decisions` | none | Apply the signed decisions of that inbox to the triaged findings (`--receipts`, `--trusted-key`, `--engagement`), writes `reviewer-decisions.json` |
 | `runner-doctor` | none | Check that this machine can audit offline and contains a hostile target, by doing it; exits 1 if not (`--online`, `--json`) |
 | `phase-status` | none | What each phase still has open before the next may run: expected vs accounted (ran / skipped / degraded / waived) and the tools still open. MCP: `phase_status` |
 | `phase-waive` | none | Record a phase's tool as N/A for this target, with a reason (`--phase`, `--tool`, `--reason`; `--tool "*"` waives everything still open). MCP: `phase_waive` |
