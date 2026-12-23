@@ -6,6 +6,7 @@ reported is a known bug (precision), and how many tokens one verified High or Me
 | File | Holds |
 |---|---|
 | `pins.json` | The corpora, their commits and the 16 targets scored: 8 from [EVMbench](https://github.com/openai/frontier-evals/tree/main/project/evmbench), 8 from [Web3Bugs](https://github.com/ZhangZhuoSJTU/Web3Bugs) |
+| `loci.json` | Where the bug is, for the 110 labels whose corpus gives no link: `File.sol:function`, read off the contest reports |
 | `corpus.py` | Fetches them and writes the labels as ground truth |
 | `scan.py` | Runs the detectors on every target, without a model |
 | `history.json` | One entry per release and surface |
@@ -18,6 +19,9 @@ python benchmarks/scan.py bench
 audit-core release-benchmark bench/ground_truth bench/runs --surface scan \
   --release 0.2.0 --history benchmarks/history.json --check
 ```
+
+A new label or matching rule changes what the numbers mean. Record the last release again from its own runs in
+the same change, so that the next comparison is between equals.
 
 When a release is made, run the last command with `--record` instead of `--check` and commit
 `history.json`.
@@ -37,9 +41,11 @@ session did other work too, and `--prices` for dollars.
 
 ## Reading the numbers
 
-- A match means that a finding points at the code of a labelled bug, by line or by name. It does not prove
-  that the finding describes that bug. On `scan`, recall therefore flatters detectors that flag much; read
-  it together with precision.
+- A match means that a finding points at the lines of a labelled bug. It does not prove that the finding
+  describes that bug. On `scan`, recall therefore flatters detectors that flag much; read it together with
+  precision.
+- A finding that only shares a name with a bug, from another place, counts in the upper bounds
+  (`recallUpperPct`, `precisionUpperPct`) until somebody has read it.
 - Precision is a floor. The labels are the bugs a contest paid for, and a correct finding nobody was paid
   for counts against it.
 - Only Mediums and above with a proof that passes the gate count as verified. Without one, or without a

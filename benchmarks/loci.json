@@ -1,0 +1,136 @@
+{
+ "web3bugs-3": {
+  "H-01": ["MarginRouter.sol:crossSwapExactTokensForTokens", "MarginRouter.sol:_swapExactT4T"],
+  "H-02": ["MarginRouter.sol:crossSwapExactTokensForTokens", "CrossMarginTrading.sol:registerTradeAndBorrow"],
+  "H-03": ["PriceAware.sol:getCurrentPriceInPeg"],
+  "H-04": ["HourlyBondSubscriptionLending.sol:viewHourlyBondAmount", "BaseLending.sol:applyInterest"],
+  "H-05": ["CrossMarginAccounts.sol:belowMaintenanceThreshold", "IsolatedMarginAccounts.sol:belowMaintenanceThreshold"],
+  "H-06": ["CrossMarginTrading.sol:registerTradeAndBorrow"],
+  "H-07": ["CrossMarginAccounts.sol:addHolding"],
+  "H-08": ["IncentiveDistribution.sol:withdrawReward"],
+  "H-09": ["IncentiveDistribution.sol:updateDayTotals"],
+  "H-11": ["IncentiveDistribution.sol:withdrawReward", "IncentiveDistribution.sol:updateDayTotals"]
+ },
+ "web3bugs-5": {
+  "H-01": ["Pools.sol:transferOut"],
+  "H-02": ["USDV.sol:isMature", "USDV.sol:setParams"],
+  "H-03": ["Vader.sol:changeDAO"],
+  "H-04": ["DAO.sol:cancelProposal"],
+  "H-05": ["DAO.sol:countMemberVotes"],
+  "H-06": ["Vader.sol:_transfer"],
+  "H-07": ["Utils.sol:calcAsymmetricShare"],
+  "H-08": ["Utils.sol:calcLiquidityUnits"],
+  "H-09": ["Router.sol:init"],
+  "H-10": ["Router.sol:listAnchor", "Pools.sol:addLiquidity"],
+  "H-11": ["Pools.sol:swap"],
+  "H-12": ["Pools.sol:getAddedAmount"],
+  "H-13": ["Pools.sol:mintSynth"],
+  "H-14": ["Pools.sol:lockUnits", "Pools.sol:unlockUnits"],
+  "H-15": ["Router.sol:swapWithSynthsWithLimit"],
+  "H-16": ["Vader.sol:transferTo", "USDV.sol:transferTo", "Synth.sol:transferTo"],
+  "H-17": ["Vader.sol:_transfer"],
+  "H-18": ["Vault.sol:_deposit"],
+  "H-19": ["Vault.sol:calcCurrentReward"],
+  "H-20": ["Vault.sol:_processWithdraw"],
+  "H-21": ["Vether.sol:addExcluded"],
+  "H-22": ["Pools.sol:removeLiquidity"],
+  "H-23": ["Router.sol:curatePool", "Router.sol:replacePool"],
+  "H-25": ["Vader.sol:constructor"]
+ },
+ "web3bugs-14": {
+  "H-01": ["IdleYieldSource.sol:redeemToken"],
+  "H-02": ["YearnV2YieldSource.sol:_withdrawFromVault"],
+  "H-03": ["BadgerYieldSource.sol:balanceOfToken"],
+  "H-04": ["PrizePool.sol:_mintTimelock", "PrizePool.sol:withdrawWithTimelockFrom"],
+  "H-05": ["IdleYieldSource.sol:_tokenToShares", "IdleYieldSource.sol:_sharesToToken"]
+ },
+ "web3bugs-16": {
+  "H-01": ["Pricing.sol:recordTrade", "Pricing.sol:updatePrice"],
+  "H-02": ["Pricing.sol:updateFundingRate"],
+  "H-03": ["SafetyWithdraw.sol:withdrawERC20Token"],
+  "H-04": ["LibBalances.sol:applyTrade"],
+  "H-05": ["Liquidation.sol:claimReceipt", "Liquidation.sol:calcUnitsSold"],
+  "H-06": ["GasOracle.sol:latestAnswer"]
+ },
+ "web3bugs-17": {
+  "H-01": ["Exposure.sol:sortVaultsByDelta", "PnL.sol:decreaseGTokenLastAmount", "Buoy3Pool.sol:safetyCheck"],
+  "H-02": ["Buoy3Pool.sol:safetyCheck"],
+  "H-03": ["PnL.sol:handleInvestGain", "PnL.sol:distributeStrategyGainLoss"],
+  "H-04": ["Exposure.sol:sortVaultsByDelta"]
+ },
+ "web3bugs-36": {
+  "H-01": ["Auction.sol:settleAuction"],
+  "H-02": ["Basket.sol:auctionBurn"],
+  "H-03": ["Auction.sol:settleAuction", "Basket.sol:setNewWeights"]
+ },
+ "web3bugs-42": {
+  "H-01": ["MochiVault.sol:borrow"],
+  "H-02": ["FeePoolV0.sol:_shareMochi"],
+  "H-03": ["ReferralFeePoolV0.sol:claimRewardAsMochi"],
+  "H-04": ["MochiProfileV0.sol:registerAsset"],
+  "H-05": ["MochiVault.sol:accrueDebt", "MochiProfileV0.sol:calculateFeeIndex"],
+  "H-06": ["ReferralFeePoolV0.sol:claimRewardAsMochi"],
+  "H-07": ["DutchAuctionLiquidator.sol:triggerLiquidation", "MochiVault.sol:liquidate"],
+  "H-08": ["MochiVault.sol:deposit"],
+  "H-09": ["MochiTreasuryV0.sol:veCRVlock"],
+  "H-10": ["MochiEngine.sol:changeNFT"],
+  "H-11": ["FeePoolV0.sol:_shareMochi"],
+  "H-12": ["FeePoolV0.sol:distributeMochi", "FeePoolV0.sol:_buyMochi"],
+  "H-13": ["VestedRewardPool.sol:vest", "VestedRewardPool.sol:lock"]
+ },
+ "web3bugs-52": {
+  "H-01": ["VaderPoolV2.sol:mintSynth", "VaderPoolV2.sol:burnSynth"],
+  "H-02": ["VaderPoolV2.sol:mintSynth", "VaderPoolV2.sol:burnSynth"],
+  "H-03": ["XVader.sol:enter", "XVader.sol:leave"],
+  "H-04": ["TwapOracle.sol:consult"],
+  "H-05": ["VaderPoolV2.sol:burn", "VaderMath.sol:calculateLoss"],
+  "H-06": ["VaderPool.sol:burn", "VaderMath.sol:calculateLoss"],
+  "H-07": ["VaderReserve.sol:reimburseImpermanentLoss"],
+  "H-08": ["TwapOracle.sol:getRate"],
+  "H-09": ["VaderPoolV2.sol:burn", "VaderReserve.sol:reimburseImpermanentLoss"],
+  "H-10": ["VaderMath.sol:calculateLoss"],
+  "H-11": ["dex/pool/BasePool.sol:mint"],
+  "H-12": ["VaderPoolFactory.sol:createPool", "VaderPoolV2.sol:mintSynth"],
+  "H-13": ["VaderPoolV2.sol:mintSynth"],
+  "H-14": ["VaderPoolV2.sol:mintFungible"],
+  "H-15": ["VaderRouter.sol:_swap"],
+  "H-16": ["VaderRouter.sol:calculateOutGivenIn"],
+  "H-17": ["TwapOracle.sol:registerPair"],
+  "H-18": ["VaderRouter.sol:removeLiquidity", "VaderRouterV2.sol:removeLiquidity"],
+  "H-19": ["GovernorAlpha.sol:veto"],
+  "H-20": ["dex/pool/BasePool.sol:mint"],
+  "H-21": ["VaderPoolV2.sol:mintFungible", "VaderPoolV2.sol:mintSynth"],
+  "H-22": ["VaderPoolV2.sol:mintSynth", "VaderPoolV2.sol:burnSynth"],
+  "H-23": ["VaderPoolV2.sol:mintSynth"],
+  "H-24": ["VaderPoolV2.sol:mintFungible", "BasePoolV2.sol:mint"],
+  "H-25": ["VaderMath.sol:calculateSwap"],
+  "H-26": ["VaderPoolV2.sol:mintFungible"],
+  "H-27": ["LinearVesting.sol:vestFor"],
+  "H-28": ["TwapOracle.sol:consult"],
+  "H-29": ["VaderPoolV2.sol:mintFungible"],
+  "H-30": ["TwapOracle.sol:consult", "TwapOracle.sol:registerPair"],
+  "H-31": ["VaderRouter.sol:addLiquidity", "VaderRouterV2.sol:addLiquidity"],
+  "H-32": ["VaderPoolV2.sol:burn", "BasePoolV2.sol:mint"],
+  "H-33": ["VaderPoolV2.sol:burnFungible", "BasePoolV2.sol:_burn"],
+  "H-34": ["TwapOracle.sol:consult"]
+ },
+ "2024-01-curves": {
+  "H-04": ["FeeSplitter.sol:setCurves"]
+ },
+ "2024-04-noya": {
+  "H-07": ["PendleConnector.sol:burnLP"],
+  "H-11": ["SNXConnector.sol:_getPositionTVL"],
+  "H-12": ["Registry.sol:updateHoldingPosition"],
+  "H-18": ["Dolomite.sol:openBorrowPosition"],
+  "H-22": ["PendleConnector.sol:_getPositionTVL"],
+  "H-23": ["Dolomite.sol:transferBetweenAccounts"]
+ },
+ "2024-06-size": {
+  "H-03": ["Liquidate.sol:executeLiquidate"],
+  "H-04": ["Liquidate.sol:executeLiquidate"]
+ },
+ "2024-07-benddao": {
+  "H-02": ["ValidateLogic.sol:validateIsolateRepayBasic"],
+  "H-03": ["VaultLogic.sol:erc721DecreaseIsolateSupplyOnLiquidate"]
+ }
+}

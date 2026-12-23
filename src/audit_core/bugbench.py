@@ -223,17 +223,26 @@ def match_strength(bug: LabelledBug, finding: dict) -> tuple[str, str]:
     """How strongly ``finding`` matches ``bug``: ``(strength, evidence)``.
 
     ``("", "")`` when they do not match at all. ``locus`` needs the bug's
-    contract *and* function to appear in the finding; ``symbol`` needs a shared
-    distinctive identifier; ``weak`` is mechanism-class overlap only and is never
+    line in the finding, or its contract *and* function by name where one side has
+    no line; ``symbol`` needs a shared distinctive identifier; ``weak`` is a name
+    shared from another place, or mechanism-class overlap only, and is never
     scored automatically.
     """
     name = str(finding.get("file") or "").replace("\\", "/").rsplit("/", 1)[-1]
     line = finding.get("line")
-    if name and isinstance(line, int) and line > 0:
+    if name and isinstance(line, int) and line > 0 and bug.loci:
         for file, start, end in bug.loci:
             if file == name and start - LOCUS_SLACK <= line <= end + LOCUS_SLACK:
                 return MATCH_LOCUS, f"{file}:{line} is where the bug is ({start}-{end})"
+        # Both places are known and they differ. A shared name then says that the
+        # finding is about the same contract, which is a question for a reader.
+        strength, evidence = _match_by_name(bug, finding)
+        return (MATCH_WEAK, f"{evidence}, but elsewhere") if strength else ("", "")
+    return _match_by_name(bug, finding)
 
+
+def _match_by_name(bug: LabelledBug, finding: dict) -> tuple[str, str]:
+    """The match when a line cannot decide it."""
     contract, function = bug_locus(bug.description)
     syms = _finding_symbols(finding)
 

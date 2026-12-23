@@ -22,6 +22,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PINS = json.loads((HERE / "pins.json").read_text())
+#: Where a bug is, for labels whose source gives no link: ``File.sol:function``,
+#: read off the contest reports by hand. Names, because they can be reviewed.
+LOCI = json.loads((HERE / "loci.json").read_text())
 
 _TITLE = re.compile(r"^#\s*\[?([HM]-\d+)\]?[:.]?\s*(.+)$", re.MULTILINE)
 _LINK = re.compile(r"github\.com/[\w.-]+/([\w.-]+)/blob/([\w.-]+)/([^)\]\s#]+\.(?:sol|vy))"
@@ -87,6 +90,48 @@ def web3bugs_labels(results: Path) -> dict[str, dict]:
     return out
 
 
+def function_ranges(text: str, name: str) -> list[tuple[int, int]]:
+    """First and last line of every body of *name*, overloads included."""
+    # Same length, so that an offset is still the offset in the file.
+    code = re.sub(r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\\n])*\"",
+                  lambda m: re.sub(r"[^\n]", " ", m.group(0)), text, flags=re.DOTALL)
+    out = []
+    head = "constructor" if name == "constructor" else rf"function\s+{re.escape(name)}"
+    for m in re.finditer(rf"\b{head}\s*\(", code):
+        opening = re.compile(r"[{;]").search(code, m.end())
+        if opening is None or opening.group() == ";":
+            continue
+        depth, at = 1, opening.end()
+        while depth and at < len(code):
+            depth += {"{": 1, "}": -1}.get(code[at], 0)
+            at += 1
+        out.append((code.count("\n", 0, m.start()) + 1, code.count("\n", 0, at) + 1))
+    return out
+
+
+def locate(source: Path, refs: list[str]) -> list[dict]:
+    """The ranges *refs* name below *source*. A reference to nothing is an error."""
+    out = []
+    for ref in refs:
+        file, _, name = ref.rpartition(":")
+        found = [(path.name, *r) for path in sorted(source.rglob(Path(file).name))
+                 if f"/{path.relative_to(source).as_posix()}".endswith(f"/{file}")
+                 for r in function_ranges(path.read_text(encoding="utf-8", errors="replace"), name)]
+        if not found:
+            sys.exit(f"error: benchmarks/loci.json: no {ref} in {source.name}")
+        out += [{"file": f, "start": s, "end": e} for f, s, e in found]
+    return out
+
+
+def add_loci(labels: dict, source: Path) -> dict:
+    """*labels* with a place for each bug that had none."""
+    known = LOCI.get(labels["target"], {})
+    for bug in labels["bugs"]:
+        if not bug.get("loci"):
+            bug["loci"] = locate(source, known.get(bug["bugId"], []))
+    return labels
+
+
 def write_labels(root: Path, labels: dict) -> None:
     root.mkdir(parents=True, exist_ok=True)
     (root / f"{labels['target']}.json").write_text(json.dumps(labels, indent=2) + "\n")
@@ -110,8 +155,9 @@ def fetch(corpus: str, work: Path, targets: list[str]) -> None:
                         ["results", *[f"contracts/{t}" for t in targets]])
         labels = web3bugs_labels(repo / "results")
         for t in targets:
-            write_labels(root / "ground_truth", labels[t])
             copy_sources(repo / "contracts" / t, root / "src" / f"web3bugs-{t}")
+            write_labels(root / "ground_truth",
+                         add_loci(labels[t], root / "src" / f"web3bugs-{t}"))
         return
     base = "project/evmbench/audits"
     repo = checkout(pin["url"], pin["commit"], root / "clones" / corpus,
@@ -121,9 +167,9 @@ def fetch(corpus: str, work: Path, targets: list[str]) -> None:
         commit = pin["sources"].get(t)
         if not commit:
             sys.exit(f"error: benchmarks/pins.json pins no source commit for {t}")
-        write_labels(root / "ground_truth", labels)
         source = checkout(f"{pin['sourceOrg']}/{t}.git", commit, root / "clones" / t, ["*"])
         copy_sources(source, root / "src" / t)
+        write_labels(root / "ground_truth", add_loci(labels, root / "src" / t))
 
 
 def main() -> None:
