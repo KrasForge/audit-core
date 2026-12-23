@@ -1053,7 +1053,7 @@ class TestMCPIntegration:
             result = loop.run_until_complete(mcp.call_tool(tool, args))
         finally:
             loop.close()
-        return json.loads(result[0].text)
+        return json.loads(result.content[0].text)
 
     def test_severity_triage_tool_refuses_an_unfinished_upstream(
         self, tmp_path: Path,

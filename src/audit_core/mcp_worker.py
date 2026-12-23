@@ -7,7 +7,8 @@ no ping, and a client that hears nothing gives up on the server.
 It is one thread with one event loop, and not a pool. Tools fold into shared files,
 narrow ``os.environ`` around a build and keep per-call evidence, all on the assumption
 that they run one at a time. Here they still do, and only what is not a tool overtakes
-them.
+them. The loop alone does not ensure that: the SDK runs a tool that is a plain function
+in yet another thread and awaits it, so one tool holds a lock until it is done.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ class ToolThread:
 
     def __init__(self) -> None:
         self._loop = asyncio.new_event_loop()
+        self._one_tool = asyncio.Lock()
         self._thread = threading.Thread(target=self._loop.run_forever, name="tools", daemon=True)
         self._thread.start()
 
@@ -41,10 +43,17 @@ class ToolThread:
         """
         token = _SERVER_LOOP.set(asyncio.get_running_loop())
         try:
-            future = asyncio.run_coroutine_threadsafe(call(), self._loop)
+            future = asyncio.run_coroutine_threadsafe(self._alone(call), self._loop)
         finally:
             _SERVER_LOOP.reset(token)
         return await asyncio.wrap_future(future)
+
+    async def _alone(self, call: Callable[[], Coroutine[Any, Any, T]]) -> T:
+        async with self._one_tool:
+            return await call()
+
+    async def _nothing(self) -> None:
+        pass
 
     def close(self) -> None:
         """Stop after the tool that is running.
@@ -52,6 +61,7 @@ class ToolThread:
         Python cannot interrupt it, and leaving it behind would cut off whatever
         artifact it is writing.
         """
+        asyncio.run_coroutine_threadsafe(self._alone(self._nothing), self._loop).result()
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join()
         self._loop.close()

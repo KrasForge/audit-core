@@ -270,7 +270,7 @@ def test_add_finding_mcp_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert len(data["findings"]) == 1
     assert data["findings"][0]["id"] == "F-001"
     assert (default_output_dir(tmp_path) / "p4_manual_review"
@@ -290,7 +290,7 @@ def test_add_suspicious_site_mcp_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert len(data["sites"]) == 1
     assert (default_output_dir(tmp_path) / "p4_manual_review"
             / "suspicious-sites.json").exists()
@@ -310,7 +310,7 @@ def test_promote_to_exploit_candidate_mcp_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert len(data["candidates"]) == 1
     assert (default_output_dir(tmp_path) / "p4_manual_review"
             / "exploit-candidates.json").exists()
@@ -327,7 +327,7 @@ def test_add_untested_invariant_mcp_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert len(data["invariants"]) == 1
     assert data["invariants"][0]["id"] == "UI-001"
     assert (default_output_dir(tmp_path) / "p4_manual_review"
