@@ -778,7 +778,7 @@ class TestValidatedFindings:
             "discarded": [{"id": "D-1", "title": "Fake lead", "reason": "Not exploitable"}],
         }
         md = _non_empty_md("validated-findings.json", data)
-        assert "Proven:** 1" in md
+        assert "Validated:** 1" in md
         assert "Discarded:** 1" in md
         assert "Drain vault" in md
         assert "INV-1" in md

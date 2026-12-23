@@ -32,6 +32,7 @@ from audit_core.phases.p7_severity_triage.automated_severity_prep import (
     resolve_confidence,
 )
 from audit_core.runner import log, save_raw
+from audit_core.validation_gate import unproven_pack_row
 
 PHASE = "7C"
 
@@ -482,7 +483,8 @@ def assign_severity(
     # now a first-class record source, deduped by id against p6 so a finding that
     # did go through exploit validation keeps its richer record. (#3290)
     for mf in (manual_findings or {}).get("findings") or []:
-        if isinstance(mf, dict):
+        # Except a bridged pack hit, which no human confirmed. (AUDIT-201)
+        if isinstance(mf, dict) and not unproven_pack_row(mf):
             mid = str(mf.get("id") or mf.get("findingId") or "")
             # ``mid in seen_source_ids`` is the p6-already-represents-this test:
             # a p4 finding promoted through exploit validation is present as its

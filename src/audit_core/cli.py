@@ -6903,8 +6903,8 @@ def _cmd_rootcause_verdicts_apply(args: argparse.Namespace) -> None:
 
 
 def _cmd_pack_bridge(args: argparse.Namespace) -> None:
-    """Findings bridge — normalise a pack's findings.json into validated-findings.json."""
-    from audit_core.pack_bridge import bridge_findings
+    """Route a pack's findings.json into p4 findings and p6 candidates."""
+    from audit_core.pack_bridge import route_findings
 
     pack: str = args.pack
     program: Path = args.program.resolve()
@@ -6920,19 +6920,45 @@ def _cmd_pack_bridge(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
 
-    payload = bridge_findings(findings_json, pack=pack)
-
-    # p7 severity-prep reads validated-findings.json from the p6 output dir.
-    p6_dir = output_dir / "p6_exploit_development"
-    vf_path = p6_dir / "validated-findings.json"
-    vf_path.parent.mkdir(parents=True, exist_ok=True)
-    write_text(vf_path, json.dumps(payload, indent=2))
-
-    counts = payload.get("counts", {})
-    summary = ", ".join(f"{k}={counts.get(k, 0)}" for k in ("critical", "high", "medium", "low", "info"))
-    print(f"pack-bridge: {pack}, {payload['findingCount']} finding(s) [{summary}]")
+    payload = route_findings(
+        findings_json, pack=pack, output_dir=output_dir, program=program)
+    counts = payload["counts"]
+    summary = ", ".join(f"{k}={v}" for k, v in counts.items())
+    print(f"pack-bridge: {pack}, {payload['candidateCount']} candidate(s), "
+          f"{payload['findingCount']} validated [{summary}]")
     print(f"  read:  {findings_path}")
-    print(f"  wrote: {vf_path}")
+    print(f"  wrote: {output_dir / 'p4_manual_review' / 'findings.json'}")
+    print(f"  wrote: {output_dir / 'p6_exploit_development'}/"
+          f"{{exploit-candidates,validated-findings}}.json")
+
+
+def _cmd_pack_verify(args: argparse.Namespace) -> None:
+    """Execute one finding's PoC through its pack runner and record a receipt."""
+    from audit_core.pack_bridge import finding_by_id, route_findings
+    from audit_core.pack_receipt import run_poc
+
+    program: Path = args.program.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else default_output_dir(program)
+    )
+    findings_json = _load_json(
+        None, output_dir / args.pack / "findings.json", None,
+        f"{args.pack}/findings.json")
+    raw = finding_by_id(findings_json, args.pack, args.finding)
+    if raw is None:
+        sys.exit(f"pack-verify: no finding '{args.finding}' in {args.pack}/findings.json")
+    try:
+        result = run_poc(
+            args.pack, program, raw, finding_id=args.finding, test=args.test,
+            poc=args.poc, output_dir=output_dir, kind=args.runner,
+            timeout=args.timeout)
+    except ImportError as exc:
+        sys.exit(f"pack-verify: {exc}")
+    route_findings(
+        findings_json, pack=args.pack, output_dir=output_dir, program=program)
+    if not result["ok"]:
+        sys.exit(f"pack-verify: NOT PROVEN: {result['reason']}")
+    print(f"pack-verify: {args.finding} proven, receipt {result['receipt']}")
 
 
 def _cmd_severity_prep(args: argparse.Namespace) -> None:
@@ -8041,6 +8067,8 @@ def _cmd_promote_candidate(args: argparse.Namespace) -> None:
         attackPath=args.attack_path,
         readyForPoc=args.ready_for_poc,
         pocPath=getattr(args, "poc_path", None),
+        trustedAdmin=args.trusted_admin,
+        nonExploit=args.non_exploit,
     )
     _emit_recorded(p4 / "exploit-candidates.json", result.to_dict(), lane=lane_shard,
                    markdown=getattr(args, "markdown", False))
@@ -12441,6 +12469,21 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_pb.set_defaults(func=_cmd_pack_bridge)
 
+    p_pv = sub.add_parser(
+        "pack-verify",
+        help="Run one pack finding's PoC through <pack>-dynamic / <pack>-prove and "
+             "record the execution receipt that admits it to validated-findings.json",
+    )
+    p_pv.add_argument("pack", help="Pack name (e.g. solana)")
+    p_pv.add_argument("--program", type=Path, required=True, help="Target program root")
+    p_pv.add_argument("--finding", required=True, help="Bridged finding id")
+    p_pv.add_argument("--poc", type=Path, required=True, help="PoC source file, inside the program tree")
+    p_pv.add_argument("--test", required=True, help="Exact name of the PoC test")
+    p_pv.add_argument("--runner", choices=("dynamic", "prove"), default="dynamic")
+    p_pv.add_argument("--timeout", type=int, default=900)
+    p_pv.add_argument("--output-dir", type=Path, default=None)
+    p_pv.set_defaults(func=_cmd_pack_verify)
+
     # ── 7A severity-prep ─────────────────────────────────────────────
     p_sp = sub.add_parser(
         "severity-prep",
@@ -12995,6 +13038,17 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
              "wins over the generated scaffold wherever a PoC path is read, "
              "and is the only route by which a hand-authored suite reaches "
              "poc.verified",
+    )
+    p_pc.add_argument(
+        "--trusted-admin", action="store_true", default=None, dest="trusted_admin",
+        help="Declare that the finding is about what a trusted role can do, so "
+             "its PoC may prank one",
+    )
+    p_pc.add_argument(
+        "--non-exploit", type=json.loads, default=None, dest="non_exploit",
+        help='JSON carve-out for a finding with no exploit to run: '
+             '{"category": "informational|qa_gas|trusted_admin_design", '
+             '"reason": "...", "demonstration": "..."}',
     )
     p_pc.add_argument(
         "--markdown", dest="markdown_local", action="store_true",

@@ -101,6 +101,7 @@ def test_all_tools_registered() -> None:
         "record_specialist",
         "validate", "export_sarif", "review_diff", "load_config", "run_pipeline",
         "engagement_source",
+        "pack_verify",
         "scope_recon", "provenance_check", "target_profile",
         "effort_estimate", "deployment_set", "sbom",
         "engagement_terms", "build_targets", "intake",

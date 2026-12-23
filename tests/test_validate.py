@@ -163,7 +163,10 @@ class TestInvariantChecks:
         out = _init(tmp_path)
         _write(out / "p6_exploit_development" / "validated-findings.json",
                lambda d: d.__setitem__(
-                   "findings", [{"id": "F-1", "poc": {"file": "t.sol"}}]))
+                   "findings", [{"id": "F-1", "poc": {
+                       "file": "t.sol", "verified": True,
+                       "gates": {"lint": "pass", "counterfactual": "pass",
+                                 "fork": "pass"}}}]))
         result = validate_audit_output(out)
         assert result["errorCount"] == 0
 

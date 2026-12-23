@@ -3505,10 +3505,12 @@ def _render_validated_findings(d: dict) -> str:
     findings = _as_list(d.get("findings"))
     discarded = _as_list(d.get("discarded"))
 
-    parts.append(f"**Proven:** {len(findings)} | **Discarded:** {len(discarded)}")
+    unproven = _as_list(d.get("unproven"))
+    parts.append(f"**Validated:** {len(findings)} | **Unproven:** {len(unproven)} | "
+                 f"**Discarded:** {len(discarded)}")
 
     if findings:
-        parts.append(_h2(f"Proven Findings ({len(findings)})"))
+        parts.append(_h2(f"Validated Findings ({len(findings)})"))
         for f in findings:
             parts.append(f"\n### [{f.get('classification', '')}] {f.get('title', '')} (`{f.get('id', '')}`)")
             parts.append(f"- **Status:** {f.get('status', '')}")
@@ -3529,6 +3531,14 @@ def _render_validated_findings(d: dict) -> str:
             econ = f.get("economics", {})
             if econ.get("profitable"):
                 parts.append(f"- **Profitable:** Yes | Capital: {econ.get('capitalRequired', '')}")
+
+    if unproven:
+        parts.append(_h2(f"Unproven ({len(unproven)})"))
+        parts.append(_table(
+            ["ID", "Title", "What is missing"],
+            [[u.get("id", ""), u.get("title", ""), u.get("unprovenReason", "")]
+             for u in unproven if isinstance(u, dict)],
+        ))
 
     if discarded:
         parts.append(_h2(f"Discarded ({len(discarded)})"))

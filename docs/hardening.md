@@ -5,9 +5,17 @@ what it does not cover.
 
 | Rule | Enforced by |
 |---|---|
+| No validated finding without a mechanical proof | `validation_gate.py`, `pack_receipt.py` |
 | An `apply` step without its input fails | `prerequisites.py` |
 | Secrets are removed before a file is written | `artifact_io.py`, `artifact_redaction.py` |
 | The target's code runs confined | `confinement.py`, `runner.py` |
+
+## A finding needs a proof
+
+An exploitable finding enters `p6_exploit_development/validated-findings.json` only when its Foundry PoC passes.
+Otherwise the finding needs a carve-out (`informational`, `qa_gas` or `trusted_admin_design`) with its reason, or it
+stays `unproven`. A finding from a non-EVM pack is a candidate until `pack-verify` has run its PoC and signed a
+receipt.
 
 ## An apply step fails without its input
 

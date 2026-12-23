@@ -1,40 +1,37 @@
-"""Findings bridge — normalise a pack's ``findings.json`` into the engine model.
+"""Findings bridge: route a pack's ``findings.json`` into the engine as *candidates*.
 
-The non-EVM packs (Solana, Soroban, ink!, …) each emit a ``<pack>/findings.json``
-that is a list of flat :class:`~audit_core.solana.findings.Finding` records
+The non-EVM packs each emit a ``<pack>/findings.json`` of flat records
 (``detector``/``category``/``severity``/``confidence``/``message``/``file``/
-``line``/``instruction``) and then stop. The engine's severity-triage phase (p7),
-by contrast, ingests ``validated-findings.json`` — the shape produced by the EVM
-p6 exploit-development phase (see :class:`audit_core.models.ValidatedFindings`).
+``line``/``instruction``). Those are static-detector hits. This bridge used to
+write them straight into ``p6/validated-findings.json``, which let an unproven
+regex match skip the PoC gate every EVM finding has to pass (AUDIT-201).
 
-:func:`bridge_findings` is a **pure** function that folds any pack's findings
-payload into a ``validated-findings.json``-compatible dict so that pack findings
-flow through the reused p7 → p10 (severity → report → remediation → monitoring)
-pipeline unchanged. It is deliberately pack-agnostic: it only relies on the flat
-Finding shape every pack shares, and best-effort-resolves the pack taxonomy for a
-human title without a hard dependency on any pack module.
+Under ``pack_bridge_api = "v1"`` a hit goes to exactly two places:
 
-Design notes
-------------
-* **Severity fidelity.** p7's automated prep derives a *typical severity* from a
-  finding's ``classification`` (see ``_CLASSIFICATION_TO_IMPACT`` in
-  ``automated_severity_prep``). To keep the pack's severity flowing through the
-  pipeline, the bridge picks a ``classification`` in the same severity tier as
-  the pack finding, refined by category keywords for a better label. The
-  original pack ``severity`` (normalised to the engine's Title-case form) and
-  ``category`` are also preserved verbatim as provenance fields.
-* **Confidence.** The pack's numeric ``confidence`` (0..1) is carried as
-  provenance. p7 re-scores confidence from evidence signals (PoC / root-cause /
-  quantified impact); bridged static-detector findings legitimately start with
-  no PoC, so no PoC scaffold is fabricated here.
-* **Provenance.** Every bridged finding keeps ``pack`` and ``detector`` so the
-  origin survives all the way into the report.
+* ``p4_manual_review/findings.json``, as an open finding to review;
+* ``p6_exploit_development/exploit-candidates.json``, as something to prove.
+
+It reaches ``validated-findings.json`` only with a verified execution receipt
+(:mod:`audit_core.pack_receipt`) or a schema-checked non-exploit carve-out
+(:mod:`audit_core.validation_gate`). A receipt that fails verification is
+reported on the candidate rather than dropped, so "we tried and it does not
+hold" stays distinguishable from "nobody tried".
+
+:func:`bridge_findings` is the pure core and :func:`route_findings` the shell
+that writes. Severity fidelity: the bridge picks a ``classification`` in the same
+tier as the pack finding, so p7 derives the pack's own severity; the original
+``severity``, ``category``, ``confidence``, ``pack`` and ``detector`` are kept
+verbatim as provenance.
 """
 
 from __future__ import annotations
 
-import importlib
+import json
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
+
+from audit_core.pack_api import PACK_BRIDGE_API, pack_module
 
 # ── severity normalisation ─────────────────────────────────────────────────
 
@@ -141,7 +138,7 @@ def _humanize(category: str) -> str:
 
 
 def _taxonomy_title(pack: str, category: str) -> str:
-    """Resolve a human title for *category* from ``audit_core.<pack>.taxonomy``.
+    """Resolve a human title for *category* from the pack's taxonomy.
 
     Best-effort: any import/lookup failure falls back to a humanised id, so the
     bridge stays pack-agnostic and never hard-depends on a pack module.
@@ -151,7 +148,7 @@ def _taxonomy_title(pack: str, category: str) -> str:
     if not pack:
         return _humanize(category)
     try:
-        module: Any = importlib.import_module(f"audit_core.{pack}.taxonomy")
+        module: Any = pack_module(pack, "taxonomy")
     except Exception:
         return _humanize(category)
 
@@ -177,7 +174,7 @@ def _taxonomy_title(pack: str, category: str) -> str:
 
 
 def bridge_finding(raw: dict, *, pack: str, index: int) -> dict:
-    """Normalise one pack Finding dict into an engine validated-finding dict."""
+    """Normalise one pack Finding dict into an engine *candidate* dict."""
     detector = str(raw.get("detector") or "")
     category = str(raw.get("category") or "")
     pack_severity = str(raw.get("severity") or "")
@@ -204,7 +201,7 @@ def bridge_finding(raw: dict, *, pack: str, index: int) -> dict:
     return {
         "id": finding_id,
         "title": title,
-        "status": "reported",
+        "status": "candidate",
         "classification": classify(category, pack_severity),
         "rootCause": "",
         "impact": message,
@@ -223,41 +220,133 @@ def bridge_finding(raw: dict, *, pack: str, index: int) -> dict:
         "source": source,
         "sourcePhase": "pack-bridge",
         "sourceId": source,
+        "readyForPoc": True,
     }
 
 
-def bridge_findings(findings_json: dict, *, pack: str) -> dict:
-    """Fold a pack ``findings.json`` payload into a ``validated-findings.json`` dict.
+def _rows(findings_json: object) -> list[dict]:
+    raw = findings_json if isinstance(findings_json, list) else (
+        findings_json.get("findings") if isinstance(findings_json, dict) else None)
+    return [r for r in raw if isinstance(r, dict)] if isinstance(raw, list) else []
 
-    *findings_json* is the parsed pack artefact (``{"findings": [...], ...}``); a
-    bare list of findings is also accepted defensively. The returned dict is
-    directly consumable by the p7 automated severity prep: it carries a
-    ``findings`` list of normalised engine findings plus ``discarded`` (empty),
-    with ``pack``/``source``/``counts`` metadata for provenance and summaries.
+
+def bridge_findings(
+    findings_json: object, *, pack: str,
+    proofs: Mapping[str, dict] | None = None,
+) -> dict:
+    """Split a pack payload into proven ``findings`` and unproven ``candidates``.
+
+    *proofs* maps a finding id to what :func:`route_findings` established about
+    its receipt: ``{"ok": bool, "reason": str, "receipt": dict}``. Without it
+    nothing but a valid carve-out is a finding. Pure: no file is read here.
     """
-    if isinstance(findings_json, list):
-        raw_findings: list[Any] = findings_json
-    elif isinstance(findings_json, dict):
-        raw_findings = findings_json.get("findings") or []
-    else:
-        raw_findings = []
+    from audit_core.validation_gate import carve_out_error, with_carve_out
 
+    proofs = proofs or {}
     findings: list[dict] = []
-    counts: dict[str, int] = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
-    for i, raw in enumerate(raw_findings):
-        if not isinstance(raw, dict):
-            continue
-        bridged = bridge_finding(raw, pack=pack, index=i)
-        findings.append(bridged)
-        key = normalize_severity(str(raw.get("severity") or "")).lower()
+    candidates: list[dict] = []
+    counts = dict.fromkeys(("critical", "high", "medium", "low", "info"), 0)
+    for i, raw in enumerate(_rows(findings_json)):
+        row = bridge_finding(raw, pack=pack, index=i)
+        key = row["severity"].lower()
         if key in counts:
             counts[key] += 1
+        proof = proofs.get(row["id"]) or {}
+        if proof.get("ok"):
+            receipt = proof["receipt"]
+            row.update(status="proven", receipt=receipt, poc={
+                "file": receipt["pocFile"], "command": " ".join(receipt["argv"]),
+                "verified": True, "scaffold": False,
+            })
+            findings.append(row)
+            continue
+        carve_out = raw.get("nonExploit")
+        if carve_out is not None:
+            error = carve_out_error(carve_out, severity=row["severity"])
+            if not error:
+                findings.append(with_carve_out(row, carve_out))
+                continue
+            row["notValidatedReason"] = f"non-exploit carve-out rejected: {error}"
+        else:
+            row["notValidatedReason"] = proof.get("reason") or (
+                f"static detector hit with no {pack}-dynamic or {pack}-prove "
+                f"execution receipt")
+        candidates.append(row)
 
     return {
         "findings": findings,
+        "candidates": candidates,
         "discarded": [],
         "pack": pack,
         "source": "pack-bridge",
+        "bridgeApi": PACK_BRIDGE_API,
         "findingCount": len(findings),
+        "candidateCount": len(candidates),
         "counts": counts,
     }
+
+
+def finding_by_id(findings_json: object, pack: str, finding_id: str) -> dict | None:
+    """The raw pack record that bridges to *finding_id*."""
+    for i, raw in enumerate(_rows(findings_json)):
+        if bridge_finding(raw, pack=pack, index=i)["id"] == finding_id:
+            return raw
+    return None
+
+
+def _read(path: Path) -> dict:
+    """An existing artefact, refusing to treat a corrupt one as empty."""
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} is not a JSON object; refusing to overwrite it")
+    return data
+
+
+def _replace_pack_rows(path: Path, key: str, pack: str, rows: list[dict]) -> None:
+    """Swap in this pack's rows, leaving every other producer's untouched."""
+    from audit_core.artifact_io import atomic_write_text
+    from audit_core.filelock import artifact_lock
+
+    with artifact_lock(path):
+        data = _read(path)
+        kept = [r for r in data.get(key) or []
+                if not (isinstance(r, dict) and r.get("pack") == pack)]
+        atomic_write_text(
+            path, json.dumps({**data, key: kept + rows}, indent=2) + "\n")
+
+
+def route_findings(
+    findings_json: object, *, pack: str, output_dir: Path, program: Path,
+) -> dict:
+    """Bridge *findings_json* and write every artefact it belongs in.
+
+    The one writer for both ``pack-bridge`` and each ``<pack>-run``. Those used
+    to serialise the payload themselves, as ``validated-findings.json``, which
+    was twelve more routes around the gate.
+    """
+    from audit_core.pack_receipt import load_receipts, verify_receipt
+    from audit_core.phases.p4_manual_review.manual_findings import record_pack_findings
+
+    receipts = load_receipts(output_dir, pack)
+    proofs: dict[str, dict] = {}
+    for i, raw in enumerate(_rows(findings_json)):
+        fid = bridge_finding(raw, pack=pack, index=i)["id"]
+        if fid in receipts:
+            receipt, path = receipts[fid]
+            reason = verify_receipt(
+                receipt, path, raw, pack=pack, finding_id=fid, program=program)
+            proofs[fid] = {"ok": not reason, "receipt": receipt,
+                           "reason": f"receipt rejected: {reason}" if reason else ""}
+
+    payload = bridge_findings(findings_json, pack=pack, proofs=proofs)
+    p6 = output_dir / "p6_exploit_development"
+    record_pack_findings(
+        output_dir / "p4_manual_review", pack,
+        payload["findings"] + payload["candidates"])
+    _replace_pack_rows(
+        p6 / "exploit-candidates.json", "candidates", pack, payload["candidates"])
+    _replace_pack_rows(
+        p6 / "validated-findings.json", "findings", pack, payload["findings"])
+    return payload

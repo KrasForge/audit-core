@@ -67,9 +67,10 @@ class TestFindings:
 
 
 class TestPackBridgeFold:
-    def test_folds_into_validated_findings(self):
+    def test_folds_into_candidates_not_validated(self):
         findings = scan_sources([("Pool.sol", VULN)])
         payload = as_pack_payload(findings, pack="shape")
         bridged = bridge_findings(payload, pack="shape")
-        assert bridged["findings"]  # non-empty engine findings
-        assert all(bf.get("pack") == "shape" for bf in bridged["findings"])
+        assert bridged["findings"] == []
+        assert bridged["candidates"]
+        assert all(bf.get("pack") == "shape" for bf in bridged["candidates"])
