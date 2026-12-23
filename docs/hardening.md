@@ -17,6 +17,9 @@ then passes each gate:
 
 - **Lint.** No `vm.store`, `vm.etch` or `vm.ffi`, no prank of a privileged role unless the finding is declared as
   trusted-admin, and no `deal` above the attacker capital in `economic-modeling.json`.
+- **Counterfactual.** Put the attack between `// --- ATTACK START ---` and `// --- ATTACK END ---`. audit-core
+  removes that block and runs the test again. The final assertion must now fail.
+- **Fork.** A fork test pins a block number, and the pool it borrows from held that much at that block.
 
 Otherwise the finding needs a carve-out (`informational`, `qa_gas` or `trusted_admin_design`) with its reason, or it
 stays `unproven`. A finding from a non-EVM pack is a candidate until `pack-verify` has run its PoC and signed a
