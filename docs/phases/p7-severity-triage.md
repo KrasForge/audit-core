@@ -145,7 +145,7 @@ All under `audit-output/p7_severity_triage/` as `.json`. Schemas and load-bearin
 | `severity-prep.json` | `SeverityPrep` | Pre-calibration signals: impact category + typical severity, calibrated confidence, platform-rubric prefill, duplicate-likelihood |
 | `severity-calibration.json` | `SeverityCalibration` | Calibrated per-finding decisions: impact × likelihood, chain severity, condition realism, design-vs-impl, payout bands, `calibrationWarnings` |
 | `triaged-findings.json` | `TriagedFindings` | The final calibrated set (`finalSeverity`, impact, economics, platform label) that feeds reporting |
-| `economic-optimum.json` | `EconomicOptimum` | 7D: the capital-feasible attack portfolio maximising net profit, a clingo knapsack over p6's profitability ledger. Moved here with the tool (#3546); its output directory followed in #3548 |
+| `economic-optimum.json` | `EconomicOptimum` | 7D: the capital-feasible attack portfolio maximising net profit, a knapsack solved by `logos` over p6's profitability ledger. Moved here with the tool (#3546); its output directory followed in #3548 |
 | `exploit-frontier.json` | `ExploitFrontier` | 7E: the non-dominated exploit set over (profit, capital, detectability). A chain with no ledger row is UNRANKED, not priced at zero (#3546, #3548) |
 
 ## Subagent team

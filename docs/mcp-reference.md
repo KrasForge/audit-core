@@ -146,7 +146,7 @@ Cross-phase utilities that survive every `set_phase`.
 | `intake` | 0.9: Kickoff questionnaire + documentation-readiness gate, writes `intake.json` |
 | `scope_conflicts` | 0B: Semi-automated scope reconciliation: out-of-scope conflicts, dependency scope |
 | `scope_signoff` | 0C: Client scope sign-off: agreed in-scope set, out-of-scope acknowledgements |
-| `rule_equivalence` | 0.10: Check the packaged Datalog rule packs against their golden models, and against the `souffle` backend when the binary is present, writes `rule-equivalence.json`. A toolchain pre-flight, so it takes no upstream artifact |
+| `rule_equivalence` | 0.10: Check the packaged Datalog rule packs against their golden models, and against Soufflé when `logos` has it, writes `rule-equivalence.json`. A toolchain pre-flight, so it takes no upstream artifact |
 
 ### `p1`: Fingerprinting (32)
 
@@ -216,7 +216,7 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `assumption_liveness_analysis` | 2.9: Weird-condition scenarios, operational failures, recovery friction |
 | `scenario_harness_generator` | 2.10: Create test harnesses from prior threat-modeling artifacts |
 | `state_machine_analysis` | 2.11: Extract state enums, transitions, guards; detect lifecycle risks |
-| `design_model_check` | 2.13: Design-level model checking: extract the transition system with an adversary, check the temporal properties (quint/apalache-mc/tlc), emit the keyless AG(EF exit) reachability verdict, hand counterexamples to p6 and model-verified invariants to p5 (`design-model-check.json`) |
+| `design_model_check` | 2.13: Design-level model checking: extract the transition system with an adversary, check the temporal properties (solved by `logos`), emit the keyless AG(EF exit) reachability verdict, hand counterexamples to p6 and model-verified invariants to p5 (`design-model-check.json`) |
 | `cross_chain_code_scan` | Cross-chain code scan: patterns, config surfaces, OApp features, bug candidates |
 | `checklist` | Historical-findings checklist localised to the code |
 | `expected_policies` | 2.4: Reconstruct the intended policy from NatSpec + docs into checkable expectations |
@@ -389,7 +389,7 @@ propose-then-commit pair.
 | `prepare_severity_decisions` | 7C: Prepare severity-decision tasks (prepare step) |
 | `apply_severity_decisions` | 7C: Apply your proposed final severities (apply step) |
 | `severity_triage` | 7C: Final severity judgment, writes `triaged-findings.json` |
-| `economic_optimum` | 7D: Optimal attack portfolio under a capital budget via clingo (knapsack) |
+| `economic_optimum` | 7D: Optimal attack portfolio under a capital budget via `logos` (knapsack) |
 | `exploit_frontier` | 7E: Pareto frontier over the exploit set (profit up, capital down, detectability down); an unpriced chain is reported unranked, never priced at zero. Ranks PoC-proven single-step findings beside the composed chains |
 
 ### `p8`: Reporting (8)

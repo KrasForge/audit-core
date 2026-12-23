@@ -1180,7 +1180,7 @@ def test_9_14_keyless_unchanged(keyless, tmp_path):
     assert "jev" not in json.dumps(plain)
 
 
-def test_9_14_model_answer_decides_the_join_not_the_token_overlap(keyed, tmp_path):
+def test_9_14_model_answer_decides_the_join_not_the_token_overlap(keyed, tmp_path, reference_logos):
     from audit_core.phases.p2_threat_modeling.mitigation_cutset import remediation_priority
 
     cut, findings = _cut_and_findings()

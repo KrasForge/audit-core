@@ -1962,8 +1962,8 @@ async def design_model_check(
     library, an automatic TLA+/Alloy extractor with an adversary baked into Next,
     a Quint scaffolder and the counterexample-to-PoC hand-off were dead output.
     This is its entrypoint: it builds the transition system from the p2/p1
-    artifacts, writes the TLA+ and Quint specs, runs quint/apalache-mc/tlc through
-    the one degradation seam, and routes the results — counterexamples become p6
+    artifacts, writes the TLA+ and Quint specs, checks the state machines with
+    Logos, and routes the results — counterexamples become p6
     PoC seeds, held invariants become p5 seeds tagged model-verified. Also emits
     the fairness-independent AG(EF exit) reachability verdict (#3363), which needs
     no binary, so a permanent-lock lead still lands on a machine with no checker
@@ -6161,7 +6161,7 @@ async def economic_optimum(
     capital_budget_usd: float = 1_000_000.0,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 7D — Optimal attack portfolio under a capital budget, via clingo.
+    """Phase 7D — Optimal attack portfolio under a capital budget, via Logos.
 
     **Ranking, so it runs in p7.** Severity is impact × likelihood, and
     profitability IS likelihood for a rational attacker, so a portfolio ranking
@@ -6177,7 +6177,7 @@ async def economic_optimum(
     the knapsack: pick the subset of positive-margin attacks that maximises total
     net profit subject to the attacker's capital budget — flash-loanable attacks
     exempt from the constraint (their principal is borrowed within the tx). Reads
-    profitability-ledger.json. No-ops with a skippedReason when clingo is absent.
+    profitability-ledger.json. No-ops with a skippedReason when Logos is absent.
     Writes p7_severity_triage/economic-optimum.json -- the output directory
     followed the tool when #3546 moved it to p7. Reads p6's ledger, which is
     the point: rank in p7 on what p6 measured. (#3548, #2012)

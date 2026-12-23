@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from audit_core.logic.pareto import (
     EXPLOIT_OBJECTIVES,
     Objective,
@@ -9,6 +11,8 @@ from audit_core.logic.pareto import (
     is_dominated,
     pareto_front,
 )
+
+pytestmark = pytest.mark.usefixtures("reference_logos")
 
 
 class TestParetoFront:

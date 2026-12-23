@@ -12100,12 +12100,12 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_pl.set_defaults(func=_cmd_profitability_ledger)
 
-    # ── 6.3 economic-optimum (clingo knapsack, #2012) ────────────────────
+    # ── 6.3 economic-optimum (Logos knapsack, #2012) ────────────────────
     p_eo = sub.add_parser(
         "economic-optimum",
         aliases=["eo"],
         help="Phase 6.3: optimal attack portfolio under a capital budget via "
-             "clingo. Writes economic-optimum.json",
+             "Logos. Writes economic-optimum.json",
     )
     p_eo.add_argument("repo", type=Path, help="Path to the target repository")
     p_eo.add_argument(

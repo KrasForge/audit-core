@@ -6,11 +6,9 @@ no code-level tool finds them. A model checker explores all interleavings of the
 H1 model (#2102) against temporal properties.
 
 This is H2: it assembles a **reusable temporal-property library** (safety /
-liveness / pause-reachability / ordering-under-adversary), runs the checker over a
-model + property set through the one graceful-degradation seam in
-:mod:`audit_core.modelcheck.driver` (TLC / Apalache / Quint, no-op with a reason
-when none is present), and parses each counterexample trace into a **structured
-exploit scenario** handed to p6.
+liveness / pause-reachability / ordering-under-adversary), joins it with what Logos
+decided about the extracted machines (:mod:`audit_core.modelcheck.driver`), and
+turns each counterexample trace into a **structured exploit scenario** handed to p6.
 
 The scenario is the intermediate the p6 exploit lane and the p10 detection-pattern
 lowering (#2116) consume — distinct from :mod:`audit_core.modelcheck.counterexample`,
@@ -22,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from audit_core.modelcheck.driver import ModelCheckResult, run_check
+from audit_core.modelcheck.driver import ModelCheckResult
 from audit_core.modelcheck.model_extract import ProtocolModel
 from audit_core.modelcheck.properties import (
     TemporalProperty,
@@ -228,61 +226,53 @@ def scenario_from_result(
 # ---------------------------------------------------------------------------
 
 
+_UNDECIDED = {
+    "liveness": (
+        "a liveness property holds or fails by the fairness that is assumed, "
+        "which the extracted machine does not state. `reachability` answers the "
+        "question that needs none: whether an exit stays possible"
+    ),
+}
+_UNINTERPRETED = (
+    "the formula is about a value that no transition of the extracted machine "
+    "writes, so this model cannot decide it"
+)
+
+
 def check_properties(
-    spec_path: str,
-    properties: list[TemporalProperty],
-    *,
-    skip_tools: bool = False,
-    timeout: int = 300,
+    properties: list[TemporalProperty], deadlock: ModelCheckResult | None = None,
 ) -> list[ModelCheckResult]:
-    """Run the checker on *spec_path* for each property, degrading gracefully.
+    """One result per property. *deadlock* is what Logos said about ``no_deadlock``.
 
-    Each property is checked by name via the single :func:`run_check` seam, so
-    "is a checker installed?" stays a one-place decision.
-
-    An `uncheckable` property is not sent to the checker at all: its formula
-    names a predicate the spec does not define, so the only outcome available
-    is a `QNT404`, and an error is not an answer. It is reported `skipped` with
-    the reason, which is the honest result and keeps the summary's arithmetic
-    meaningful. (#3641)
+    That is the one property the extracted machines decide. Every other is
+    reported ``skipped`` with the reason, so the summary's arithmetic stays
+    meaningful and no property passes unasked. (#3641)
     """
     out: list[ModelCheckResult] = []
     for p in properties:
-        if p.uncheckable:
-            out.append(ModelCheckResult(
-                tool="", status="skipped", invariant=p.name,
-                skipped_reason=p.uncheckable,
-            ))
+        if p.name == "no_deadlock" and deadlock is not None:
+            out.append(deadlock)
             continue
-        out.append(
-            run_check(spec_path, p.name, skip_tools=skip_tools, timeout=timeout))
+        out.append(ModelCheckResult(
+            tool="", status="skipped", invariant=p.name,
+            skipped_reason=p.uncheckable or _UNDECIDED.get(p.kind, _UNINTERPRETED),
+        ))
     return out
 
 
 def model_check(
     model: ProtocolModel,
     *,
-    spec_path: str | None = None,
     properties: list[TemporalProperty] | None = None,
-    skip_tools: bool = False,
+    deadlock: ModelCheckResult | None = None,
 ) -> dict:
     """Producer: check *model* against its property library, collect scenarios.
 
     Returns the artifact dict — the property set, the per-property results, and a
-    structured exploit scenario for every violation (the p6 / p10 hand-off). When
-    no checker is installed every result is ``skipped`` and the artifact records
-    the reason rather than failing.
+    structured exploit scenario for every violation (the p6 / p10 hand-off).
     """
     props = properties if properties is not None else property_library(model)
-    results = (
-        check_properties(spec_path, props, skip_tools=skip_tools)
-        if spec_path is not None
-        else [
-            ModelCheckResult("none", "skipped", p.name,
-                             skipped_reason="no spec written (spec_path not provided)")
-            for p in props
-        ]
-    )
+    results = check_properties(props, deadlock)
     scenarios = [s for r in results if (s := scenario_from_result(r)) is not None]
     return {
         "model": model.name,

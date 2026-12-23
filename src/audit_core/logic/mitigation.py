@@ -5,20 +5,19 @@ preconditions and paths. The remediation dual is: *what is the **smallest** set 
 guards/fixes that breaks **every** attack path?* — a minimal **hitting set** over
 the paths (each fix "hits" the paths whose leaves it neutralizes).
 
-This is the pure-Python solver (exact for the small instances a real attack tree
-produces, greedy fallback beyond that); clingo does it optimally at scale when
-present, but the algorithm — not the binary — is the deliverable, so it ships
-under graceful degradation.
+Logos solves it (AUDIT-210). This module only states the problem and checks that
+the answer really cuts every path.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import combinations
+
+from audit_core import logos_client
 
 # Above this many candidate leaves, the exact search is skipped for the greedy
 # approximation (recorded), so a pathological tree never hangs.
-_EXACT_LIMIT = 20
+EXACT_LIMIT = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,43 +40,31 @@ class CutSet:
         }
 
 
-def _greedy(paths: list[set[str]]) -> frozenset[str]:
-    remaining = [set(p) for p in paths if p]
-    chosen: set[str] = set()
-    while remaining:
-        # Pick the leaf that hits the most still-uncovered paths.
-        counts: dict[str, int] = {}
-        for p in remaining:
-            for leaf in p:
-                counts[leaf] = counts.get(leaf, 0) + 1
-        best = max(counts, key=lambda k: (counts[k], k))
-        chosen.add(best)
-        remaining = [p for p in remaining if best not in p]
-    return frozenset(chosen)
-
-
 def minimal_cut_set(paths: list[set[str]]) -> CutSet:
-    """The smallest set of mitigations that intersects every path.
+    """The smallest set of mitigations that intersects every path, from Logos.
 
-    A path with no leaves (unconditionally reachable) means the tree cannot be
-    fully cut; it is reported via ``breaks_all`` being satisfiable only when every
-    path is non-empty. Exact for small candidate sets, greedy beyond ``_EXACT_LIMIT``.
+    Raises :class:`~audit_core.logos_client.LogosUnavailable` when there is no
+    answer. A path with no leaves is unconditionally reachable and cannot be cut;
+    it is left out here and the caller reports it as uncuttable. Past
+    ``EXACT_LIMIT`` candidates the answer is greedy and says so.
     """
     nonempty = [p for p in paths if p]
     if not nonempty:
         return CutSet(frozenset(), optimal=True, method="trivial")
-
-    candidates = sorted(set().union(*nonempty))
-    if len(candidates) > _EXACT_LIMIT:
-        return CutSet(_greedy(nonempty), optimal=False, method="greedy")
-
-    # Exact: smallest k such that some k-subset hits every path.
-    for k in range(1, len(candidates) + 1):
-        for combo in combinations(candidates, k):
-            cut = set(combo)
-            if all(cut & path for path in nonempty):
-                return CutSet(frozenset(cut), optimal=True, method="exact")
-    return CutSet(frozenset(candidates), optimal=True, method="exact")  # pragma: no cover
+    # Numbered in sorted order: the leaves are prose of any length, Logos takes
+    # 300 characters, and its tie-breaks follow the names.
+    leaves = sorted(set().union(*nonempty))
+    name = {leaf: f"{i:06d}" for i, leaf in enumerate(leaves)}
+    result = logos_client.solve_opt({
+        "name": "mitigation-cutset", "kind": "cutset", "exact_limit": EXACT_LIMIT,
+        "paths": [{"id": str(n), "elements": sorted(name[leaf] for leaf in p)}
+                  for n, p in enumerate(nonempty)],
+    })
+    cut = CutSet(frozenset(leaves[int(n)] for n in result["picked"]),
+                 optimal=bool(result["optimal"]), method=str(result["method"]))
+    if not cut.breaks_all(nonempty):
+        raise logos_client.LogosUnavailable("Logos returned a set that leaves a path open")
+    return cut
 
 
 def paths_from_attack_tree(scenarios: list[dict], *, leaf_key: str = "preconditions") -> list[set[str]]:

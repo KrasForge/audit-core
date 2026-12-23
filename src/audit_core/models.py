@@ -764,8 +764,8 @@ class RulePackCheck:
     outputs: list[str] = field(default_factory=list)
     matchesGolden: bool = False
     backendsAgree: bool = False
-    #: ``souffle`` when both backends were diffed, ``python-only`` when the
-    #: binary is absent and the unit was checked against its golden alone.
+    #: ``logos+souffle`` or ``logos`` for the engines this one was compared with,
+    #: ``python-only`` when Logos is absent and only the golden was checked.
     comparedBackend: str = ""
     skippedReason: str = ""
     derivedCount: int = 0
@@ -779,7 +779,7 @@ class RuleEquivalence(_Artefact):
     """Pure-Python vs Soufflé equivalence over the packaged rule units (#2078).
 
     The pure-Python engine is mandatory, so the golden arm always runs. Soufflé
-    is the optional accelerator: absent, each unit records ``python-only`` plus
+    and the Logos engine are compared by Logos: without it, each unit records ``python-only`` plus
     the reason and the run stays ``run`` rather than ``skipped``, because the
     goldens were still checked.
     """
@@ -2608,9 +2608,8 @@ class MitigationCutSet(_Artefact):
     skippedReason: str = ""
     #: How the hitting set was found: ``exact`` (a provably minimum set),
     #: ``greedy`` (an approximation past the solver's exact-search limit) or
-    #: ``trivial`` (nothing to cut). Pure Python either way. The solver in
-    #: ``logic/mitigation`` has no clingo path, so there is no optional binary
-    #: here to degrade on.
+    #: ``trivial`` (nothing to cut). Logos is the solver; without it the
+    #: artefact is ``skipped``.
     method: str = ""
     optimal: bool = False
     #: Where the cut paths came from: ``target-derived`` (all from this target's
@@ -3339,7 +3338,7 @@ class DesignModelCheck(_Artefact):
     #: guaranteed a priori. An honest refusal beats a vacuous pass. (#3408)
     status: str = "run"              # run | skipped | degraded
     skippedReason: str = ""
-    checker: str = ""                # quint | apalache-mc | tlc | "" when absent
+    checker: str = ""                # logos | "" when absent
     model: dict = field(default_factory=dict)
     #: Which upstream artefact contributed each part of the model, and which were
     #: absent. A thin model because an upstream producer never ran is a different
@@ -6194,7 +6193,7 @@ class EconomicAttackPaths(_Artefact):
     notes: str = ""
 
 
-# ── Phase 6.8 — Economic portfolio optimization (clingo, #2012) ──────────
+# ── Phase 6.8 — Economic portfolio optimization (Logos, #2012) ──────────
 
 
 @dataclass
@@ -6214,13 +6213,13 @@ class EconomicOptimum(_Artefact):
     """The capital-feasible attack portfolio maximising net profit (#2012).
 
     Where ``ProfitabilityLedger`` scores each attack independently, this uses the
-    clingo knapsack solver to pick the subset that maximises *total* net profit
+    knapsack solver of Logos to pick the subset that maximises *total* net profit
     under the attacker's capital budget — flash-loanable attacks exempt from the
-    capital constraint. No-ops (status ``skipped``) when clingo is absent.
+    capital constraint. No-ops (status ``skipped``) when Logos is absent.
     """
 
     status: str = "run"                    # run | skipped | undetermined
-    solver: str = "clingo"
+    solver: str = "logos"
     skippedReason: str = ""
     #: Whether `totalNetProfitUsd` rests on anything measured. The ledger row it
     #: is computed from carries its own `confidence` and `inputs.<name>Source`,

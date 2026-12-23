@@ -6,15 +6,16 @@ attacker capital required, and detectability — and the interesting answer is t
 **Pareto frontier**: the exploits that are not dominated on every axis, so a
 reader sees the whole trade-off surface rather than one arbitrary scalarization.
 
-This is the pure-Python frontier solver (an O(n²) domination scan, ample for the
-handful of exploits a target yields); clingo enumerates the frontier under extra
-constraints when present.
+Logos computes the frontier (AUDIT-210). What stays here is the comparison of two
+exploits, which names the ones that dominate a given exploit.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+
+from audit_core import logos_client
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,17 +46,21 @@ def _dominates(a: dict, b: dict, objectives: list[Objective]) -> bool:
 
 
 def pareto_front(items: Iterable[dict], objectives: list[Objective]) -> list[dict]:
-    """The non-dominated subset of *items* under *objectives* (order preserved)."""
+    """The non-dominated subset of *items*, in their order, from Logos.
+
+    Raises :class:`~audit_core.logos_client.LogosUnavailable` when there is no answer.
+    """
     pool = list(items)
-    front: list[dict] = []
-    for i, cand in enumerate(pool):
-        if not any(
-            _dominates(other, cand, objectives)
-            for j, other in enumerate(pool)
-            if j != i
-        ):
-            front.append(cand)
-    return front
+    if not pool:
+        return []
+    result = logos_client.solve_opt({
+        "name": "pareto-front", "kind": "pareto",
+        "items": [{"id": str(n), "scores": {o.key: item.get(o.key, 0) for o in objectives}}
+                  for n, item in enumerate(pool)],
+        "objectives": [{"key": o.key, "direction": "max" if o.maximize else "min"}
+                       for o in objectives],
+    })
+    return [pool[int(n)] for n in result["picked"]]
 
 
 # The exploit trade-off: more profit is better; less capital and less

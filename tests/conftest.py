@@ -63,3 +63,23 @@ def _sandbox_only_on_request(monkeypatch: pytest.MonkeyPatch) -> None:
     ``test_confinement.py`` unsets this and covers the shipped default.
     """
     monkeypatch.setenv("AUDIT_CORE_SANDBOX", "off")
+
+
+@pytest.fixture
+def reference_logos(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Optimisation problems answered by the solvers Logos replaced (AUDIT-210).
+
+    ``test_logos_parity.py`` shows that the real one gives the same answers.
+    """
+    from audit_core import logos_client
+    from tests.reference_solvers import answer
+
+    monkeypatch.setattr(logos_client, "solve_opt", lambda problem: answer(problem)["result"])
+
+
+@pytest.fixture
+def no_logos(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A machine without Logos, whatever this one has."""
+    from audit_core import logos_client
+
+    monkeypatch.setattr(logos_client, "available", lambda: False)

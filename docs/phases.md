@@ -123,7 +123,7 @@ rather than discovered as a silently degraded phase later.
 | `target_profile` | Protocol type, attacker objectives, in/out-of-scope selection, writes `target-profile.json` |
 | `effort_estimate`, `sbom`, `deployment_set` | (formal engagement) hour budget, SBOM, deployed address set |
 | `engagement_terms`, `intake`, `scope_conflicts`, `scope_signoff` | Rules of engagement, intake readiness, conflict/sign-off gate |
-| `rule_equivalence` | **Pre-flight**: checks the packaged Datalog rule packs against their golden models, and against `souffle` when the binary is present, writes `rule-equivalence.json`. Every declarative producer downstream degrades to "derived nothing" if a ruleset regressed, which reads exactly like a clean target |
+| `rule_equivalence` | **Pre-flight**: checks the packaged Datalog rule packs against their golden models, and against Soufflé when `logos` has it, writes `rule-equivalence.json`. Every declarative producer downstream degrades to "derived nothing" if a ruleset regressed, which reads exactly like a clean target |
 
 **Consumes:** the repo itself (build files, deploy scripts, submodules, vendored `lib/`).
 **Produces:** `scope.json`, `provenance.json`, `target-profile.json`, and (optional)
@@ -479,7 +479,7 @@ impact × likelihood, using the earlier phases' economic/PoC evidence. See
 | `severity_prep` | Impact categorisation, confidence scoring, platform-rubric prefill, duplicate-likelihood, writes `severity-prep.json` |
 | `severity_calibration` | Impact × likelihood, chain-severity, condition annotation, design-vs-implementation flag, payout bands, writes `severity-calibration.json` |
 | `severity_triage` | Merge the calibrated severities into `triaged-findings.json` (seeds each finding's severity from the p4 `add_finding` prior. The 7A/7B heuristic is kept as `suggestedSeverity`) |
-| `economic_optimum` | 7D: optimal attack portfolio under a capital budget (knapsack, via clingo). **Profitability IS likelihood** for a rational attacker, so a profit ranking is one of the two axes p7 already scores on rather than a separate output (#3546) |
+| `economic_optimum` | 7D: optimal attack portfolio under a capital budget (knapsack, via `logos`). **Profitability IS likelihood** for a rational attacker, so a profit ranking is one of the two axes p7 already scores on rather than a separate output (#3546) |
 | `exploit_frontier` | 7E: the non-dominated exploit set over (profit, capital, detectability) — the trade-off surface rather than one arbitrary point on it. Ranks PoC-proven single-step findings beside the composed chains. Deciding that net profit is the wrong frame for a griefing finding, and scoring it on value DENIED instead, is a severity judgement, so it belongs here (#3546) |
 | `prepare_severity_decisions` / `apply_severity_decisions` | The propose-then-apply bridge for severity decisions. **Run `severity_triage` first.** `apply` writes `finalSeverity` onto the records `severity_triage` created in `triaged-findings.json`. If `apply` runs before `severity_triage`, every proposal is skipped |
 

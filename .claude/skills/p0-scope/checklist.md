@@ -22,7 +22,7 @@ Call `set_phase("p0")` first. **Run every tool below whose precondition the targ
 - [ ] `target_profile` — Phase 0.3 — Build target-profile.json from repo analysis and scope.json.
 - [ ] `tools_report` — Report which optional external tools are installed on PATH.
 
-## External binaries this phase invokes (7)
+## External binaries this phase invokes (8)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
@@ -30,6 +30,7 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `cast` (cast) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup`
 - [ ] `diffyscan` (Diffyscan) — install: `pipx install git+https://github.com/lidofinance/diffyscan`
 - [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `logos` (Logos) — install: `uv tool install git+https://github.com/KrasForge/Logos`
 - [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+, npx ships with npm`
 - [ ] `stellar` (Stellar CLI) — install: `cargo install --locked stellar-cli`
 - [ ] `typesafe` (Jev) — install: `pip install audit-core[jev]`

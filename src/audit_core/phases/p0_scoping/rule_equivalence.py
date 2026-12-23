@@ -39,11 +39,11 @@ from audit_core.logic.equivalence import (
     PACKS,
     EquivalenceResult,
     RulePack,
-    check_equivalence,
+    check_packs,
     evaluate,
 )
 from audit_core.logic.rules import load as load_ruleset
-from audit_core.logic.souffle import backend_in_use, souffle_available
+from audit_core.logic.souffle import backend_in_use
 from audit_core.models import RuleEquivalence, RulePackCheck
 from audit_core.runner import log
 
@@ -214,9 +214,8 @@ def build_report(
     )
     if not souffle:
         notes += (
-            ". The souffle binary is absent, so the two backends were not "
-            "diffed; install souffle to check the accelerator against the "
-            "mandatory engine"
+            ". Soufflé was not compared, because Logos runs it and gave no "
+            "result; each pack's skippedReason says why"
         )
     if failing:
         notes += (
@@ -255,11 +254,13 @@ def run_rule_equivalence(
             log(PHASE, f"ruleset {name} could not be loaded, skipping its pack")
     packs = (*PACKS, *shipped_packs(texts))
     checks = [
-        pack_check(pack, check_equivalence(pack), evaluate(pack, backend="python"))
-        for pack in packs
+        pack_check(pack, found, evaluate(pack, backend="python"))
+        for pack, found in zip(packs, check_packs(packs), strict=True)
     ]
     result = build_report(
-        checks, souffle=souffle_available(), backend=backend_in_use(),
+        checks,
+        souffle=any(c.comparedBackend == "logos+souffle" for c in checks),
+        backend=backend_in_use(),
     )
     log(PHASE, result.notes)
     if output_dir is not None:

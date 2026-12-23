@@ -21,6 +21,7 @@ from audit_core.modelcheck.model_extract import (
     ProtocolModel,
     StateVar,
 )
+from audit_core.modelcheck.properties import no_deadlock, no_permanent_lock
 
 
 class TestPropertyConstructors:
@@ -109,12 +110,16 @@ class TestStep:
 
 
 class TestRunnerDegrades:
-    def test_check_properties_skips_without_checker(self):
-        # No checker binary in CI → every result is skipped with a reason.
-        props = [safety_always("p", "x >= 0")]
-        results = check_properties("/nonexistent/spec.tla", props, skip_tools=True)
-        assert all(r.status == "skipped" for r in results)
-        assert "skip-tools" in results[0].skipped_reason
+    def test_a_property_the_machines_cannot_decide_is_skipped_with_a_reason(self):
+        results = check_properties([
+            safety_always("p", "x >= 0"), no_permanent_lock("paused", "not paused")])
+        assert [r.status for r in results] == ["skipped", "skipped"]
+        assert "no transition" in results[0].skipped_reason
+        assert "fairness" in results[1].skipped_reason
+
+    def test_the_verdict_on_deadlocks_is_taken_over(self):
+        said = ModelCheckResult("logos", "holds", "no_deadlock")
+        assert check_properties([no_deadlock(["a"])], said) == [said]
 
 
 class TestModelCheckProducer:
@@ -127,7 +132,7 @@ class TestModelCheckProducer:
         art = model_check(model)
         assert art["model"] == "Vault"
         assert art["summary"]["checked"] == len(art["properties"])
-        # No spec written → all skipped, none violated.
+        # Logos was not asked → all skipped, none violated.
         assert art["summary"]["skipped"] == art["summary"]["checked"]
         assert art["scenarios"] == []
 

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import pytest
+
 from audit_core.logic.mitigation import (
     minimal_cut_set,
     paths_from_attack_tree,
 )
+
+pytestmark = pytest.mark.usefixtures("reference_logos")
 
 
 class TestCutSet:

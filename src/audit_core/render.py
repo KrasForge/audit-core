@@ -5790,7 +5790,7 @@ def _render_profitability_ledger(d: dict) -> str:
 def _render_economic_optimum(d: dict) -> str:
     """Render economic-optimum.json (#2012)."""
     unit = d.get("unit", "USD")
-    parts: list[str] = [_h1("Optimal Attack Portfolio (clingo knapsack)")]
+    parts: list[str] = [_h1("Optimal Attack Portfolio")]
     parts.append(_kv("Status", d.get("status", "")))
     if d.get("skippedReason"):
         parts.append(_kv("Skipped", d["skippedReason"]))
@@ -6579,8 +6579,8 @@ def _render_rule_equivalence(d: dict) -> str:
     )
     if not d.get("souffleAvailable"):
         out.append(
-            "> The souffle binary is absent, so the packs were checked against "
-            "their goldens only and the two backends were not diffed."
+            "> Soufflé was not compared (Logos runs it), so the packs were not "
+            "diffed against a second backend."
         )
     packs = _as_list(d.get("packs"))
     if packs:

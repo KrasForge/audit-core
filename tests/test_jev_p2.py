@@ -911,7 +911,7 @@ def test_2_12_keyless_fix_order_unchanged(keyless, repo, tmp_path):
             == remediation_priority(cut, findings=findings, repo=repo, output_dir=p9))
 
 
-def test_2_12_model_no_drops_a_join_and_records_it(keyed, repo, tmp_path):
+def test_2_12_model_no_drops_a_join_and_records_it(keyed, repo, tmp_path, reference_logos):
     from audit_core.phases.p2_threat_modeling.mitigation_cutset import remediation_priority
 
     def answer(state, name, q):

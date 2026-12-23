@@ -95,7 +95,7 @@ provenance integrity, staffing. See [phases › p0](phases.md).
 | `sbom` | `sb` | Lockfile / remapping ingestion, writes `sbom.json` |
 | `engagement-terms` | `roe` | Rules-of-engagement capture + RoE gate, writes `engagement-terms.json` |
 | `intake` | `ik` | Kickoff questionnaire + readiness gate, writes `intake.json` (blocks on unsigned terms) |
-| `rule-equivalence` | `rule-check` | Check the packaged Datalog rule packs against their golden models, and against the `souffle` backend when the binary is present, writes `rule-equivalence.json`. A toolchain pre-flight: takes no upstream artifact |
+| `rule-equivalence` | `rule-check` | Check the packaged Datalog rule packs against their golden models, and against Soufflé when `logos` has it, writes `rule-equivalence.json`. A toolchain pre-flight: takes no upstream artifact |
 | `scope-conflicts` | `scc` | Semi-automated scope reconciliation, writes `scope-conflicts.json` |
 | `scope-signoff` | `sso` | Client scope sign-off record, writes `scope-signoff.json` |
 | `targets` | `multi-target` | Fold per-target scopes into a roll-up, writes `targets.json` (repeat `--scope` per target). CLI-only, no MCP twin |
@@ -179,7 +179,7 @@ invariants, attack trees, review lanes. Most p2 producers fold into a shared
 | `assumption-liveness` | `al` | Assumption liveness analysis, writes `assumption-liveness.json` |
 | `scenario-harness` | `sh` | Scenario harness generator, writes `scenario-harnesses.json` |
 | `state-machine-analysis` | `sma` | State-machine extraction and risk analysis, writes `state-machine-analysis.json` |
-| `design-model-check` | `dmc` | Design-level model checking: extract the TLA+/Quint transition system with an adversary, check the temporal properties through the quint/apalache-mc/tlc seam, and emit the keyless AG(EF exit) reachability verdict, writes `design-model-check.json` |
+| `design-model-check` | `dmc` | Design-level model checking: extract the TLA+/Quint transition system with an adversary, check the temporal properties with `logos`, and emit the keyless AG(EF exit) reachability verdict, writes `design-model-check.json` |
 | `expected-policies` | `exp-pol` | Reconstruct the intended policy from NatSpec/docs into checkable expectations, writes `expected-policies.json` |
 | `message-catalog` | `msgcat` | Typed cross-chain message edges (from srcFn to payload to dstHandler) + delivery semantics, writes `message-catalog.json` |
 | `cross-instance-invariants` | `xinv` | Cross-instance invariant schemas (conservation/valuation/ordering/round-trip/liveness), writes `cross-instance-invariants.json` |
@@ -304,7 +304,7 @@ Turn confirmed findings into compiling PoCs and judge economic viability. See
 | `economic-paths` | `eap` | Phase 2: search profitable multi-step economic attack paths (sized), writes `economic-attack-paths.json` |
 | `profitability-ledger` | `pl` | Attack-cost vs attack-profit ledger, writes `profitability-ledger.json` (`--safety-factor`, `--rpc`) |
 | `exploit-frontier` | `frontier` | Phase 7: Pareto frontier over the exploit set (profit up, capital down, detectability down), writes `exploit-frontier.json` |
-| `economic-optimum` | `eo` | Phase 7: optimal attack portfolio under a capital budget via clingo, writes `economic-optimum.json` (`--capital-usd`) |
+| `economic-optimum` | `eo` | Phase 7: optimal attack portfolio under a capital budget via `logos`, writes `economic-optimum.json` (`--capital-usd`) |
 | `validated-findings` | `vfi` | Promote candidates that survive validation, writes `validated-findings.json` |
 | `author-fields-prepare` | `afp` | Prepare author-field drafting tasks, writes `author-field-tasks.json` (no LLM call) |
 | `author-fields-apply` | `afa` | Apply agent-drafted author fields into `validated-findings.json` (fill-empty-only) |

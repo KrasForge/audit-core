@@ -271,17 +271,14 @@ class TestRuleEquivalenceProducer:
         assert by_name["reachability"].ruleset == ""
         assert by_name["solql_stdlib"].ruleset == "solql_stdlib"
 
-    def test_souffle_absence_degrades_the_unit_not_the_run(self) -> None:
-        """Soufflé is the optional accelerator and the pure-Python arm is
-        mandatory, so an absent binary leaves the goldens checked."""
+    def test_logos_absence_degrades_the_unit_not_the_run(self, no_logos) -> None:
+        """The goldens are checked here, so without Logos only the second
+        opinion is missing."""
         result = req.run_rule_equivalence()
-        if result.souffleAvailable:
-            assert all(p.comparedBackend == "souffle" for p in result.packs)
-        else:
-            assert all(p.comparedBackend == "python-only" for p in result.packs)
-            assert all(p.skippedReason for p in result.packs)
-            assert result.status == "run"
-            assert "souffle" in result.notes
+        assert all(p.comparedBackend == "python-only" for p in result.packs)
+        assert all("logos is not installed" in p.skippedReason for p in result.packs)
+        assert result.status == "run" and not result.souffleAvailable
+        assert "Soufflé was not compared" in result.notes
 
     def test_shipped_packs_skips_a_ruleset_with_no_golden(self) -> None:
         """An unpinned stem checked against an empty expectation would pass
