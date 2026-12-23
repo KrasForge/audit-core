@@ -35,8 +35,8 @@ the complete tool and artifact set, the subagent team and the gotchas:
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes no generative-model calls. The agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: 276 MCP tools
-and 275 core CLI subcommands, plus those of the 12 non-EVM packs in `audit-packs`, including 74
+sequences the tools and interprets the artifacts. The surface is large: 277 MCP tools
+and 276 core CLI subcommands, plus those of the 12 non-EVM packs in `audit-packs`, including 74
 source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
 
 ## Reading conventions
@@ -433,6 +433,7 @@ doing."
 | `exploit_chains` | Compose multi-step chains where findings combine into a larger impact, writes `exploit-chains.json` |
 | `exploit_validation` | Red-team checklists, compilation, incentive screens against each PoC, writes `exploit-validation.json` |
 | `economic_modeling`, `profitability_ledger` | Attacker capital, flash-loan availability, gas/MEV cost, net profit, plus liquidation cascades, plus governance-attack cost. Both have CLI twins (`economic-modeling` gained one in #2208, closing the last p6 dual-surface gap). **Model the economics where the PoC is**: net profitability needs attacker capital and gas profile, neither concrete until the PoC exists. The enumeration moved to p2 and the ranking to p7 (#3545, #3546) |
+| `chora_sweep` | Bad debt that builds up over many blocks through oracle lag, auctions and waiting liquidators. Simulated by Chora from `chora-market.json`; only `reproduced`, shown by a Foundry test on the target, is a candidate. Writes `chora-sweep.json` |
 | `validated_findings` | Promote the candidates that survive validation into `validated-findings.json` |
 | `prepare_author_fields` / `apply_author_fields` | The propose-then-apply bridge for author-supplied fields |
 

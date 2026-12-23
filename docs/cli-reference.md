@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 275 subcommands (275 core), plus
+The complete `audit-core` command surface: 276 subcommands (276 core), plus
 those of `audit-packs` when it is installed. This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -70,7 +70,7 @@ parallel skins over the same phase modules. A result is identical whichever way
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is 276 tools; the extra CLI subcommands are the ecosystem-pack commands, which
+is 277 tools; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -302,6 +302,7 @@ Turn confirmed findings into compiling PoCs and judge economic viability. See
 | `exploit-validation` | `ev` | Red-team checklists, compilation, incentive screens, writes `exploit-validation.json` |
 | `exploit-chains` | `xc` | Compose multi-step exploit chains, writes `exploit-chains.json` (`--framework`) |
 | `optimal-exploit-chains` | `oxc` | Impact-optimal exploit-chain composition via clingo ASP, writes `optimal-exploit-chains.json` |
+| `chora-sweep` | | 6D: bad debt over many blocks, simulated by Chora and reproduced with Foundry, writes `chora-sweep.json` |
 | `economic-modeling` | `em` | 6D: profitability, liquidation cascades, governance cost, MEV, token emission, writes `economic-modeling.json` |
 | `economic-paths` | `eap` | Phase 2: search profitable multi-step economic attack paths (sized), writes `economic-attack-paths.json` |
 | `profitability-ledger` | `pl` | Attack-cost vs attack-profit ledger, writes `profitability-ledger.json` (`--safety-factor`, `--rpc`) |
