@@ -28,12 +28,14 @@ def filled(value: object) -> object:
     return 1
 
 
-def fake_chora(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, finding: str | None) -> None:
+def fake_chora(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, finding: str | None, forge: str = "{}") -> None:
     folder = tmp_path / "bin"
     folder.mkdir()
     write = f"echo '{finding}' > \"$out/finding.json\"" if finding else 'echo \'{"error": "econ.window"}\' >&2'
     (folder / "chora").write_text(f'#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = --out ] && out="$2"; shift; done\n{write}\n')
     (folder / "chora").chmod(0o755)
+    (folder / "forge").write_text(f"#!/bin/sh\necho '{forge}'\n")
+    (folder / "forge").chmod(0o755)
     monkeypatch.setenv("PATH", f"{folder}:/usr/bin:/bin")
     monkeypatch.setattr(cs, "run", lambda cmd, cwd, **_: __import__("subprocess").run(cmd, cwd=cwd, capture_output=True, text=True, check=False))
 
@@ -73,11 +75,26 @@ def test_every_missing_value_is_named() -> None:
     assert cs.missing_values(market) == ["lending.positions[0].debt", "liquidator.gas_cost"]
 
 
-@pytest.mark.parametrize(("status", "candidate", "lead"), [("reproduced", True, False), ("model_result", False, True), ("none", False, False)])
-def test_only_a_reproduced_result_is_a_candidate(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, candidate: bool, lead: bool) -> None:
-    fake_chora(tmp_path, monkeypatch, json.dumps({"status": status, "seed": 1, "block": 61, "bad_debt": 103.3, "test": "x.t.sol"}))
+def forge_says(status: str) -> str:
+    return json.dumps({"test/x.t.sol:C": {"test_results": {"test_badDebtBuildsUp()": {"status": status, "reason": "why"}}}})
+
+
+@pytest.mark.parametrize(
+    ("status", "forge", "expected"),
+    [
+        ("model_result", forge_says("Success"), "reproduced"),
+        ("model_result", forge_says("Failure"), "model_result"),
+        ("model_result", "Compiler run failed", "model_result"),
+        ("model_result", "{}", "model_result"),
+        ("reproduced", forge_says("Failure"), "model_result"),  # Chora's own word is not enough here
+        ("none", "{}", "none"),
+    ],
+)
+def test_only_what_the_target_shows_is_a_candidate(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, forge: str, expected: str) -> None:
+    (tmp_path / "x.t.sol").write_text("contract C {}")
+    fake_chora(tmp_path, monkeypatch, json.dumps({"status": status, "seed": 1, "block": 61, "bad_debt": 103.3, "test": str(tmp_path / "x.t.sol")}), forge)
     report = cs.run_chora_sweep(repo, with_market(tmp_path))
-    assert (report["status"], bool(report["candidate"]), bool(report["lead"])) == (status, candidate, lead)
+    assert (report["status"], bool(report["candidate"]), bool(report["lead"])) == (expected, expected == "reproduced", expected == "model_result")
 
 
 def test_a_sweep_that_failed_is_not_a_clean_result(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
