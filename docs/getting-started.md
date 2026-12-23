@@ -47,7 +47,7 @@ conflict blocks it, the server still runs from a source checkout with `src/` on
 the path:
 
 ```bash
-pip install --ignore-installed 'mcp>=1.0.0'
+pip install --ignore-installed 'mcp>=2.4,<3'
 PYTHONPATH=src python -m audit_core.mcp_server --output-dir audit-output
 ```
 
@@ -112,7 +112,7 @@ playbooks are in [phases.md](phases.md).
 
 ### 2. MCP server
 
-Run the server and connect any MCP client. The same pipeline appears as 190
+Run the server and connect any MCP client. The same pipeline appears as 276
 tools named `mcp__audit-core__*`.
 
 ```bash

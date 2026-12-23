@@ -214,3 +214,55 @@ def test_cli_reference_does_not_relabel_scan_subgroups() -> None:
     assert "p3-scan:erc" not in section
     assert "p3-scan:aa" not in section
     assert "p3-scan:crypto" not in section
+
+
+# The drift check keyed only on "N MCP tools" / "**N tools**" / "N-tool
+# surface", so CLAUDE.md's "(`audit-core-mcp`, 249 tools)", docs/README.md's
+# "MCP server (239 tools)", tool-surface.md's "registers 221 tools",
+# architecture.md's "248 core subcmds" and CLAUDE.md's "391 counting packs" all
+# sat beside a correct headline while the check said "no drift". Pin the
+# phrasings positively, against a fixture, so a rule that stops firing fails
+# here rather than going quiet.
+_STALE_PHRASINGS = [
+    "an MCP server (`audit-core-mcp`, {n} tools) designed",
+    "a CLI (N core subcommands), an MCP server ({n} tools),",
+    "registers {n} tools named `mcp__audit-core__*`",
+    "The same pipeline appears as {n}\ntools named `mcp__audit-core__*`.",
+    "CLI  (cli.py, {n} core subcmds)",
+    "subcommands, which is {n} counting packs.",
+]
+
+
+def _drift_on(tmp_path, monkeypatch, text: str) -> list[str]:
+    import importlib.util
+
+    path = _ROOT / ".claude" / "skills" / "sync-references" / "generate_references.py"
+    spec = importlib.util.spec_from_file_location("_gen_refs_counts", path)
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    doc = tmp_path / "doc.md"
+    doc.write_text(text)
+    monkeypatch.setattr(gen, "_REPO_ROOT", tmp_path)
+    monkeypatch.setattr(gen, "_drift_files", lambda: [doc])
+    monkeypatch.setattr(gen, "_p3_drift_files", lambda: [])
+    counts = dict.fromkeys(
+        ("core_cli", "with_packs", "pack_only", "mcp_tools", "artefacts",
+         "p3_scanners", "p3_gate", "scan_all_passes", "scan_all_modules"), 0
+    )
+    counts.update(core_cli=900, with_packs=901, mcp_tools=902)
+    return [ln for ln in gen.run_drift_check(counts) if ln.strip().startswith("DRIFT")]
+
+
+def test_drift_check_flags_every_headline_phrasing(tmp_path, monkeypatch) -> None:
+    for phrase in _STALE_PHRASINGS:
+        stale = phrase.format(n=100)
+        assert _drift_on(tmp_path, monkeypatch, stale), (
+            f"the drift check does not flag a stale count in {stale!r}"
+        )
+
+
+def test_drift_check_ignores_phase_local_tool_counts(tmp_path, monkeypatch) -> None:
+    # Phase-local numbers are legitimately small and different from the total;
+    # the bare "N tools" rule is three-digit-only so they never read as drift.
+    text = "the p2 surface is 21 tools, and p3 exposes 38 tools; 30+ external tools"
+    assert not _drift_on(tmp_path, monkeypatch, text)

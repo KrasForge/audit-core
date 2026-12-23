@@ -75,18 +75,37 @@ PYTHONPATH=src python -m audit_core.mcp_server --output-dir audit-output
 
 **Symptom.** The CLI works but the MCP server aborts importing `mcp`.
 
-**Cause.** `mcp>=1.0.0` is the one hard runtime dependency; everything else
+**Cause.** `mcp>=2.4,<3` is the one hard runtime dependency; everything else
 degrades gracefully. A bare interpreter does not have it.
 
 **Fix.**
 
 ```bash
-pip install -e .                          # pulls in mcp>=1.0.0
+pip install -e .                          # pulls in mcp>=2.4,<3
 # or, if the editable install is blocked:
-pip install --ignore-installed 'mcp>=1.0.0'
+pip install --ignore-installed 'mcp>=2.4,<3'
 ```
 
 (This is exactly the fallback chain the `.mcp.json` server command runs for you.)
+
+### `ModuleNotFoundError: No module named 'mcp.server.mcpserver'`
+
+**Symptom.** The server exits on startup (the client reports
+`CONNECTION_CLOSED`) and stderr ends in this error.
+
+**Cause.** The environment has `mcp` 1.x. The server uses version 2 of the SDK, and
+`mcp.server.mcpserver`, which `mcp_server.py` imports, does not exist in 1.x.
+
+**Fix.** Install a 2.x release, then reconnect:
+
+```bash
+pip install -e .                          # resolves mcp>=2.4,<3
+# or, if the editable install is blocked:
+pip install --ignore-installed 'mcp>=2.4,<3'
+```
+
+The shipped `.mcp.json` command and SessionStart hook do this for you: they
+probe `import mcp.server.mcpserver`, so a 1.x install triggers the reinstall.
 
 ### Wrong Python version
 
@@ -143,15 +162,15 @@ install); or the `mcp` dependency is not installed in the server's environment.
 
    ```bash
    # the .mcp.json command, verbatim:
-   python3 -c 'import mcp' 2>/dev/null \
+   python3 -c 'import mcp.server.mcpserver' 2>/dev/null \
      || python3 -m pip install -e . -q 2>/dev/null \
-     || python3 -m pip install -q --ignore-installed 'mcp>=1.0.0'
+     || python3 -m pip install -q --ignore-installed 'mcp>=2.4,<3'
    exec python3 -m audit_core.mcp_server --output-dir audit-output
    # env: PYTHONPATH=src, AUDIT_CORE_MCP_TERSE=1
    ```
 
 3. **SessionStart hook.** `.claude/settings.json` runs a **SessionStart hook**
-   that pre-warms the same import (`PYTHONPATH=src python3 -c 'import mcp,
+   that pre-warms the same import (`PYTHONPATH=src python3 -c 'import mcp.server.mcpserver,
    audit_core'`, falling back to `pip install`). If it failed (e.g. no network on
    first boot), run the bootstrap above by hand once, then reconnect.
 4. **Confirm tools loaded.** Ask the client to list tools, or call a
