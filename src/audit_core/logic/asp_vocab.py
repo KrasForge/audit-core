@@ -1,7 +1,7 @@
 """One fact vocabulary for the ASP searches — chains, attack-trees, economics (#2072).
 
-Three clingo/ASP searches exist independently — ``exploit_chain.lp``,
-``attack_tree.lp``, ``economic_portfolio.lp`` — each carrying its *own* facts, so
+Clingo/ASP searches exist independently — ``exploit_chain.lp``,
+``attack_tree.lp`` and the portfolio, which Logos solves — each carrying its *own* facts, so
 a search can't jointly reason across them (optimise an exploit chain **by** net
 profit while pruning against attack-tree leaves). This module is the shared fact
 vocabulary: one :class:`AspFacts` accumulator that every source contributes to,
@@ -10,7 +10,7 @@ attack-tree structure in a single fact base.
 
 clingo is optional (import-guarded elsewhere), so this module only *builds* the
 fact text — the drivers hand it to clingo when present and degrade otherwise. The
-predicate names are the canonical union; the three ``.lp`` programs read this one
+predicate names are the canonical union; the ``.lp`` programs read this one
 vocabulary.
 """
 

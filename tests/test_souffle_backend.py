@@ -1,15 +1,14 @@
 """Optional Soufflé backend + pure-Python fallback (#2009).
 
 Soufflé is not installed in CI, so these tests exercise the fallback path (which
-must produce the same least model as a Soufflé run) and unit-test the translation
-that would be handed to the binary.
+must produce the same least model as a Soufflé run). The translation handed to the
+binary lives in Logos and is tested there against Soufflé itself.
 """
 
 from __future__ import annotations
 
 from audit_core.logic.souffle import (
     backend_in_use,
-    emit_souffle,
     solve_datalog,
     souffle_available,
 )
@@ -56,22 +55,3 @@ class TestFallbackCorrectness:
         out = solve_datalog(rules, {"edge": [("a", "b"), ("b", "c")]}, outputs=["sink"])
         assert ("c",) in out["sink"]  # c has no outgoing edge
         assert ("a",) not in out["sink"]
-
-
-class TestSouffleEmission:
-    def test_emits_decls_facts_rules_outputs(self):
-        prog = emit_souffle(RULES, FACTS, outputs=["reach"])
-        assert ".decl reach(x0:symbol, x1:symbol)" in prog
-        assert ".decl edge(x0:symbol, x1:symbol)" in prog
-        assert 'edge("a", "b").' in prog
-        assert "reach(A, B) :- edge(A, B)." in prog
-        assert ".output reach" in prog
-
-    def test_negation_rendered_with_bang(self):
-        rules = "sink(X) :- node(X), !hasout(X)."
-        prog = emit_souffle(rules, {}, outputs=["sink"])
-        assert "!hasout(X)" in prog
-
-    def test_string_escaping(self):
-        prog = emit_souffle("r(X) :- p(X).", {"p": [('a "quoted" b',)]}, outputs=["r"])
-        assert '\\"quoted\\"' in prog

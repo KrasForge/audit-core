@@ -21,13 +21,13 @@ can_unlock)``, meaning "from every reachable locked state, a path to unlock
 cannot express ``EF`` at all, so this is not something the checker-backed track
 can answer even when a binary is installed.
 
-It does not need one. ``logic.reachability`` (#2096) already computes reachability
-over a graph as a least fixed point and returns a **witness path when reachable or
+It does not need one. ``logic.reachability`` (#2096) asks Logos to explore a graph
+exhaustively and returns a **witness path when reachable or
 a proof of unreachability when no path exists**. Pointing it at the state machine
 ``state_machine_analysis`` already extracts — instead of at a call/capability
 graph — is the whole of the ``EF`` half, and the ``AG`` half is quantifying it
-over every reachable state. So this pass is keyless and always available: the
-cheap always-on complement to the tool-gated LTL liveness, emitted **beside** it
+over every reachable state. So this pass needs no checker binary, only the Logos
+package: the cheap complement to the tool-gated LTL liveness, emitted **beside** it
 rather than instead of it, because the two answer different questions.
 
 Two conservative choices keep it from crying wolf:
@@ -45,6 +45,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from audit_core.logic.logos import LogosUnavailable
 from audit_core.logic.reachability import is_reachable
 
 #: Name fragments that mark a state as a *legitimate end or escape* of the
@@ -449,7 +450,17 @@ def check_machine(machine: object) -> tuple[ReachabilityReport, ...]:
     fsm = fsm_from_machine(machine)
     if fsm is None:
         return ()
-    return (check_no_permanent_lock(fsm), check_funds_recoverable(fsm))
+    try:
+        return (check_no_permanent_lock(fsm), check_funds_recoverable(fsm))
+    except LogosUnavailable as error:
+        return tuple(
+            ReachabilityReport(machine=fsm.name, property_name=name, formula=formula, entry=fsm.entry,
+                               status="skipped", skipped_reason=str(error))
+            for name, formula in (
+                ("no_permanent_lock", ctl_formula("is_locked", "not is_locked")),
+                ("funds_recoverable", ctl_formula("balance > 0", "can_withdraw")),
+            )
+        )
 
 
 def check_state_machines(artifact: object) -> tuple[ReachabilityReport, ...]:

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from audit_core.logic import logos
 from audit_core.logic.datalog import Const
 from audit_core.logic.souffle import solve_datalog, souffle_available
 
@@ -77,7 +78,7 @@ def check_equivalence(pack: RulePack) -> EquivalenceResult:
         return EquivalenceResult(pack.name, matches_golden, agree, "souffle")
     return EquivalenceResult(
         pack.name, matches_golden, True, "python-only",
-        skipped_reason="souffle binary not installed; compared against golden only",
+        skipped_reason="souffle binary not installed; compared against golden only" + ("" if logos.HAS_LOGOS else f" ({logos.ABSENT})"),
     )
 
 

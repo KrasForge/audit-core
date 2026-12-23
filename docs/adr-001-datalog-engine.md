@@ -52,13 +52,10 @@ Four candidates, judged against audit-core's actual constraints.
   stay the single source of truth: run Soufflé when the binary is present, and
   fall back to the pure-Python engine when it is not. This landed as
   `src/audit_core/logic/souffle.py`, where
-  `solve_datalog(..., backend="auto"|"python"|"souffle")` translates a ruleset
-  plus facts to a Soufflé program (`emit_souffle`) and runs the binary when
+  `solve_datalog(..., backend="auto"|"python"|"souffle")` runs Soufflé when it is
   available, otherwise the in-tree engine. Results therefore never depend on
-  which backend is installed (constraint 3). The `souffle` binary is not
-  installed in this environment because egress is blocked, so CI exercises the
-  fallback path and unit-tests the translation directly. The equivalence harness
-  runs wherever the binary is present. Soufflé is justified only if a
+  which backend is installed (constraint 3). The translation, the sandbox and the
+  pinned binary live in Logos (see below). Soufflé is justified only if a
   high-volume case, such as taint over a real IR or graph-analysis, actually
   demands it.
 - **clingo and z3 are new capabilities, not backends.** clingo/ASP handles
@@ -67,6 +64,14 @@ Four candidates, judged against audit-core's actual constraints.
   derived invariants (#2014). Both are gated behind graceful degradation and
   pursued on demand. z3 in particular overlaps what the p5 formal lane already
   covers.
+
+- **Other solvers live in Logos** (LOGOS-007). Cut sets, Pareto frontiers, the
+  economic portfolio, state reachability and the Soufflé comparison are solved by
+  the `logos-verify` package through `src/audit_core/logic/logos.py`. It is
+  optional: without it `mitigation-cutset`, `exploit-frontier`,
+  `economic-portfolio` and the reachability half of `design-model-check` report
+  `skipped` and name Logos as the reason. The Datalog engine above stays here and
+  stays mandatory. `exploit_chain.lp` and `attack_tree.lp` also stay.
 
 ## Consequences
 

@@ -6,16 +6,16 @@ privileged sink reachable from an untrusted source?* CHC **proves** unreachabili
 (no derivation of ``reach(source, sink)``) rather than heuristically guessing.
 
 The reachability relation over a finite call/capability graph is itself a
-least-fixed-point, so the pure-Python engine computes it exactly — a witness path
-when reachable (the counterexample), or a proof of unreachability when no path
-exists — and z3 CHC is the accelerator/generalizer (symbolic guards) when the
-``z3`` package is present.
+least-fixed-point. Logos explores it exactly (:mod:`audit_core.logic.logos`) — a
+witness path when reachable (the counterexample), or a proof of unreachability
+when no path exists. Without Logos the query raises ``LogosUnavailable``.
 """
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass
+
+from audit_core.logic import logos
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,27 +40,9 @@ class ReachabilityResult:
         return d
 
 
-def _shortest_path(edges: dict[str, set[str]], source: str, sink: str) -> tuple[str, ...] | None:
-    if source == sink:
-        return (source,)
-    seen = {source}
-    queue: deque[tuple[str, ...]] = deque([(source,)])
-    while queue:
-        path = queue.popleft()
-        for nxt in sorted(edges.get(path[-1], set())):
-            if nxt in seen:
-                continue
-            new_path = (*path, nxt)
-            if nxt == sink:
-                return new_path
-            seen.add(nxt)
-            queue.append(new_path)
-    return None
-
-
 def is_reachable(edges: dict[str, set[str]], source: str, sink: str) -> ReachabilityResult:
     """Reachability of *sink* from *source* over the graph *edges*."""
-    path = _shortest_path(edges, source, sink)
+    path = logos.shortest_path(edges, source, sink)
     if path is None:
         return ReachabilityResult(source, sink, reachable=False, witness=())
     return ReachabilityResult(source, sink, reachable=True, witness=path)

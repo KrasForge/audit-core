@@ -6,15 +6,16 @@ attacker capital required, and detectability — and the interesting answer is t
 **Pareto frontier**: the exploits that are not dominated on every axis, so a
 reader sees the whole trade-off surface rather than one arbitrary scalarization.
 
-This is the pure-Python frontier solver (an O(n²) domination scan, ample for the
-handful of exploits a target yields); clingo enumerates the frontier under extra
-constraints when present.
+Logos computes the frontier. :func:`is_dominated` stays here, because it explains a
+single comparison to the reader rather than searching for anything.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+
+from audit_core.logic import logos
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,15 +48,12 @@ def _dominates(a: dict, b: dict, objectives: list[Objective]) -> bool:
 def pareto_front(items: Iterable[dict], objectives: list[Objective]) -> list[dict]:
     """The non-dominated subset of *items* under *objectives* (order preserved)."""
     pool = list(items)
-    front: list[dict] = []
-    for i, cand in enumerate(pool):
-        if not any(
-            _dominates(other, cand, objectives)
-            for j, other in enumerate(pool)
-            if j != i
-        ):
-            front.append(cand)
-    return front
+    result = logos.optimize(
+        "pareto", "pareto-front",
+        items=[{"id": str(i), "scores": {o.key: item[o.key] for o in objectives if o.key in item}} for i, item in enumerate(pool)],
+        objectives=[{"key": o.key, "direction": "max" if o.maximize else "min"} for o in objectives],
+    )
+    return [pool[int(i)] for i in result["picked"]]
 
 
 # The exploit trade-off: more profit is better; less capital and less

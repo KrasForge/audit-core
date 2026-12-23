@@ -25,6 +25,7 @@ import json
 from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
+from audit_core.logic.logos import LogosUnavailable
 from audit_core.logic.mitigation import minimal_cut_set, paths_from_attack_tree
 from audit_core.models import MitigationCutSet, MitigationFix, MitigationPathCoverage
 from audit_core.phases.p0_scoping.scope_recon import (
@@ -111,7 +112,13 @@ def build_cut_set(attack_scenarios: dict | None) -> MitigationCutSet:
         )
 
     paths = paths_from_attack_tree(rows, leaf_key="leaves")
-    cut = minimal_cut_set(paths)
+    try:
+        cut = minimal_cut_set(paths)
+    except LogosUnavailable as error:
+        return MitigationCutSet(
+            status="skipped", skippedReason=str(error),
+            notes="no minimal mitigation cut-set computed",
+        )
     chosen = sorted(cut.mitigations)
 
     # Pass 1: which chosen guards each path meets, and the roll-up per guard.

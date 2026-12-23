@@ -57,6 +57,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      # Cut sets, frontiers, portfolios and reachability are solved by Logos
+      # (LOGOS-007). The repository is private: LOGOS_READ_TOKEN needs read access.
+      - uses: actions/checkout@v4
+        with:
+          repository: KrasForge/Logos
+          token: ${{ secrets.LOGOS_READ_TOKEN }}
+          path: .logos
+      - name: Install Logos
+        run: pip install ./.logos
+
       - name: Verify all modules parse on this interpreter
         # Byte-compiling every module fails fast on version-specific syntax
         # errors (e.g. backslashes in f-string expressions on 3.11) even for
