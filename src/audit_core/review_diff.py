@@ -23,6 +23,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.gitdiff import changed_files
 from audit_core.redact import redact, redact_obj
 from audit_core.runner import run
@@ -234,5 +235,5 @@ def write_review(output_dir: Path, review: dict) -> Path:
 
     out_path = output_dir / "review-diff.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(review, indent=2))
+    write_text(out_path, json.dumps(review, indent=2))
     return out_path

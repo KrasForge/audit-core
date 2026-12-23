@@ -18,6 +18,7 @@ import re
 import shutil
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.dyn_dedupe import dedupe_dynamic_results, record_undecided
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     EntryPoint,
@@ -538,7 +539,7 @@ def write_halmos_harness(
     rel = audit_core_test_rel(repo, name)
     stale = harness_dir / (_CHECK_PARKED_NAME if compilable else _CHECK_NAME)
     stale.unlink(missing_ok=True)
-    (harness_dir / name).write_text(source)
+    write_text(harness_dir / name, source)
 
     # `_halmos_cheatcodes_available` is a proxy — it greps for the name in
     # remappings.txt / foundry.toml — so it says "resolvable" for a repo where
@@ -559,7 +560,7 @@ def write_halmos_harness(
             compilable = False
             name = _CHECK_PARKED_NAME
             rel = audit_core_test_rel(repo, name)
-            (harness_dir / name).write_text(source)
+            write_text(harness_dir / name, source)
     coverage = invariant_coverage(invariants)
     manifest = {
         "contract": contract,

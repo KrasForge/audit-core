@@ -698,6 +698,9 @@ def write_redacted(path: Path | str, data: RedactedMapping, *, indent: int = 2) 
     :func:`redact_mapping` is a type error here. This is the Python-level
     approximation of "you cannot serialize un-redacted output outward."
     """
+    # Local: the writer imports this module for its rules.
+    from audit_core.artifact_io import write_text
+
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(data, indent=indent))
+    write_text(out, json.dumps(data, indent=indent))

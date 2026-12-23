@@ -24,6 +24,7 @@ import os
 import re
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.runner import run, which
 
 #: A 20-byte hex address.
@@ -155,7 +156,7 @@ def resolve_bytecode(
     if cached is not None:
         try:
             cached.parent.mkdir(parents=True, exist_ok=True)
-            cached.write_text(code)
+            write_text(cached, code)
         except OSError:
             pass
     return code

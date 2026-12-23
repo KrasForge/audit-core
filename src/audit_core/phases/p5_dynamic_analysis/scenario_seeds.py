@@ -41,6 +41,7 @@ import textwrap
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from audit_core.artifact_io import write_text
 from audit_core.phases.p5_dynamic_analysis.codegen import splice
 
 #: A step naming a call: "call fulfill(...)", "router calls prepare", "prepare()".
@@ -680,7 +681,7 @@ def run_scenario_seeds(
             else:
                 path = audit_core_test_dir(Path(repo)) / _SUITE_NAME
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(suite)
+                write_text(path, suite)
                 manifest.generated = True
                 manifest.suite = audit_core_test_rel(Path(repo), _SUITE_NAME)
                 manifest.files = [manifest.suite]

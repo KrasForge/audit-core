@@ -14,6 +14,7 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import ErcComplianceCheck, ErcComplianceMatrix, ErcConformance
 from audit_core.phases.p1_fingerprinting.permit_semantics import enforces_deadline
 from audit_core.phases.p3_automated_triage._solparse import strip_noncode
@@ -1128,7 +1129,7 @@ def _write_artefact(
     import json
     out = output_dir / "erc-compliance.json"
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+    write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
 
 
 def _scope_paths(scope: dict, key: str) -> list[str]:

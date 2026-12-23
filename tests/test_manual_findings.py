@@ -403,15 +403,13 @@ def test_save_atomic_leaves_prior_intact_on_interrupted_write(
     (the pre-fix `path.write_text` truncated in place, losing prior findings)."""
     import pytest
 
-    import audit_core.phases.p4_manual_review.manual_findings as mf
-
     add_finding(tmp_path, title="Prior", file="V.sol", line=1, description="keep me")
     original = (tmp_path / "findings.json").read_text()
 
     def boom(src, dst):  # simulate a crash during the atomic rename
         raise OSError("simulated crash during rename")
 
-    monkeypatch.setattr(mf.os, "replace", boom)
+    monkeypatch.setattr("audit_core.artifact_io.os.replace", boom)
     with pytest.raises(OSError):
         add_finding(tmp_path, title="New", file="X.sol", line=2, description="lost")
 

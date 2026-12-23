@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.logic.assume_guarantee import (
     BridgeAGPair,
     ResidualTrustAssumption,
@@ -214,5 +215,4 @@ def _write(result: BridgeInterfaceContracts, output_dir: Path | None) -> None:
     if output_dir is None:
         return
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "bridge-interface-contracts.json").write_text(
-        json.dumps(result.to_dict(), indent=2) + "\n")
+    write_text(output_dir / "bridge-interface-contracts.json", json.dumps(result.to_dict(), indent=2) + "\n")

@@ -180,6 +180,7 @@ def _per_file_raw(
 # carry the others' fields forward from a hand-maintained list of field names,
 # and two entries were missing from two of those lists — so the correct content
 # of visualizations.json was a function of tool ORDER. (#3504)
+from audit_core.artifact_io import write_text  # noqa: E402
 from audit_core.phases.p1_fingerprinting._viz_merge import (  # noqa: E402
     merge_visualizations,
 )
@@ -265,7 +266,7 @@ def run_surya_graph(
 
     if result.stdout.strip():
         out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(result.stdout)
+        write_text(out_file, result.stdout)
         _log("surya call graph generated")
         return VisualizationEntry(
             tool="surya",
@@ -308,7 +309,7 @@ def run_surya_inheritance(
 
     if result.stdout.strip():
         out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(result.stdout)
+        write_text(out_file, result.stdout)
         _log("surya inheritance graph generated")
         return VisualizationEntry(
             tool="surya",
@@ -358,7 +359,7 @@ def _run_slither_dot_printer(
         dest = output_dir / dest_name
         dest.parent.mkdir(parents=True, exist_ok=True)
         parts = [f.read_text(errors="replace") for f in new_dots]
-        dest.write_text("\n".join(parts))
+        write_text(dest, "\n".join(parts))
         _log(f"{raw_label}: {len(new_dots)} dot files combined")
         return VisualizationEntry(
             tool="slither",
@@ -432,7 +433,7 @@ def run_sol2seq(
             failed += 1
             continue
         if result.stdout.strip():
-            out_file.write_text(result.stdout)
+            write_text(out_file, result.stdout)
             entries.append(VisualizationEntry(
                 tool="sol2seq",
                 scope=_rel_or_str(sol, repo),
@@ -1069,7 +1070,7 @@ def _run_soroban_arch_viz(
     mermaid_cg = _generate_soroban_mermaid_call_graph(repo, rs_files)
     if mermaid_cg:
         out_path = viz_dir / "soroban-call-graph.mmd"
-        out_path.write_text(mermaid_cg)
+        write_text(out_path, mermaid_cg)
         call_graphs.append(VisualizationEntry(
             tool="source-parse",
             scope="all-contracts",
@@ -1082,7 +1083,7 @@ def _run_soroban_arch_viz(
     mermaid_td = _generate_soroban_mermaid_trait_diagram(repo, rs_files)
     if mermaid_td:
         out_path = viz_dir / "soroban-trait-diagram.mmd"
-        out_path.write_text(mermaid_td)
+        write_text(out_path, mermaid_td)
         inheritance_graphs.append(VisualizationEntry(
             tool="source-parse",
             scope="all-contracts",
@@ -1102,7 +1103,7 @@ def _run_soroban_arch_viz(
         save_raw(output_dir, "cargo-call-stack", raw)
         if proc.returncode == 0 and proc.stdout:
             out_path = viz_dir / "cargo-call-stack.dot"
-            out_path.write_text(proc.stdout)
+            write_text(out_path, proc.stdout)
             call_graphs.append(VisualizationEntry(
                 tool="cargo-call-stack",
                 scope="all-targets",

@@ -530,6 +530,7 @@ def _driven_entry_points(entry_points: list[EntryPoint]) -> list[EntryPoint]:
     ]
 
 
+from audit_core.artifact_io import write_text  # noqa: E402
 from audit_core.phases.p5_dynamic_analysis.harness_shim import (  # noqa: E402
     SHIM_FILENAME,
     invariant_base_import,
@@ -1665,13 +1666,11 @@ def write_harness(
     # `forge build` for the whole repository, not just itself. (#3278)
     pragma = _compatible_pragma(source_text)
     if needs_shim(pragma):
-        (harness_dir / SHIM_FILENAME).write_text(shim_source(pragma))
-    (harness_dir / "Handler.sol").write_text(
-        generate_handler(
+        write_text(harness_dir / SHIM_FILENAME, shim_source(pragma))
+    write_text(harness_dir / "Handler.sol", generate_handler(
             target_contract, import_path, entry_points, source_text=source_text,
         ))
-    (harness_dir / "Invariants.t.sol").write_text(
-        generate_invariants(
+    write_text(harness_dir / "Invariants.t.sol", generate_invariants(
             target_contract, import_path, invariants, entry_points,
             constructor_params=constructor_params, source_text=source_text))
     coverage = invariant_coverage(invariants)

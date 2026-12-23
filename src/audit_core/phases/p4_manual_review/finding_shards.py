@@ -43,6 +43,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from audit_core.artifact_io import atomic_write_text
 from audit_core.filelock import artifact_lock
 from audit_core.models import LaneShardMerge, LaneShardSummary
 
@@ -231,17 +232,7 @@ def read_shard(path: Path) -> LaneShard | None:
 
 
 def _write_shard(path: Path, shard: LaneShard) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    try:
-        tmp.write_text(json.dumps(shard_to_dict(shard), indent=2) + "\n",
-                       encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+    atomic_write_text(path, json.dumps(shard_to_dict(shard), indent=2) + "\n")
 
 
 def record_to_shard(

@@ -24,6 +24,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.kernel import strip_noncode
 from audit_core.models import (
     AccountingEquation,
@@ -812,7 +813,7 @@ def _write_scaffold(output_dir: Path | None, filename: str, body: str) -> str:
         scaffold_dir = output_dir / "scaffolds"
         scaffold_dir.mkdir(parents=True, exist_ok=True)
         path = scaffold_dir / filename
-        path.write_text(body)
+        write_text(path, body)
     except OSError:
         return ""
     return str(path)

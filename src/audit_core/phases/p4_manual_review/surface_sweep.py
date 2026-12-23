@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from audit_core import jev as jev_mod
+from audit_core.artifact_io import write_text
 from audit_core.models import EntrypointSweep, SurfaceConsequence, SurfaceSweep
 from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 from audit_core.phases.p3_automated_triage._solparse import line_of as _line_of
@@ -811,7 +812,7 @@ def run_surface_sweep(
     if output_dir is not None:
         out = output_dir / "surface-sweep.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+        write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
 
 

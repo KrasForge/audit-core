@@ -14,6 +14,7 @@ import os
 import re
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import CfgEntry, DecompilationEntry, Visualizations
 from audit_core.phases.p1_fingerprinting._viz_merge import merge_visualizations
 from audit_core.runner import log, run, save_raw, which
@@ -199,7 +200,7 @@ def run_evm_cfg_builder(
     # Some versions write to stdout
     if result.stdout.strip() and "digraph" in result.stdout.lower():
         out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(result.stdout)
+        write_text(out_file, result.stdout)
         _log(f"evm-cfg-builder CFG for {address} (stdout)")
         return CfgEntry(
             tool="evm-cfg-builder",
@@ -351,7 +352,7 @@ def run_ghidra_evm(
         recovered = _decompilation_from_stdout(result.stdout)
         if recovered:
             decomp_file.parent.mkdir(parents=True, exist_ok=True)
-            decomp_file.write_text(recovered)
+            write_text(decomp_file, recovered)
             decomp_entry = DecompilationEntry(
                 tool="ghidra-evm",
                 address=address,
@@ -419,7 +420,7 @@ def run_ethersplay_disasm(
     # bytecode coverage. (#3015)
     if result.returncode == 0 and _looks_like_disassembly(result.stdout):
         out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(result.stdout)
+        write_text(out_file, result.stdout)
         _log(f"ethersplay disassembly for {address} (stdout)")
         return DecompilationEntry(
             tool="ethersplay",
@@ -519,7 +520,7 @@ def fetch_bytecode(
     if result.returncode != 0 or not code.startswith("0x") or len(code) <= 2:
         return None
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(code)
+    write_text(dest, code)
     return dest
 
 
@@ -546,7 +547,7 @@ def _write_cfg_labels(viz_dir: Path, label_index: dict[str, dict]) -> Path | Non
     if not label_index:
         return None
     labels_file = viz_dir / "cfg-labels.json"
-    labels_file.write_text(json.dumps(label_index, indent=2, sort_keys=True))
+    write_text(labels_file, json.dumps(label_index, indent=2, sort_keys=True))
     return labels_file
 
 

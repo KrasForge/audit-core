@@ -47,6 +47,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.phases.p8_reporting.poc_prose import (
     normalise_poc_prose,
     retracted_wording,
@@ -1393,7 +1394,7 @@ def write_immunefi_reports(
         # claim is retracted, and reads as machine-verified fact. (#3496)
         for hit in poc_retracted_wording(finding, Path(repo) if repo else None):
             retracted.append({"id": fid, "file": name, **hit})
-        (out_dir / name).write_text(body)
+        write_text(out_dir / name, body)
         files.append(name)
         written_findings.append(finding)
         states[fid] = state
@@ -1453,8 +1454,7 @@ def write_immunefi_reports(
     # The index IS a consolidated table, so the tier labels stay -- that is the
     # column they index. The internal namespaces still go, because the caveat
     # and exclusion prose is generated upstream and quotes them freely. (#3466)
-    index_path.write_text(
-        scrub_submission("\n".join(index), aliases, tier_ids=False) + "\n")
+    write_text(index_path, scrub_submission("\n".join(index), aliases, tier_ids=False) + "\n")
 
     return {
         "written": len(files),

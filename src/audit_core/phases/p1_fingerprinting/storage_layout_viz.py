@@ -40,6 +40,7 @@ def _log(msg: str) -> None:
 #
 # The list of fields to carry back is DERIVED from the dataclass now, not
 # hand-maintained here: the hand-written one omitted ``storageSlotMap``. (#3504)
+from audit_core.artifact_io import write_text  # noqa: E402
 from audit_core.phases.p1_fingerprinting._viz_merge import (  # noqa: E402
     merge_visualizations,
 )
@@ -462,7 +463,7 @@ def run_hardhat_storage_layout(
             try:
                 json.loads(result.stdout)
                 out_file.parent.mkdir(parents=True, exist_ok=True)
-                out_file.write_text(result.stdout)
+                write_text(out_file, result.stdout)
                 entries.append(StorageMapEntry(
                     tool="hardhat-storage-layout",
                     contract=name,
@@ -473,7 +474,7 @@ def run_hardhat_storage_layout(
             except json.JSONDecodeError:
                 # Not JSON — save raw text anyway
                 out_file = output_dir / f"hardhat-storage-{name}.txt"
-                out_file.write_text(result.stdout)
+                write_text(out_file, result.stdout)
                 entries.append(StorageMapEntry(
                     tool="hardhat-storage-layout",
                     contract=name,
@@ -518,7 +519,7 @@ def run_oz_upgrades_validate(
     if combined.strip():
         out_file = output_dir / "oz-upgrades-validate.txt"
         out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(combined)
+        write_text(out_file, combined)
         _log("OZ upgrades validate completed")
         return StorageMapEntry(
             tool="oz-upgrades-core",
@@ -561,7 +562,7 @@ def run_slither_storage_order(
     if combined.strip():
         out_file = output_dir / "slither-variable-order.txt"
         out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(combined)
+        write_text(out_file, combined)
         _log("slither variable-order output saved")
         return StorageMapEntry(
             tool="slither",
@@ -845,7 +846,7 @@ def _run_soroban_storage_viz(
     if len(mermaid_lines) > 1:
         mermaid_text = "\n".join(mermaid_lines)
         out_path = viz_dir / "soroban-storage-layout.mmd"
-        out_path.write_text(mermaid_text)
+        write_text(out_path, mermaid_text)
         storage_maps.append(StorageMapEntry(
             tool="source-parse",
             contract="soroban-ledger-storage",
@@ -870,7 +871,7 @@ def _run_soroban_storage_viz(
                 dur_lines.append(f"- {rel_path}: {per_file[rel_path]}")
             dur_lines.append("")
         dur_path = viz_dir / "soroban-storage-durability.md"
-        dur_path.write_text("\n".join(dur_lines))
+        write_text(dur_path, "\n".join(dur_lines))
         storage_maps.append(StorageMapEntry(
             tool="source-parse",
             contract="soroban-storage-durability",
@@ -1584,7 +1585,7 @@ def run_storage_layout_viz(
                 else [source_root])
             if ns:
                 ns_path = viz_dir / "erc7201-namespaces.json"
-                ns_path.write_text(_json.dumps(ns, indent=2))
+                write_text(ns_path, _json.dumps(ns, indent=2))
                 storage_maps.append(StorageMapEntry(
                     tool="erc7201",
                     contract=", ".join(sorted({n["namespace"] for n in ns})),

@@ -25,6 +25,7 @@ import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.logic.assume_guarantee import (
     DISCHARGED,
     EXTERNAL,
@@ -285,6 +286,5 @@ def run_interface_contracts(
     )
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / "interface-contracts.json").write_text(
-            json.dumps(result.to_dict(), indent=2) + "\n")
+        write_text(output_dir / "interface-contracts.json", json.dumps(result.to_dict(), indent=2) + "\n")
     return result

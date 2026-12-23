@@ -23,6 +23,7 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.phases.p5_dynamic_analysis.certora_spec import (
     fold_into_test_results as _fold_certora,
 )
@@ -545,9 +546,9 @@ def _fold_all(p5_dir: Path, results: list[tuple[str, dict]]) -> None:
     for name, result in results:
         existing = _FOLDERS[name](existing, result)
     p5_dir.mkdir(parents=True, exist_ok=True)
-    tr_path.write_text(json.dumps(existing, indent=2))
+    write_text(tr_path, json.dumps(existing, indent=2))
 
 
 def _write_summary(p5_dir: Path, summary: dict) -> None:
     p5_dir.mkdir(parents=True, exist_ok=True)
-    (p5_dir / "formal-verification.json").write_text(json.dumps(summary, indent=2))
+    write_text(p5_dir / "formal-verification.json", json.dumps(summary, indent=2))

@@ -14,6 +14,8 @@ from collections.abc import Iterable, Sequence
 from functools import lru_cache
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
+
 try:  # POSIX only; on Windows the resource guard degrades to a no-op. (#2887)
     import resource
 except ImportError:  # pragma: no cover - Windows
@@ -659,7 +661,7 @@ def save_raw(output_dir: Path | None, name: str, content: str | None) -> None:
         return
     raw_dir = output_dir / RAW_DIR_NAME
     raw_dir.mkdir(parents=True, exist_ok=True)
-    (raw_dir / f"{name}.txt").write_text(content, encoding="utf-8", errors="replace")
+    write_text(raw_dir / f"{name}.txt", content, encoding="utf-8", errors="replace")
 
 
 def which(name: str) -> bool:

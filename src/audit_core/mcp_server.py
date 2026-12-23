@@ -33,10 +33,13 @@ mcp = FastMCP(
     ),
 )
 
+from audit_core.artifact_io import write_text  # noqa: E402
+from audit_core.artifact_redaction import learn_target  # noqa: E402
 from audit_core.output_location import (  # noqa: E402
     DEFAULT_OUTPUT_DIR,
     default_output_dir,
 )
+from audit_core.prerequisites import require_apply_input  # noqa: E402
 
 # ── helpers ─────────────────────────────────────────────────────────────
 
@@ -58,6 +61,7 @@ def _resolve(repo: str, output_dir: str | None) -> tuple[Path, Path]:
     r = Path(repo).resolve()
     if not r.is_dir():
         raise RepoNotFound(f"repo is not a directory: {r}")
+    learn_target(r)
     o = (
         Path(output_dir).resolve() if output_dir
         else _default_output_root(r)
@@ -399,7 +403,7 @@ async def _return_persisted(path: Path, data: dict, ctx: Context | None) -> dict
 
     md = _render_md(path.name, data)
     if md:
-        path.with_suffix(".md").write_text(md + "\n")
+        write_text(path.with_suffix(".md"), md + "\n")
     # Notify subscribed clients that this artifact changed.
     if ctx is not None:
         try:
@@ -480,7 +484,7 @@ async def _write_and_return(
     # No artifact may point at a path the engagement excluded. (#3521)
     data = stamp_scope_violations(data, scope_beside(path))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    write_text(path, json.dumps(data, indent=2) + "\n")
     # The FILE keeps every lane's verdict; the RETURN is scoped to the caller's
     # own, so no tool reports a skip it never earned. (#3597)
     view = _own_lane_view(data, own_tool) if own_tool else data
@@ -3131,8 +3135,7 @@ async def triage_output(
     # then run it through `_return_persisted` for the `.md` sibling and the
     # `audit://` path registration. The digest returned to the caller stays
     # `triage.json`'s -- that is this tool's declared output.
-    (p3 / "phase3-synthesis.json").write_text(
-        json.dumps(synthesis, indent=2) + "\n")
+    write_text(p3 / "phase3-synthesis.json", json.dumps(synthesis, indent=2) + "\n")
     await _return_persisted(p3 / "phase3-synthesis.json", synthesis, ctx)
     return written
 
@@ -3458,7 +3461,7 @@ async def detector_benchmark(
     if output_dir is not None:
         out = Path(output_dir).expanduser().resolve() / "detector-benchmark.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result, indent=2))
+        write_text(out, json.dumps(result, indent=2))
         artifact = str(out)
     if _terse:
         return _terse_result(result, artifact=artifact)
@@ -3702,7 +3705,7 @@ def _fold_run_into_static_analysis(output_dir: Path, folded: dict) -> None:
     """
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
     sa_path.parent.mkdir(parents=True, exist_ok=True)
-    sa_path.write_text(json.dumps(folded, indent=2) + "\n")
+    write_text(sa_path, json.dumps(folded, indent=2) + "\n")
 
 
 @mcp.tool()
@@ -6269,7 +6272,7 @@ async def apply_author_field_proposals(
 
     r, o = _resolve(repo, output_dir)
     p6 = o / "p6_exploit_development"
-    validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    validated = require_apply_input("apply_author_field_proposals", o)
     result = _apply(validated, proposals, replace=replace, output_dir=p6)
     return await _write_and_return(
         p6 / "author-field-proposals.json", result["apply"], ctx
@@ -6348,6 +6351,7 @@ async def apply_finding_proposals(
 
     r, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
+    require_apply_input("apply_finding_proposals", o)
     # *repo* feeds only the typed "same bug?" dedup, off without a key. (#3918)
     result = _apply_fp(proposals, output_dir=p4, repo=r)
     return await _write_and_return(
@@ -6423,10 +6427,10 @@ async def apply_invariant_expressions(
     )
 
     r, o = _resolve(repo, output_dir)
+    invariants = require_apply_input("apply_invariant_expressions", o)
     if (gated := _gate_phase("invariant_expressions_apply", o)) is not None:
         return gated
     p2 = o / "p2_threat_modeling"
-    invariants = _upstream(o, "p2_threat_modeling", "invariants.json")
     result = _apply_ie(invariants, proposals, replace=replace, output_dir=p2)
     return await _write_and_return(
         p2 / "invariant-expression-apply.json", result, ctx
@@ -6505,6 +6509,7 @@ async def apply_untested_invariant_expressions(
 
     _, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
+    require_apply_input("apply_untested_invariant_expressions", o)
     result = _apply_uie(p4, proposals, replace=replace)
     return await _write_and_return(p4 / APPLY_FILE, result, ctx)
 
@@ -6572,10 +6577,10 @@ async def apply_severity_decisions(
     )
 
     r, o = _resolve(repo, output_dir)
+    triaged = require_apply_input("apply_severity_decisions", o)
     if (gated := _gate_phase("severity_decisions_apply", o)) is not None:
         return gated
     p7 = o / "p7_severity_triage"
-    triaged = _upstream(o, "p7_severity_triage", "triaged-findings.json")
     try:
         result = _apply_sd(triaged, proposals, output_dir=p7)
     except ValueError as exc:
@@ -6653,7 +6658,7 @@ async def apply_report_writeups(
             return {"error": f"could not read proposals_path {path}: {exc}"}
     if proposals is None:
         return {"error": "pass proposals (inline) or proposals_path (a file)"}
-    report = _upstream(o, "p8_reporting", "report.json")
+    report = require_apply_input("apply_report_writeups", o)
     result = _apply_rw(report, proposals, output_dir=p8, repo=r)
     return await _write_and_return(
         p8 / "report-writeups-applied.json", result["apply"], ctx
@@ -6712,6 +6717,7 @@ async def apply_rootcause_verdicts(
 
     r, o = _resolve(repo, output_dir)
     p9 = o / "p9_remediation"
+    require_apply_input("apply_rootcause_verdicts", o)
     result = _apply_rcv(proposals, output_dir=p9)
     return await _write_and_return(p9 / "rootcause-verdicts.json", result, ctx)
 
@@ -6775,6 +6781,7 @@ async def apply_refutations(
 
     r, o = _resolve(repo, output_dir)
     p6 = o / "p6_exploit_development"
+    require_apply_input("apply_refutations", o)
     result = apply_refutation_verdicts(proposals, output_dir=p6)
     return await _write_and_return(p6 / "refutations.json", result, ctx)
 

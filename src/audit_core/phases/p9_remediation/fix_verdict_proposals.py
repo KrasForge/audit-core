@@ -25,7 +25,7 @@ import json
 from pathlib import Path
 
 from audit_core import jev
-from audit_core.artifact_io import atomic_write_text
+from audit_core.artifact_io import atomic_write_text, write_text
 from audit_core.models import (
     RootCauseVerdictApplyResult,
     RootCauseVerdictTask,
@@ -230,7 +230,7 @@ def _refuse_to_overwrite(path: Path, text: str, reason: str) -> ValueError:
     """
     backup = path.with_name("rootcause-verdicts.corrupt.json")
     try:
-        backup.write_text(text)
+        write_text(backup, text)
     except OSError:
         backup = None  # type: ignore[assignment]
     _log(

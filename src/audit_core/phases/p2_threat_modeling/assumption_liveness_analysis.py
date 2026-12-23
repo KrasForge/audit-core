@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     AssumptionLedgerRow,
     AssumptionLivenessInput,
@@ -1141,9 +1142,9 @@ def analyze_assumption_liveness(
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
         json_path = output_dir / "assumption-liveness.json"
-        json_path.write_text(json.dumps(report.to_dict(), indent=2))
+        write_text(json_path, json.dumps(report.to_dict(), indent=2))
         md_path = output_dir / "assumption-liveness.md"
-        md_path.write_text(_render_markdown(report))
+        write_text(md_path, _render_markdown(report))
         _log(f"Wrote artifacts to {output_dir}")
 
     return report

@@ -27,6 +27,7 @@ import sys
 from pathlib import Path
 from typing import cast
 
+from audit_core.artifact_io import write_text
 from audit_core.jev import JevResult
 from audit_core.models import (
     AttackTree,
@@ -253,7 +254,7 @@ def run_pytm(
     if result.stdout.strip():
         out_file = output_dir / "pytm-dfd.dot"
         out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(result.stdout)
+        write_text(out_file, result.stdout)
         _log("pytm DFD generated")
         return str(out_file.relative_to(output_dir))
 
@@ -306,7 +307,7 @@ def run_scribble(
     if combined.strip():
         out_file = output_dir / "scribble-instrumented.txt"
         out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(combined)
+        write_text(out_file, combined)
         _log(f"scribble instrumented {len(annotated)} files")
         return str(out_file.relative_to(output_dir))
 

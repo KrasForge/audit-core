@@ -25,6 +25,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import ExpectedPolicies, ExpectedPolicy
 from audit_core.phases.p1_fingerprinting.doc_recon import (
     _collect_docs,
@@ -639,5 +640,5 @@ def run_expected_policies(
 
         out = output_dir / "expected-policies.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+        write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()

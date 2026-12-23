@@ -1115,8 +1115,12 @@ def test_apply_finding_proposals_accepts_the_documented_proposal_shapes(
     ):
         repo = tmp_path / name
         repo.mkdir()
+        p4 = tmp_path / f"{name}-out" / "p4_manual_review"
+        p4.mkdir(parents=True)
+        (p4 / "finding-proposal-tasks.json").write_text("{}")
         data = _call_tool("apply_finding_proposals",
-                          {"repo": str(repo), "proposals": payload})
+                          {"repo": str(repo), "proposals": payload,
+                           "output_dir": str(p4.parent)})
         assert "error" not in data, f"{name}: {data}"
         assert data["addedCount"] == expected, f"{name}: {data}"
 

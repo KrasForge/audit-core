@@ -24,6 +24,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from audit_core.artifact_io import write_text
 from audit_core.foundry_env import forge_std_available, target_pragma
 from audit_core.models import TwoInstanceHarness
 from audit_core.phases.p5_dynamic_analysis.harness_shim import (
@@ -468,7 +469,7 @@ def run_two_instance_harness(
         if output_dir is not None:
             out = output_dir / "two-instance-harness.json"
             out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(json.dumps(result, indent=2) + "\n")
+            write_text(out, json.dumps(result, indent=2) + "\n")
         return result
 
     target = str((fingerprint or {}).get("primaryContract", "")
@@ -517,9 +518,9 @@ def run_two_instance_harness(
         # the same way `sim_harness` does, so the scaffold is self-sufficient
         # rather than depending on the invariant suite having run first.
         if needs_shim(pragma):
-            (harness_dir / SHIM_FILENAME).write_text(shim_source(pragma))
+            write_text(harness_dir / SHIM_FILENAME, shim_source(pragma))
             generated.append(audit_core_test_rel(Path(repo), SHIM_FILENAME))
-        (harness_dir / _HARNESS_NAME).write_text(source)
+        write_text(harness_dir / _HARNESS_NAME, source)
         scaffold_path = harness_rel
         generated.append(harness_rel)
 
@@ -622,7 +623,7 @@ def run_two_instance_harness(
     if output_dir is not None:
         out = output_dir / "two-instance-harness.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result, indent=2) + "\n")
+        write_text(out, json.dumps(result, indent=2) + "\n")
     return result
 
 

@@ -47,6 +47,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from audit_core import runner
+from audit_core.artifact_io import write_text
 from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.models import (
     DynamicAnalysisResults,
@@ -613,10 +614,10 @@ def applied_mutant(repo: Path, mut: Mutant) -> Iterator[bool]:
         return
     try:
         lines[idx] = lines[idx].replace(mut.original, mut.mutated, 1)
-        path.write_text("".join(lines))
+        write_text(path, "".join(lines))
         yield True
     finally:
-        path.write_text(original)
+        write_text(path, original)
 
 
 def _run_foundry_campaign(

@@ -15,6 +15,7 @@ from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     ConfirmedLead,
     DismissedItem,
@@ -727,8 +728,7 @@ def run_phase3_synthesis(
     # keeps only a human digest of it. (#2596)
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / "phase3-synthesis.json").write_text(
-            json.dumps(result, indent=2)
+        write_text(output_dir / "phase3-synthesis.json", json.dumps(result, indent=2)
         )
         _log(f"phase3-synthesis.json written to {output_dir}")
     else:
