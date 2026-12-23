@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     ConfigEdge,
     ConfigInteractionInput,
@@ -881,12 +882,12 @@ def analyze_config_interactions(
     if output_dir:
         output_dir.mkdir(parents=True, exist_ok=True)
         raw_path = output_dir / "config-interactions.json"
-        raw_path.write_text(json.dumps(report.to_dict(), indent=2))
+        write_text(raw_path, json.dumps(report.to_dict(), indent=2))
         _log(f"Wrote {raw_path}")
 
         md = _render_markdown(report)
         md_path = output_dir / "config-interactions.md"
-        md_path.write_text(md)
+        write_text(md_path, md)
         _log(f"Wrote {md_path}")
 
     return report

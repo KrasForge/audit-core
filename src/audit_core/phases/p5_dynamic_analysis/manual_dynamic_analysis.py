@@ -22,6 +22,7 @@ import re
 from pathlib import Path
 from shutil import which
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     DynamicAnalysisResults,
     ProvenProperty,
@@ -1289,7 +1290,7 @@ def _run_forge_baseline(repo: Path, output_dir: Path) -> bool:
         return False
     raw_dir = output_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
-    (raw_dir / "forge-baseline.json").write_text(text[start:], encoding="utf-8")
+    write_text(raw_dir / "forge-baseline.json", text[start:], encoding="utf-8")
     _log("captured forge baseline campaign")
     return True
 
@@ -1547,8 +1548,7 @@ def run_manual_dynamic_analysis(
                     / "untested-invariants.json"
                 )
                 if ui_path.parent.is_dir():
-                    ui_path.write_text(
-                        json.dumps(untested_invariants, indent=2) + "\n"
+                    write_text(ui_path, json.dumps(untested_invariants, indent=2) + "\n"
                     )
                     _log("wrote updated untested-invariants.json")
 

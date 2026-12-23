@@ -24,6 +24,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import MonitorScaffold, ReAuditWorkflow
 from audit_core.phases.p10_monitoring.automated_monitoring import bounty_scope_markdown
 from audit_core.phases.p10_monitoring.monitor_lowering import scaffold_files
@@ -433,7 +434,7 @@ def _write(scaffold_dir: Path | None, rel: str, content: str) -> str:
     if scaffold_dir is not None:
         path = scaffold_dir / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(redact(content))
+        write_text(path, redact(content))
     return f"scaffolds/{rel}"
 
 

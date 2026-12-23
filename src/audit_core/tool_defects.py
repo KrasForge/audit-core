@@ -36,6 +36,8 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
+
 #: The file, beside `phase-ledger.json`, under the audit-output root.
 DEFECTS_FILE = "tool-defects.json"
 
@@ -254,7 +256,7 @@ def record_defect(
         rows = list(data.get("defects") or [])
         rows.append(defect.to_dict())
         data["defects"] = rows
-        path.write_text(json.dumps(data, indent=2) + "\n")
+        write_text(path, json.dumps(data, indent=2) + "\n")
     return data
 
 
@@ -324,7 +326,7 @@ def update_rerun(
             row["rerunEvidence"] = evidence
         rows[index] = row
         data["defects"] = rows
-        path.write_text(json.dumps(data, indent=2) + "\n")
+        write_text(path, json.dumps(data, indent=2) + "\n")
     return row
 
 

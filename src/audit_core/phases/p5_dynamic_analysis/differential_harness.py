@@ -69,6 +69,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.phases.p5_dynamic_analysis.codegen import encode_call as _encode_call
 from audit_core.phases.p5_dynamic_analysis.codegen import splice as _splice
 from audit_core.phases.p5_dynamic_analysis.harness_shim import (
@@ -1064,7 +1065,7 @@ def write_mocks(repo: Path, dimensions: list[str]) -> list[str]:
     written: list[str] = []
     for dim in [BASELINE, *dimensions]:
         mock = TOKEN_MOCKS[dim]
-        (out / mock.filename).write_text(mock.source)
+        write_text(out / mock.filename, mock.source)
         written.append(audit_core_test_rel(repo, _MOCK_SUBDIR, mock.filename))
     return written
 
@@ -1424,8 +1425,8 @@ def run_differential_harness(
             harness_dir = audit_core_test_dir(repo)
             harness_dir.mkdir(parents=True, exist_ok=True)
             if needs_shim(pragma):
-                (harness_dir / SHIM_FILENAME).write_text(shim_source(pragma))
-            (harness_dir / _SUITE_NAME).write_text(generate_suite(
+                write_text(harness_dir / SHIM_FILENAME, shim_source(pragma))
+            write_text(harness_dir / _SUITE_NAME, generate_suite(
                 target_contract=target_contract, import_path=import_path,
                 injection=injection, dimensions=driven,
                 source_text=source_text, ledger=ledger, seeds=sequences,

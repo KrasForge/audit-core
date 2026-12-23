@@ -32,6 +32,7 @@ import re
 from pathlib import Path
 
 from audit_core import runner
+from audit_core.artifact_io import write_text
 from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.exploit_chaining import severity_rank
 from audit_core.models import (
@@ -952,7 +953,7 @@ def run_gas_dos_testing(
         hdir = phase_output_dir(output_dir, "p5_dynamic_analysis") / "gas-harness"
         hdir.mkdir(parents=True, exist_ok=True)
         hpath = hdir / "GasScaling.t.sol"
-        hpath.write_text(_harness(hotspots[:20]))
+        write_text(hpath, _harness(hotspots[:20]))
         # Repo-/output-relative, like every other p5 harness writer. The fully
         # resolved local path leaked the auditor's directory layout — and the
         # client name in it — into gas-dos.json, which p8 assembles into

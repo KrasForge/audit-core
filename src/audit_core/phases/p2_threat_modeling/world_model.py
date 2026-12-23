@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     CrossInstanceInvariant,
     CrossInstanceInvariants,
@@ -348,7 +349,7 @@ def run_message_catalog(
     if output_dir is not None:
         out = output_dir / "message-catalog.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+        write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
 
 
@@ -618,5 +619,5 @@ def run_cross_instance_invariants(
     if output_dir is not None:
         out = output_dir / "cross-instance-invariants.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+        write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()

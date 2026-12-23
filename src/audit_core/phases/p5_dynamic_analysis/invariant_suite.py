@@ -44,6 +44,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import InvariantSuite, InvariantSuiteFile
 from audit_core.phases.p5_dynamic_analysis.harness_shim import (
     SHIM_FILENAME as TEST_SHIM_FILE,
@@ -2087,7 +2088,7 @@ def _write_sources(dest: Path, sources: Mapping[str, str]) -> list[Path]:
     written: list[Path] = []
     for name, text in sources.items():
         path = dest / name
-        path.write_text(text, encoding="utf-8")
+        write_text(path, text, encoding="utf-8")
         written.append(path)
     return written
 
@@ -2243,10 +2244,9 @@ def _quarantine(
     dest.mkdir(parents=True, exist_ok=True)
     for name, text in sources.items():
         with contextlib.suppress(OSError):
-            (dest / name).write_text(text, encoding="utf-8")
+            write_text(dest / name, text, encoding="utf-8")
     with contextlib.suppress(OSError):
-        (dest / "BUILD-ERROR.txt").write_text(
-            "This harness encoded real properties and did not compile, so it "
+        write_text(dest / "BUILD-ERROR.txt", "This harness encoded real properties and did not compile, so it "
             "was removed from the target's test tree and kept here.\n"
             "It is NOT a verdict about the target: nothing was checked.\n\n"
             f"{error}\n",

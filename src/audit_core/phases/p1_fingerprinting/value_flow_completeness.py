@@ -36,6 +36,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.logic import Datalog
 from audit_core.logic.rules import load as load_ruleset
 from audit_core.models import NegativeSpaceFinding, ValueFlowCompleteness
@@ -482,7 +483,7 @@ def _emit(result: ValueFlowCompleteness, output_dir: Path | None) -> dict:
     if output_dir is not None:
         out = output_dir / "value-flow-completeness.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+        write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
 
 

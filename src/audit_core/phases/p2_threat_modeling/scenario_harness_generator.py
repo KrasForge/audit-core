@@ -12,6 +12,7 @@ import logging
 from collections.abc import Callable
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     HarnessScenario,
     ScenarioHarnessInput,
@@ -803,9 +804,9 @@ def generate_scenario_harnesses(
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
         json_path = output_dir / "scenario-harnesses.json"
-        json_path.write_text(json.dumps(report.to_dict(), indent=2))
+        write_text(json_path, json.dumps(report.to_dict(), indent=2))
         md_path = output_dir / "scenario-harnesses.md"
-        md_path.write_text(_render_markdown(report))
+        write_text(md_path, _render_markdown(report))
         _log(f"Wrote artifacts to {output_dir}")
 
     return report

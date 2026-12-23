@@ -25,6 +25,7 @@ import shutil
 import time
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.dyn_dedupe import dedupe_dynamic_results, record_undecided
 from audit_core.phases.p5_dynamic_analysis._sol_lower import (
     strip_self_casts,
@@ -1319,8 +1320,7 @@ def write_certora_scaffold(
     conf_rel = f"{_CONF_REL_DIR}/{contract}.conf"
     (repo / _SPEC_REL_DIR).mkdir(parents=True, exist_ok=True)
     (repo / _CONF_REL_DIR).mkdir(parents=True, exist_ok=True)
-    (repo / spec_rel).write_text(
-        generate_cvl_spec(invariants, contract, entry_points, source_text,
+    write_text(repo / spec_rel, generate_cvl_spec(invariants, contract, entry_points, source_text,
                           verdicts))
     # Resolve once here so the conf and `confNotes` below describe the SAME
     # compiler. The note used to be computed from the raw fingerprint version
@@ -1330,7 +1330,7 @@ def write_certora_scaffold(
         solc_version = solc_for_verified_file(repo / source_rel, solc_version)
     conf = generate_certora_conf(
         repo, contract, solc_version, source_rel=source_rel, spec_rel=spec_rel)
-    (repo / conf_rel).write_text(json.dumps(conf, indent=2) + "\n")
+    write_text(repo / conf_rel, json.dumps(conf, indent=2) + "\n")
     return {
         "contract": contract,
         "invariants": [inv.id for inv in invariants],

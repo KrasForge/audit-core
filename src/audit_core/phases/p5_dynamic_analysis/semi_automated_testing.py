@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     AdversarialMock,
     FuzzCampaign,
@@ -910,7 +911,7 @@ def run_handler_scaffolding(
                 scaffold_dir = output_dir / "handlers"
                 scaffold_dir.mkdir(parents=True, exist_ok=True)
                 scaffold_path = scaffold_dir / filename
-                scaffold_path.write_text(scaffold_code)
+                write_text(scaffold_path, scaffold_code)
                 _log(f"wrote Rust proptest scaffold: {filename}")
                 path_str = str(scaffold_path)
             else:
@@ -1030,7 +1031,7 @@ def run_handler_scaffolding(
             scaffold_dir = output_dir / "handlers"
             scaffold_dir.mkdir(parents=True, exist_ok=True)
             scaffold_path = scaffold_dir / filename
-            scaffold_path.write_text(build.code)
+            write_text(scaffold_path, build.code)
             _log(f"wrote handler scaffold: {filename} "
                  f"({len(build.actions)} actions)")
             path_str = str(scaffold_path)
@@ -1332,7 +1333,7 @@ def run_invariant_harness_generation(
             harness_dir = output_dir / "invariant-harnesses"
             harness_dir.mkdir(parents=True, exist_ok=True)
             path = harness_dir / filename
-            path.write_text(code)
+            write_text(path, code)
             _log(f"wrote invariant harness: {filename}")
             harness_paths.append(str(path))
         else:
@@ -1525,7 +1526,7 @@ def configure_fuzz_campaigns(
             cfg_path.parent.mkdir(parents=True, exist_ok=True)
             # Write as simple key-value (YAML-compatible)
             lines = [f"{k}: {json.dumps(v)}" for k, v in echidna_cfg.items()]
-            cfg_path.write_text("\n".join(lines) + "\n")
+            write_text(cfg_path, "\n".join(lines) + "\n")
             cfg_rel = _relative_to(cfg_path, repo)
             _log(f"wrote echidna config: {cfg_path.name}")
 
@@ -1561,7 +1562,7 @@ def configure_fuzz_campaigns(
         if output_dir:
             cfg_path = output_dir / "medusa.json"
             cfg_path.parent.mkdir(parents=True, exist_ok=True)
-            cfg_path.write_text(json.dumps(medusa_cfg, indent=2) + "\n")
+            write_text(cfg_path, json.dumps(medusa_cfg, indent=2) + "\n")
             cfg_rel = _relative_to(cfg_path, repo)
             _log(f"wrote medusa config: {cfg_path.name}")
 
@@ -2135,7 +2136,7 @@ def generate_adversarial_mocks(
                 mock_dir = output_dir / "mocks"
                 mock_dir.mkdir(parents=True, exist_ok=True)
                 mock_path = mock_dir / filename
-                mock_path.write_text(code)
+                write_text(mock_path, code)
                 _log(f"wrote Soroban adversarial mock: {filename}")
                 path_str = str(mock_path)
             else:
@@ -2174,7 +2175,7 @@ def generate_adversarial_mocks(
             mock_dir = output_dir / "mocks"
             mock_dir.mkdir(parents=True, exist_ok=True)
             mock_path = mock_dir / filename
-            mock_path.write_text(code)
+            write_text(mock_path, code)
             _log(f"wrote adversarial mock: {filename}")
             path_str = str(mock_path)
         else:

@@ -10,6 +10,8 @@ from datetime import UTC
 from pathlib import Path
 from typing import Any
 
+from audit_core.artifact_io import write_text
+from audit_core.artifact_redaction import learn_target
 from audit_core.config import CONFIG_NAME, load_config
 from audit_core.config import output_dir as _config_output_dir
 from audit_core.output_location import (
@@ -19,6 +21,10 @@ from audit_core.output_location import (
 )
 from audit_core.phase_closure import SPECIALIST_STATES as _SPECIALIST_STATES
 from audit_core.phase_inputs import INCOMPLETE_KEY, load_phase_artifacts
+from audit_core.prerequisites import (
+    MissingPrerequisiteArtifactError,
+    require_apply_input,
+)
 from audit_core.render import render as _render_md
 from audit_core.tool_defects import RERUN_STATES as _TOOL_DEFECT_RERUNS
 from audit_core.tool_defects import VERDICTS as _TOOL_DEFECT_VERDICTS
@@ -303,13 +309,13 @@ def _emit(
     # because three separate modules made that mistake independently. (#3521)
     data = stamp_scope_violations(data, scope_beside(path))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2))
+    write_text(path, json.dumps(data, indent=2))
     if not quiet:
         print(json.dumps(data, indent=2))
     if markdown:
         md = _render_md(path.name, data)
         if md:
-            path.with_suffix(".md").write_text(md + "\n")
+            write_text(path.with_suffix(".md"), md + "\n")
 
 
 def _today_iso() -> str:
@@ -849,7 +855,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
     )
     finished_at = datetime.now(UTC).replace(microsecond=0).isoformat()
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "run-summary.json").write_text(json.dumps(summary, indent=2))
+    write_text(output_dir / "run-summary.json", json.dumps(summary, indent=2))
     # Reproducible-run manifest: version, target commit, tool availability,
     # per-phase artefact presence (#1299).
     config = load_config(repo, getattr(args, "config_path", None))
@@ -925,14 +931,14 @@ def _write_etherscan_source(data: dict, src_dir: Path) -> list[str]:
                 continue
             dest = src_dir / path_key
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(content, encoding="utf-8")
+            write_text(dest, content, encoding="utf-8")
             written.append(str(Path("src") / path_key))
     else:
         safe_name = contract_name.replace("/", "_").strip() or "Contract"
         if not safe_name.endswith(".sol"):
             safe_name += ".sol"
         dest = src_dir / safe_name
-        dest.write_text(source_code, encoding="utf-8")
+        write_text(dest, source_code, encoding="utf-8")
         written.append(str(Path("src") / safe_name))
 
     return written
@@ -1004,7 +1010,7 @@ def _cmd_init_address(args: argparse.Namespace) -> None:
                     content = f.get("content", "")
                     if name.endswith(".sol") and content:
                         dest = src_dir / name
-                        dest.write_text(content, encoding="utf-8")
+                        write_text(dest, content, encoding="utf-8")
                         sources_written.append(str(Path("src") / name))
                 if sources_written:
                     source_from = "sourcify"
@@ -1041,7 +1047,7 @@ def _cmd_init_address(args: argparse.Namespace) -> None:
     audit_out = default_output_dir(output_dir)
     scope_path = audit_out / "p0_scoping" / "scope.json"
     scope_path.parent.mkdir(parents=True, exist_ok=True)
-    scope_path.write_text(json.dumps(scope, indent=2))
+    write_text(scope_path, json.dumps(scope, indent=2))
 
     print(json.dumps(scope, indent=2))
 
@@ -1431,10 +1437,10 @@ def _cmd_skeleton(args: argparse.Namespace) -> None:
     data = run_skeleton(repo, scope=scope or None)
     sk_path = output_dir / "p1_fingerprinting" / "skeleton.json"
     sk_path.parent.mkdir(parents=True, exist_ok=True)
-    sk_path.write_text(json.dumps(data, indent=2))
+    write_text(sk_path, json.dumps(data, indent=2))
     md = _render_md("skeleton.json", data)
     if md:
-        sk_path.with_suffix(".md").write_text(md + "\n")
+        write_text(sk_path.with_suffix(".md"), md + "\n")
     # Print a compact summary (not the full skeleton) + where to read it.
     print(json.dumps(
         {"totals": data["totals"], "skeleton": str(sk_path.with_suffix(".md"))},
@@ -4752,7 +4758,7 @@ def _cmd_detector_benchmark(args: argparse.Namespace) -> None:
     if args.output_dir:
         out = args.output_dir.resolve() / "detector-benchmark.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2))
+        write_text(out, json.dumps(result.to_dict(), indent=2))
         print(f"\nwrote {out}")
 
 
@@ -6496,10 +6502,8 @@ def _cmd_author_fields_apply(args: argparse.Namespace) -> None:
     )
     p6_dir = output_dir / "p6_exploit_development"
 
-    validated = _load_json(
-        args.validated_findings, p6_dir / "validated-findings.json",
-        None, "validated-findings.json",
-    )
+    validated = require_apply_input(
+        "apply_author_field_proposals", output_dir, args.validated_findings)
     proposals = _load_required_json(args.proposals, "author-field proposals")
     result = apply_author_field_proposals(
         validated or {}, proposals or [],
@@ -6562,6 +6566,7 @@ def _cmd_finding_proposals_apply(args: argparse.Namespace) -> None:
     # artefact. Fail loudly on a missing/unreadable file and hand the decoded
     # payload to the phase's own normaliser, which accepts the list, the
     # {"proposals": [...]} wrapper and a single bare proposal. (#2369)
+    require_apply_input("apply_finding_proposals", output_dir)
     proposals = _load_required_json(args.proposals, "finding proposals")
     # *repo* feeds only the typed "same bug?" dedup, off without a key. (#3918)
     result = apply_finding_proposals(proposals, output_dir=p4_dir, repo=repo)
@@ -6604,9 +6609,9 @@ def _cmd_invariant_expressions_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p2_dir = output_dir / "p2_threat_modeling"
+    invariants = require_apply_input(
+        "apply_invariant_expressions", output_dir, args.invariants)
     _gate_phase("invariant_expressions_apply", output_dir, args)
-    invariants = _load_json(args.invariants, p2_dir / "invariants.json", None,
-                            "invariants.json")
     proposals = _load_required_json(args.proposals, "invariant expressions")
     result = apply_invariant_expressions(
         invariants or {}, proposals or [],
@@ -6655,6 +6660,7 @@ def _cmd_untested_invariant_expressions_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p4_dir = output_dir / "p4_manual_review"
+    require_apply_input("apply_untested_invariant_expressions", output_dir)
     proposals = _load_required_json(args.proposals, "invariant expressions")
     result = apply_untested_invariant_expressions(
         p4_dir, proposals or [],
@@ -6704,9 +6710,9 @@ def _cmd_severity_decisions_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p7_dir = output_dir / "p7_severity_triage"
+    triaged = require_apply_input(
+        "apply_severity_decisions", output_dir, args.triaged_findings)
     _gate_phase("severity_decisions_apply", output_dir, args)
-    triaged = _load_json(args.triaged_findings, p7_dir / "triaged-findings.json",
-                         None, "triaged-findings.json")
     proposals = _load_required_json(args.proposals, "severity proposals")
     try:
         result = apply_severity_decisions(
@@ -6765,6 +6771,7 @@ def _cmd_refutations_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p6_dir = output_dir / "p6_exploit_development"
+    require_apply_input("apply_refutations", output_dir)
     proposals = _load_required_json(args.proposals, "refutation proposals")
     result = apply_refutation_verdicts(proposals or [], output_dir=p6_dir)
     _emit(p6_dir / "refutations.json", result,
@@ -6828,7 +6835,7 @@ def _cmd_report_writeups_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p8_dir = output_dir / "p8_reporting"
-    report = _load_json(args.report, p8_dir / "report.json", None, "report.json")
+    report = require_apply_input("apply_report_writeups", output_dir, args.report)
     proposals = _load_required_json(args.proposals, "report writeups")
     result = apply_report_writeups(
         report or {}, proposals or [], output_dir=p8_dir, repo=repo,
@@ -6888,6 +6895,7 @@ def _cmd_rootcause_verdicts_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p9_dir = output_dir / "p9_remediation"
+    require_apply_input("apply_rootcause_verdicts", output_dir)
     proposals = _load_required_json(args.proposals, "rootcause verdicts")
     result = apply_rootcause_verdicts(proposals or [], output_dir=p9_dir)
     _emit(p9_dir / "rootcause-verdicts.json", result,
@@ -6918,7 +6926,7 @@ def _cmd_pack_bridge(args: argparse.Namespace) -> None:
     p6_dir = output_dir / "p6_exploit_development"
     vf_path = p6_dir / "validated-findings.json"
     vf_path.parent.mkdir(parents=True, exist_ok=True)
-    vf_path.write_text(json.dumps(payload, indent=2))
+    write_text(vf_path, json.dumps(payload, indent=2))
 
     counts = payload.get("counts", {})
     summary = ", ".join(f"{k}={counts.get(k, 0)}" for k in ("critical", "high", "medium", "low", "info"))
@@ -7539,7 +7547,7 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
                 continue
             # full → report.html; other views → report.<view>.html
             suffix = ".html" if v == "full" else f".{v}.html"
-            rw_path.with_suffix(suffix).write_text(html)
+            write_text(rw_path.with_suffix(suffix), html)
 
 
 def _cmd_surface_sweep(args: argparse.Namespace) -> None:
@@ -7904,7 +7912,7 @@ def _emit_persisted(path: Path, fallback: dict, *, markdown: bool = False) -> No
     if markdown:
         md = _render_md(path.name, data)
         if md:
-            path.with_suffix(".md").write_text(md + "\n")
+            write_text(path.with_suffix(".md"), md + "\n")
 
 
 def _shard_lane(p4: Path, args: argparse.Namespace) -> str:
@@ -13519,11 +13527,22 @@ def main() -> None:
     # open. (#3301)
     from audit_core.phase_closure import reset_decisions
 
+    # Before the first artefact is written, so the target's own keys are known
+    # to the writer that has to mask them. (AUDIT-202)
+    for name in ("repo", "program", "contract", "package", "circuit"):
+        target = getattr(args, name, None)
+        if isinstance(target, Path) and target.is_dir():
+            learn_target(target)
+
     gate_output = _gate_phase_order(args)
     # One command per process here, but the reset keeps the recorder honest when
     # `main()` is driven in-process (tests, `run_pipeline`). (#3697)
     reset_decisions()
-    args.func(args)
+    try:
+        args.func(args)
+    except MissingPrerequisiteArtifactError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(2)
     _record_phase_run(args, gate_output)
 
 

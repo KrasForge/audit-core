@@ -37,6 +37,7 @@ import math
 import re
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.foundry_env import target_pragma
 from audit_core.phases.p5_dynamic_analysis.harness_shim import (
     SHIM_FILENAME,
@@ -433,7 +434,7 @@ def _write_sim_harness(
         delta_raw=strategy.get("profitDelta"),
     )
     if needs_shim(pragma):
-        (harness_dir / SHIM_FILENAME).write_text(shim_source(pragma))
+        write_text(harness_dir / SHIM_FILENAME, shim_source(pragma))
     # A harness that cannot compile is QUARANTINED, never left in the target's
     # live test tree. `differential_harness` and `invariant_suite` both already
     # do this in this same phase; this generator did not, so one bad line broke
@@ -442,8 +443,7 @@ def _write_sim_harness(
     if bad:
         rejected = harness_file.with_suffix(
             ".t.sol.quarantined-does-not-compile")
-        rejected.write_text(
-            f"// QUARANTINED: this harness calls {', '.join(bad)}, which the "
+        write_text(rejected, f"// QUARANTINED: this harness calls {', '.join(bad)}, which the "
             f"bundled AuditCoreTest.sol does not declare, so it would break "
             f"`forge build` for the WHOLE target, the auditor's own suites and "
             f"the p5 invariant harnesses included. Kept here so the work is "
@@ -452,7 +452,7 @@ def _write_sim_harness(
         harness_file.unlink(missing_ok=True)
         log(PHASE, f"quarantined sim-harness (bad arity {bad}): {rejected}")
         return ""
-    harness_file.write_text(content)
+    write_text(harness_file, content)
     log(PHASE, f"wrote sim-harness scaffold: {harness_file}")
     return rel_path
 

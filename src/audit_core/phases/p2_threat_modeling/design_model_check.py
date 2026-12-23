@@ -43,6 +43,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.modelcheck import ctl
 from audit_core.modelcheck.counterexample import seed_from_result, trace_to_foundry
 from audit_core.modelcheck.driver import (
@@ -570,7 +571,7 @@ def run_design_model_check(
 
         def _record(filename: str, text: str) -> None:
             path = out / filename
-            path.write_text(text)
+            write_text(path, text)
             try:
                 specs[filename] = str(path.relative_to(root))
             except ValueError:  # pragma: no cover - out is always under root

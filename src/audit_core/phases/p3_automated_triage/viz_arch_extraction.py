@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     CfgEntry,
     DfgEntry,
@@ -180,7 +181,7 @@ def run_soroban_call_graph(
     mermaid_cg = _generate_soroban_mermaid_call_graph(_P(str(repo)), rs_files)
     if mermaid_cg:
         out_path = viz_dir / "soroban-call-graph.mmd"
-        out_path.write_text(mermaid_cg)
+        write_text(out_path, mermaid_cg)
         entries.append(VisualizationEntry(
             tool="source-parse",
             scope="all-contracts",
@@ -203,7 +204,7 @@ def run_soroban_call_graph(
         save_raw(output_dir, "cargo-call-stack", raw)
         if result.returncode == 0 and result.stdout:
             dot_path = viz_dir / "cargo-call-stack.dot"
-            dot_path.write_text(result.stdout)
+            write_text(dot_path, result.stdout)
             entries.append(VisualizationEntry(
                 tool="cargo-call-stack",
                 scope="all-targets",
@@ -235,7 +236,7 @@ def run_soroban_trait_diagram(
         return None
 
     out_path = viz_dir / "soroban-trait-diagram.mmd"
-    out_path.write_text(mermaid_td)
+    write_text(out_path, mermaid_td)
     _log("soroban: generated Mermaid trait diagram")
     return VisualizationEntry(
         tool="source-parse",
@@ -320,7 +321,7 @@ def run_slither_cfg(
         for dot in dot_files:
             dest = cfg_dir / dot.name
             try:
-                dest.write_text(dot.read_text(errors="replace"))
+                write_text(dest, dot.read_text(errors="replace"))
             except OSError:
                 _log(f"slither cfg: could not copy {dot.name}, skipping")
                 continue
@@ -375,7 +376,7 @@ def run_slither_dfg(
     dfg_dir = output_dir / "dfg"
     dfg_dir.mkdir(parents=True, exist_ok=True)
     dest = dfg_dir / "data-dependency.txt"
-    dest.write_text(text)
+    write_text(dest, text)
 
     entries: list[DfgEntry] = [
         DfgEntry(

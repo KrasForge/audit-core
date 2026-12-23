@@ -52,6 +52,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     MathFragment,
     ReferenceDifferential,
@@ -718,7 +719,7 @@ def run_reference_differential(
     harness_dir.mkdir(parents=True, exist_ok=True)
     # The Python reference is worth emitting whatever the target's compiler can
     # do: it is the half a human authors, and it is version-independent.
-    (harness_dir / REFERENCE_NAME).write_text(generate_reference_stub(fragment))
+    write_text(harness_dir / REFERENCE_NAME, generate_reference_stub(fragment))
     # A pre-0.8 target cannot compile forge-std, and the pre-0.8 shim carries
     # neither `console` nor `vm.toString` — the two things the vector capture is
     # built out of. Emitting the suite anyway would break `forge build` for the
@@ -729,7 +730,7 @@ def run_reference_differential(
         "be emitted without breaking the target's own build"
         if needs_shim(pragma) else "")
     if not capture_blocked:
-        (harness_dir / SUITE_NAME).write_text(generate_vector_suite(
+        write_text(harness_dir / SUITE_NAME, generate_vector_suite(
             contract, path, fragment, pragma=pragma,
             deployable=not _constructor_params(text, contract)))
     log(PHASE, f"scaffolded a reference differential over {len(fragment)} "
@@ -755,8 +756,7 @@ def run_reference_differential(
     vectors_file = vectors_dir / VECTORS_NAME
     if onchain:
         vectors_dir.mkdir(parents=True, exist_ok=True)
-        vectors_file.write_text(
-            "".join(
+        write_text(vectors_file, "".join(
                 f"{VECTOR_TAG}|{o.function}|"
                 + "|".join(str(a) for a in o.args)
                 + f"|=|{o.value}\n"

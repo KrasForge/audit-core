@@ -488,6 +488,12 @@ def _p4_repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
+def _prepared(out: Path) -> None:
+    """The prepare step's task list, which apply now requires. (AUDIT-202)"""
+    (out / "p4_manual_review").mkdir(parents=True)
+    (out / "p4_manual_review" / "finding-proposal-tasks.json").write_text("{}")
+
+
 def test_finding_proposals_apply_rejects_a_missing_proposals_file(
     tmp_path: Path,
 ) -> None:
@@ -497,12 +503,13 @@ def test_finding_proposals_apply_rejects_a_missing_proposals_file(
     # the command printed a zeroed result and exited 0 while the agent's whole
     # batch of proposed findings was dropped on the floor. (#2369)
     repo = _p4_repo(tmp_path)
+    _prepared(tmp_path / "out")
     r = _run("finding-proposals-apply", str(repo),
              "--proposals", str(tmp_path / "typo.json"),
              "--output-dir", str(tmp_path / "out"), cwd=tmp_path)
     assert r.returncode == 1, r.stdout
     assert "proposals file not found" in r.stderr
-    assert not (tmp_path / "out").exists()
+    assert not (tmp_path / "out" / "p4_manual_review" / "findings.json").exists()
 
 
 def test_finding_proposals_apply_reads_the_documented_list_payload(
@@ -515,6 +522,7 @@ def test_finding_proposals_apply_reads_the_documented_list_payload(
     # the command still reported success. (#2369)
     repo = _p4_repo(tmp_path)
     out = tmp_path / "out"
+    _prepared(out)
     proposals = tmp_path / "proposals.json"
     proposals.write_text(json.dumps([
         {"title": "Unchecked transfer", "file": "src/Vault.sol", "line": 7,
@@ -535,6 +543,7 @@ def test_finding_proposals_apply_rejects_an_unreadable_proposals_file(
     repo = _p4_repo(tmp_path)
     proposals = tmp_path / "proposals.json"
     proposals.write_text("{not json")
+    _prepared(tmp_path / "out")
     r = _run("finding-proposals-apply", str(repo), "--proposals", str(proposals),
              "--output-dir", str(tmp_path / "out"), cwd=tmp_path)
     assert r.returncode == 1, r.stdout

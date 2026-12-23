@@ -45,13 +45,13 @@ from __future__ import annotations
 
 import functools
 import json
-import os
 from collections.abc import Callable
 from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Concatenate, ParamSpec, TypeVar
 
 from audit_core import lineage
+from audit_core.artifact_io import atomic_write_text, write_text
 from audit_core.exploit_chaining import (
     OFF_LADDER_LABELS,
     SEVERITY_ALIASES,
@@ -90,7 +90,7 @@ def _refuse_to_overwrite(path: Path, text: str, reason: str) -> ValueError:
     """
     backup = path.with_name(path.name + ".corrupt")
     try:
-        backup.write_text(text)
+        write_text(backup, text)
     except OSError:
         backup = None  # type: ignore[assignment]
     return ValueError(
@@ -161,22 +161,7 @@ def _save(path: Path, data: dict) -> None:
     the prior artifact (the auditor's work product) is replaced whole or not at
     all, never truncated in place as ``path.write_text`` would. (#1923)
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, indent=2) + "\n"
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    finally:
-        # os.replace consumes tmp on success; on a failed write clean up the
-        # leftover sibling so a crash never strands a partial file.
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+    atomic_write_text(path, json.dumps(data, indent=2) + "\n")
 
 
 def _observed_max(prefix: str, existing: list) -> int:

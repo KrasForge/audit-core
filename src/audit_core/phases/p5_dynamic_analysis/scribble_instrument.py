@@ -26,6 +26,7 @@ import re
 import shutil
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.dyn_dedupe import dedupe_dynamic_results, record_undecided
 from audit_core.phases.p5_dynamic_analysis._sol_lower import (
     balanced_group,
@@ -583,7 +584,7 @@ def write_annotated_source(
     rel_source = (source_rel or f"{contract}.sol").lstrip("/")
     rel = f"{_WORKSPACE_REL_DIR}/{rel_source}"
     (repo / rel).parent.mkdir(parents=True, exist_ok=True)
-    (repo / rel).write_text(annotated)
+    write_text(repo / rel, annotated)
     return rel
 
 
@@ -690,14 +691,13 @@ def stage_import_closure(repo: Path, entry_rel: str) -> tuple[list[str], list[st
             dest = ws / target
             dest.parent.mkdir(parents=True, exist_ok=True)
             try:
-                dest.write_text((repo / target).read_text(errors="replace"))
+                write_text(dest, (repo / target).read_text(errors="replace"))
             except OSError:
                 continue
             staged.append(f"{_WORKSPACE_REL_DIR}/{target}")
     if used_prefixes:
         ws.mkdir(parents=True, exist_ok=True)
-        (ws / "remappings.txt").write_text(
-            "".join(
+        write_text(ws / "remappings.txt", "".join(
                 f"{prefix}={target}/\n" for prefix, target in pairs
                 if prefix in used_prefixes),
             encoding="utf-8")

@@ -6,6 +6,8 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
+
 from audit_core.models import (
     TriagedEconomics,
     TriagedFinding,
@@ -1103,14 +1105,13 @@ class TestMCPIntegration:
     ) -> None:
         """``apply`` before 7C used to report ``applied 0, skipped 0`` — a
         success-shaped no-op that discarded every hand-written decision."""
-        data = self._call(
-            "apply_severity_decisions",
-            {"repo": str(tmp_path),
-             "proposals": [{"findingId": "F-001", "finalSeverity": "High"}]},
-        )
-        assert data["error"] == "unmet preconditions for severity_decisions_apply"
-        assert data["missingUpstream"] == ["p7_severity_triage/triaged-findings.json"]
-        assert "appliedCount" not in data
+        # An error since AUDIT-202, not a dict an agent can read past.
+        with pytest.raises(Exception, match=r"triaged-findings\.json.*severity-triage"):
+            self._call(
+                "apply_severity_decisions",
+                {"repo": str(tmp_path),
+                 "proposals": [{"findingId": "F-001", "finalSeverity": "High"}]},
+            )
 
 
 # ── p4/p6 double-counting: dedupe on sourceId, not id alone (#3301) ────────

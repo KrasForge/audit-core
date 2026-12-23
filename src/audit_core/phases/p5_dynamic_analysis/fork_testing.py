@@ -20,6 +20,7 @@ import re
 from pathlib import Path
 
 from audit_core import runner
+from audit_core.artifact_io import write_text
 from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.keccak import keccak256
 from audit_core.models import (
@@ -302,7 +303,7 @@ def run_fork_testing(
         hdir = phase_output_dir(output_dir, "p5_dynamic_analysis") / "fork-harness"
         hdir.mkdir(parents=True, exist_ok=True)
         hpath = hdir / "ForkHarness.t.sol"
-        hpath.write_text(_harness(bound, scenarios, block_number))
+        write_text(hpath, _harness(bound, scenarios, block_number))
         # Repo-/output-relative, like every other p5 harness writer: the fully
         # resolved local path leaked the auditor's directory layout — and the
         # client name in it — into fork-testing.json, which feeds p8 report
