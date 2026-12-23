@@ -754,6 +754,30 @@ def _check_packs(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
     return issues, present, expected
 
 
+def _check_validated_admission(output_dir: Path) -> list[ValidationIssue]:
+    """Nothing sits in ``validated-findings.json`` without its proof (AUDIT-INV-01).
+
+    The producers already partition on the same predicate. This is the backstop
+    for a file edited by hand, or written by a version that did not.
+    """
+    from audit_core.validation_gate import admission_error
+
+    rel = "p6_exploit_development/validated-findings.json"
+    data, err = _load_json(output_dir / rel)
+    rows = data.get("findings") if not err and isinstance(data, dict) else None
+    out: list[ValidationIssue] = []
+    for i, row in enumerate(rows if isinstance(rows, list) else []):
+        # The blank template row `init` writes names no finding.
+        if not isinstance(row, dict) or not (row.get("id") or row.get("title")):
+            continue
+        reason = admission_error(row)
+        if reason:
+            out.append(ValidationIssue(
+                "error", rel, f"findings[{i}]",
+                f"{row.get('id') or '(no id)'} is not validated: {reason}"))
+    return out
+
+
 #: Statuses that mean "this producer reached no conclusion about the target".
 _NO_CLAIM_STATUS = frozenset({"not-applicable", "skipped"})
 
@@ -1256,6 +1280,7 @@ def validate_audit_output(output_dir: Path) -> dict:
         + _check_jev_decisions(output_dir)
         + _check_jev_p6(output_dir)
         + _check_claim_contradictions(output_dir)
+        + _check_validated_admission(output_dir)
     )
     pack_issues, p_present, p_expected = _check_packs(output_dir)
     issues += pack_issues

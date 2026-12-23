@@ -16,7 +16,8 @@ The packs come from the `audit-packs` repository. If `audit-core <pack>-doctor` 
 3. `<pack>-threat-model` — the pack's vuln taxonomy + threat model for this target.
 4. `<pack>-detect` — run the pack's detectors → writes `audit-output/<pack>/findings.json`.
 5. `<pack>-exploit-gen` — PoC scaffolds for the flagged findings. Also run `<pack>-dynamic` / `<pack>-prove` / `<pack>-fuzz-gen` where the pack supports them (check `<pack>-doctor`).
-6. **`pack_bridge(pack="<pack>", repo=…)`** (MCP) — normalise `<pack>/findings.json` into `p6_exploit_development/validated-findings.json` so pack findings flow through the reused pipeline.
+6. **`pack_bridge(pack="<pack>", repo=…)`** (MCP) — turn `<pack>/findings.json` into p4 findings and p6 **candidates**. A detector hit is never a validated finding.
+   Then, for each candidate worth proving, write a PoC and run **`pack_verify`**: it executes the test itself and issues the receipt that puts the finding into `validated-findings.json`. What has no receipt stays unproven.
 7. Continue on the shared pipeline via MCP: `/severity` (p7 calibration, `severity-analyst`) → `/report` (p8, `report-writer`). `/remediate` and `/monitor` also apply.
 
 Read `audit-output/<pack>/findings.json` and the bridged `validated-findings.json`. Report the pack-detected findings by category/severity, then the calibrated severities and the report path. Call out any pack step that degraded due to missing tooling.

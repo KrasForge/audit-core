@@ -550,6 +550,48 @@ def _add_finding_locked(
     )
 
 
+@_under_artifact_lock("findings.json")
+def record_pack_findings(output_dir: Path, pack: str, rows: list[dict]) -> int:
+    """Record bridged pack hits as open p4 findings, in one write.
+
+    Keyed on the pack finding id, so a re-run updates in place, and a review
+    decision already on the record (``status``, ``severity``) is kept: the bridge
+    knows what a detector said, not what the reviewer concluded. (AUDIT-201)
+    """
+    path = output_dir / "findings.json"
+    raw = _load(path)
+    existing = _load_rows(raw, "findings", path)
+    for row in rows:
+        fid = str(row["id"])
+        idx = _match_index(existing, ("id",), (fid,))
+        fields = {
+            "title": row.get("title", ""), "file": row.get("file", ""),
+            "line": _int_or_zero(row.get("line")),
+            "description": row.get("message", ""),
+            "lane": f"pack:{pack}", "pack": pack, "detector": row.get("detector", ""),
+        }
+        if idx is None:
+            known = {k: v for k, v in fields.items() if k in Finding.__dataclass_fields__}
+            fields = {
+                **_overlay(Finding, known, fid=fid, is_new=True), **fields,
+                "status": "open", "needsPoc": True,
+                "severity": _validated_severity(str(row.get("severity") or "")) or "",
+            }
+        existing = _upsert_raw(existing, fields, idx)
+        if idx is None:
+            lineage.append_event(
+                existing[-1], "p4_manual_review", "detected", to_state="open")
+    _save(path, {**raw, "findings": existing, "notes": raw.get("notes", "")})
+    return len(rows)
+
+
+def _int_or_zero(value: object) -> int:
+    try:
+        return int(value)  # type: ignore[call-overload]
+    except (TypeError, ValueError):
+        return 0
+
+
 def add_suspicious_site(
     output_dir: Path, *, lane_shard: str = "", **kwargs: object,
 ) -> SuspiciousSites:
@@ -681,6 +723,8 @@ def _promote_to_exploit_candidate_locked(
     attackPath: str | None = None,
     readyForPoc: bool | None = None,
     pocPath: str | None = None,
+    trustedAdmin: bool | None = None,
+    nonExploit: dict | None = None,
 ) -> ReviewExploitCandidates:
     """Append an exploit candidate to ``exploit-candidates.json``.
 
@@ -697,7 +741,16 @@ def _promote_to_exploit_candidate_locked(
         # The one route by which a PoC the framework did not generate can be
         # bound to a finding. (#3608)
         "pocPath": pocPath,
+        "trustedAdmin": trustedAdmin,
+        "nonExploit": nonExploit,
     }
+    if nonExploit:
+        # Refused here, where the author can fix it, and not two phases later.
+        from audit_core.validation_gate import carve_out_error
+
+        problem = carve_out_error(nonExploit, severity=severity or "")
+        if problem:
+            raise ValueError(f"nonExploit: {problem}")
 
     # Idempotency: never promote the same findingId twice — update in place.
     # (An empty findingId can't be deduped, so it always appends.) (#1084)

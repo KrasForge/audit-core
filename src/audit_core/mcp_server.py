@@ -4373,6 +4373,8 @@ async def promote_to_exploit_candidate(
     lane: str | None = None,
     readyForPoc: bool | None = None,
     pocPath: str | None = None,
+    trustedAdmin: bool | None = None,
+    nonExploit: dict | None = None,
     lane_shard: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
@@ -4385,6 +4387,12 @@ async def promote_to_exploit_candidate(
     — to this finding. It wins over the generated scaffold everywhere a PoC path
     is read, which is the only route by which a hand-authored suite can reach
     `poc.verified`.
+
+    trustedAdmin declares that the finding is about what a trusted role can do, so
+    its PoC may prank one. nonExploit is the carve-out for a finding with no exploit
+    to run: {"category": "informational" | "qa_gas" | "trusted_admin_design",
+    "reason": ..., "demonstration": ...}. Without a passing PoC or a valid carve-out
+    a finding stays in `unproven`.
 
     Under `lane_shard`, `findingId` may be the shard-local key (`L-002`) of a
     finding the same lane recorded: the global id does not exist until
@@ -4408,6 +4416,8 @@ async def promote_to_exploit_candidate(
         attackPath=attackPath,
         readyForPoc=readyForPoc,
         pocPath=pocPath,
+        trustedAdmin=trustedAdmin,
+        nonExploit=nonExploit,
     )
     return await _recorded(
         p4 / "exploit-candidates.json", result.to_dict(), lane_shard, ctx)
@@ -6881,20 +6891,56 @@ async def pack_bridge(
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Findings bridge — normalise a pack's findings.json into validated-findings.json.
+    """Findings bridge: route a non-EVM pack's findings.json into the engine.
 
-    Reads ``<out>/<pack>/findings.json`` (the flat Finding records a non-EVM pack
-    emits) and writes a ``validated-findings.json`` the p7 severity-prep consumes,
-    so pack findings flow through the reused p7 → p10 pipeline. Preserves pack and
-    detector provenance and maps severity/confidence/category/taxonomy title.
+    Static hits become p4 findings and p6 **candidates**, never validated
+    findings. One reaches validated-findings.json only with a verified execution
+    receipt (`pack_verify`) or a schema-checked `nonExploit` carve-out
+    (`informational` | `qa_gas` | `trusted_admin_design`). Preserves pack and
+    detector provenance and the pack's own severity.
     """
-    from audit_core.pack_bridge import bridge_findings
+    from audit_core.pack_bridge import route_findings
 
-    _, o = _resolve(repo, output_dir)
-    findings_json = _upstream(o, pack, "findings.json")
-    payload = bridge_findings(findings_json, pack=pack)
-    vf_path = o / "p6_exploit_development" / "validated-findings.json"
-    return await _write_and_return(vf_path, payload, ctx)
+    r, o = _resolve(repo, output_dir)
+    return route_findings(
+        _upstream(o, pack, "findings.json"), pack=pack, output_dir=o, program=r)
+
+
+@mcp.tool()
+async def pack_verify(
+    pack: str,
+    repo: str,
+    finding_id: str,
+    poc: str,
+    test: str,
+    runner: str = "dynamic",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Run one pack finding's PoC and record its execution receipt.
+
+    *poc* is the PoC source inside the program tree, *test* its exact test name
+    and *runner* `dynamic` (`<pack>-dynamic`) or `prove` (`<pack>-prove`). A
+    passing run writes a receipt binding the finding, the PoC source and the
+    captured output by hash, then re-bridges, which is what promotes the finding
+    to validated-findings.json. A failing run writes no receipt.
+    """
+    from audit_core.pack_bridge import finding_by_id, route_findings
+    from audit_core.pack_receipt import run_poc
+
+    r, o = _resolve(repo, output_dir)
+    findings = _upstream(o, pack, "findings.json")
+    raw = finding_by_id(findings, pack, finding_id)
+    if raw is None:
+        return {"error": f"no finding '{finding_id}' in {pack}/findings.json"}
+    path = Path(poc) if Path(poc).is_absolute() else r / poc
+    try:
+        result = run_poc(pack, r, raw, finding_id=finding_id, test=test, poc=path,
+                         output_dir=o, kind=runner)
+    except ImportError as exc:
+        return {"ok": False, "skippedReason": str(exc)}
+    route_findings(findings, pack=pack, output_dir=o, program=r)
+    return result
 
 
 def _finding_dicts(artefact: dict | None) -> list[dict]:

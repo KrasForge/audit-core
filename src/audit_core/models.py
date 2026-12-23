@@ -5106,6 +5106,11 @@ class ExploitCandidate:
     #: A hand-authored PoC bound to this candidate, which wins over the
     #: generated scaffold wherever a PoC path is read. (#3608)
     pocPath: str = ""
+    #: Declared by the auditor, never inferred: this finding is about what a
+    #: trusted role can do, so its PoC may act as one. (AUDIT-204)
+    trustedAdmin: bool = False
+    #: A ``validation_gate`` carve-out, for a finding with no exploit to run.
+    nonExploit: dict = field(default_factory=dict)
     economicsTemplate: EconomicsTemplate = field(default_factory=EconomicsTemplate)
     # Phase 4 → Phase 6 promotion annotations (from exploit-candidates.json).
     # ``promoted`` marks a candidate the auditor explicitly promoted; the
@@ -5261,6 +5266,13 @@ class PocRun:
     #: protocol: profit arrives as a direct balance delta, not through a priced
     #: swap, and p6 already produces the figure the ledger wants. (#3533)
     measuredDeltas: list[MeasuredDelta] = field(default_factory=list)
+    #: ``lint`` / ``counterfactual`` / ``fork`` → pass | fail | unknown. Empty
+    #: when the PoC never ran green, so no gate was reached.
+    gates: dict = field(default_factory=dict)
+    #: ``{gate, rule, file, line, message}`` for every gate that did not pass.
+    gateFindings: list[dict] = field(default_factory=list)
+    #: What the gates took on the author's word, for the reviewer to judge.
+    gateDeclarations: list[str] = field(default_factory=list)
     notes: str = ""
 
 
@@ -5341,6 +5353,8 @@ class PoCInfo:
     #: instead of a price model that does not fit the protocol's bug class.
     #: (#3533)
     measuredDeltas: list[MeasuredDelta] = field(default_factory=list)
+    #: Gate results from the 6B.2b run that verified this PoC. (AUDIT-204/205)
+    gates: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5416,6 +5430,10 @@ class ValidatedFinding:
     requiredActor: str = ""
     actorTrustLevel: str = ""
     privilegeFlag: str = ""
+    #: The schema-checked carve-out that admitted a finding with no exploit.
+    nonExploit: dict = field(default_factory=dict)
+    #: Set on an ``unproven`` row only: what is missing before it is a finding.
+    unprovenReason: str = ""
     #: Typed-model answers about this finding: the 6.8 "runnable exploit
     #: genuinely N/A?" pre-score and its reason class (#3838), and the 6.10
     #: author-field records an apply carried in (#3847). Never a status: the
@@ -5439,7 +5457,12 @@ class DiscardedCandidate:
 
 @dataclass
 class ValidatedFindings(_Artefact):
+    #: Only what ``validation_gate.admission_error`` admits: a PoC that ran green
+    #: and passed every gate, a verified pack receipt, or a valid carve-out.
     findings: list[ValidatedFinding] = field(default_factory=list)
+    #: Judged worth pursuing, not demonstrated. Kept beside the findings because
+    #: a bug nobody has proved yet must stay visible. (AUDIT-201)
+    unproven: list[ValidatedFinding] = field(default_factory=list)
     discarded: list[DiscardedCandidate] = field(default_factory=list)
 
 
@@ -7748,6 +7771,8 @@ class ReviewExploitCandidate:
     #: hand-authored suite had no route to `poc.verified` at all: not a CLI
     #: flag, not an MCP argument, not an artefact field. (#3608)
     pocPath: str = ""
+    trustedAdmin: bool = False
+    nonExploit: dict = field(default_factory=dict)
 
 
 @dataclass

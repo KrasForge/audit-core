@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **267 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **268 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 74 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 267-tool surface |
+| `set_phase("all")` | Restore the full 268-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -100,7 +100,7 @@ exposed by the server as resources at `audit://<name>` (e.g.
 One subsection per group, in phase order. Every tool below appears exactly once;
 names match the live registry.
 
-### `core`: always on (18)
+### `core`: always on (19)
 
 Cross-phase utilities that survive every `set_phase`.
 
@@ -112,7 +112,7 @@ Cross-phase utilities that survive every `set_phase`.
 | `list_external_servers` | List the complementary external MCP servers (tiered catalogue), phase-gated like the internal tools: follows `set_phase` or an explicit `phase=` filter |
 | `list_tool_groups` | List the tool groups (audit phases + p3 scanner sub-groups) and which are active |
 | `load_config` | Load the `.audit-core.toml` project config for a repo |
-| `pack_bridge` | Normalise a non-EVM pack's `findings.json` into `validated-findings.json` |
+| `pack_bridge` | Turn a non-EVM pack's `findings.json` into p4 findings and p6 candidates; `pack_verify` validates them |
 | `phase_status` | What each phase still has open for the phase-order gate: expected vs accounted (ran / skipped / degraded / waived) and the tools still open |
 | `phase_waive` | Record a tool as not applicable to this target, with a reason, so its phase can close. `tool="*"` waives everything still open in the phase |
 | `record_specialist` | Record how one of a phase's specialist lanes was covered: `dispatched`, `lead` (the lead did that lane's work itself), or `not_applicable` with a note. `phase_status` reports what is still unaccounted; recording never blocks the phase |
@@ -123,6 +123,7 @@ Cross-phase utilities that survive every `set_phase`.
 | `set_verbosity` | Set how much each tool returns: `full` or `terse` |
 | `tools_report` | Report which optional external tools are installed on PATH |
 | `bugbench` | Score completed runs against a corpus of **real labelled bugs**: L-class recall, per-tool attribution, false-positive budget. Recall is reported as a range; weak matches go to an adjudication queue rather than being counted (#3305) |
+| `pack_verify` | Run the PoC of a bridged pack finding and issue the receipt that makes it a validated finding |
 | `validate` | Validate `audit-output` artifacts for schema and cross-phase drift |
 
 ### `p0`: Scoping (13)
@@ -447,7 +448,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`267 MCP tools` / `266 CLI subcommands` headline numbers. See the
+`268 MCP tools` / `267 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

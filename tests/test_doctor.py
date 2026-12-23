@@ -320,13 +320,13 @@ def test_pack_bridge_and_p5_violation_sources_do_not_break_the_p4_join(tmp_path:
                        "file": "programs/vault/src/lib.rs", "line": 10}]},
         pack="solana",
     )
-    assert bridged["findings"][0]["sourcePhase"] == "pack-bridge"
+    assert bridged["candidates"][0]["sourcePhase"] == "pack-bridge"
 
     out = tmp_path / "audit-output"
     _write_p6_p4(
         out,
         [{"id": "F-001"}],
-        [*bridged["findings"],
+        [*bridged["candidates"],
          {"id": "VF-002", "sourceId": "INV-7", "sourcePhase": "5.x"}],
     )
 

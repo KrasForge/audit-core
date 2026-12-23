@@ -37,6 +37,7 @@ from audit_core.phases.p7_severity_triage.threat_context import (
     max_severity,
 )
 from audit_core.runner import log, save_raw
+from audit_core.validation_gate import unproven_pack_row
 
 PHASE = "7A"
 
@@ -1730,6 +1731,10 @@ def run_automated_severity_prep(
     seen_source_ids = {str(f.get("sourceId") or "") for f in findings if f.get("sourceId")}
     for mf in (manual_findings or {}).get("findings") or []:
         if not isinstance(mf, dict):
+            continue
+        # A pack's static hit is not something "a human confirmed": the bridge
+        # wrote it. Unproven, it stays in p4 and p6. (AUDIT-201)
+        if unproven_pack_row(mf):
             continue
         mid = str(mf.get("id") or "")
         if mid and mid not in seen_ids and mid not in seen_source_ids:
