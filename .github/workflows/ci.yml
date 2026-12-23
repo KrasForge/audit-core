@@ -58,11 +58,14 @@ jobs:
           pip install -e ".[dev]"
 
       # Cut sets, frontiers, portfolios and reachability are solved by Logos
-      # (LOGOS-007). The repository is private: LOGOS_READ_TOKEN needs read access.
+      # (LOGOS-007), pinned to a commit. The repository is private:
+      # LOGOS_DEPLOY_KEY is a read-only deploy key of KrasForge/Logos.
       - uses: actions/checkout@v4
         with:
           repository: KrasForge/Logos
-          token: ${{ secrets.LOGOS_READ_TOKEN }}
+          ref: d23f651eb56a3412b12f7b80e83d9101a22c08ea
+          ssh-key: ${{ secrets.LOGOS_DEPLOY_KEY }}
+          persist-credentials: false
           path: .logos
       - name: Install Logos
         run: pip install ./.logos
