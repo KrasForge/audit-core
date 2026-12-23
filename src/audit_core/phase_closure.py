@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -350,13 +351,15 @@ def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
     return default
 
 #: What THIS tool call's artifact writes said about whether it decided anything:
-#: ``[(artifact file name, reason)]``. Process-local and drained per call.
+#: ``[(artifact file name, reason)]``. Of one call: a tool that waits for a
+#: thread lets another start, and that one must not clear this one's evidence.
 #:
 #: Both entrypoints funnel every artifact through one write helper, which is the
 #: only place that sees what a tool actually produced: the CLI recorder never
 #: sees a return value at all, and under ``AUDIT_CORE_MCP_TERSE`` the MCP one
 #: sees a digest. Reading it here is what lets the two agree.
-_DECISIONS: list[tuple[str, str]] = []
+_DECISIONS: ContextVar[list[tuple[str, str]] | None] = ContextVar(
+    "audit_core_decisions", default=None)
 
 
 def reset_decisions() -> None:
@@ -366,7 +369,7 @@ def reset_decisions() -> None:
     without this the previous tool's undecidedness would be attributed to the
     next one.
     """
-    _DECISIONS.clear()
+    _DECISIONS.set([])
 
 
 def note_artifact_decision(name: str, data: object) -> None:
@@ -385,7 +388,11 @@ def note_artifact_decision(name: str, data: object) -> None:
         reason = str(data.get("undecidedReason") or "").strip() or (
             "the producer recorded decided: false")
     if reason:
-        _DECISIONS.append((str(name), reason))
+        decisions = _DECISIONS.get()
+        if decisions is None:
+            decisions = []
+            _DECISIONS.set(decisions)
+        decisions.append((str(name), reason))
 
 
 def undecided_reason(result: object = None) -> str:
@@ -395,7 +402,7 @@ def undecided_reason(result: object = None) -> str:
     reports its skip in the return but writes a shared artefact (the p3 scan
     fleet folds ~70 producers into one file) is caught by that half.
     """
-    reasons = [f"{name}: {why}" for name, why in _DECISIONS]
+    reasons = [f"{name}: {why}" for name, why in _DECISIONS.get() or []]
     if isinstance(result, dict):
         own = str(result.get("skippedReason") or "").strip()
         if own and not any(own in r for r in reasons):

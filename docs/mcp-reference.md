@@ -26,6 +26,15 @@ next step. Startup and environment knobs (output dir, `PYTHONPATH`, API keys for
 the external data-source servers, pre-gating) are covered in
 [configuration](configuration.md).
 
+### While a tool runs
+
+Tools run one at a time, on a thread of their own (`audit_core.mcp_worker`). The
+server therefore keeps answering during a long one: pings, resource reads, and the
+tools that only read or select (`phase_status`, `list_artifacts`, `list_tool_groups`,
+`set_phase`, `set_verbosity`, `list_external_servers`, `check_external_server_env`).
+A second tool waits for the first. When the client disconnects, the server finishes
+the tool that is running before it stops, so no artifact is cut off.
+
 ## Managing the surface
 
 249 tools is far more than any one phase needs. Three controls keep an

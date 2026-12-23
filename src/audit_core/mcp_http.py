@@ -11,12 +11,12 @@ stdio takes for granted are decided here:
   are resolved, for every string argument of every tool;
 * **how a target gets in**: the pod has no egress and cannot clone, so a caller
   uploads a git bundle or a tar (``PUT /targets/<name>``);
-* **whether it is alive**: tools block the event loop while a fuzzer runs, so
-  ``/health`` answers from a thread of its own. A pod killed in the middle of
-  every long run would never finish one.
+* **whether it is alive**: ``/health`` answers from a thread of its own, whatever
+  the server is doing. A pod killed in the middle of every long run would never
+  finish one.
 
-Calls run one after another. That is the event loop's doing, and it suits a pod
-that is sized for one audit.
+Tools run one after another (:mod:`audit_core.mcp_worker`), which suits a pod that
+is sized for one audit.
 """
 
 from __future__ import annotations

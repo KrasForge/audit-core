@@ -15,9 +15,10 @@ Run:  python -m audit_core.mcp_server
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from pydantic import AnyUrl
 
 from audit_core import mcp_phases
+from audit_core.mcp_worker import ToolThread, on_server_loop
 from audit_core.phase_inputs import INCOMPLETE_KEY, load_phase_artifacts
 
 mcp = FastMCP(
@@ -35,7 +37,7 @@ mcp = FastMCP(
     ),
 )
 
-from audit_core.artifact_io import write_text  # noqa: E402
+from audit_core.artifact_io import atomic_write_text, write_text  # noqa: E402
 from audit_core.artifact_redaction import learn_target  # noqa: E402
 from audit_core.output_location import (  # noqa: E402
     DEFAULT_OUTPUT_DIR,
@@ -409,9 +411,9 @@ async def _return_persisted(path: Path, data: dict, ctx: Context | None) -> dict
     # Notify subscribed clients that this artifact changed.
     if ctx is not None:
         try:
-            await ctx.session.send_resource_updated(
-                AnyUrl(f"audit://{path.name}"),
-            )
+            session = ctx.session
+            await on_server_loop(
+                lambda: session.send_resource_updated(AnyUrl(f"audit://{path.name}")))
         except Exception:
             pass  # no active subscription — safe to ignore
     # Remember where this artifact actually landed. `read_artifact` used to
@@ -485,8 +487,8 @@ async def _write_and_return(
     data = stamp_diagnostic(data)
     # No artifact may point at a path the engagement excluded. (#3521)
     data = stamp_scope_violations(data, scope_beside(path))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_text(path, json.dumps(data, indent=2) + "\n")
+    # Whole or not at all: `audit://` is served while a tool writes.
+    atomic_write_text(path, json.dumps(data, indent=2) + "\n")
     # The FILE keeps every lane's verdict; the RETURN is scoped to the caller's
     # own, so no tool reports a skip it never earned. (#3597)
     view = _own_lane_view(data, own_tool) if own_tool else data
@@ -2796,9 +2798,8 @@ async def standard_static_analyzers(
     # the entire time. Offloading keeps the loop responsive, so a long analyzer
     # no longer looks like a dead server. (#3282)
     #
-    # Narrow by intent: every other tool still calls its phase synchronously.
-    # The same treatment generalises, but it is a change to the server's
-    # concurrency model and belongs with per-tool review rather than a sweep.
+    # `mcp_worker` has since moved every tool off the server's loop. What this
+    # still adds is that another tool can run while these two do.
     # 3.1.1 — Standard analyzers (Slither, Aderyn, Wake, …)
     result = await asyncio.to_thread(
         run_standard_static_analyzers,
@@ -10112,6 +10113,18 @@ def _record_phase_run(
 argument_check: Callable[[dict], None] | None = None
 
 
+#: Runs the tools while this process serves clients. ``None`` for a caller in the
+#: same process, who gets the tool on their own loop.
+_tool_thread: ToolThread | None = None
+
+#: What must not wait for a tool that is running. These read state, or change what
+#: this session is shown; none runs a phase.
+_ANSWERED_AT_ONCE = frozenset({
+    "phase_status", "list_artifacts", "list_tool_groups", "set_phase", "set_verbosity",
+    "list_external_servers", "check_external_server_env",
+})
+
+
 def _install_gated_call_diagnostic() -> None:
     """Make a *gated-out* tool call say so instead of "Unknown tool".
 
@@ -10151,6 +10164,17 @@ def _install_gated_call_diagnostic() -> None:
         arguments: dict,
         context: Context | None = None,
         convert_result: bool = False,
+    ):
+        if _tool_thread is None or name in _ANSWERED_AT_ONCE:
+            return await gated_call(name, arguments, context, convert_result)
+        return await _tool_thread.run(
+            lambda: gated_call(name, arguments, context, convert_result))
+
+    async def gated_call(
+        name: str,
+        arguments: dict,
+        context: Context | None,
+        convert_result: bool,
     ):
         if name not in _ALL_TOOLS:
             # A genuinely unknown tool must keep reading as unknown.
@@ -10261,6 +10285,18 @@ def _http_args(args: list[str]) -> list[str]:
     return rest
 
 
+@contextlib.contextmanager
+def _tools_off_loop() -> Iterator[None]:
+    """Keep the server answering while a tool runs."""
+    global _tool_thread
+    _tool_thread = ToolThread()
+    try:
+        yield
+    finally:
+        _tool_thread.close()
+        _tool_thread = None
+
+
 def main() -> None:
     """Run the MCP server: over stdio, or with ``--http`` for other services."""
     import os
@@ -10317,9 +10353,11 @@ def main() -> None:
 
         logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                             format="%(asctime)s %(levelname)s %(name)s %(message)s")
-        serve(mcp, _http_args(args), _guard_calls)
+        with _tools_off_loop():
+            serve(mcp, _http_args(args), _guard_calls)
         return
-    mcp.run()
+    with _tools_off_loop():
+        mcp.run()
 
 
 if __name__ == "__main__":
