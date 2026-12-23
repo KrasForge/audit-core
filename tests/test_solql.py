@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from audit_core.logic.solql import extract_facts, functions_flagged, query
 from audit_core.shape_ast import from_sources
-from audit_core.shape_query import STDLIB, run_query
 
 SRC = """
 contract Pool {
@@ -51,18 +50,10 @@ class TestDeclarativeDetectors:
         assert reentrancy.because  # base facts from the derivation
 
 
-class TestParityWithShapeQueries:
-    def test_reentrancy_parity(self):
-        # The declarative SolQL detector agrees with the structural shape query.
-        shapes = from_sources([("Pool.sol", SRC)])
-        shape_q = next(q for q in STDLIB if q.id == "shape.reentrancy")
-        shape_hits = {f"{m.module}.{m.function}" for m in run_query(shapes, shape_q)}
-        solql_hits = functions_flagged([("Pool.sol", SRC)], "solql.reentrancy")
-        assert shape_hits == solql_hits
+class TestDetectors:
+    def test_reentrancy_needs_a_write_after_the_call(self):
+        assert functions_flagged([("Pool.sol", SRC)], "solql.reentrancy") == {"Pool.withdraw"}
 
-    def test_access_control_parity(self):
-        shapes = from_sources([("Pool.sol", SRC)])
-        shape_q = next(q for q in STDLIB if q.id == "shape.unguarded-state-mutation")
-        shape_hits = {f"{m.module}.{m.function}" for m in run_query(shapes, shape_q)}
-        solql_hits = functions_flagged([("Pool.sol", SRC)], "solql.missing-access-control")
-        assert shape_hits == solql_hits
+    def test_access_control_needs_an_unguarded_write(self):
+        assert functions_flagged([("Pool.sol", SRC)], "solql.missing-access-control") == {
+            "Pool.setReserve"}

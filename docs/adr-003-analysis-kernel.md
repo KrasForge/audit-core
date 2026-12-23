@@ -43,3 +43,8 @@ version probe. The precise Solidity/Yul AST over `solc`'s own output, the `salsa
 wiring, and the per-detector migrations land against the same shim as the crate
 grows. Nothing downstream imports `_kernel` directly (only `audit_core.kernel`
 does), so the fallback boundary stays in one place.
+
+## Removed since
+
+`logic/fact_extraction` (#2055) and `audit_core.incremental` (#2057) were built and tested, but nothing in the pipeline ever called them. They were deleted in December 2026.
+The git history has them.

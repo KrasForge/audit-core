@@ -110,3 +110,8 @@ finding gets its triggering input *solved for*, while a machine with none of the
 optional engines keeps producing every artifact and simply records what it could
 not discharge. The `unknown` residue is a smaller, sharper manual queue than
 "every suspicious site."
+
+## Removed since
+
+`symbolic_poc.py` (#2111), `reaudit_seam.py` (#2109) and `reaudit_equivalence.py` (#2113) were built and tested, but nothing in the pipeline ever called them. They were deleted in December 2026.
+The git history has them.

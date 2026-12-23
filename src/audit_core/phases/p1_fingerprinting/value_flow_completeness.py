@@ -602,8 +602,7 @@ def run_value_flow_completeness(
     # mechanism gap?" decision moves into logic/rules/negative_space.dl — the same
     # refactor-behind-the-tests migration the p3 detectors use. The rule is the
     # single source of truth for sink-no-drain / lock-never-cleared /
-    # write-only-mapping, so value_flow_completeness and the negative_space_rules
-    # pilot can no longer drift.
+    # write-only-mapping.
     engine = Datalog().add_rules(load_ruleset("negative_space"))
 
     # ── template 1 facts: sink-no-drain (cross-contract inflow/outflow accounting)
