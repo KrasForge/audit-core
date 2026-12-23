@@ -66,6 +66,15 @@ class TestLocus:
         strength, _ = match_strength(self.BUG, {"file": file, "line": line, "title": "x"})
         assert (strength == MATCH_LOCUS) is hit
 
+    def test_a_shared_name_from_another_place_needs_a_reader(self):
+        bug = LabelledBug("t", "H-01", "?", "H", "Vault.redeem loses shares",
+                          loci=(("Vault.sol", 10, 14),))
+        named = {"title": "Vault.redeem", "file": "src/Vault.sol", "function": "redeem"}
+        assert match_strength(bug, {**named, "line": 90})[0] == "weak"
+        assert match_strength(bug, {**named, "line": 12})[0] == "locus"
+        # Without a line there is nothing to contradict the name.
+        assert match_strength(bug, named)[0] == "locus"
+
     def test_malformed_loci_are_ignored(self, tmp_path):
         p = _write(tmp_path / "t.json", {"bugs": [
             {"bugId": "H-1", "loci": [{"file": "A.sol"}, "x", {"file": "a/B.sol", "start": 1, "end": 2}]}]})
@@ -270,3 +279,45 @@ class TestCorpus:
     def test_every_pinned_target_has_a_commit(self):
         pins = json.loads((ROOT / "benchmarks/pins.json").read_text())
         assert set(pins["evmbench"]["slice"]) == set(pins["evmbench"]["sources"])
+
+
+class TestLoci:
+    """Where the bugs are that their corpus does not locate."""
+
+    SOURCE = (
+        "interface I { function f(uint a) external; }\n"
+        "contract A {\n"
+        "  // function f() { }\n"
+        "  constructor() {\n    x = 1;\n  }\n"
+        "  function f(uint a)\n    external\n  {\n    if (a > 0) { g(\"}\"); }\n  }\n"
+        "  function f() external { }\n"
+        "}\n")
+
+    def test_every_body_of_the_function_and_no_declaration(self):
+        ranges = _corpus_script().function_ranges
+        assert ranges(self.SOURCE, "f") == [(7, 11), (12, 12)]
+        assert ranges(self.SOURCE, "constructor") == [(4, 6)]
+
+    def test_a_reference_may_name_the_folder(self, tmp_path):
+        for d in ("v1", "v2"):
+            (tmp_path / d).mkdir()
+            (tmp_path / d / "A.sol").write_text(self.SOURCE)
+        locate = _corpus_script().locate
+        assert len(locate(tmp_path, ["A.sol:constructor"])) == 2
+        assert locate(tmp_path, ["v1/A.sol:constructor"]) == [
+            {"file": "A.sol", "start": 4, "end": 6}]
+
+    def test_a_reference_to_nothing_stops_the_run(self, tmp_path):
+        # A label that silently lost its place would be scored by name again.
+        with pytest.raises(SystemExit, match="A.sol:gone"):
+            _corpus_script().locate(tmp_path, ["A.sol:gone"])
+
+    def test_a_place_from_the_corpus_is_kept(self, tmp_path):
+        labels = {"target": "x", "bugs": [{"bugId": "H-01", "loci": [{"file": "B.sol"}]}]}
+        assert _corpus_script().add_loci(labels, tmp_path)["bugs"][0]["loci"] == [{"file": "B.sol"}]
+
+    def test_only_scored_targets_are_located(self):
+        script = _corpus_script()
+        assert set(script.LOCI) <= {
+            *script.PINS["evmbench"]["slice"],
+            *(f"web3bugs-{t}" for t in script.PINS["web3bugs"]["slice"])}

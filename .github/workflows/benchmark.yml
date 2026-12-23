@@ -31,7 +31,7 @@ jobs:
           path: |
             bench/ground_truth
             bench/src
-          key: corpora-${{ hashFiles('benchmarks/pins.json', 'benchmarks/corpus.py') }}
+          key: corpora-${{ hashFiles('benchmarks/pins.json', 'benchmarks/loci.json', 'benchmarks/corpus.py') }}
         id: corpora
       - name: Fetch the corpora
         if: steps.corpora.outputs.cache-hit != 'true'
