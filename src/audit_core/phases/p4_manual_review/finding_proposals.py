@@ -43,11 +43,11 @@ from audit_core.models import (
     FindingProposalTasks,
 )
 from audit_core.phases.p4_manual_review.manual_findings import (
+    _add_suspicious_site_locked,
     _load,
     _next_id,
     _save,
     _upsert_raw,
-    add_suspicious_site,
 )
 from audit_core.runner import log
 
@@ -730,7 +730,9 @@ def _apply_finding_proposals_locked(
             file = str(p.get("file", ""))
             function = str(p.get("function", ""))
             reason = str(p.get("reason", "") or p.get("description", ""))
-            add_suspicious_site(
+            # Not the public recorder: that one waits for the shard fold, and a
+            # fold may be waiting for the findings.json lock held here.
+            _add_suspicious_site_locked(
                 output_dir,
                 file=file,
                 function=function,

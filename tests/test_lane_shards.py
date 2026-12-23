@@ -18,7 +18,10 @@ from __future__ import annotations
 import json
 import multiprocessing as mp
 import os
+import shutil
+import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -30,12 +33,14 @@ from audit_core.filelock import SCOPE_ANY, SCOPE_HOST, StoreLocking, store_locki
 from audit_core.phases.p4_manual_review.finding_shards import (
     KIND_CANDIDATE,
     KIND_FINDING,
+    KIND_SITE,
     LaneShard,
     ShardRecord,
     clean_fields,
     merge_lane_shards,
     merge_order,
     parse_shard,
+    pending_records,
     read_shards,
     record_to_shard,
     resolve_finding_ref,
@@ -379,12 +384,13 @@ class TestMergeSemantics:
 
 class TestSingleHostBehaviourUnchanged:
     def test_no_shard_means_the_shared_artefact_is_written_directly(self, tmp_path):
-        # The #3300 path, untouched: nothing shards unless asked, so a normal
-        # single-host run behaves exactly as before.
+        # The record passes through a shard (AUDIT-207), but the caller sees what
+        # it always saw: a real id, in the shared artefact, with nothing left over.
         add_finding(tmp_path, title="t", file="A.sol", line=1, severity="high")
         data = json.loads((tmp_path / "findings.json").read_text())
         assert data["findings"][0]["id"] == "F-001"
-        assert not shard_dir(tmp_path).exists()
+        assert read_shards(tmp_path) == ([], [])
+        assert pending_records(tmp_path) == 0
 
     def test_shard_route_is_empty_on_a_serialising_store(self, tmp_path):
         assert shard_route(tmp_path, "") == ""
@@ -431,7 +437,7 @@ class TestShardRecordShape:
                                 {"title": "t", "file": "A.sol", "line": 1},
                                 writer="w")
         assert isinstance(shard.records[0], ShardRecord)
-        assert shard.records[0].localId == "L-001"
+        assert shard.records[0].localId.startswith("L-001-")
         assert "id" not in shard.records[0].fields
 
     def test_local_keys_increment_within_a_shard(self, tmp_path):
@@ -439,7 +445,8 @@ class TestShardRecordShape:
             shard = record_to_shard(tmp_path, "lane", KIND_FINDING,
                                     {"title": f"t{i}", "file": "A.sol", "line": i},
                                     writer="w")
-        assert [r.localId for r in shard.records] == ["L-001", "L-002", "L-003"]
+        assert [r.localId[:5] for r in shard.records] == ["L-001", "L-002", "L-003"]
+        assert len({r.localId for r in shard.records}) == 3
 
     def test_an_unknown_kind_is_rejected_at_the_call_site(self, tmp_path):
         with pytest.raises(ValueError, match="unknown shard record kind"):
@@ -466,7 +473,7 @@ class TestTheCallerGetsItsLocalKeyBack:
         assert out["sharded"] is True
         assert out["laneShard"] == "oracle"
         assert out["mergeWith"] == "merge_lane_shards"
-        assert out["shard"]["records"][-1]["localId"] == "L-001"
+        assert out["shard"]["records"][-1]["localId"].startswith("L-001-")
 
     def test_a_promotion_by_that_key_resolves_after_the_merge(self, tmp_path):
         # End to end through the public recorders: record, read the key back,
@@ -502,3 +509,112 @@ class TestTheCallerGetsItsLocalKeyBack:
         # #2347/#2380: the persisted bytes, not the typed re-serialisation.
         assert "sharded" not in out
         assert out["findings"][0]["id"] == "F-001"
+
+
+_LANE_SCRIPT = """
+import sys
+from pathlib import Path
+from audit_core.phases.p4_manual_review import manual_findings as m
+out, lane, n = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+for i in range(n):
+    r = m.add_finding(out, lane=lane, title=f"{lane}-{i}", file=f"{lane}.sol", line=i)
+    fid = next(f.id for f in r.findings if f.title == f"{lane}-{i}")
+    m.promote_to_exploit_candidate(out, findingId=fid, title=f"{lane}-{i}",
+                                   severity="high", attackPath="x")
+    m.add_untested_invariant(out, description=f"{lane}-{i}", category="accounting")
+"""
+
+
+class TestTenParallelWriters:
+    """AUDIT-207: ten lanes, no lane argument, nothing lost and nothing queued."""
+
+    LANES, EACH = 10, 5
+
+    def _check(self, out: Path, procs: list[subprocess.Popen]) -> None:
+        for proc in procs:
+            _, err = proc.communicate(timeout=60)
+            assert proc.returncode == 0, err
+        want = {f"lane{n}-{i}" for n in range(self.LANES) for i in range(self.EACH)}
+        findings = json.loads((out / "findings.json").read_text())["findings"]
+        assert {f["title"] for f in findings} == want
+        assert len(findings) == len({f["id"] for f in findings}) == len(want)
+        ids = {f["title"]: f["id"] for f in findings}
+        cands = json.loads((out / "exploit-candidates.json").read_text())["candidates"]
+        assert {c["title"]: c["findingId"] for c in cands} == ids
+        invs = json.loads((out / "untested-invariants.json").read_text())["invariants"]
+        assert len({i["id"] for i in invs}) == len(invs) == len(want)
+        assert pending_records(out) == 0
+        assert not list(shard_dir(out).glob("*.json"))
+
+    def _argv(self, out: Path, n: int) -> list[str]:
+        return [sys.executable, "-c", _LANE_SCRIPT, str(out), f"lane{n}", str(self.EACH)]
+
+    def test_local_processes(self, tmp_path):
+        env = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
+        self._check(tmp_path, [subprocess.Popen(
+            self._argv(tmp_path, n), env=env, stderr=subprocess.PIPE, text=True)
+            for n in range(self.LANES)])
+
+    @pytest.mark.skipif(not shutil.which("bwrap"), reason="needs bubblewrap")
+    def test_containers_that_share_a_hostname_and_a_pid(self, tmp_path):
+        # Every lane is pid 2 on host "lane", which is all the old writer id had.
+        env = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
+        box = ["bwrap", "--dev-bind", "/", "/", "--unshare-pid", "--unshare-uts",
+               "--hostname", "lane", "--proc", "/proc"]
+        if subprocess.run([*box, "true"], capture_output=True).returncode:
+            pytest.skip("bubblewrap cannot create namespaces here")
+        self._check(tmp_path, [subprocess.Popen(
+            [*box, *self._argv(tmp_path, n)], env=env, stderr=subprocess.PIPE, text=True)
+            for n in range(self.LANES)])
+
+
+class TestTheFold:
+    def test_a_finding_is_nameable_from_another_shard_after_the_fold(self, tmp_path):
+        shard = record_to_shard(tmp_path, "a", KIND_FINDING,
+                                {"title": "t", "file": "A.sol", "line": 1}, writer="w1")
+        merge_lane_shards(tmp_path)
+        record_to_shard(tmp_path, "a", KIND_CANDIDATE,
+                        {"findingId": shard.records[0].localId, "title": "t"}, writer="w2")
+        merge_lane_shards(tmp_path)
+        cand, = json.loads((tmp_path / "exploit-candidates.json").read_text())["candidates"]
+        assert cand["findingId"] == "F-001"
+
+    def test_a_kept_shard_is_not_folded_twice(self, tmp_path):
+        record_to_shard(tmp_path, "a", KIND_SITE, {"file": "A.sol", "reason": "r"}, writer="w")
+        assert merge_lane_shards(tmp_path, clear=False).merged == 1
+        assert merge_lane_shards(tmp_path, clear=False).merged == 0
+
+    def test_a_refused_record_raises_and_costs_nobody_else(self, tmp_path):
+        with pytest.raises(ValueError, match="severity"):
+            add_finding(tmp_path, title="bad", severity="very bad")
+        add_finding(tmp_path, title="good", severity="high")
+        rows = json.loads((tmp_path / "findings.json").read_text())["findings"]
+        assert [r["title"] for r in rows] == ["good"]
+
+    def test_a_corrupt_artefact_keeps_the_record_until_it_is_repaired(self, tmp_path):
+        (tmp_path / "findings.json").write_text("{broken")
+        with pytest.raises(ValueError, match="refusing to overwrite"):
+            add_finding(tmp_path, title="t", file="A.sol", line=1)
+        assert pending_records(tmp_path) == 1
+        (tmp_path / "findings.json").unlink()
+        assert merge_lane_shards(tmp_path).findings == 1
+
+    def test_a_dead_writers_claim_is_evicted(self, tmp_path):
+        claim = shard_dir(tmp_path) / ".merge" / "claim"
+        claim.parent.mkdir(parents=True)
+        claim.write_text("a writer that was killed")
+        os.utime(claim, (time.time() - 3600,) * 2)
+        started = time.monotonic()
+        add_finding(tmp_path, title="t", file="A.sol", line=1)
+        assert time.monotonic() - started < 5
+        assert not claim.exists()
+
+    def test_validate_reports_a_lane_nobody_merged(self, tmp_path):
+        from audit_core.validate import validate_audit_output
+
+        p4 = tmp_path / "p4_manual_review"
+        add_finding(p4, lane_shard="oracle", title="t", file="A.sol", line=1)
+        messages = str(validate_audit_output(tmp_path)["issues"])
+        assert "merge-lane-shards" in messages
+        merge_lane_shards(p4)
+        assert "merge-lane-shards" not in str(validate_audit_output(tmp_path)["issues"])

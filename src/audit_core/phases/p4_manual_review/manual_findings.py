@@ -78,6 +78,10 @@ T = TypeVar("T")
 # ── helpers ─────────────────────────────────────────────────────────────
 
 
+class UnreadableArtifactError(ValueError):
+    """The shared artefact is corrupt. Nothing is wrong with the new record."""
+
+
 def _refuse_to_overwrite(path: Path, text: str, reason: str) -> ValueError:
     """Back ``path`` up to ``<name>.corrupt`` and build a ``ValueError`` refusing
     to overwrite it.
@@ -93,7 +97,7 @@ def _refuse_to_overwrite(path: Path, text: str, reason: str) -> ValueError:
         write_text(backup, text)
     except OSError:
         backup = None  # type: ignore[assignment]
-    return ValueError(
+    return UnreadableArtifactError(
         f"{path} {reason}; "
         + (f"backed it up to {backup} and " if backup else "")
         + "refusing to overwrite it. Restore or fix the file, then retry."
@@ -287,7 +291,10 @@ def _under_artifact_lock(
 
 
 def shard_route(output_dir: Path, lane_shard: str) -> str:
-    """The lane to shard this record under, or ``""`` to write the artefact.
+    """The lane whose shard is left for the merge, or ``""`` to fold it now.
+
+    Every record goes through a shard either way. This decides who folds it:
+    the recorder as it returns, or ``merge_lane_shards`` after the join.
 
     Two ways in.  An explicit *lane_shard* is a caller that knows its lanes are
     distributed — nothing can detect that from inside one container, so it has
@@ -428,14 +435,19 @@ def add_finding(
     point is that on a distributed store the lock proves nothing.
     """
     lane = shard_route(Path(output_dir), lane_shard)
-    if not lane:
-        return _add_finding_locked(output_dir, **kwargs)  # type: ignore[arg-type]
-
     from audit_core.phases.p4_manual_review.finding_shards import (
         KIND_FINDING,
+        record,
         record_to_shard,
         shard_path,
     )
+
+    if not lane:
+        record(Path(output_dir), str(kwargs.get("lane") or ""), KIND_FINDING, kwargs)
+        path = Path(output_dir) / "findings.json"
+        raw = _load(path)
+        return ManualFindings(
+            findings=_rows_to_models(_load_rows(raw, "findings", path), Finding), notes=raw.get("notes", ""))
 
     record_to_shard(Path(output_dir), lane, KIND_FINDING, kwargs)
     rows = _shard_rows(Path(output_dir), lane, KIND_FINDING)
@@ -597,13 +609,18 @@ def add_suspicious_site(
 ) -> SuspiciousSites:
     """Record a suspicious site: shared artefact, or this lane's own shard."""
     lane = shard_route(Path(output_dir), lane_shard)
-    if not lane:
-        return _add_suspicious_site_locked(output_dir, **kwargs)  # type: ignore[arg-type]
-
     from audit_core.phases.p4_manual_review.finding_shards import (
         KIND_SITE,
+        record,
         record_to_shard,
     )
+
+    if not lane:
+        record(Path(output_dir), str(kwargs.get("lane") or ""), KIND_SITE, kwargs)
+        path = Path(output_dir) / "suspicious-sites.json"
+        raw = _load(path)
+        return SuspiciousSites(
+            sites=_rows_to_models(_load_rows(raw, "sites", path), SuspiciousSite))
 
     record_to_shard(Path(output_dir), lane, KIND_SITE, kwargs)
     return SuspiciousSites(sites=_rows_to_models(
@@ -699,13 +716,18 @@ def promote_to_exploit_candidate(
     at whatever bug happened to land on that number.
     """
     lane = shard_route(Path(output_dir), lane_shard)
-    if not lane:
-        return _promote_to_exploit_candidate_locked(output_dir, **kwargs)  # type: ignore[arg-type]
-
     from audit_core.phases.p4_manual_review.finding_shards import (
         KIND_CANDIDATE,
+        record,
         record_to_shard,
     )
+
+    if not lane:
+        record(Path(output_dir), str(kwargs.get("lane") or ""), KIND_CANDIDATE, kwargs)
+        path = Path(output_dir) / "exploit-candidates.json"
+        raw = _load(path)
+        return ReviewExploitCandidates(
+            candidates=_rows_to_models(_load_rows(raw, "candidates", path), ReviewExploitCandidate))
 
     record_to_shard(Path(output_dir), lane, KIND_CANDIDATE, kwargs)
     return ReviewExploitCandidates(candidates=_rows_to_models(
@@ -779,13 +801,18 @@ def add_untested_invariant(
 ) -> UntestedInvariants:
     """Record an untested invariant: shared artefact, or this lane's own shard."""
     lane = shard_route(Path(output_dir), lane_shard)
-    if not lane:
-        return _add_untested_invariant_locked(output_dir, **kwargs)  # type: ignore[arg-type]
-
     from audit_core.phases.p4_manual_review.finding_shards import (
         KIND_INVARIANT,
+        record,
         record_to_shard,
     )
+
+    if not lane:
+        record(Path(output_dir), str(kwargs.get("lane") or ""), KIND_INVARIANT, kwargs)
+        path = Path(output_dir) / "untested-invariants.json"
+        raw = _load(path)
+        return UntestedInvariants(
+            invariants=_rows_to_models(_load_rows(raw, "invariants", path), UntestedInvariant))
 
     record_to_shard(Path(output_dir), lane, KIND_INVARIANT, kwargs)
     return UntestedInvariants(invariants=_rows_to_models(
