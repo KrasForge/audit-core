@@ -506,7 +506,7 @@ Declarative triage promotion (#1987/#2018): static-analysis findings correlated 
 | `findingsAnalyzed` | `int` | Findings flattened from `static-analysis.json` |
 
 ### `taint.json`: `TaintScan`
-Inter-procedural taint (#1988/#2018): source-to-sink reachability from the `taint` ruleset over Slither data-dependency IR. No-ops with a `skippedReason` when Slither is absent.
+Inter-procedural taint (#1988/#2018): source-to-sink reachability from the `taint` ruleset over data dependencies from Slither and from the source. Without Slither, or when it compiles nothing, only the source is used, and `coverageLimitation` says so.
 
 | Field | Type | Notes |
 |---|---|---|

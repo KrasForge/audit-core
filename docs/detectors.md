@@ -41,9 +41,9 @@ opt-in**, which keeps the aggregate high-signal:
   one.
 - **`spec-conformance-scan`**. Advisory NatSpec-vs-code review seeds for intent
   divergence, explicitly not folded into the aggregate.
-- **`taint-scan`**. Needs Slither's data-dependency IR, which is an external
-  binary, so it writes its own `taint.json` and degrades with a `skippedReason`
-  when that binary is absent.
+- **`taint-scan`**. Runs Slither when it is installed and lists flows to review, not
+  findings, so it writes its own `taint.json`. Without Slither it reads the
+  dependencies from the source alone.
 
 Under MCP phase gating (`set_phase("p3")`) the curated scanners bucket into
 `p3-scan:{core, erc, aa, crypto}` sub-groups that you opt into for targeted
@@ -785,8 +785,8 @@ vulnerabilities).
   `audit-core pause-coverage-scan <repo>`, `audit-core spec-conformance-scan <repo>`,
   `audit-core taint-scan <repo>`, `audit-core interval-scan <repo>`,
   `audit-core conservation-scan <repo>`, `audit-core effect-scan <repo>`
-  (or the matching MCP tools). Note `taint-scan` needs sources/sinks to decide
-  anything. An empty result from it is UNDECIDED, not clean.
+  (or the matching MCP tools). Without a source/sink spec `taint-scan` takes
+  the parameters of external functions and the state that holds value.
 - **Phase gating (keep the surface small):** `set_phase("p3")` narrows the visible
   MCP surface to the p3 triage tools and collapses the 74 individual scanners into
   opt-in sub-groups **`p3-scan:{core, erc, aa, crypto}`** for targeted re-runs;

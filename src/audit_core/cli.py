@@ -11033,11 +11033,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_corr.set_defaults(func=_cmd_correlate)
 
-    # ── 3 taint-scan (inter-procedural taint over Slither IR, #1988/#2018) ──
+    # ── 3 taint-scan (inter-procedural taint, #1988/#2018) ──
     p_taint = sub.add_parser(
         "taint-scan",
-        help="Phase 3: inter-procedural taint (source to sink) over Slither "
-             "data-dependency IR. Writes taint.json",
+        help="Phase 3: inter-procedural taint (source to sink) over data "
+             "dependencies. Writes taint.json",
     )
     p_taint.add_argument("repo", type=Path, help="Path to the target repository")
     p_taint.add_argument(

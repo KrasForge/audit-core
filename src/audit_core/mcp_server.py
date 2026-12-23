@@ -3668,20 +3668,17 @@ async def taint_scan(
     skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 3 — Inter-procedural taint (source→sink) over Slither data-dependency IR.
+    """Phase 3 — Inter-procedural taint (source→sink) over data dependencies.
 
-    Builds ``assign`` facts from Slither's ``--print data-dependency`` output and
+    Reads them from the source, and from Slither's ``--print data-dependency``
+    output when Slither is installed, and
     runs the logic/rules/taint.dl reachability rules across call boundaries. Each
-    flagged flow carries the facts along its path (why-provenance). No-ops with a
-    ``skippedReason`` when Slither is absent (graceful degradation). Writes
+    flagged flow carries the facts along its path (why-provenance). Writes
     taint.json. (#1988/#2018)
 
-    **Supply *sources* and *sinks* or this pass decides nothing.** The reachability
-    join needs both halves; without them Slither still builds the dependency graph
-    but no flow can be flagged — ever — and the result is reported as UNDECIDED
-    rather than as a clean empty scan. They were accepted by the phase from the
-    start and exposed by neither entrypoint, so every real run was undecided.
-    (#3301)
+    Without *sources* and *sinks* the parameters of external functions and the
+    state that holds value are used. When there are none, the result is reported as
+    UNDECIDED rather than as a clean empty scan. (#3301, #3324)
 
     *sources* is a list of attacker-influenced variable names. *sinks* accepts a
     name, ``[name, label]``, or ``{"variable": ..., "label": ...}``; an unlabelled

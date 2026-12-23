@@ -64,7 +64,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `storage_copy_scan` — Phase 3.1.73 - Storage copy: a struct copied into memory, mutated, and never written back, so the state change the author wrote is discarded.
 - [ ] `storage_scan` — Phase 3.1.24: Storage / memory safety (delete-mapping no-op, uninitialized pointer).
 - [ ] `stuck_value_scan` — Phase 3.1.58.
-- [ ] `taint_scan` **standalone — `scan_all` does not run this** — Phase 3 — Inter-procedural taint (source→sink) over Slither data-dependency IR.
+- [ ] `taint_scan` **standalone — `scan_all` does not run this** — Phase 3 — Inter-procedural taint (source→sink) over data dependencies.
 - [ ] `triage_output` — Phase 3.2.4 — Final triage output: the risk-ordered manual-review queue.
 - [ ] `triage_workflow` — Phase 3.2 — Full triage pipeline: workflow → cross-ref → FP classification → output.
 - [ ] `unicode_scan` — Phase 3.1.30: Unicode source safety (Trojan Source bidi controls, invisible characters).

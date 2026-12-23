@@ -323,7 +323,8 @@ class TestAnEmptyWholeProjectGraphFallsBackToPerFile:
                    ("Pool.totalShares", "state-write")])
         assert res["graphSize"] > 0, "the fallback recovered no graph"
         assert not res.get("unmatchedNames"), res.get("unmatchedNames")
-        assert len(res["flows"]) == 2, res["flows"]
+        assert {f["variable"].split(":")[1] for f in res["flows"]} == {
+            "Vault.totalAssets", "Pool.totalShares"}
 
     def test_the_fallback_is_named_in_the_artefact(self, tmp_path: Path):
         res = self._analyse(
@@ -349,7 +350,7 @@ class TestAnEmptyWholeProjectGraphFallsBackToPerFile:
             res = mod.run_taint_analysis(
                 self._tree(tmp_path), sources=[("amount",)],
                 sinks=[("Vault.totalAssets", "state-write")])
-        assert res["graphSource"] == "slither . --print data-dependency"
+        assert res["graphSource"].startswith("slither . --print data-dependency")
         assert not [c for c in calls if any(x.endswith(".sol") for x in c)]
 
 
@@ -367,7 +368,7 @@ class TestAnEmptyGraphIsNotBlamedOnTheCallersNaming:
         (tmp_path / "contracts").mkdir()
         (tmp_path / "contracts" / "A.sol").write_text(
             "pragma solidity ^0.8.0;\ncontract V { uint256 s; "
-            "function f(uint256 amount) external { s = amount; } }\n")
+            "function f(uint256 amount) external { } }\n")
 
         def _nothing(cmd, cwd=None, timeout=600, **kwargs):
             return SimpleNamespace(
