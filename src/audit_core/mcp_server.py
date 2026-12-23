@@ -5040,6 +5040,10 @@ async def reference_differential(
     favours (through rounding_scan's own caller-favourable rule); each diverging
     input is emitted as a p6 PoC seed. Until the reference is authored the lane
     reports `scaffolded`, which means NOTHING was compared — not "no divergence".
+
+    Math libraries need no reference from you. An `internal` `sqrt`, `mulDiv` or
+    `log2`, and the operations of a decimal float type, are run on fixed inputs
+    against exact arithmetic; read `libraries[].problems`.
     Writes p5_dynamic_analysis/reference-differential.json. (#3371)
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources

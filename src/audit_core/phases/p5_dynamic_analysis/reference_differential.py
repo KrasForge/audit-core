@@ -40,6 +40,10 @@ The tooling **selects** and **scaffolds**; the agent **authors the reference**.
 Every diverging input is emitted as a p6 PoC seed: a concrete argument tuple that
 reproduces the divergence is already most of an exploit.
 
+Math libraries need no author: what ``sqrt`` returns is not up to the target.
+:mod:`math_reference` checks those, and the result is in ``libraries`` whatever the
+status of the authored half is.
+
 Honest degradation: with no reference authored the lane reports ``scaffolded``
 and says what is missing. That is *not* "no divergence" — nothing was compared.
 """
@@ -49,12 +53,13 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from audit_core.artifact_io import write_text
 from audit_core.models import (
     MathFragment,
+    MathLibraryCheck,
     ReferenceDifferential,
     ReferenceDivergence,
 )
@@ -682,7 +687,73 @@ def _no_target_result(
         notes="nothing was compared; this is 'not applicable', not 'clean'")
 
 
+def check_math_libraries(
+    repo: Path, sources: Sequence[tuple[str, str]], *, target_name: str = "",
+    execute: bool = True, skip_tools: bool = False,
+) -> tuple[list[MathLibraryCheck], str]:
+    """``(one row per library function, why nothing was compared)``. Shell."""
+    from audit_core.phases.p5_dynamic_analysis import math_reference
+    from audit_core.phases.p5_dynamic_analysis.differential_harness import run_forge_suite
+
+    suites = [
+        s for s in math_reference.select(sources)
+        if not target_name or target_name in {lib for _file, lib in s.libraries}]
+    if not suites:
+        return [], "no in-scope library has a function whose name says what it computes"
+    texts = dict(sources)
+    harness_dir = audit_core_test_dir(repo)
+    harness_dir.mkdir(parents=True, exist_ok=True)
+    for old in harness_dir.glob(f"{math_reference.SUITE_PREFIX}*.t.sol"):
+        old.unlink()
+    written: list[Path] = []
+    for n, suite in enumerate(suites):
+        pragma = _pragma_for(texts[suite.cases[0].file])
+        if needs_shim(pragma):
+            continue
+        path = harness_dir / f"{math_reference.SUITE_PREFIX}{n}.t.sol"
+        write_text(path, math_reference.generate_suite(
+            suite, pragma=pragma, imports=test_import(pragma)))
+        written.append(path)
+    if not written:
+        return [], "the libraries' pragma predates 0.8, which the generated suite needs"
+    results: dict = {}
+    reason = "suite not executed"
+    if execute:
+        campaign = run_forge_suite(
+            repo, contract=math_reference.SUITE_CONTRACT, suite_file=written[0].name,
+            tool="forge test (math libraries)", skip_tools=skip_tools, extra_args=("-vv",))
+        results = math_reference.parse_results(str(campaign.get("output") or ""))
+        reason = "" if results else str(
+            campaign.get("skippedReason") or "forge ran and logged no result")
+        if not campaign.get("ran") and not skip_tools:
+            # It may be this suite that does not build, and then nothing else does.
+            for path in written:
+                path.unlink()
+    checks = [row for s in suites for row in math_reference.check(s, results)]
+    log(PHASE, f"{len(checks)} library function(s) against exact arithmetic, "
+               f"{sum(bool(c.problems) for c in checks)} with a problem")
+    return checks, reason
+
+
 def run_reference_differential(
+    repo: Path,
+    sources: Sequence[tuple[str, str]],
+    *,
+    target_name: str = "",
+    execute: bool = True,
+    skip_tools: bool = False,
+    output_dir: Path | None = None,
+) -> ReferenceDifferential:
+    """Both halves: the target against an authored reference, and its math libraries."""
+    libraries, reason = check_math_libraries(
+        Path(repo), sources, target_name=target_name, execute=execute, skip_tools=skip_tools)
+    result = _run_authored_reference(
+        repo, sources, target_name=target_name, execute=execute, skip_tools=skip_tools,
+        output_dir=output_dir)
+    return replace(result, libraries=libraries, librarySkippedReason=reason)
+
+
+def _run_authored_reference(
     repo: Path,
     sources: Sequence[tuple[str, str]],
     *,

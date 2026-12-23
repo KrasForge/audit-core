@@ -32,6 +32,19 @@
   ],
   "pocSeeds": [],
   "campaign": {},
+  "libraries": [
+    {
+      "function": "",
+      "library": "",
+      "file": "",
+      "line": 0,
+      "inputsRun": 0,
+      "reverted": 0,
+      "problems": [],
+      "notComparable": ""
+    }
+  ],
+  "librarySkippedReason": "",
   "skippedReason": "",
   "notes": ""
 }

@@ -3069,6 +3069,25 @@ class ReferenceDivergence:
 
 
 @dataclass
+class MathLibraryCheck:
+    """One library function, run against exact arithmetic.
+
+    ``inputsRun: 0`` means that nothing was compared. ``reverted`` is a count and not
+    a problem, because a library may refuse an input by design.
+    """
+
+    function: str = ""
+    library: str = ""
+    file: str = ""
+    line: int = 0
+    inputsRun: int = 0
+    reverted: int = 0
+    problems: list[dict] = field(default_factory=list)
+    #: Why the name does not say what this function computes, where it does not.
+    notComparable: str = ""
+
+
+@dataclass
 class ReferenceDifferential(_Artefact):
     """Reference-implementation cross-check of a target's arithmetic (#3371).
 
@@ -3096,6 +3115,10 @@ class ReferenceDifferential(_Artefact):
     divergences: list[ReferenceDivergence] = field(default_factory=list)
     pocSeeds: list[str] = field(default_factory=list)
     campaign: dict = field(default_factory=dict)
+    #: Functions of math libraries whose exact result is known without a reference
+    #: anybody has to write.
+    libraries: list[MathLibraryCheck] = field(default_factory=list)
+    librarySkippedReason: str = ""
     skippedReason: str = ""
     # The producer passes `notes=` on three of its return paths and the renderer
     # reads it, but the field was never declared — so every one of those paths
