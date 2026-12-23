@@ -139,6 +139,7 @@ Toolchain pre-flight (#2078): every packaged Datalog rule pack evaluated against
 | `souffleAvailable` | `bool` | False degrades the run to the golden arm alone |
 | `packsChecked` / `packsAgreeing` / `packsFailing` | `int` | Roll-up |
 | `packs` | `list[RulePackCheck]` | Per-pack verdict + per-output mismatch detail |
+| `ruleIssues` | `list[str]` | Mistakes in the shipped rules, such as a misspelled predicate. A rule with one derives nothing and raises no error |
 
 ### `scope-conflicts.json`: `ScopeConflicts`
 Where in-scope code references out-of-scope components, plus dependency reconciliation.

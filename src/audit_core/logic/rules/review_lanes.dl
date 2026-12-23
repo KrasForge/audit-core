@@ -8,6 +8,9 @@
 //
 // Facts:  signal(S)   // a fingerprint/threat signal is present (e.g. "oracle")
 // Derived: lane(L)     // review lane L should run
+//
+// inputs: signal/1
+// outputs: lane
 
 lane("oracle-pricing") :- signal("oracle").
 lane("oracle-pricing") :- signal("amm").

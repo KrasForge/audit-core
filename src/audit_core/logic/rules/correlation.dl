@@ -19,6 +19,10 @@
 //
 // Derived:
 //   promote(Id) / needs_review(Id) / blocked(Id)
+//
+// inputs: always_promote_detector/1, finding/3, never_promote_detector/1, risk_cluster_file/1
+// inputs: threat_review_lane/1, tp_rejected/1
+// outputs: blocked, needs_review, promote
 
 // A finding from a never-promote detector (Slither's benign/events reentrancy
 // variants) is blocked regardless of any threat-model match.

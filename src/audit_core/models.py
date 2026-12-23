@@ -793,6 +793,9 @@ class RuleEquivalence(_Artefact):
     packsAgreeing: int = 0
     packsFailing: int = 0
     packs: list[RulePackCheck] = field(default_factory=list)
+    #: Mistakes in the shipped rulesets, such as a misspelled predicate, each as
+    #: ``ruleset: sentence``. A rule with one derives nothing and raises no error.
+    ruleIssues: list[str] = field(default_factory=list)
     notes: str = ""
 
 

@@ -1006,7 +1006,8 @@ async def rule_equivalence(
     of those producers degrades to "derived nothing", which reads exactly like a
     clean target. This is the pre-flight that tells the two apart: each rule pack
     is evaluated and diffed against the tuples it is pinned to, one firing and
-    one suppressed case per rule. Soufflé is the optional accelerator, so when
+    one suppressed case per rule. Each shipped ruleset is also checked for
+    mistakes the engine accepts, such as a misspelled predicate. Soufflé is the optional accelerator, so when
     the binary is absent each pack records ``python-only`` plus the reason and
     the golden arm still runs. A tooling check, not a target check: it takes no
     upstream artefact. Writes p0_scoping/rule-equivalence.json. (#3367, #2078)
