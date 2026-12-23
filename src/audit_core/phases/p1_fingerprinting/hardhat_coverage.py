@@ -17,6 +17,7 @@ import re
 import subprocess
 from pathlib import Path
 
+from audit_core.confinement import git_guard
 from audit_core.models import CoverageAnalysis
 from audit_core.phases.p1_fingerprinting.forge_coverage import (
     _is_zero_coverage,
@@ -27,6 +28,7 @@ from audit_core.phases.p1_fingerprinting.forge_coverage import (
     find_untested_privileged_functions,
 )
 from audit_core.runner import (
+    SANDBOX_REFUSED_RC,
     invalidate_build_info,
     log,
     sandboxed_argv,
@@ -300,15 +302,21 @@ def _run_hardhat_coverage(repo: Path, timeout: int) -> subprocess.CompletedProce
     cmd, _backend = sandboxed_argv(
         ["npx", "--no-install", "hardhat", "coverage"], repo
     )
-    try:
-        return subprocess.run(
-            cmd,
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=_scrubbed_env(),
+    if _backend.startswith("refused"):
+        return subprocess.CompletedProcess(
+            cmd, returncode=SANDBOX_REFUSED_RC, stdout="",
+            stderr=f"[{PHASE}] hardhat coverage {_backend}",
         )
+    try:
+        with git_guard(["npx"], repo, confined=_backend != "none"):
+            return subprocess.run(
+                cmd,
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=_scrubbed_env(),
+            )
     except subprocess.TimeoutExpired as exc:
         def _text(v: object) -> str:
             if v is None:
@@ -375,6 +383,10 @@ def hardhat_test_files(repo: Path) -> list[str]:
     return seen
 
 
+def is_hardhat_project(repo: Path) -> bool:
+    return any(repo.glob("hardhat.config.*"))
+
+
 def run_hardhat_coverage(
     repo: Path,
     scope: dict,
@@ -401,8 +413,11 @@ def run_hardhat_coverage(
     # the same untrusted-code gate as the Phase-1 build. This runner never
     # asked, which is the other half of how the gate was bypassable. (#3332)
     gate = untrusted_build_gate()
+    # With no config, Hardhat walks to the filesystem root and then prompts to
+    # create a project. On a Foundry target that cost minutes to learn nothing.
+    has_config = is_hardhat_project(repo)
 
-    if not skip_tools and which("npx") and gate.allowed:
+    if not skip_tools and has_config and which("npx") and gate.allowed:
         _log("running npx --no-install hardhat coverage (scrubbed env)")
         json_path = repo / "coverage" / "coverage-final.json"
         # Snapshot the report's mtime *before* the run so a coverage-final.json
@@ -489,6 +504,9 @@ def run_hardhat_coverage(
     elif skip_tools:
         degraded = "hardhat coverage not run (--skip-tools)"
         _log("skipping npx (--skip-tools)")
+    elif not has_config:
+        degraded = f"no hardhat.config.* in {repo.name}: not a Hardhat project"
+        _log(degraded)
     elif not which("npx"):
         degraded = "npx not found on PATH"
         _log("npx not found on PATH")

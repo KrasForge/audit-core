@@ -7,8 +7,31 @@ what it does not cover.
 |---|---|
 | An `apply` step without its input fails | `prerequisites.py` |
 | Secrets are removed before a file is written | `artifact_io.py`, `artifact_redaction.py` |
+| The target's code runs confined | `confinement.py`, `runner.py` |
 
 ## An apply step fails without its input
 
 Every `apply_*` tool checks that its input exists and is valid. If not, it raises
 `MissingPrerequisiteArtifactError`, the CLI exits non-zero, and the message names the command to run first.
+
+## Target code runs confined
+
+`forge`, `hardhat`, `slither`, `halmos` and package managers execute code from the target. They run in Bubblewrap,
+in `sandbox-exec` on macOS, or in Docker. They see the repository and the toolchains, not the rest of your home, and
+they have no network unless the command fetches dependencies or uses a fork.
+
+| Variable | Effect |
+|---|---|
+| `AUDIT_CORE_SANDBOX` | Unset: confine every tool that runs target code, and refuse to run it bare. `require`: confine every tool. `auto`: confine every tool where a sandbox works. `off`: confine only calls that ask for it |
+| `AUDIT_CORE_SANDBOX_IMAGE` | Use Docker with this toolchain image |
+| `AUDIT_CORE_SANDBOX_NETWORK` | Allow the network inside the sandbox |
+| `AUDIT_CORE_ALLOW_UNTRUSTED_BUILD` | Your consent to run target code with no isolation |
+
+`FOUNDRY_FFI=false` alone does not disable FFI: forge 1.7.1 prefers `ffi = true` in the project's own config.
+audit-core therefore points forge at a copy of that config with FFI off. Halmos, Kontrol, Medusa and Echidna have
+their own switch in `halmos.toml`, `kontrol.toml`, `medusa.json` or the file given to Echidna. The sandbox shows
+them a copy with it off. The run is refused where that is not possible: without Bubblewrap or Docker, when the file
+cannot be read, or when a source comment asks for it (`@custom:halmos --ffi`).
+
+A build cannot write to the target's `.git`
+either, because git runs commands named in `.git/config` and audit-core calls git outside the sandbox.

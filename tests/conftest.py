@@ -53,3 +53,13 @@ def _reset_mcp_phase_state():
     mod._active_groups_by_session.clear()
     mod._active_groups_by_session.update(saved_sessions)
     mod._apply_gating()
+
+
+@pytest.fixture(autouse=True)
+def _sandbox_only_on_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most tests fake a tool with a stub binary or a patched ``subprocess``.
+
+    Confining those would test bwrap's presence on the host instead.
+    ``test_confinement.py`` unsets this and covers the shipped default.
+    """
+    monkeypatch.setenv("AUDIT_CORE_SANDBOX", "off")
