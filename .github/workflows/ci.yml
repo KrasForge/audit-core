@@ -99,6 +99,43 @@ jobs:
           tests/test_economic_modeling.py
           tests/test_init.py
 
+  logos-parity:
+    name: Logos parity
+    runs-on: ubuntu-latest
+    # The matrix above has no Logos and skips the tests that compare its answers
+    # with the solvers it replaced. Logos is private: LOGOS_DEPLOY_KEY is a
+    # read-only deploy key for it. Pull requests from forks and Dependabot get no
+    # secrets, so there the steps are skipped with a notice.
+    env:
+      HAS_KEY: ${{ secrets.LOGOS_DEPLOY_KEY != '' }}
+    steps:
+      - if: env.HAS_KEY != 'true'
+        run: echo "::notice::No access to Logos here, so the parity tests did not run."
+      - if: env.HAS_KEY == 'true'
+        uses: actions/checkout@v4
+      - if: env.HAS_KEY == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: KrasForge/Logos
+          ref: 728a08a5db7cb2a11518037b3011da5db49ab84a
+          ssh-key: ${{ secrets.LOGOS_DEPLOY_KEY }}
+          persist-credentials: false
+          path: .logos
+      - if: env.HAS_KEY == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install with Logos
+        if: env.HAS_KEY == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" ./.logos
+          logos --version
+      - name: Run the parity tests
+        if: env.HAS_KEY == 'true'
+        run: pytest -q -rs tests/test_logos_parity.py
+
   # NOTE: the heavy external binaries (foundry/anvil, echidna, circom) that
   # un-degrade posture-B fork-validation and zk-provenance are NOT installed in
   # CI — they only execute against a real target, not in unit tests, and their
