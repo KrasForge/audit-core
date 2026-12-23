@@ -1,40 +1,23 @@
-"""Quint/TLA+ integration seam — a spec driver under graceful degradation (#2082).
+"""The model checker of the design track, which is Logos (#2082, AUDIT-210).
 
-The spine of the design-level model-checking track: run ``quint`` (or Apalache /
-TLC) on a spec, parse pass/violation + counterexample, and fold the result into
-the pipeline — and **no-op with a reason when the tool is absent**, per the
-framework's contract. Nothing downstream shells out to the checker directly; the
-children (#2083–#2089) build specs and consume :class:`ModelCheckResult`, so the
-"is the binary present?" seam lives in one place.
+A reconstructed state machine is a finite transition system over state names, so
+it becomes a ``logos.model-v1`` without loss. Logos explores it and answers two
+things: whether a state other than a completion has no way on, and, for each state
+:mod:`~audit_core.modelcheck.ctl` quantified over, whether an exit stays possible.
+The second repeats a verdict that ``ctl`` reached by itself, with an independent
+engine, so a disagreement means that one of the two is wrong and is reported.
+
+The Quint and TLA+ texts are still written for a reader who wants to go on from
+there. Nothing here runs them: most of their predicates are uninterpreted, and
+the checker used to answer such a module with a parse error. (#3641)
 """
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
-from pathlib import Path
 
-from audit_core.runner import run, which
-
-_QUINT = "quint"
-_APALACHE = "apalache-mc"
-_TLC = "tlc"
-
-
-def quint_available() -> bool:
-    return bool(which(_QUINT))
-
-
-def checker_available() -> bool:
-    """Whether any supported model checker is on PATH."""
-    return any(which(b) for b in (_QUINT, _APALACHE, _TLC))
-
-
-def available_checker() -> str | None:
-    for b in (_QUINT, _APALACHE, _TLC):
-        if which(b):
-            return b
-    return None
+from audit_core import logos_client
+from audit_core.modelcheck import ctl
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,53 +47,140 @@ class ModelCheckResult:
         return d
 
 
-# A state line in a Quint/Apalache counterexample trace, e.g. `s: "paused"`.
-_STATE_RE = re.compile(r"^\s*(\w+)\s*[:=]\s*(.+?)\s*$")
+@dataclass(frozen=True, slots=True)
+class MachineCheck:
+    """What Logos said about every state machine of a target."""
+
+    #: ``no_deadlock`` over all machines, with the trace of the first that fails.
+    deadlock: ModelCheckResult
+    #: One result per ``ctl`` query that ran.
+    corroboration: tuple[ModelCheckResult, ...] = ()
+    #: Where Logos and ``ctl`` contradict each other.
+    disagreements: tuple[str, ...] = ()
+    #: Why Logos was not asked, or ``""``.
+    skipped_reason: str = ""
 
 
-def parse_quint_output(text: str) -> tuple[str, tuple[dict, ...]]:
-    """Parse a checker's stdout into (status, counterexample trace).
-
-    Recognises quint's ``[ok]`` / ``[violation]`` markers and an Apalache-style
-    ``State N: {...}`` trace. Robust to the exact tool: any "violation"/"error"
-    marker with a trace is a violated property.
-    """
-    low = text.lower()
-    if "[ok]" in low or "no violation" in low or "invariant holds" in low:
-        return "holds", ()
-    if "[violation]" in low or "invariant violated" in low or "counterexample" in low:
-        trace: list[dict] = []
-        current: dict | None = None
-        for line in text.splitlines():
-            if re.match(r"\s*State\s+\d+", line) or line.strip().startswith("- action"):
-                current = {}
-                trace.append(current)
-                continue
-            m = _STATE_RE.match(line)
-            if m and current is not None:
-                current[m.group(1)] = m.group(2)
-        return "violated", tuple(trace)
-    return "error", ()
+def checker_available() -> bool:
+    return logos_client.available()
 
 
-def run_check(
-    spec_path: str,
-    invariant: str,
-    *,
-    skip_tools: bool = False,
-    timeout: int = 300,
-) -> ModelCheckResult:
-    """Run the model checker on *spec_path* for *invariant*, degrading gracefully."""
-    tool = available_checker()
-    if skip_tools:
-        return ModelCheckResult("none", "skipped", invariant,
-                                skipped_reason="skipped (--skip-tools)")
-    if tool is None:
-        return ModelCheckResult(
-            "none", "skipped", invariant,
-            skipped_reason="no model checker (quint / apalache-mc / tlc) on PATH",
-        )
-    argv = [tool, "verify", "--invariant", invariant, spec_path]  # pragma: no cover
-    proc = run(argv, cwd=Path(spec_path).resolve().parent, timeout=timeout)  # pragma: no cover
-    status, trace = parse_quint_output((proc.stdout or "") + "\n" + (proc.stderr or ""))  # pragma: no cover
-    return ModelCheckResult(tool, status, invariant, trace)  # pragma: no cover
+def _is(state: str) -> dict:
+    return {"op": "==", "args": [{"var": "state"}, state]}
+
+
+def _any_of(states: tuple[str, ...]) -> dict:
+    return {"op": "or", "args": [_is(s) for s in states]}
+
+
+def machine_document(
+    fsm: ctl.Fsm, reports: tuple[ctl.ReachabilityReport, ...],
+) -> dict:
+    """*fsm* as a ``logos.model-v1`` with one ``can_reach`` per verdict of *reports*."""
+    states = tuple(dict.fromkeys((*fsm.states, *fsm.adjacency(), fsm.entry)))
+    done = tuple(s for s in fsm.declared_terminals if ctl.is_exit_name(s))
+    actions = [
+        {"name": action or "transition", "guard": _is(src), "effect": {"state": dst}}
+        for src, dst, action in fsm.edges
+    ] + [
+        {"name": action or "transition", "effect": {"state": dst}}
+        for dst, action in fsm.wildcard
+    ]
+    return {
+        "contract": logos_client.MODEL,
+        "name": fsm.name[:300],
+        "variables": {"state": {"type": "enum", "values": list(states)}},
+        "init": _is(fsm.entry),
+        "actions": actions,
+        "terminal": _any_of(done) if done else False,
+        "properties": [
+            {"name": f"{r}:{v}", "kind": "can_reach",
+             "from": _is(verdict.state), "expr": _any_of(report.targets)}
+            for r, report in enumerate(reports) if report.status == "run"
+            for v, verdict in enumerate(report.verdicts)
+        ],
+    }
+
+
+def _trace(receipt: dict, prop: str) -> tuple[dict, ...]:
+    """The steps after the initial state, each with the action that led to it."""
+    run = receipt.get("counterexample") or {}
+    if run.get("property") != prop:
+        return ()  # the receipt keeps the shortest run only, and it is another's
+    return tuple({"action": s["action"], **s["state"]} for s in run["steps"] if s["action"])
+
+
+def _no_deadlock(checked: list[tuple[ctl.Fsm, dict]]) -> ModelCheckResult:
+    decided = 0
+    for fsm, receipt in checked:
+        status = {c["name"]: c["status"] for c in receipt["claims"]}.get("deadlock_free")
+        if status == logos_client.REFUTED:
+            return ModelCheckResult(
+                logos_client.BINARY, "violated", "no_deadlock",
+                _trace(receipt, "deadlock_free")
+                or ({"action": f"reach a dead end of {fsm.name}"},))
+        decided += status in logos_client.PASSING
+    if not decided:
+        why = "; ".join(dict.fromkeys(logos_client.error_text(r) for _, r in checked))
+        return ModelCheckResult(logos_client.BINARY, "error", "no_deadlock",
+                                skipped_reason=why)
+    return ModelCheckResult(logos_client.BINARY, "holds", "no_deadlock")
+
+
+def _corroborate(
+    reports: tuple[ctl.ReachabilityReport, ...], receipt: dict,
+) -> tuple[list[ModelCheckResult], list[str]]:
+    claims = {c["name"]: c["status"] for c in receipt["claims"]}
+    results: list[ModelCheckResult] = []
+    wrong: list[str] = []
+    for r, report in enumerate(reports):
+        if report.status != "run":
+            continue
+        name = f"{report.property_name}:{report.machine}"
+        said = [claims.get(f"{r}:{v}") for v in range(len(report.verdicts))]
+        for verdict, status in zip(report.verdicts, said, strict=True):
+            other = {logos_client.REFUTED: False}.get(
+                str(status), True if status in logos_client.PASSING else None)
+            if other is not None and other != verdict.escapable:
+                wrong.append(
+                    f"{name}: {verdict.state} is {'' if verdict.escapable else 'not '}"
+                    f"escapable here and {'' if other else 'not '}escapable in Logos")
+        status = ("violated" if logos_client.REFUTED in said
+                  else "holds" if all(s in logos_client.PASSING for s in said) else "error")
+        results.append(ModelCheckResult(
+            logos_client.BINARY, status, name,
+            skipped_reason=logos_client.error_text(receipt) if status == "error" else ""))
+    return results, wrong
+
+
+def check_machines(artifact: object, *, skip_tools: bool = False) -> MachineCheck:
+    """Check every machine of a ``state-machine-analysis.json`` payload with Logos."""
+    machines = artifact.get("machines") if isinstance(artifact, dict) else None
+    pairs = [(fsm, ctl.check_machine(m))
+             for m in (machines if isinstance(machines, list) else [])
+             if (fsm := ctl.fsm_from_machine(m)) is not None]
+    reason = "skipped (--skip-tools)" if skip_tools else (
+        "" if pairs else "no state machine was extracted, so there is nothing to explore")
+    receipts: list[dict] = []
+    if not reason:
+        try:
+            receipts = logos_client.ask([machine_document(f, r) for f, r in pairs])
+        except logos_client.LogosUnavailable as exc:
+            reason = str(exc)
+    if reason:
+        def skip(name: str) -> ModelCheckResult:
+            return ModelCheckResult("none", "skipped", name, skipped_reason=reason)
+
+        return MachineCheck(
+            skip("no_deadlock"),
+            tuple(skip(f"{r.property_name}:{r.machine}")
+                  for _, reports in pairs for r in reports if r.status == "run"),
+            skipped_reason=reason)
+    results: list[ModelCheckResult] = []
+    wrong: list[str] = []
+    for (_, reports), receipt in zip(pairs, receipts, strict=True):
+        found, contradictions = _corroborate(reports, receipt)
+        results += found
+        wrong += contradictions
+    checked = [(fsm, receipt) for (fsm, _), receipt in zip(pairs, receipts, strict=True)]
+    return MachineCheck(_no_deadlock(checked), tuple(results), tuple(wrong))

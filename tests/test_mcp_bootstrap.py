@@ -1,13 +1,11 @@
 """Guard the `mcp` self-bootstrap in `.mcp.json` and the SessionStart hook.
 
 Both ran `python3 -c 'import mcp'` as their "is the dependency installed?"
-probe. That import succeeds on `mcp` 2.x, which removed the
-`mcp.server.fastmcp` module `mcp_server.py` imports at module scope — so on a
-container that shipped `mcp` 2.x the probe passed, nothing was reinstalled,
-and the server died on its first import with CONNECTION_CLOSED. The
-last-resort fallback was an unbounded `'mcp>=1.0.0'`, which would have
-installed 2.x anyway. `pyproject.toml` already capped `<2`; the bootstrap
-just never asked for what the pin was protecting.
+probe. That import succeeds on every major version of the SDK, but the module
+`mcp_server.py` imports at module scope does not exist in every one: 2.x removed
+`mcp.server.fastmcp`, and 1.x never had `mcp.server.mcpserver`. With the wrong
+major installed the probe passed, nothing was reinstalled, and the server died
+on its first import with CONNECTION_CLOSED.
 
 So: the probe must import the module the server actually imports, and every
 fallback `pip install 'mcp…'` must carry the same specifier as pyproject.
@@ -29,11 +27,11 @@ def _pyproject_mcp_spec() -> str:
     return spec
 
 
-def _server_fastmcp_import() -> str:
-    """The module mcp_server.py imports FastMCP from, read from the source."""
+def _server_sdk_import() -> str:
+    """The module mcp_server.py imports the server class from, read from the source."""
     src = (_ROOT / "src" / "audit_core" / "mcp_server.py").read_text()
-    m = re.search(r"^from (mcp\.[\w.]+) import .*\bFastMCP\b", src, re.M)
-    assert m, "mcp_server.py no longer imports FastMCP; update this guard"
+    m = re.search(r"^from (mcp\.[\w.]+) import .*\bMCPServer\b", src, re.M)
+    assert m, "mcp_server.py no longer imports MCPServer; update this guard"
     return m.group(1)
 
 
@@ -49,7 +47,7 @@ def _bootstrap_commands() -> dict[str, str]:
 
 
 def test_bootstrap_probes_the_module_the_server_imports():
-    module = _server_fastmcp_import()
+    module = _server_sdk_import()
     for where, cmd in _bootstrap_commands().items():
         probe = re.search(r"python3 -c '([^']*)'", cmd)
         assert probe, f"{where}: no `python3 -c '...'` import probe found"

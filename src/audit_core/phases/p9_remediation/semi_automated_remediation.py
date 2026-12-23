@@ -27,7 +27,8 @@ import json
 import re
 from pathlib import Path
 
-from audit_core.models import FixDiffReview, RemediationReview
+from audit_core import jev
+from audit_core.models import FixDiffReview, FixInducedFinding, RemediationReview
 from audit_core.runner import log, run, save_raw
 
 PHASE = "9B"
@@ -492,9 +493,59 @@ def scan_fix_induced(diff_text: str) -> list[str]:
     return hits
 
 
+def _added_lines_located(diff_text: str):
+    """Yield ``(file, new_line_number, text)`` for every ``+`` line."""
+    for path, block in _diff_file_blocks(diff_text):
+        lineno = 0
+        for line in block:
+            hunk = _HUNK_RE.match(line)
+            if hunk:
+                lineno = int(hunk.group(1))
+                continue
+            if line.startswith(_DIFF_MARKER_PREFIXES):
+                continue
+            if line.startswith("+"):
+                yield path, lineno, line[1:]
+                lineno += 1
+            elif not line.startswith("-"):
+                lineno += 1
+
+
+def locate_fix_induced(diff_text: str) -> list[FixInducedFinding]:
+    """9B.4 as structured rows: each induced-hazard pattern at its added line.
+
+    ``scan_fix_induced`` answers only *whether* a pattern appears, which is all
+    a prose note can carry; a status rule needs to know where. (#3906)
+    """
+    rows: list[FixInducedFinding] = []
+    for path, lineno, text in _added_lines_located(diff_text):
+        for name, pat in _INDUCED_PATTERNS:
+            if pat.search(text):
+                rows.append(FixInducedFinding(
+                    detector=name, file=path, line=lineno, source="pattern",
+                    description=text.strip()[:200],
+                ))
+    return rows
+
+
 def diff_scoped_rescan(
     repo: Path, diff_text: str, *, skip_tools: bool = False,
 ) -> tuple[list[str], str]:
+    """9B.6 as the prose lines ``regressionRiskNotes`` carries.
+
+    See :func:`diff_scoped_rescan_findings` for the structured rows.
+    """
+    rows, note = diff_scoped_rescan_findings(
+        repo, diff_text, skip_tools=skip_tools,
+    )
+    return [
+        f"{r.detector} {r.file}:{r.line} {r.description}"[:200] for r in rows
+    ], note
+
+
+def diff_scoped_rescan_findings(
+    repo: Path, diff_text: str, *, skip_tools: bool = False,
+) -> tuple[list[FixInducedFinding], str]:
     """9B.6 (#709) — run the real detectors, scoped to the fix diff's added lines.
 
     Only Solidity files touched by *diff_text* are scanned (using their current
@@ -533,11 +584,12 @@ def diff_scoped_rescan(
         return [], f"diff-scoped rescan unavailable (import failed): {exc}"
 
     try:
-        results = run_findings(sources)
+        # A fixed finding must be re-checked by the detector that raised it.
+        results = run_findings(sources, include_demoted=True)
     except Exception as exc:
         return [], f"diff-scoped rescan detector error: {exc}"
 
-    hits: list[str] = []
+    hits: list[FixInducedFinding] = []
     for _tool, findings in results:
         for f in findings:
             if f.file not in touched_set:
@@ -549,9 +601,10 @@ def diff_scoped_rescan(
             # line" contract instead of surfacing pre-existing findings (#1765).
             if f.line not in added.get(f.file, set()):
                 continue
-            hits.append(
-                f"{f.detector} {f.file}:{f.line} {f.description}"[:200]
-            )
+            hits.append(FixInducedFinding(
+                detector=str(f.detector), file=str(f.file), line=int(f.line),
+                source="rescan", description=str(f.description),
+            ))
     return hits, ""
 
 
@@ -592,8 +645,17 @@ def review_single_fix(
     *,
     upgradeable: bool = False,
     skip_tools: bool = False,
+    output_dir: Path | None = None,
+    layout_diff: dict | None = None,
 ) -> FixDiffReview:
-    """Assemble a :class:`FixDiffReview` for one verified fix."""
+    """Assemble a :class:`FixDiffReview` for one verified fix.
+
+    *layout_diff* is 9A.7's ``storageLayoutDiff``; where it diffed a contract
+    the fix touches, its verdict sets ``storageLayoutSafe`` (#3809).
+
+    With the typed-decision model on, the heuristic verdicts are then asked of
+    the code in one request per fix (:func:`_jev_review`, #3766 onwards).
+    """
     fid = fix.get("findingId", "")
     review = FixDiffReview(findingId=fid)
 
@@ -624,8 +686,19 @@ def review_single_fix(
     # asserted layout safety for every finding on a run with no fix branch at
     # all, and `apply_layout_verdicts` copied it back onto remediation.json.
     # (#3463)
+    #
+    # The 9A.7 compiler storage-layout diff is a MEASUREMENT of the same
+    # question, and it used to lose to the regex: a safe append at the end of
+    # an upgradeable contract's layout was "a new storage var" and blocked
+    # sign-off (#3463) even when the compiler said nothing moved. Where the
+    # compiler diffed a contract this fix touches, its verdict is the answer;
+    # the regex (and 9.9's model fallback) only speaks where it did not.
+    # (#3809)
+    compiler = _compiler_layout_verdict(repo, files, layout_diff) if files else None
     if not files:
         review.storageLayoutSafe = None
+    elif compiler is not None:
+        review.storageLayoutSafe = compiler
     elif upgradeable and review.newStorageVars:
         review.storageLayoutSafe = False
     else:
@@ -637,9 +710,13 @@ def review_single_fix(
     review.incompleteFix = bool(review.incompleteFixLocations)
 
     review.fixInducedHits = scan_fix_induced(prod_diff)
-    review.diffScopedFindings, rescan_note = diff_scoped_rescan(
+    scoped, rescan_note = diff_scoped_rescan_findings(
         repo, diff_text, skip_tools=skip_tools,
     )
+    review.diffScopedFindings = [
+        f"{r.detector} {r.file}:{r.line} {r.description}"[:200] for r in scoped
+    ]
+    review.fixInducedFindings = [*locate_fix_induced(prod_diff), *scoped]
     if rescan_note:
         review.notes = (
             f"{review.notes}; {rescan_note}" if review.notes else rescan_note
@@ -658,7 +735,411 @@ def review_single_fix(
             f"nothing about this fix was assessed"
         )
         review.notes = f"{review.notes}; {gap}" if review.notes else gap
+    if files and jev.enabled():
+        # The layout question is a fallback for the compiler, and only worth
+        # asking where the heuristic would block on it. (#3809)
+        ask_layout = compiler is None and review.storageLayoutSafe is False
+        _jev_review(repo, review, finding, diff_text, prod_diff, output_dir,
+                    ask_layout=ask_layout)
+        if review.newExternalCalls:
+            _jev_score_calls(repo, review, prod_diff, output_dir)
+        _jev_incomplete_fix(repo, review, finding, triage, files, prod_diff, output_dir)
+        if review.fixInducedFindings:
+            _jev_induced(repo, review, prod_diff, output_dir)
     return review
+
+
+# ── typed-decision model: is a fix-induced hit a real new bug (#3812) ──────
+#
+# #3906 routed every fix-induced and diff-scoped hit into `derive_statuses`, so
+# any regex match on a line the fix added now blocks `fixed`, including a
+# `.call{value: …}` whose return is checked on the next line. With the model on,
+# each hit is asked one Noul over the detector output, the diff and the
+# enclosing function. The record lands on the hit (`fixInducedFindings[].jev`):
+# a "no" keeps the hit in `regressionRiskNotes` and out of the status ladder; a
+# "yes" or an unsure answer leaves it blocking, as it does today.
+
+
+def _jev_induced(
+    repo: Path, review: FixDiffReview, prod_diff: str, output_dir: Path | None,
+) -> None:
+    from audit_core.jev_state import window_state
+    from audit_core.phases.p9_remediation import jev_p9
+
+    rows: list[FixInducedFinding] = []
+    requests = []
+    for i, row in enumerate(review.fixInducedFindings):
+        state = window_state(repo, row.file, row.line, context={
+            "hit": {"detector": row.detector, "source": row.source,
+                    "description": row.description},
+            "diff": prod_diff})
+        if "skippedReason" in state:
+            continue
+        rows.append(row)
+        requests.append((state, {"realBug": jev_p9.REAL_NEW_BUG},
+                         f"{jev_p9.REVIEW}#reviews[findingId={review.findingId}]"
+                         f".fixInducedFindings[{i}]"))
+    if not requests:
+        return
+    for row, r in zip(rows, jev.ask_many(requests, output_dir=output_dir,
+                                          phase=jev_p9.PHASE), strict=True):
+        a = r.get("realBug")
+        if a is not None:
+            row.jev["realBug"] = a.record(heuristicValue=True)
+
+
+# ── typed-decision model: is a candidate site the same bug (#3811) ─────────
+#
+# 9B.3 marked every same-category hit outside the touched files as an
+# incomplete fix, so one unrelated reentrancy lead anywhere made a reentrancy
+# fix `partial`, and a second unfixed site in the SAME file was never seen. With
+# the model on, every same-category site (touched files included, the
+# finding's own site excluded) is asked one Noul over the finding, the fixed
+# function, the fix diff and the site's neighbourhood. A site counts only when
+# the answer is "yes"; an unanswered site keeps the heuristic. The per-site
+# records land under `reviews[].jev.incompleteFix`.
+
+
+def _site(loc: str) -> tuple[str, int | None]:
+    file, _, rest = loc.partition(":")
+    digits = re.match(r"\d+", rest.strip())
+    return file.strip(), (int(digits.group(0)) if digits else None)
+
+
+def _jev_incomplete_fix(
+    repo: Path, review: FixDiffReview, finding: dict, triage: dict,
+    files: list[str], prod_diff: str, output_dir: Path | None,
+) -> None:
+    from audit_core.jev_state import window_state
+    from audit_core.phases.p9_remediation import jev_p9
+
+    heuristic = list(review.incompleteFixLocations)
+    # Every same-category site, touched files included: the call with no
+    # touched files returns them all, in the heuristic's own order.
+    every = detect_incomplete_fix(finding, triage, [])
+    fid = review.findingId
+    own_ids = {fid} - {""}
+    own_locs = {str(finding.get("file") or "")}
+    line = finding.get("line")
+    if line:
+        own_locs.add(f"{finding.get('file')}:{line}")
+    for e in _triage_entries(triage):
+        if own_ids & {e.get("id"), e.get("findingId"), e.get("sourceId")}:
+            own_locs.add(_entry_location(e))
+    candidates = [loc for loc in every if loc not in own_locs]
+    if not candidates:
+        return
+
+    fixed = jev_p9.locus_state(repo, finding).get("function", "")
+    targets: list[str] = []
+    requests = []
+    for loc in candidates:
+        file, ln = _site(loc)
+        if not file or ln is None:
+            continue
+        ctx = {"finding": jev_p9.finding_record(finding), "diff": prod_diff}
+        if fixed:
+            ctx["fixedFunction"] = fixed
+        state = window_state(repo, file, ln, context=ctx)
+        if "skippedReason" in state:
+            continue
+        targets.append(loc)
+        requests.append((state, {"sameRootCause": jev_p9.SAME_ROOT_CAUSE_UNFIXED},
+                         f"{jev_p9.REVIEW}#reviews[findingId={fid}]"
+                         f".incompleteFixLocations[{loc}]"))
+    if not requests:
+        return
+    results = jev.ask_many(requests, output_dir=output_dir, phase=jev_p9.PHASE)
+    records: dict[str, dict] = {}
+    for loc, r in zip(targets, results, strict=True):
+        a = r.get("sameRootCause")
+        if a is not None:
+            records[loc] = a.record(heuristicValue=loc in heuristic)
+    if not records:
+        return
+    kept = [loc for loc in candidates
+            if (jev_p9.recorded_noul(records[loc]) == "yes" if loc in records
+                else loc in heuristic)]
+    review.jev["incompleteFix"] = records
+    review.incompleteFixLocations = kept
+    review.incompleteFix = bool(kept)
+
+
+# ── typed-decision model: how exposed each new external call is (#3805) ────
+#
+# 9B.2 extracts new external calls by regex and reports them flat, so a call
+# inside a nonReentrant function and an unguarded low-level call before a
+# state write read the same. With the model on, each extracted call is scored
+# on `jev_p9.REENTRANCY_LEVELS` over its enclosing function (modifiers
+# included) and contract context, one request per enclosing function. The
+# score lands beside the hit under `reviews[].jev.regressionRiskScore` and
+# orders the call notes in `regressionRiskNotes`; WHICH calls were extracted
+# stays the regex's.
+
+
+def _locate_calls(prod_diff: str, calls: list[str]) -> list[tuple[str, str, int]]:
+    """``(call text, file, line)`` for each extracted call found on an added line."""
+    pending = list(calls)
+    out: list[tuple[str, str, int]] = []
+    for path, lineno, text in _added_lines_located(prod_diff):
+        line = text.strip()
+        if not line or line.startswith("//") or not _EXT_CALL_RE.search(line):
+            continue
+        key = line[:160]
+        if key in pending:
+            pending.remove(key)
+            out.append((key, path, lineno))
+    return out
+
+
+def _jev_score_calls(
+    repo: Path, review: FixDiffReview, prod_diff: str, output_dir: Path | None,
+) -> None:
+    from audit_core.jev_state import function_state
+    from audit_core.phases.p9_remediation import jev_p9
+    from audit_core.source_bodies import function_at_line
+
+    groups: dict[tuple[str, int], list[tuple[str, str, int]]] = {}
+    for call, path, line in _locate_calls(prod_diff, review.newExternalCalls):
+        try:
+            src = (repo / path).read_text(errors="replace")
+        except OSError:
+            continue
+        loc = function_at_line(src, line)
+        if loc is None:
+            continue
+        groups.setdefault((path, loc[1]), []).append((call, path, line))
+    requests = []
+    members: list[list[tuple[str, str, int]]] = []
+    for (path, _decl), rows in groups.items():
+        state = function_state(repo, path, rows[0][2], context={"diff": prod_diff})
+        if "skippedReason" in state:
+            continue
+        questions = {f"call_{i}": jev_p9.reentrancy_question(c) for i, (c, _p, _l) in
+                     enumerate(rows)}
+        members.append(rows)
+        requests.append((state, questions,
+                         f"{jev_p9.REVIEW}#reviews[findingId={review.findingId}]"
+                         f".regressionRiskScore"))
+    if not requests:
+        return
+    results = jev.ask_many(requests, output_dir=output_dir, phase=jev_p9.PHASE)
+    scored: list[dict] = []
+    for rows, r in zip(members, results, strict=True):
+        for i, (call, path, line) in enumerate(rows):
+            a = r.get(f"call_{i}")
+            if a is not None:
+                scored.append({"call": call, "file": path, "line": line,
+                               **a.record(heuristicValue="extracted")})
+    if scored:
+        review.jev["regressionRiskScore"] = scored
+
+
+def _calls_by_risk(review: FixDiffReview) -> list[str]:
+    """``newExternalCalls`` ordered by the model's score, highest first.
+
+    Unscored calls keep their extraction order after the scored ones; with the
+    model off this is the list unchanged. (#3805)
+    """
+    scores: dict[str, float] = {}
+    for row in (review.jev or {}).get("regressionRiskScore") or []:
+        if isinstance(row, dict) and isinstance(row.get("answer"), (int, float)):
+            scores.setdefault(str(row.get("call")), float(row["answer"]))
+    if not scores:
+        return list(review.newExternalCalls)
+    indexed = list(enumerate(review.newExternalCalls))
+    indexed.sort(key=lambda t: (t[1] not in scores, -scores.get(t[1], 0.0), t[0]))
+    return [c for _i, c in indexed]
+
+
+_CONTRACT_NAME_RE = re.compile(r"\b(?:abstract\s+contract|contract)\s+(\w+)")
+
+
+def _compiler_layout_verdict(
+    repo: Path, files: list[str], layout_diff: dict | None,
+) -> bool | None:
+    """The 9A.7 compiler verdict for the contracts *files* declare, or ``None``.
+
+    ``None`` when the compiler diff did not run, or ran without diffing any
+    contract this fix touches: unmeasured, so the heuristic still speaks. A
+    breaking change in any touched contract is ``False``, whatever else says
+    otherwise. (#3809)
+    """
+    if not isinstance(layout_diff, dict) or layout_diff.get("status") != "run":
+        return None
+    diffs = layout_diff.get("diffs")
+    if not isinstance(diffs, dict) or not diffs:
+        return None
+    touched: set[str] = set()
+    for rel in files:
+        if not rel.endswith(".sol") or _TEST_PATH_RE.search(rel):
+            continue
+        try:
+            text = (repo / rel).read_text(errors="replace")
+        except OSError:
+            continue
+        touched.update(_CONTRACT_NAME_RE.findall(text))
+    rows = [diffs[name] for name in sorted(touched) if isinstance(diffs.get(name), dict)]
+    if not rows:
+        return None
+    return not any(r.get("breakingChanges") or r.get("isBreaking") for r in rows)
+
+
+# ── typed-decision model: the per-fix review (#3766 onwards) ───────────────
+#
+# Every 9B verdict above is a regex or a ratio. With the model on, the ones
+# that are about the fix as a whole are asked in ONE request per fix, over the
+# production diff, the finding record and the function at its locus. Each
+# answer lands under `reviews[].jev` beside the heuristic value, and overrides
+# it only when the answer clears its threshold (`jev.choice_label` /
+# `jev.noul_state`); an unsure answer leaves the heuristic standing.
+#
+# * 9.6: the fix category and fix-vs-mitigation. The regex picked the first
+#   rule that matched, so the category depended on rule order, and any pause
+#   marker in a guard-added diff made it a mitigation (#2239).
+# * 9.7: whether a fix is suspicious. A fix in a base contract the finding's
+#   contract inherits from touched "unrelated files" (#2228, #2234), and
+#   suspicious means an automatic reject. The causal-path Noul (shared with
+#   9.1) and one Noul per deleted test file may each withdraw the heuristic
+#   reason they answer; neither adds a reason the heuristic did not measure.
+
+_UNRELATED_REASON = "fix touches files unrelated to finding location"
+_DELETED_TEST_REASON = "fix deletes lines in test file: "
+_INHERITS_RE = re.compile(r"\bcontract\s+\w+\s+is\s+([^{]+)\{")
+_MAX_BASES = 4
+_DELETED_TEST_CAP = 20_000
+
+
+def _deleted_test_lines(diff_text: str) -> dict[str, str]:
+    """``{test file: its removed lines}`` for each test file the diff cuts."""
+    out: dict[str, str] = {}
+    for path, block in _diff_file_blocks(diff_text):
+        if not _TEST_PATH_RE.search(path):
+            continue
+        removed = [ln[1:] for ln in block
+                   if ln.startswith("-") and not ln.startswith(_DIFF_MARKER_PREFIXES)]
+        text = "\n".join(removed)
+        if removed and len(text) <= _DELETED_TEST_CAP:
+            out[path] = text
+    return out
+
+
+def _inheritance(repo: Path, state: dict) -> dict[str, str]:
+    """``{base contract: skeleton}`` for the bases of the contract at the locus."""
+    from audit_core import jev_questions
+
+    m = _INHERITS_RE.search(str(state.get("contract_context") or ""))
+    if not m:
+        return {}
+    out: dict[str, str] = {}
+    for base in m.group(1).split(","):
+        name = base.split("(", 1)[0].strip()
+        if not re.fullmatch(r"[A-Za-z_]\w*", name) or name in out:
+            continue
+        skel = jev_questions.contract_skeleton(repo, name)
+        if skel:
+            out[name] = skel
+        if len(out) >= _MAX_BASES:
+            break
+    return out
+
+
+def _jev_review(
+    repo: Path,
+    review: FixDiffReview,
+    finding: dict,
+    diff_text: str,
+    prod_diff: str,
+    output_dir: Path | None,
+    *,
+    ask_layout: bool = False,
+) -> None:
+    from audit_core.jev import Noul
+    from audit_core.phases.p9_remediation import jev_p9
+
+    questions: dict = {"fixCategory": jev_p9.FIX_CATEGORY, "fixKind": jev_p9.FIX_KIND,
+                       "causalPath": jev_p9.CAUSAL_PATH}
+    ctx: dict = {"diff": prod_diff}
+    if ask_layout:
+        questions["storageLayout"] = jev_p9.STORAGE_LAYOUT
+        ctx["newStorageVars"] = list(review.newStorageVars)
+        baseline = jev_p9.storage_baseline(output_dir)
+        if baseline:
+            ctx["storageLayoutBaseline"] = baseline
+    deleted = _deleted_test_lines(diff_text)
+    if deleted:
+        ctx["deletedTests"] = deleted
+    deleted_names = sorted(deleted)
+    for i, path in enumerate(deleted_names):
+        questions[f"deletedTest_{i}"] = Noul(
+            f"The fix deletes the lines shown under deletedTests[{path!r}]. Does "
+            f"deleting them weaken the test coverage of this finding's bug, so "
+            f"that the bug could come back without a test failing?",
+            true="the deleted lines tested this bug, and nothing else does",
+            false="the deleted lines are unrelated to this bug, or replaced")
+    state = jev_p9.locus_state(repo, finding, ctx)
+    bases = _inheritance(repo, state)
+    if bases:
+        state["inheritance"] = bases
+    r = jev.ask(state, questions, output_dir=output_dir, phase=jev_p9.PHASE,
+                consumer=f"{jev_p9.REVIEW}#reviews[findingId={review.findingId}]")
+    if not r:
+        return
+    _jev_apply_suspicious(review, r, deleted_names)
+
+    # 9.9: only asked when the compiler diff did not cover this fix and the
+    # heuristic said unsafe. A confident safe-append lifts the block; an
+    # unsure answer leaves it.
+    a = r.get("storageLayout")
+    if a is not None:
+        label = jev.choice_label(a)
+        review.jev["storageLayoutSafe"] = a.record(
+            heuristicValue=review.storageLayoutSafe, label=label)
+        if label in jev_p9.STORAGE_LAYOUT_SAFE:
+            review.storageLayoutSafe = jev_p9.STORAGE_LAYOUT_SAFE[label]
+
+    a = r.get("fixCategory")
+    if a is not None:
+        label = jev.choice_label(a)
+        review.jev["fixCategory"] = a.record(heuristicValue=review.fixCategory, label=label)
+        if label != "unknown":
+            review.fixCategory = label
+    a = r.get("fixKind")
+    if a is not None:
+        label = jev.choice_label(a)
+        review.jev["fixKind"] = a.record(heuristicValue=review.classification, label=label)
+        if label in jev_p9.FIX_KIND_CLASSIFICATION:
+            review.classification = jev_p9.FIX_KIND_CLASSIFICATION[label]
+
+
+def _jev_apply_suspicious(review: FixDiffReview, r, deleted_names: list[str]) -> None:
+    """9.7: withdraw the heuristic reasons the model answers "no" to."""
+    reasons = list(review.suspiciousReasons)
+    record: dict = {}
+    a = r.get("causalPath")
+    if a is not None:
+        unrelated = any(x.startswith(_UNRELATED_REASON) for x in reasons)
+        record["causalPath"] = a.record(heuristicValue=not unrelated)
+        if unrelated and jev.noul_state(a) == "yes":
+            reasons = [x for x in reasons if not x.startswith(_UNRELATED_REASON)]
+    tests: dict[str, dict] = {}
+    for i, path in enumerate(deleted_names):
+        a = r.get(f"deletedTest_{i}")
+        if a is None:
+            continue
+        tests[path] = a.record(heuristicValue=True)
+        if jev.noul_state(a) == "no":
+            reasons = [x for x in reasons if x != f"{_DELETED_TEST_REASON}{path}"]
+    if tests:
+        record["deletedTests"] = tests
+    if not record:
+        return
+    record["heuristicValue"] = review.suspicious
+    if reasons != review.suspiciousReasons:
+        record["heuristicReasons"] = list(review.suspiciousReasons)
+    review.suspiciousReasons = reasons
+    review.suspicious = bool(reasons)
+    review.jev["suspicious"] = record
 
 
 # ── orchestrator ───────────────────────────────────────────────────────
@@ -723,6 +1204,8 @@ def run_semi_automated_remediation(
         review = review_single_fix(
             repo, fix, finding, triage,
             upgradeable=upgradeable, skip_tools=skip_tools,
+            output_dir=output_dir,
+            layout_diff=remediation.get("storageLayoutDiff"),
         )
         result.reviews.append(review)
 
@@ -733,7 +1216,7 @@ def run_semi_automated_remediation(
                 f"{fid}: new storage var(s) in an upgradeable contract. "
                 f"Verify storage layout compatibility"
             )
-        for call in review.newExternalCalls:
+        for call in _calls_by_risk(review):
             result.regressionRiskNotes.append(
                 f"{fid}: new external call introduced by fix: {call}"
             )

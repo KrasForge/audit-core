@@ -128,7 +128,8 @@ class TestCandidateStream:
         assert [c.title for c in cands] == [
             "invariant_conservationAcrossInstances",
         ]
-        assert cands[0].attackPath == ""
+        assert "cross-instance invariant" not in cands[0].attackPath
+        assert cands[0].sourceId == ""
 
     def test_a_scaffold_only_run_seeds_no_candidate(self) -> None:
         assert ingest_candidates({}, {"violations": []},

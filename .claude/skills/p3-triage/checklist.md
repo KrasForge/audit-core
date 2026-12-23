@@ -48,7 +48,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `oracle_guard_scan` — Phase 3.1.31: Oracle answer validation (chainlink min/max bounds, L2 sequencer uptime).
 - [ ] `oracle_scan` — Phase 3.1.7: Oracle safety (stale Chainlink answer, spot-price manipulation).
 - [ ] `pause_coverage_scan` **standalone — `scan_all` does not run this** — Phase 3.1.56: Pause coverage.
-- [ ] `pragma_scan` — Phase 3.1.22: Compiler / pragma safety (floating pragma, pre-0.8 pragma).
+- [ ] `pragma_scan` **demoted — not owed; run it only when the question comes up** — Phase 3.1.22: Compiler / pragma safety (floating pragma, pre-0.8 pragma).
 - [ ] `proxy_scan` — Phase 3.1.10: Proxy safety (disable-initializers, arbitrary delegatecall, storage gap).
 - [ ] `randomness_scan` — Phase 3.1.14: Randomness / time dependence (block-derived entropy, block.number clock).
 - [ ] `reentrancy` — Phase 3.1.4 — Read-only and cross-function reentrancy.
@@ -64,7 +64,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `storage_copy_scan` — Phase 3.1.73 - Storage copy: a struct copied into memory, mutated, and never written back, so the state change the author wrote is discarded.
 - [ ] `storage_scan` — Phase 3.1.24: Storage / memory safety (delete-mapping no-op, uninitialized pointer).
 - [ ] `stuck_value_scan` — Phase 3.1.58.
-- [ ] `taint_scan` **standalone — `scan_all` does not run this** — Phase 3 — Inter-procedural taint (source→sink) over Slither data-dependency IR.
+- [ ] `taint_scan` **standalone — `scan_all` does not run this** — Phase 3 — Inter-procedural taint (source→sink) over data dependencies.
 - [ ] `triage_output` — Phase 3.2.4 — Final triage output: the risk-ordered manual-review queue.
 - [ ] `triage_workflow` — Phase 3.2 — Full triage pipeline: workflow → cross-ref → FP classification → output.
 - [ ] `unicode_scan` — Phase 3.1.30: Unicode source safety (Trojan Source bidi controls, invisible characters).
@@ -72,7 +72,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `viz_arch_extraction` — Phase 3.1.4 — Visualization & architecture extraction → visualizations.json.
 - [ ] `vrf_scan` — Phase 3.1.14a: Chainlink VRF integration misuse (unauthenticated fulfillRandomWords callback not gated to the coordinator / not inheriting VRFConsumerBaseV2; requestId not bound to a tracked request).
 
-## External binaries this phase invokes (26)
+## External binaries this phase invokes (27)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
@@ -103,4 +103,5 @@ An entry marked **only when** carries a *target-side* precondition: it is **N/A*
 - [ ] `solc` (solc SMTChecker) — install: `pipx install solc-select && solc-select install <the version the target's pragma pins>`
 - [ ] `solhint` (Solhint) — install: `npm install -g solhint   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `surya` (Surya) — install: `npm install -g surya   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `typesafe` (Jev) — install: `pip install audit-core[jev]`
 - [ ] `wake` (Wake) — install: `pipx install eth-wake   (or bash scripts/install-audit-toolchains.sh)`

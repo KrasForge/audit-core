@@ -127,6 +127,7 @@ class TestRegistry:
             "scenario-seeds.json",
             # Real-bug benchmark (#3305).
             "bugbench.json",
+            "attribution.json",
             # p5 cross-phase invariant consolidation (#3312) and the suite it
             # compiles into (#3313).
             "invariants-consolidated.json",
@@ -778,7 +779,7 @@ class TestValidatedFindings:
             "discarded": [{"id": "D-1", "title": "Fake lead", "reason": "Not exploitable"}],
         }
         md = _non_empty_md("validated-findings.json", data)
-        assert "Proven:** 1" in md
+        assert "Validated:** 1" in md
         assert "Discarded:** 1" in md
         assert "Drain vault" in md
         assert "INV-1" in md

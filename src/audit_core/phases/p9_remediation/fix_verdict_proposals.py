@@ -24,7 +24,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from audit_core.artifact_io import atomic_write_text
+from audit_core import jev
+from audit_core.artifact_io import atomic_write_text, write_text
 from audit_core.models import (
     RootCauseVerdictApplyResult,
     RootCauseVerdictTask,
@@ -113,6 +114,9 @@ def prepare_rootcause_verdict_tasks(
             instructions=_INSTRUCTIONS,
         ))
 
+    if tasks and jev.enabled():
+        _jev_prefill(tasks, triaged_findings, repo, output_dir)
+
     note = (
         f"{len(tasks)} fix(es) prepared for root-cause review"
         if tasks else "no reviewable fixes (fix-identified/-referenced) in "
@@ -127,6 +131,68 @@ def prepare_rootcause_verdict_tasks(
         out.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
+
+
+# ── typed-decision model: pre-fill the verdict (#3813) ─────────────────────
+#
+# The module docstring's line-distance proxy is still all 9C reads unless the
+# agent fills every task. With the model on, each task is asked one Choice
+# over the overlay's own three verdicts, from the fix diff, the root cause, the
+# PoC re-run result and the fixed function. The answer pre-fills the TASK
+# (`tasks[].jev.rootCauseVerdict`, with the distribution as the proposed
+# rationale) for the agent to confirm; it is never written into
+# `rootcause-verdicts.json`, so an agent's verdict is never overwritten and the
+# agent can still record one where the model already answered. 9C reads the
+# pre-fill as a ladder input (`derive_statuses`, #3813).
+
+
+def _jev_prefill(
+    tasks: list[RootCauseVerdictTask],
+    triaged_findings: dict,
+    repo: Path,
+    output_dir: Path | None,
+) -> None:
+    from audit_core.phases.p9_remediation import jev_p9
+
+    records: dict[str, dict] = {}
+    for f in triaged_findings.get("findings") or []:
+        if isinstance(f, dict):
+            fid = str(f.get("id") or f.get("findingId") or "")
+            if fid and fid not in records:
+                records[fid] = f
+    requests = []
+    for t in tasks:
+        finding = records.get(t.findingId) or {"id": t.findingId,
+                                               "rootCause": t.context.get("rootCause", "")}
+        state = jev_p9.locus_state(repo, finding, {
+            "diff": jev_p9.production_diff(str(t.context.get("diff") or "")),
+            "rootCause": t.context.get("rootCause", ""),
+            "pocResult": t.context.get("pocResult", ""),
+        })
+        requests.append((state, {"rootCauseVerdict": jev_p9.ROOT_CAUSE_VERDICT},
+                         f"{jev_p9.P9}/rootcause-verdict-tasks.json#tasks"
+                         f"[findingId={t.findingId}].rootCauseVerdict"))
+    results = jev.ask_many(requests, output_dir=output_dir, phase=jev_p9.PHASE)
+    for t, r in zip(tasks, results, strict=True):
+        a = r.get("rootCauseVerdict")
+        if a is None:
+            continue
+        t.jev["rootCauseVerdict"] = a.record(
+            heuristicValue=t.context.get("rootCauseAddressedProxy"),
+            label=jev.choice_label(a),
+            rootCauseRationale=jev_p9.distribution_text(a))
+
+
+def rootcause_prefill(tasks_payload: dict | None) -> dict[str, dict]:
+    """``{findingId: record}`` from a ``rootcause-verdict-tasks.json`` payload."""
+    out: dict[str, dict] = {}
+    for t in (tasks_payload or {}).get("tasks") or []:
+        if not isinstance(t, dict):
+            continue
+        rec = (t.get("jev") or {}).get("rootCauseVerdict")
+        if isinstance(rec, dict) and t.get("findingId"):
+            out[str(t["findingId"])] = rec
+    return out
 
 
 def _normalise(proposals: object) -> dict[str, dict]:
@@ -164,7 +230,7 @@ def _refuse_to_overwrite(path: Path, text: str, reason: str) -> ValueError:
     """
     backup = path.with_name("rootcause-verdicts.corrupt.json")
     try:
-        backup.write_text(text)
+        write_text(backup, text)
     except OSError:
         backup = None  # type: ignore[assignment]
     _log(

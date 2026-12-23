@@ -51,6 +51,7 @@ from audit_core.models import (
 )
 from audit_core.phases.p2_threat_modeling.invariant_expressions import (
     expression_defect,
+    jev_triage_tasks,
 )
 from audit_core.runner import log
 
@@ -108,11 +109,18 @@ def prepare_untested_invariant_expression_tasks(
     *,
     public_members: list[str] | None = None,
     output_dir: Path | None = None,
+    repo: Path | None = None,
 ) -> dict:
     """Prepare p4 invariant-expression tasks (posture-B *prepare* step).
 
     Deterministic, no LLM call. One task per recorded invariant with no
     expression; one that already carries an expression is counted, not re-asked.
+
+    With the typed model on (and *repo* to read contracts from), each task is
+    pre-scored with the same encodability and contract Choices Phase 2 asks
+    (row 2.30) and the predicates are ordered first; the artifact position is
+    kept beside the encodability answer as ``heuristicValue``. The expression
+    itself stays the agent's. (#3919)
     """
     rows = _rows(untested)
     members = list(public_members or [])
@@ -148,6 +156,7 @@ def prepare_untested_invariant_expression_tasks(
             ),
         ))
 
+    tasks = _jev_triage(tasks, repo, output_dir)
     note = (
         f"{len(tasks)} recorded invariant(s) need a machine-checkable "
         f"expression; {already} already carry one"
@@ -168,6 +177,28 @@ def prepare_untested_invariant_expression_tasks(
         out.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
+
+
+def _jev_triage(tasks: list[InvariantExpressionTask], repo: Path | None,
+                output_dir: Path | None) -> list[InvariantExpressionTask]:
+    """The shared 2.30 triage over the p4 tasks. *tasks* unchanged when off. (#3919)
+
+    Pre-scoring only: nothing here, and nothing in the apply step, reads a
+    model value into ``expression``.
+    """
+    from audit_core import jev
+
+    if not jev.enabled() or not tasks:
+        return tasks
+    position = {t.invariantId: i for i, t in enumerate(tasks)}
+    ordered = jev_triage_tasks(
+        tasks, repo, Path(output_dir) if output_dir is not None else None,
+        consumer=f"p4_manual_review/{TASKS_FILE}", phase="p4")
+    for t in ordered:
+        enc = t.jev.get("encodability")
+        if isinstance(enc, dict):
+            enc["heuristicValue"] = position[t.invariantId]
+    return ordered
 
 
 def _normalise(proposals: object) -> dict[str, dict]:

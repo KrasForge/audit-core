@@ -15,28 +15,38 @@ Run:  python -m audit_core.mcp_server
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import logging
+import time
+from collections.abc import Callable, Iterator
 from dataclasses import asdict
 from pathlib import Path
 
-from mcp.server.fastmcp import Context, FastMCP
-from pydantic import AnyUrl
+from mcp.server.mcpserver import Context, MCPServer
 
-from audit_core import mcp_phases
+from audit_core import __version__, mcp_phases
+from audit_core.mcp_worker import ToolThread, on_server_loop
 from audit_core.phase_inputs import INCOMPLETE_KEY, load_phase_artifacts
 
-mcp = FastMCP(
+logger = logging.getLogger("audit_core.mcp")
+
+mcp = MCPServer(
     "audit-core",
+    version=__version__,
     instructions=(
         "Smart-contract audit automation framework. "
         "Use tools to run pipeline phases and resources to read artifacts."
     ),
 )
 
+from audit_core.artifact_io import atomic_write_text, write_text  # noqa: E402
+from audit_core.artifact_redaction import learn_target  # noqa: E402
 from audit_core.output_location import (  # noqa: E402
     DEFAULT_OUTPUT_DIR,
     default_output_dir,
 )
+from audit_core.prerequisites import require_apply_input  # noqa: E402
 
 # ── helpers ─────────────────────────────────────────────────────────────
 
@@ -58,6 +68,7 @@ def _resolve(repo: str, output_dir: str | None) -> tuple[Path, Path]:
     r = Path(repo).resolve()
     if not r.is_dir():
         raise RepoNotFound(f"repo is not a directory: {r}")
+    learn_target(r)
     o = (
         Path(output_dir).resolve() if output_dir
         else _default_output_root(r)
@@ -399,13 +410,16 @@ async def _return_persisted(path: Path, data: dict, ctx: Context | None) -> dict
 
     md = _render_md(path.name, data)
     if md:
-        path.with_suffix(".md").write_text(md + "\n")
+        write_text(path.with_suffix(".md"), md + "\n")
     # Notify subscribed clients that this artifact changed.
     if ctx is not None:
         try:
-            await ctx.session.send_resource_updated(
-                AnyUrl(f"audit://{path.name}"),
-            )
+            uri = f"audit://{path.name}"
+            session = ctx.session
+            await on_server_loop(lambda: session.send_resource_updated(uri))
+            # The same for a client on protocol 2026-07-28, where the line above is
+            # dropped and a change reaches only the stream that asked for it.
+            await on_server_loop(lambda: ctx.notify_resource_updated(uri))
         except Exception:
             pass  # no active subscription — safe to ignore
     # Remember where this artifact actually landed. `read_artifact` used to
@@ -479,8 +493,8 @@ async def _write_and_return(
     data = stamp_diagnostic(data)
     # No artifact may point at a path the engagement excluded. (#3521)
     data = stamp_scope_violations(data, scope_beside(path))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    # Whole or not at all: `audit://` is served while a tool writes.
+    atomic_write_text(path, json.dumps(data, indent=2) + "\n")
     # The FILE keeps every lane's verdict; the RETURN is scoped to the caller's
     # own, so no tool reports a skip it never earned. (#3597)
     view = _own_lane_view(data, own_tool) if own_tool else data
@@ -992,7 +1006,8 @@ async def rule_equivalence(
     of those producers degrades to "derived nothing", which reads exactly like a
     clean target. This is the pre-flight that tells the two apart: each rule pack
     is evaluated and diffed against the tuples it is pinned to, one firing and
-    one suppressed case per rule. Soufflé is the optional accelerator, so when
+    one suppressed case per rule. Each shipped ruleset is also checked for
+    mistakes the engine accepts, such as a misspelled predicate. Soufflé is the optional accelerator, so when
     the binary is absent each pack records ``python-only`` plus the reason and
     the golden arm still runs. A tooling check, not a target check: it takes no
     upstream artefact. Writes p0_scoping/rule-equivalence.json. (#3367, #2078)
@@ -1211,6 +1226,7 @@ async def fork_delta(
         gather_sources(r), boost_files_from_artefacts(o),
         engagement_date=_engagement_date(scope),
         docs=gather_provenance_docs(r),
+        output_dir=p1,
     )
     return await _write_and_return(p1 / "fork-delta.json", artefact, ctx)
 
@@ -1269,6 +1285,7 @@ async def dependency_scan(
     ctx: Context | None = None,
 ) -> dict:
     """Phase 1.2.4 — External dependencies, lifecycle risks, coverage gaps."""
+    from audit_core.models import _strip_empty_jev
     from audit_core.phases.p1_fingerprinting.dependency_scan import (
         run_dependency_scan,
     )
@@ -1282,7 +1299,7 @@ async def dependency_scan(
         r, scope, fp, prov, output_dir=p1, skip_tools=skip_tools,
     )
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    existing_fp["dependencies"] = [asdict(d) for d in result]
+    existing_fp["dependencies"] = [_strip_empty_jev(asdict(d)) for d in result]
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
@@ -1294,6 +1311,7 @@ async def test_scan(
     ctx: Context | None = None,
 ) -> dict:
     """Phase 1.2.5 — Existing test suite analysis, coverage baseline."""
+    from audit_core.models import _strip_empty_jev
     from audit_core.phases.p1_fingerprinting.test_scan import run_test_scan
 
     r, o = _resolve(repo, output_dir)
@@ -1303,7 +1321,7 @@ async def test_scan(
     env = _upstream(o, "p1_fingerprinting", "environment.json")
     result = run_test_scan(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    existing_fp["testScan"] = asdict(result)
+    existing_fp["testScan"] = _strip_empty_jev(asdict(result))
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
@@ -1954,8 +1972,8 @@ async def design_model_check(
     library, an automatic TLA+/Alloy extractor with an adversary baked into Next,
     a Quint scaffolder and the counterexample-to-PoC hand-off were dead output.
     This is its entrypoint: it builds the transition system from the p2/p1
-    artifacts, writes the TLA+ and Quint specs, runs quint/apalache-mc/tlc through
-    the one degradation seam, and routes the results — counterexamples become p6
+    artifacts, writes the TLA+ and Quint specs, checks the state machines with
+    Logos, and routes the results — counterexamples become p6
     PoC seeds, held invariants become p5 seeds tagged model-verified. Also emits
     the fairness-independent AG(EF exit) reachability verdict (#3363), which needs
     no binary, so a permanent-lock lead still lands on a machine with no checker
@@ -2092,7 +2110,7 @@ async def review_allocation(
         run_review_allocation,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p2 = o / "p2_threat_modeling"
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     triage = _upstream(o, "p3_automated_triage", "triage.json")
@@ -2102,7 +2120,7 @@ async def review_allocation(
     result = run_review_allocation(
         tm or None, budget_hours=budget_hours, triage=triage or None,
         expected_policies=expected_policies or None,
-        fingerprint=fingerprint or None)
+        fingerprint=fingerprint or None, repo=r, jev_output_dir=o)
     return await _write_and_return(
         p2 / "review-allocation.json",
         _stamped("review_allocation", o, result.to_dict()), ctx)
@@ -2347,11 +2365,14 @@ async def checklist(
     to inspect so nothing well-known is missed.
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.phases.p2_threat_modeling.findings_corpus import build_checklist
+    from audit_core.phases.p2_threat_modeling.findings_corpus import (
+        build_checklist,
+        jev_rank_checklist,
+    )
 
     r, o = _resolve(repo, output_dir)
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    data = build_checklist(fp, gather_sources(r))
+    data = jev_rank_checklist(build_checklist(fp, gather_sources(r)), fp, r, o)
     return await _write_and_return(
         o / "p2_threat_modeling" / "checklist.json", data, ctx)
 
@@ -2694,7 +2715,7 @@ async def assumption_liveness_analysis(
         feeAssumptions=_split(fee_assumptions),
         priorPhaseArtifacts=artefacts,
     )
-    result = analyze_assumption_liveness(inp, output_dir=p2)
+    result = analyze_assumption_liveness(inp, output_dir=p2, repo=r)
     return await _write_and_return(p2 / "assumption-liveness.json", result.to_dict(), ctx)
 
 
@@ -2784,9 +2805,8 @@ async def standard_static_analyzers(
     # the entire time. Offloading keeps the loop responsive, so a long analyzer
     # no longer looks like a dead server. (#3282)
     #
-    # Narrow by intent: every other tool still calls its phase synchronously.
-    # The same treatment generalises, but it is a change to the server's
-    # concurrency model and belongs with per-tool review rather than a sweep.
+    # `mcp_worker` has since moved every tool off the server's loop. What this
+    # still adds is that another tool can run while these two do.
     # 3.1.1 — Standard analyzers (Slither, Aderyn, Wake, …)
     result = await asyncio.to_thread(
         run_standard_static_analyzers,
@@ -2930,10 +2950,10 @@ async def circomspect_analysis(
 
     Trail of Bits' Circom linter: unconstrained and under-constrained signals,
     non-strict ``Num2Bits`` (field aliasing), unconstrained ``LessThan`` and
-    division. This is the only pass in the pipeline that reads circuit
-    CONSTRAINTS — ``precompile_crypto_scan`` and ``fiat_shamir_scan`` read the
-    Solidity verifier, and ``zk_provenance`` compiles the circuit only to diff
-    its verifying key. Degrades to a recorded ``skipped`` run when the binary is
+    division. With ``circom_scan`` (its toolchain-free floor) it is one of the
+    two passes that read circuit CONSTRAINTS — ``precompile_crypto_scan`` and
+    ``fiat_shamir_scan`` read the Solidity verifier, and ``zk_provenance``
+    compiles the circuit only to diff its verifying key. Degrades to a recorded ``skipped`` run when the binary is
     absent or the target ships no ``*.circom``, never to a silent zero. (#3704)
     """
     from audit_core.phases.p3_automated_triage.circomspect_analysis import (
@@ -3061,7 +3081,7 @@ async def fp_classification(
         run_fp_classification,
     )
 
-    _r, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p3 = o / "p3_automated_triage"
     result = run_fp_classification(
         _upstream(o, "p3_automated_triage", "triage.json"),
@@ -3069,6 +3089,7 @@ async def fp_classification(
         _upstream(o, "p1_fingerprinting", "actors.json"),
         threat_model=_upstream(o, "p2_threat_modeling", "threat-model.json"),
         output_dir=p3,
+        repo=r,
     )
     return await _write_and_return(p3 / "triage.json", result.to_dict(), ctx)
 
@@ -3085,7 +3106,7 @@ async def triage_output(
         run_triage_output,
     )
 
-    _r, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p3 = o / "p3_automated_triage"
     result = run_triage_output(
         _upstream(o, "p3_automated_triage", "triage.json"),
@@ -3111,7 +3132,7 @@ async def triage_output(
         _upstream(o, "p2_threat_modeling", "invariants.json"),
         _upstream(o, "p1_fingerprinting", "value-flow.json"),
         graph_analysis=_upstream(o, "p1_fingerprinting", "graph-analysis.json"),
-        output_dir=p3)
+        output_dir=p3, repo=r)
     # The gate stamp is carried onto the synthesis too, which is what keeps
     # this fix from being worse than the bug it closes: an unstamped synthesis
     # built on absent upstreams ships `reviewPriorityQueue: []`,
@@ -3124,8 +3145,7 @@ async def triage_output(
     # then run it through `_return_persisted` for the `.md` sibling and the
     # `audit://` path registration. The digest returned to the caller stays
     # `triage.json`'s -- that is this tool's declared output.
-    (p3 / "phase3-synthesis.json").write_text(
-        json.dumps(synthesis, indent=2) + "\n")
+    write_text(p3 / "phase3-synthesis.json", json.dumps(synthesis, indent=2) + "\n")
     await _return_persisted(p3 / "phase3-synthesis.json", synthesis, ctx)
     return written
 
@@ -3274,6 +3294,8 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'Phase 3.1.49: crypto-precompile / on-chain-verifier missing guards (BN254 0x06/0x07/0x08 unchecked success flag / pairing not required == 1 / point not on-curve, BLS12-381 EIP-2537 subgroup check missing, P-256 RIP-7212 low-s / pubkey not validated, WebAuthn challenge not bound, ZK proof with no nullifier / public input not context-bound). The soundness half (correct pairing equation / Fiat-Shamir / trusted setup) stays 4.19 review.'),
     ('fiat_shamir_scan', 'audit_core.phases.p3_automated_triage.fiat_shamir_scan',
      'Phase 3.1.50: Fiat-Shamir transcript-completeness (taxonomy 16.7, the "Frozen Heart" class). For a PLONK / Halo2 / Nova / Bulletproofs verifier, enumerate the values the challenge transcript should absorb (all public inputs + every prover commitment / round message) and flag any not absorbed before its challenge is drawn (fiat-shamir-incomplete-transcript). When the transcript can\'t be statically reconstructed, emit a fiat-shamir-review-checklist (absorbed-vs-expected) for 4.19 / 5.12 expert review rather than a false pass. Groth16 has no Fiat-Shamir transform, so there is no finding. Maps to zk-proof-forgery.'),
+    ('circom_scan', 'audit_core.phases.p3_automated_triage.circom_scan',
+     'Phase 3.1.75: Circom ZK-circuit constraint shapes, toolchain-free (the floor under circomspect_analysis, which needs a Rust toolchain). Reads the target\'s own *.circom (vendored / test / mock circuits excluded) and flags: circom-unconstrained-assignment (a <-- target no ===/<== in its template mentions), circom-assert-not-constraint (assert() over a signal binds the witness generator, not the proof), circom-missing-range-check (an entry-template input wired into LessThan/GreaterThan with no Num2Bits bound, or Num2Bits(>=254) without AliasCheck), circom-unconstrained-division (a constrained quotient whose divisor nothing proves non-zero), circom-public-signal-unconstrained (a component-main public signal no constraint mentions). The circomlib primitives produce no finding. A target with no circuit records a skipped run, not a clean one.'),
     ('selfdestruct_scan', 'audit_core.phases.p3_automated_triage.selfdestruct_scan',
      'Phase 3.1.51: EIP-6780 SELFDESTRUCT semantics. After Dencun, SELFDESTRUCT only deletes code/storage when it runs in the same transaction as contract creation; otherwise it just forwards the ETH balance. Flags a source-level selfdestruct/suicide reachable outside a constructor and tiers it: selfdestruct-removal-reliance (kill-switch / state-reset that no longer disables the contract or wipes storage), selfdestruct-redeploy-reliance (CREATE2 destroy-then-redeploy-different-code, now broken), and deprecated-selfdestruct (still forwards balance but no longer removes the contract). Constructor-time self-destruction is EIP-6780-safe and not flagged. Source-level companion to the bytecode metamorphic detector.'),
     ('l2_scan', 'audit_core.phases.p3_automated_triage.l2_scan',
@@ -3363,11 +3385,13 @@ def _register_scan_tool(name: str, module: str, doc: str) -> None:
         import importlib
         import inspect
 
+        from audit_core.phase_closure import record_pass_seconds
         from audit_core.phases.p3_automated_triage._sa_merge import (
             annotate_changed_runs,
             scope_beside,
             stamp_coverage_limitation,
         )
+
         mod = importlib.import_module(module)
         r, o = _resolve(repo, output_dir)
         sa_path = o / "p3_automated_triage" / "static-analysis.json"
@@ -3380,9 +3404,11 @@ def _register_scan_tool(name: str, module: str, doc: str) -> None:
         # the next detector to gain the parameter is threaded here and in the
         # CLI's `_make_scan_handler` without a second edit here. (#3723)
         takes_scope = "scope" in inspect.signature(mod.scan_repo).parameters
+        seconds: dict[str, float] = {}
         findings = (
-            mod.scan_repo(r, scope_beside(sa_path)) if takes_scope
+            mod.scan_repo(r, scope_beside(sa_path), seconds=seconds) if takes_scope
             else mod.scan_repo(r))
+        record_pass_seconds(o, seconds)
         data = mod.fold_into_static_analysis(existing, findings)
         # Stamp analysedTargets on this producer's rows so a zero-source pass is
         # recorded as UNDECIDED rather than rendering as a clean run. (#3341)
@@ -3449,7 +3475,7 @@ async def detector_benchmark(
     if output_dir is not None:
         out = Path(output_dir).expanduser().resolve() / "detector-benchmark.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result, indent=2))
+        write_text(out, json.dumps(result, indent=2))
         artifact = str(out)
     if _terse:
         return _terse_result(result, artifact=artifact)
@@ -3578,7 +3604,7 @@ async def triage_workflow(
     # scope.json outranks the test/mock path guess. (#3514)
     triage_result = run_triage_workflow(
         sa, tm, fp, atk, output_dir=p3,
-        scope=_upstream(o, "p0_scoping", "scope.json"),
+        scope=_upstream(o, "p0_scoping", "scope.json"), repo=r,
     )
     triage_dict = triage_result.to_dict()
 
@@ -3591,7 +3617,7 @@ async def triage_workflow(
 
     # 3.2.3 — FP classification (context-aware dismissals)
     triage_result = run_fp_classification(
-        triage_dict, fp, act, threat_model=tm, output_dir=p3,
+        triage_dict, fp, act, threat_model=tm, output_dir=p3, repo=r,
     )
     triage_dict = triage_result.to_dict()
 
@@ -3628,7 +3654,8 @@ async def correlate(
     p3 = o / "p3_automated_triage"
     sa = _upstream(o, "p3_automated_triage", "static-analysis.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
-    result = run_correlation(sa or None, tm or None)
+    result = run_correlation(sa or None, tm or None,
+                             triage=_upstream(o, "p3_automated_triage", "triage.json") or None)
     return await _write_and_return(p3 / "correlation.json", result.to_dict(), ctx)
 
 
@@ -3641,20 +3668,17 @@ async def taint_scan(
     skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 3 — Inter-procedural taint (source→sink) over Slither data-dependency IR.
+    """Phase 3 — Inter-procedural taint (source→sink) over data dependencies.
 
-    Builds ``assign`` facts from Slither's ``--print data-dependency`` output and
+    Reads them from the source, and from Slither's ``--print data-dependency``
+    output when Slither is installed, and
     runs the logic/rules/taint.dl reachability rules across call boundaries. Each
-    flagged flow carries the facts along its path (why-provenance). No-ops with a
-    ``skippedReason`` when Slither is absent (graceful degradation). Writes
+    flagged flow carries the facts along its path (why-provenance). Writes
     taint.json. (#1988/#2018)
 
-    **Supply *sources* and *sinks* or this pass decides nothing.** The reachability
-    join needs both halves; without them Slither still builds the dependency graph
-    but no flow can be flagged — ever — and the result is reported as UNDECIDED
-    rather than as a clean empty scan. They were accepted by the phase from the
-    start and exposed by neither entrypoint, so every real run was undecided.
-    (#3301)
+    Without *sources* and *sinks* the parameters of external functions and the
+    state that holds value are used. When there are none, the result is reported as
+    UNDECIDED rather than as a clean empty scan. (#3301, #3324)
 
     *sources* is a list of attacker-influenced variable names. *sinks* accepts a
     name, ``[name, label]``, or ``{"variable": ..., "label": ...}``; an unlabelled
@@ -3692,7 +3716,7 @@ def _fold_run_into_static_analysis(output_dir: Path, folded: dict) -> None:
     """
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
     sa_path.parent.mkdir(parents=True, exist_ok=True)
-    sa_path.write_text(json.dumps(folded, indent=2) + "\n")
+    write_text(sa_path, json.dumps(folded, indent=2) + "\n")
 
 
 @mcp.tool()
@@ -3796,7 +3820,7 @@ async def known_exploit_matching(
     ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
     result = run_known_exploit_matching(
         triage, atk, composability=comp, value_flow=vf,
-        graph_analysis_data=ga, output_dir=p3,
+        graph_analysis_data=ga, output_dir=p3, repo=r,
     )
     return await _write_and_return(
         p3 / "known-exploit-matches.json", result.to_dict(), ctx,
@@ -3959,7 +3983,9 @@ async def async_composition(
     hold across the async gap, and a reviewer prompt. Writes
     p4_manual_review/async-composition.json.
     """
+    from audit_core.jev import enabled as jev_enabled
     from audit_core.phases.p4_manual_review.async_composition_review import (
+        ask_boundary_questions,
         run_async_composition_review,
     )
 
@@ -3967,7 +3993,13 @@ async def async_composition(
     p4 = o / "p4_manual_review"
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
-    result = run_async_composition_review(atk or None, threat_model=tm or None)
+    # Typed per-boundary classification; {} with the model off. (#3904)
+    answers = ask_boundary_questions(
+        atk or None, repo=r,
+        message_catalog=_upstream(o, "p2_threat_modeling", "message-catalog.json"),
+        output_dir=p4) if jev_enabled() else {}
+    result = run_async_composition_review(
+        atk or None, threat_model=tm or None, jev_answers=answers)
     return await _write_and_return(p4 / "async-composition.json", result, ctx)
 
 
@@ -3994,7 +4026,7 @@ async def lifecycle_review(
     # Non-enum lifecycles never reach attack-surface.lifecycle, so without this
     # the lane reports "nothing to review" on a contract that has one. (#3309)
     sm = _upstream(o, "p2_threat_modeling", "state-machine-analysis.json")
-    result = run_lifecycle_review(atk or None, sm or None)
+    result = run_lifecycle_review(atk or None, sm or None, repo=r, output_dir=p4)
     return await _write_and_return(p4 / "lifecycle-review.json", result, ctx)
 
 
@@ -4023,6 +4055,7 @@ async def business_logic_review(
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     result = run_business_logic_review(
         inv or None, recon=recon or None, threat_model=tm or None, repo=r,
+        output_dir=p4,
     )
     return await _write_and_return(p4 / "business-logic-review.json", result, ctx)
 
@@ -4351,6 +4384,9 @@ async def promote_to_exploit_candidate(
     lane: str | None = None,
     readyForPoc: bool | None = None,
     pocPath: str | None = None,
+    trustedAdmin: bool | None = None,
+    nonExploit: dict | None = None,
+    bugCondition: dict | None = None,
     lane_shard: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
@@ -4363,6 +4399,19 @@ async def promote_to_exploit_candidate(
     — to this finding. It wins over the generated scaffold everywhere a PoC path
     is read, which is the only route by which a hand-authored suite can reach
     `poc.verified`.
+
+    trustedAdmin declares that the finding is about what a trusted role can do, so
+    its PoC may prank one. nonExploit is the carve-out for a finding with no exploit
+    to run: {"category": "informational" | "qa_gas" | "trusted_admin_design",
+    "reason": ..., "demonstration": ...}. Without a passing PoC or a valid carve-out
+    a finding stays in `unproven`.
+
+    bugCondition lets exploit_prep search for the triggering input with Halmos:
+    {"contract": "Vault", "function": "withdraw", "condition": a Solidity expression
+    over `target` that is true once the bug has happened}. Optional: "deploy", the
+    expression that creates the target; "setup", statements to run after it; "imports",
+    lines they need. The search covers one call by `attacker`, an address with no role,
+    which the condition and the setup can name.
 
     Under `lane_shard`, `findingId` may be the shard-local key (`L-002`) of a
     finding the same lane recorded: the global id does not exist until
@@ -4386,6 +4435,9 @@ async def promote_to_exploit_candidate(
         attackPath=attackPath,
         readyForPoc=readyForPoc,
         pocPath=pocPath,
+        trustedAdmin=trustedAdmin,
+        nonExploit=nonExploit,
+        bugCondition=bugCondition,
     )
     return await _recorded(
         p4 / "exploit-candidates.json", result.to_dict(), lane_shard, ctx)
@@ -4595,11 +4647,104 @@ async def invariant_suite(
 
 
 @mcp.tool()
+async def prepare_invariant_repairs(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5B — prepare repair tasks for the invariants solc rejected (prepare step).
+
+    invariant_suite leaves out every expression that does not compile. This emits
+    one task per left-out property that still has a repair, with the expression,
+    solc's error, what was already tried and the target's public members. Each
+    property gets two repairs before it is dropped. The framework makes NO LLM
+    call: **you correct the Solidity** and call `apply_invariant_repairs`. Writes
+    invariant-repair-tasks.json. Reads invariant-suite.json.
+    """
+    from audit_core.phases.p5_dynamic_analysis.invariant_repairs import (
+        TASKS_FILE,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_repairs import (
+        prepare_invariant_repairs as _prepare,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import public_members
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    suite = _upstream(o, "p5_dynamic_analysis", "invariant-suite.json")
+    result = _prepare(
+        p5, public_members=public_members(r, str(suite.get("targetType") or "")))
+    return await _write_and_return(p5 / TASKS_FILE, result, ctx)
+
+
+@mcp.tool()
+async def apply_invariant_repairs(
+    repo: str,
+    proposals: list,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5B — write your corrected invariant expressions back (apply step).
+
+    *proposals* is a list of `{"invariantId": "INV-004", "expression": "..."}`.
+    Each correction replaces the expression in the invariants.json or
+    untested-invariants.json record it came from. Run invariant_suite afterwards
+    to compile it. An empty expression with `notes` drops the property with your
+    reason. A correction equal to one solc already rejected is refused and does
+    not use up a repair.
+    """
+    from audit_core.phases.p5_dynamic_analysis.invariant_repairs import (
+        APPLY_FILE,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_repairs import (
+        apply_invariant_repairs as _apply,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    require_apply_input("apply_invariant_repairs", o)
+    result = _apply(o, proposals)
+    return await _write_and_return(o / "p5_dynamic_analysis" / APPLY_FILE, result, ctx)
+
+
+@mcp.tool()
+async def attribution(
+    runs: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Which tools and lanes earned their place, over completed audits.
+
+    Traces every rated finding of a completed audit back to the review lanes that
+    recorded it and the scanners that had flagged within 5 lines, and compares each
+    scanner with chance: `lift` near 1 means its hits say nothing about where the
+    findings are. `zeroYield` and `belowChance` are the candidates for leaving the
+    default sweep; `silent` tools never fired and are not candidates.
+
+    `detectors` weighs each detector by the same comparison. Set the environment
+    variable AUDIT_CORE_HISTORY to the written file and triage orders the hits of one
+    severity by it, if `heldOut.usable` says that this was better on held-out audits.
+
+    `runs` is one or more comma-separated audit-output directories, or folders to
+    search for them.
+    """
+    from audit_core.attribution import run_attribution
+
+    roots = [Path(p.strip()).expanduser().resolve() for p in runs.split(",") if p.strip()]
+    missing = [str(p) for p in roots if not p.is_dir()]
+    if missing or not roots:
+        raise ValueError(f"not a directory: {', '.join(missing) or '(none given)'}")
+    out = Path(output_dir).expanduser().resolve() if output_dir else roots[0]
+    return await _write_and_return(out / "attribution.json", run_attribution(roots), ctx)
+
+
+@mcp.tool()
 async def bugbench(
     ground_truth: str,
     runs: str,
     targets: str = "",
     output_dir: str | None = None,
+    probability_field: str = "",
+    thresholds: str = "0.3,0.5,0.7",
     ctx: Context | None = None,
 ) -> dict:
     """Score completed runs against a corpus of REAL labelled bugs.
@@ -4622,6 +4767,11 @@ async def bugbench(
 
     `ground_truth` is a directory of <target>.json files; `runs` is a directory
     holding one audit-output tree per target, named after the target.
+
+    `probability_field` (a dotted path such as `jev.probability`) adds a
+    threshold sweep: the same scores for the findings a filter at each of
+    `thresholds` would keep, so a probability is measured before it is
+    trusted. Findings without the field are unscored, never dropped.
     """
     from audit_core.bugbench import run_bugbench
 
@@ -4632,8 +4782,111 @@ async def bugbench(
         wanted = {t.strip() for t in targets.split(",") if t.strip()}
         run_map = {k: v for k, v in run_map.items() if k in wanted}
     out = Path(output_dir).expanduser().resolve() if output_dir else runs_root
-    result = run_bugbench(gt, run_map)
+    taus = tuple(float(t) for t in (thresholds or "").split(",") if t.strip())
+    result = run_bugbench(gt, run_map, probability_field=probability_field or None,
+                          thresholds=taus or (0.3, 0.5, 0.7))
     return await _write_and_return(out / "bugbench.json", result, ctx)
+
+
+@mcp.tool()
+async def runner_doctor(online: bool = False, ctx: Context | None = None) -> dict:
+    """Check that this server can audit offline and contains a hostile target.
+
+    Unlike `tools_report`, which asks whether binaries start, this compiles,
+    analyses and proves a small project, and tries to break out of the sandbox.
+    `online` leaves out the check that nothing is reachable, for a server that
+    is not the pod.
+    """
+    from audit_core.runner_doctor import run_runner_doctor
+
+    return await asyncio.to_thread(run_runner_doctor, offline=not online)
+
+
+@mcp.tool()
+async def reviewer_cards(
+    repo: str,
+    output_dir: str | None = None,
+    engagement: str = "",
+    ctx: Context | None = None,
+) -> dict:
+    """Findings that need a person's sign-off, as cards for Modulo's Reviewer Inbox.
+
+    One card per triaged finding rated Medium or above, or undetermined: the
+    proposed severity, whether its proof passed the gate, what is still open, and
+    a digest of the records it was made from. Call again before a decision is
+    accepted: a changed `artifact.sha256` means the reviewer saw something else.
+    Writes reviewer-cards.json.
+    """
+    from audit_core.reviewer_cards import ARTIFACT, run_reviewer_cards
+
+    r, o = _resolve(repo, output_dir)
+    try:
+        result = run_reviewer_cards(o, engagement=engagement or r.name)
+    except (OSError, ValueError) as exc:
+        return {"error": str(exc)}
+    return await _write_and_return(o / ARTIFACT, result, ctx)
+
+
+@mcp.tool()
+async def token_usage(
+    output_dir: str,
+    transcripts: str,
+    since: str = "",
+    until: str = "",
+    ctx: Context | None = None,
+) -> dict:
+    """Sum the tokens an audit spent, from Claude Code transcripts.
+
+    `transcripts` is a comma-separated list of session .jsonl files (their
+    subagents are included) or folders. `since` and `until` are ISO-8601 UTC
+    times, for a session that did more than the audit. Only counts are read, no
+    message text. Writes token-usage.json, which `release_benchmark` uses for
+    the tokens per verified finding.
+    """
+    from audit_core.token_usage import ARTIFACT, run_token_usage
+
+    paths = [Path(t.strip()).expanduser().resolve()
+             for t in transcripts.split(",") if t.strip()]
+    missing = [str(p) for p in paths if not p.exists()]
+    if missing or not paths:
+        return {"error": f"no such transcript: {', '.join(missing) or '(none given)'}"}
+    out = Path(output_dir).expanduser().resolve()
+    return await _write_and_return(
+        out / ARTIFACT, run_token_usage(paths, since=since, until=until), ctx)
+
+
+@mcp.tool()
+async def release_benchmark(
+    ground_truth: str,
+    runs: str,
+    release: str,
+    surface: str = "report",
+    history: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Recall, precision and tokens per verified finding of a release.
+
+    Scores completed runs against labelled bugs and compares with the last
+    release in `history`, on the targets both ran. `surface` is `report` (the
+    triaged findings of an audit) or `scan` (detector output, no model). Numbers
+    that were not measured are null, never 0. Recording a release is left to the
+    CLI (`release-benchmark --record`). Writes release-benchmark.json.
+    """
+    from audit_core.release_benchmark import load_history, run_release_benchmark
+
+    gt, root = (Path(p).expanduser().resolve() for p in (ground_truth, runs))
+    if not gt.is_dir() or not root.is_dir():
+        return {"error": f"not a directory: {gt if not gt.is_dir() else root}"}
+    try:
+        held = load_history(Path(history).expanduser().resolve()) if history else []
+        result = run_release_benchmark(
+            gt, {p.name: p for p in sorted(root.iterdir()) if p.is_dir()},
+            release=release, surface=surface, history=held)
+    except (OSError, ValueError) as exc:
+        return {"error": str(exc)}
+    out = Path(output_dir).expanduser().resolve() if output_dir else root
+    return await _write_and_return(out / "release-benchmark.json", result, ctx)
 
 
 @mcp.tool()
@@ -4647,11 +4900,11 @@ async def metamorphic(
     skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 5B.6 — Metamorphic relations (split / order / replay).
+    """Phase 5B.6 — Metamorphic relations (split / order / replay / accrual).
 
     A second oracle that needs no property stated in advance: transform the input
     sequence in a way that should not change the outcome, and assert it doesn't.
-    Three relations, each with its own enforced structural precondition:
+    Four relations, each with its own enforced structural precondition:
 
     * **split-equivalence** — one op of size N must credit the same as N ops of
       size 1. Catches rounding that favours one path, per-call fee math, and
@@ -4668,8 +4921,12 @@ async def metamorphic(
       state-machine-analysis.json) must leave the ledger where one call left it.
       Catches double-claim / double-spend / a message id processed twice.
       Refused on toggles, admin-gated ops, and sites with no readable ledger.
+    * **accrual-order** — an accrual anyone may call (`accrue()`, `updatePool()`)
+      must leave every account the same whether it runs just before an op or just
+      after it. Catches an op that changes a balance or a total before the accrual
+      computed from it. Refused on an admin-gated accrual.
 
-    `relations` is an optional comma-separated subset (default: all three).
+    `relations` is an optional comma-separated subset (default: all).
 
     **`enable` defaults to False.** No relation's false-positive rate has been
     measured by execution across the corpus, and a relation that fires on correct
@@ -4805,6 +5062,10 @@ async def reference_differential(
     favours (through rounding_scan's own caller-favourable rule); each diverging
     input is emitted as a p6 PoC seed. Until the reference is authored the lane
     reports `scaffolded`, which means NOTHING was compared — not "no divergence".
+
+    Math libraries need no reference from you. An `internal` `sqrt`, `mulDiv` or
+    `log2`, and the operations of a decimal float type, are run on fixed inputs
+    against exact arithmetic; read `libraries[].problems`.
     Writes p5_dynamic_analysis/reference-differential.json. (#3371)
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
@@ -5036,6 +5297,7 @@ async def derive_invariants(
         writes_by_function=writes,
         sample_provenance=supply.to_dict(),
         changed_surface=changed,
+        output_dir=p5,
     )
     return await _write_and_return(
         p5 / "invariant-derivation.json",
@@ -5641,6 +5903,7 @@ async def invariant_kill_rate(
             o, "p5_dynamic_analysis", "invariant-discharge.json") or None,
         max_mutants=max_mutants,
         skip_tools=skip_tools,
+        output_dir=p5,
     )
     return await _write_and_return(
         p5 / "invariant-kill-rate.json",
@@ -5820,9 +6083,14 @@ async def test_results(
         scope=scope or None,
         skip_tools=skip_tools,
     )
+    from audit_core.dyn_dedupe import same_observation_hints
+
+    # Merge hints go on the document as written (#3767); a no-op without the key.
     return await _write_and_return(
         p5 / "test-results.json",
-        preserve_sibling_summaries(prior_results, result.to_dict()), ctx)
+        same_observation_hints(
+            preserve_sibling_summaries(prior_results, result.to_dict()), output_dir=p5),
+        ctx)
 
 
 # ── Phase 6 Tools ──────────────────────────────────────────────────────
@@ -5905,6 +6173,8 @@ async def exploit_validation(
     result = run_semi_automated_validation(
         r, ep, tm, scope, output_dir=p6, skip_tools=skip_tools,
         review_candidates=rc,
+        actors=_upstream(o, "p1_fingerprinting", "actors.json"),
+        economics=_upstream(o, "p6_exploit_development", "economic-modeling.json"),
     )
     return await _write_and_return(p6 / "exploit-validation.json", result.to_dict(), ctx)
 
@@ -5940,6 +6210,7 @@ async def validated_findings(
 @mcp.tool()
 async def economic_modeling(
     repo: str,
+    attacker_capital: str | None = None,
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -5956,6 +6227,10 @@ async def economic_modeling(
 
     Writes economic-modeling.json and scaffolds ERC harnesses and radCAD script.
     Requires exploit-prep.json, value-flow.json, fingerprint.json, threat-model.json, scope.json.
+
+    attacker_capital declares what the attacker is assumed to hold, as raw units
+    or Solidity literals: "10 ether, 0x<token>=5000e6". exploit_validation rejects
+    a PoC that deals itself more. It is kept across re-runs until set again.
     """
     from audit_core.phases.p6_exploit_development.economic_modeling import (
         run_economic_modeling,
@@ -5968,7 +6243,8 @@ async def economic_modeling(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
-    result = run_economic_modeling(r, ep, vf, fp, tm, scope, output_dir=p6)
+    result = run_economic_modeling(
+        r, ep, vf, fp, tm, scope, output_dir=p6, attacker_capital=attacker_capital)
     return await _write_and_return(p6 / "economic-modeling.json", result.to_dict(), ctx)
 
 
@@ -6060,7 +6336,7 @@ async def exploit_frontier(
     # A PoC-proven single-step finding is on the exploit frontier too. (#3546)
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
     result = run_exploit_frontier(
-        chains or None, ledger or None, validated or None)
+        chains or None, ledger or None, validated or None, audit_dir=o)
     return await _write_and_return(
         p7 / "exploit-frontier.json",
         _stamped("exploit_frontier", o, result.to_dict()), ctx)
@@ -6073,7 +6349,7 @@ async def economic_optimum(
     capital_budget_usd: float = 1_000_000.0,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 7D — Optimal attack portfolio under a capital budget, via clingo.
+    """Phase 7D — Optimal attack portfolio under a capital budget, via Logos.
 
     **Ranking, so it runs in p7.** Severity is impact × likelihood, and
     profitability IS likelihood for a rational attacker, so a portfolio ranking
@@ -6089,7 +6365,7 @@ async def economic_optimum(
     the knapsack: pick the subset of positive-margin attacks that maximises total
     net profit subject to the attacker's capital budget — flash-loanable attacks
     exempt from the constraint (their principal is borrowed within the tx). Reads
-    profitability-ledger.json. No-ops with a skippedReason when clingo is absent.
+    profitability-ledger.json. No-ops with a skippedReason when Logos is absent.
     Writes p7_severity_triage/economic-optimum.json -- the output directory
     followed the tool when #3546 moved it to p7. Reads p6's ledger, which is
     the point: rank in p7 on what p6 measured. (#3548, #2012)
@@ -6198,7 +6474,8 @@ async def prepare_author_fields(
     p6 = o / "p6_exploit_development"
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
     test_results = _upstream(o, "p5_dynamic_analysis", "test-results.json")
-    result = prepare_author_field_tasks(validated, test_results, output_dir=p6)
+    result = prepare_author_field_tasks(
+        validated, test_results, output_dir=p6, repo=r)
     return await _write_and_return(p6 / "author-field-tasks.json", result, ctx)
 
 
@@ -6233,7 +6510,7 @@ async def apply_author_field_proposals(
 
     r, o = _resolve(repo, output_dir)
     p6 = o / "p6_exploit_development"
-    validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    validated = require_apply_input("apply_author_field_proposals", o)
     result = _apply(validated, proposals, replace=replace, output_dir=p6)
     return await _write_and_return(
         p6 / "author-field-proposals.json", result["apply"], ctx
@@ -6274,6 +6551,9 @@ async def prepare_finding_proposals(
         prep, workspace, max_tasks=max_tasks, output_dir=p4,
         # Validate the anchors this step inherits. (#3521)
         scope=_upstream(o, "p0_scoping", "scope.json"),
+        # Read only by the typed pre-score, which is off without a key. (#3916)
+        repo=r,
+        threat_model=_upstream(o, "p2_threat_modeling", "threat-model.json"),
     )
     return await _write_and_return(p4 / "finding-proposal-tasks.json", result, ctx)
 
@@ -6309,7 +6589,9 @@ async def apply_finding_proposals(
 
     r, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
-    result = _apply_fp(proposals, output_dir=p4)
+    require_apply_input("apply_finding_proposals", o)
+    # *repo* feeds only the typed "same bug?" dedup, off without a key. (#3918)
+    result = _apply_fp(proposals, output_dir=p4, repo=r)
     return await _write_and_return(
         p4 / "finding-proposals-applied.json", result, ctx
     )
@@ -6345,6 +6627,7 @@ async def prepare_invariant_expressions(
     target = str(fingerprint.get("primaryContract") or "")
     result = prepare_invariant_expression_tasks(
         invariants, public_members=list(public_members(r, target)), output_dir=p2,
+        repo=r,
     )
     return await _write_and_return(
         p2 / "invariant-expression-tasks.json", result, ctx
@@ -6382,10 +6665,10 @@ async def apply_invariant_expressions(
     )
 
     r, o = _resolve(repo, output_dir)
+    invariants = require_apply_input("apply_invariant_expressions", o)
     if (gated := _gate_phase("invariant_expressions_apply", o)) is not None:
         return gated
     p2 = o / "p2_threat_modeling"
-    invariants = _upstream(o, "p2_threat_modeling", "invariants.json")
     result = _apply_ie(invariants, proposals, replace=replace, output_dir=p2)
     return await _write_and_return(
         p2 / "invariant-expression-apply.json", result, ctx
@@ -6428,6 +6711,8 @@ async def prepare_untested_invariant_expressions(
     target = target_type or str(fingerprint.get("primaryContract") or "")
     result = prepare_untested_invariant_expression_tasks(
         untested, public_members=list(public_members(r, target)), output_dir=p4,
+        # Read only by the typed 2.30 triage, off without a key. (#3919)
+        repo=r,
     )
     return await _write_and_return(p4 / TASKS_FILE, result, ctx)
 
@@ -6462,6 +6747,7 @@ async def apply_untested_invariant_expressions(
 
     _, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
+    require_apply_input("apply_untested_invariant_expressions", o)
     result = _apply_uie(p4, proposals, replace=replace)
     return await _write_and_return(p4 / APPLY_FILE, result, ctx)
 
@@ -6501,7 +6787,8 @@ async def prepare_severity_decisions(
         ((scope or {}).get("engagement") or {}).get("platform")
         or (scope or {}).get("platform") or "").strip().lower()
     result = prepare_severity_decision_tasks(
-        sp, sc, triaged_findings=tf or None, platform=platform, output_dir=p7)
+        sp, sc, triaged_findings=tf or None, platform=platform, output_dir=p7,
+        repo=r)
     return await _write_and_return(p7 / "severity-decision-tasks.json", result, ctx)
 
 
@@ -6528,10 +6815,10 @@ async def apply_severity_decisions(
     )
 
     r, o = _resolve(repo, output_dir)
+    triaged = require_apply_input("apply_severity_decisions", o)
     if (gated := _gate_phase("severity_decisions_apply", o)) is not None:
         return gated
     p7 = o / "p7_severity_triage"
-    triaged = _upstream(o, "p7_severity_triage", "triaged-findings.json")
     try:
         result = _apply_sd(triaged, proposals, output_dir=p7)
     except ValueError as exc:
@@ -6609,7 +6896,7 @@ async def apply_report_writeups(
             return {"error": f"could not read proposals_path {path}: {exc}"}
     if proposals is None:
         return {"error": "pass proposals (inline) or proposals_path (a file)"}
-    report = _upstream(o, "p8_reporting", "report.json")
+    report = require_apply_input("apply_report_writeups", o)
     result = _apply_rw(report, proposals, output_dir=p8, repo=r)
     return await _write_and_return(
         p8 / "report-writeups-applied.json", result["apply"], ctx
@@ -6668,6 +6955,7 @@ async def apply_rootcause_verdicts(
 
     r, o = _resolve(repo, output_dir)
     p9 = o / "p9_remediation"
+    require_apply_input("apply_rootcause_verdicts", o)
     result = _apply_rcv(proposals, output_dir=p9)
     return await _write_and_return(p9 / "rootcause-verdicts.json", result, ctx)
 
@@ -6704,7 +6992,7 @@ async def prepare_refutations(
     tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     lc = _upstream(o, "p4_manual_review", "lane-convergence.json")
     result = prepare_refutation_tasks(
-        vf, tf, tr, lane_convergence=lc, output_dir=p6)
+        vf, tf, tr, lane_convergence=lc, output_dir=p6, repo=r)
     return await _write_and_return(p6 / "refutation-tasks.json", result, ctx)
 
 
@@ -6731,6 +7019,7 @@ async def apply_refutations(
 
     r, o = _resolve(repo, output_dir)
     p6 = o / "p6_exploit_development"
+    require_apply_input("apply_refutations", o)
     result = apply_refutation_verdicts(proposals, output_dir=p6)
     return await _write_and_return(p6 / "refutations.json", result, ctx)
 
@@ -6740,6 +7029,7 @@ async def exploit_chains(
     repo: str,
     output_dir: str | None = None,
     framework: str = "foundry",
+    skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 6.7 — Chained / multi-step exploit construction.
@@ -6777,6 +7067,7 @@ async def exploit_chains(
         # The target tree is what makes an edge falsifiable: without it every
         # atom is a word out of auditor prose. (#3693)
         repo=r, scope=_upstream(o, "p0_scoping", "scope.json"),
+        skip_tools=skip_tools,
     )
     return await _write_and_return(p6 / "exploit-chains.json", result, ctx)
 
@@ -6786,6 +7077,7 @@ async def optimal_exploit_chains(
     repo: str,
     output_dir: str | None = None,
     max_steps: int = 6,
+    skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 6.7 — Impact-optimal exploit-chain composition via clingo ASP.
@@ -6809,7 +7101,10 @@ async def optimal_exploit_chains(
     result = run_optimal_exploit_chains(
         validated or None, candidates=candidates or None, max_steps=max_steps,
         # Typed atoms come from the target's own identifiers (#3694, #3697).
-        repo=r, scope=_upstream(o, "p0_scoping", "scope.json"))
+        repo=r, scope=_upstream(o, "p0_scoping", "scope.json"),
+        # Passed so this lane can reuse p3's slither capture and resolve the
+        # PoCs it executes; it was left out, unlike the heuristic lane. (#3696)
+        output_dir=o, skip_tools=skip_tools)
     return await _write_and_return(
         p6 / "optimal-exploit-chains.json", result.to_dict(), ctx)
 
@@ -6824,20 +7119,56 @@ async def pack_bridge(
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Findings bridge — normalise a pack's findings.json into validated-findings.json.
+    """Findings bridge: route a non-EVM pack's findings.json into the engine.
 
-    Reads ``<out>/<pack>/findings.json`` (the flat Finding records a non-EVM pack
-    emits) and writes a ``validated-findings.json`` the p7 severity-prep consumes,
-    so pack findings flow through the reused p7 → p10 pipeline. Preserves pack and
-    detector provenance and maps severity/confidence/category/taxonomy title.
+    Static hits become p4 findings and p6 **candidates**, never validated
+    findings. One reaches validated-findings.json only with a verified execution
+    receipt (`pack_verify`) or a schema-checked `nonExploit` carve-out
+    (`informational` | `qa_gas` | `trusted_admin_design`). Preserves pack and
+    detector provenance and the pack's own severity.
     """
-    from audit_core.pack_bridge import bridge_findings
+    from audit_core.pack_bridge import route_findings
 
-    _, o = _resolve(repo, output_dir)
-    findings_json = _upstream(o, pack, "findings.json")
-    payload = bridge_findings(findings_json, pack=pack)
-    vf_path = o / "p6_exploit_development" / "validated-findings.json"
-    return await _write_and_return(vf_path, payload, ctx)
+    r, o = _resolve(repo, output_dir)
+    return route_findings(
+        _upstream(o, pack, "findings.json"), pack=pack, output_dir=o, program=r)
+
+
+@mcp.tool()
+async def pack_verify(
+    pack: str,
+    repo: str,
+    finding_id: str,
+    poc: str,
+    test: str,
+    runner: str = "dynamic",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Run one pack finding's PoC and record its execution receipt.
+
+    *poc* is the PoC source inside the program tree, *test* its exact test name
+    and *runner* `dynamic` (`<pack>-dynamic`) or `prove` (`<pack>-prove`). A
+    passing run writes a receipt binding the finding, the PoC source and the
+    captured output by hash, then re-bridges, which is what promotes the finding
+    to validated-findings.json. A failing run writes no receipt.
+    """
+    from audit_core.pack_bridge import finding_by_id, route_findings
+    from audit_core.pack_receipt import run_poc
+
+    r, o = _resolve(repo, output_dir)
+    findings = _upstream(o, pack, "findings.json")
+    raw = finding_by_id(findings, pack, finding_id)
+    if raw is None:
+        return {"error": f"no finding '{finding_id}' in {pack}/findings.json"}
+    path = Path(poc) if Path(poc).is_absolute() else r / poc
+    try:
+        result = run_poc(pack, r, raw, finding_id=finding_id, test=test, poc=path,
+                         output_dir=o, kind=runner)
+    except ImportError as exc:
+        return {"ok": False, "skippedReason": str(exc)}
+    route_findings(findings, pack=pack, output_dir=o, program=r)
+    return result
 
 
 def _finding_dicts(artefact: dict | None) -> list[dict]:
@@ -7312,7 +7643,7 @@ async def autofix_patch(
     p9 = o / "p9_remediation"
     report = _upstream(o, "p8_reporting", "report.json")
     result = run_autofix_patch(
-        report or None, gather_sources(r), skip_tools=skip_tools)
+        report or None, gather_sources(r), skip_tools=skip_tools, decisions_dir=p9)
     return await _write_and_return(
         p9 / "autofix-patch.json",
         _stamped("autofix_patch", o, result.to_dict()), ctx)
@@ -7635,7 +7966,7 @@ async def exploit_monitor(
         run_exploit_monitors,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p10 = o / "p10_monitoring"
     chains = _upstream(o, "p6_exploit_development", "exploit-chains.json")
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
@@ -7643,6 +7974,7 @@ async def exploit_monitor(
     result = run_exploit_monitors(
         chains or None, validated or None,
         existing=existing or None, severity=severity,
+        repo=r, jev_output_dir=p10,
     )
     return await _write_and_return(
         p10 / "monitor-patterns.json",
@@ -7712,13 +8044,14 @@ async def monitor_placement(
         run_monitor_placement,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p10 = o / "p10_monitoring"
     vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
     monitoring = _upstream(o, "p10_monitoring", "monitoring.json")
     patterns = _upstream(o, "p10_monitoring", "monitor-patterns.json")
     result = run_monitor_placement(
-        vf or None, monitoring or None, patterns or None, budget=budget)
+        vf or None, monitoring or None, patterns or None, budget=budget,
+        repo=r, jev_output_dir=p10)
     return await _write_and_return(
         p10 / "monitor-placement.json",
         _stamped("monitor_placement", o, result.to_dict()), ctx)
@@ -7736,10 +8069,16 @@ async def monitor_finalize(
     re_audit_workflow: dict | None = None,
     re_audit_scope: str = "",
     last_diff_reviewed: str = "",
+    submissions: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 10C — Populate ownership, incident response, bug bounty, thresholds → monitoring.json."""
+    """Phase 10C — Populate ownership, incident response, bug bounty, thresholds → monitoring.json.
+
+    ``submissions`` is a JSON file of bounty submissions to rank against the
+    report's findings for duplicates (needs TYPESAFE_API_KEY).
+    """
     from audit_core.phases.p10_monitoring.manual_monitoring import (
+        monitor_finalize_jev_inputs,
         run_manual_monitoring,
     )
 
@@ -7757,6 +8096,7 @@ async def monitor_finalize(
         re_audit_scope=re_audit_scope,
         last_diff_reviewed=last_diff_reviewed,
         output_dir=p10,
+        **monitor_finalize_jev_inputs(o, submissions),
     )
     return await _write_and_return(p10 / "monitoring.json", result.to_dict(), ctx)
 
@@ -7814,11 +8154,22 @@ async def reaudit_delta(
 
     ``baseline`` is a findings/report JSON file or a directory; ``current``
     defaults to the output dir. When ``since`` is given, the changed ``.sol``
-    files (and their caller closure) record what the incremental run covered.
+    files (and their caller closure) record what the incremental run covered, and
+    ``flows`` lists attacker-chosen values that newly reach state. With an earlier
+    audit directory as ``baseline``, ``invariants`` lists the properties that held
+    then and fail now.
+    ``trigger.commands`` is what to run next: nothing, a `/review-diff` and
+    `/audit --mode pr-diff` over pinned commits, or a full `/audit`.
     """
     from audit_core.gitdiff import UnresolvableRef, changed_files
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.reaudit_delta import run_reaudit_delta
+    from audit_core.reaudit_delta import (
+        behaviour_delta,
+        reaudit_jev_inputs,
+        run_reaudit_delta,
+        scope_in_scope,
+    )
+    from audit_core.reaudit_trigger import attach_trigger
 
     r, o = _resolve(repo, output_dir)
     baseline_findings = _load_findings(Path(baseline).resolve())
@@ -7826,15 +8177,15 @@ async def reaudit_delta(
     current_findings = _load_findings(current_src)
 
     changed: list[str] = []
+    all_changed: list[str] = []
     sources: dict[str, str] | None = None
     if since:
         # A bad ref is an error, not "nothing changed". (#2904)
         try:
-            changed = [
-                p for p in changed_files(r, since, until) if p.endswith(".sol")
-            ]
+            all_changed = changed_files(r, since, until)
         except UnresolvableRef as exc:
             return {"error": f"since: {exc}"}
+        changed = [p for p in all_changed if p.endswith(".sol")]
         sources = dict(gather_sources(r))
 
     artefact = run_reaudit_delta(
@@ -7843,7 +8194,12 @@ async def reaudit_delta(
         baseline_ref=since or str(baseline or ""),
         changed_files=changed,
         sources=sources,
+        # Without the engagement's scope no change is provably a no-op. (#3909)
+        in_scope=scope_in_scope(_load_json_file(o / "p0_scoping" / "scope.json")),
+        **reaudit_jev_inputs(r, o, since, until, changed),
     )
+    artefact.update(behaviour_delta(r, since, Path(baseline).resolve(), o, sources))
+    attach_trigger(artefact, r, since, until, all_changed)
     out_path = o / "p10_monitoring" / "reaudit-delta.json"
     return await _write_and_return(out_path, artefact, ctx)
 
@@ -8161,6 +8517,19 @@ def read_artifact(artifact: str) -> str:
 
 
 # ── External MCP Servers ────────────────────────────────────────────────
+
+#: Keyed external APIs audit-core calls from its own code, not MCP servers, so
+#: they are not in ``list_external_servers`` (which lists servers to connect).
+#: ``check_external_server_env`` reads them so ``/doctor`` can say whether the
+#: key is set. The typed-decision model sends target source to TypeSafe and is
+#: off until its key is set. (#3865)
+_EXTERNAL_KEYED_APIS: list[dict] = [
+    {
+        "name": "jev",
+        "envVars": ["TYPESAFE_API_KEY"],
+        "description": "TypeSafe Jev typed-decision model (audit_core.jev).",
+    },
+]
 
 _EXTERNAL_SERVERS: list[dict] = [
     # Tier 1
@@ -8969,17 +9338,19 @@ def check_external_server_env(name: str | None = None) -> dict:
     """Check which external MCP servers have their required env vars set.
 
     Returns readiness status for each server. Pass a server name to check
-    only that server, or omit to check all.
+    only that server, or omit to check all. Also covers the keyed external
+    APIs audit-core calls itself (``jev``), which are not MCP servers.
     """
     import os
 
     results: dict[str, dict] = {}
-    servers = _EXTERNAL_SERVERS
+    known = _EXTERNAL_SERVERS + _EXTERNAL_KEYED_APIS
+    servers = known
     if name:
-        servers = [s for s in _EXTERNAL_SERVERS if s["name"] == name]
+        servers = [s for s in known if s["name"] == name]
         if not servers:
             return {"error": f"unknown server: {name}",
-                    "available": [s["name"] for s in _EXTERNAL_SERVERS]}
+                    "available": [s["name"] for s in known]}
 
     for srv in servers:
         env_vars = srv["envVars"]
@@ -9039,6 +9410,31 @@ def tools_report(
 # and notifies the client; ``--phase`` / AUDIT_CORE_MCP_PHASES do it at startup.
 
 
+@mcp.tool(name="engagement_mode")
+def set_mode(
+    repo: str, mode: str = "", base: str = "", head: str = "",
+    output_dir: str | None = None,
+) -> dict:
+    """Record what kind of engagement this is: ``formal``, ``bounty`` or ``pr-diff``.
+
+    Call it once, before the first tool. ``bounty`` (a contest target) waives
+    engagement_terms, intake, sbom, effort_estimate, disclosure and all of p10.
+    ``pr-diff`` waives the same and scope_signoff, and needs *base*, the revision
+    the diff is against. ``formal`` waives nothing and is the default. With no
+    *mode*, returns the recorded one. The waivers show as AUTO_NA in
+    ``phase_status``, so do not record them by hand.
+    """
+    from audit_core.phase_closure import engagement_mode, set_engagement_mode
+
+    _r, o = _resolve(repo, output_dir)
+    if not mode:
+        return engagement_mode(o)
+    try:
+        return set_engagement_mode(o, mode, base=base, head=head, via="mcp")
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
 @mcp.tool()
 def phase_status(repo: str, output_dir: str | None = None, phase: str = "") -> dict:
     """What each pipeline phase still has open before the next one may run.
@@ -9053,11 +9449,19 @@ def phase_status(repo: str, output_dir: str | None = None, phase: str = "") -> d
     tools that ran, wrote an artefact and decided nothing (an empty fact base, a
     campaign whose tests aborted before comparing). They are accounted for and
     do not block, but a phase closing with a high count did less than its tool
-    tally suggests. ``specialists`` reports the same question for the phase's
+    tally suggests. ``states`` is the whole reconciliation, computed here so that
+    nobody has to write it: RAN, AUTO_NA (the engagement mode or an existing
+    artifact rules the tool out, reason in ``autoNa``), SKIPPED_MISSING_BINARY,
+    WAIVED and OPEN. Act on OPEN only. ``specialists`` reports the same question for the phase's
     fan-out: which of its specialist lanes were dispatched, which the lead ran
     itself, and which are unaccounted.
     """
-    from audit_core.phase_closure import closure, gate_enabled, ledger_path
+    from audit_core.phase_closure import (
+        closure,
+        engagement_mode,
+        gate_enabled,
+        ledger_path,
+    )
 
     _r, o = _resolve(repo, output_dir)
     reports = [r.to_dict() for r in closure(o)]
@@ -9067,6 +9471,7 @@ def phase_status(repo: str, output_dir: str | None = None, phase: str = "") -> d
             return {"error": f"unknown phase: {phase}"}
     return {
         "gateEnabled": gate_enabled(),
+        "mode": engagement_mode(o)["name"],
         "ledger": str(ledger_path(o)),
         "phases": reports,
     }
@@ -9384,7 +9789,7 @@ async def set_phase(
     previous = sorted(prev_groups) if prev_groups else None
     _active_groups_by_session[key] = requested
     # The listing becomes the UNION of every session's phase, not this caller's.
-    # `tools/list` is served from a single registry FastMCP does not partition
+    # `tools/list` is served from a single registry MCPServer does not partition
     # per session, and assigning `requested` here made it last-writer-wins: a
     # concurrent phase lead's advertised surface was replaced out from under it.
     # Enforcement stays per-session, so over-advertising costs nothing while
@@ -9399,6 +9804,7 @@ async def set_phase(
     if ctx is not None:
         try:
             await ctx.session.send_tool_list_changed()
+            await ctx.notify_tools_changed()
         except Exception:  # noqa: BLE001 — best-effort; static gating still applied
             pass
     result: dict[str, object] = {
@@ -9476,7 +9882,7 @@ def set_verbosity(mode: str) -> dict:
 # the control tools above) is registered. All gating filters from this snapshot.
 _ALL_TOOLS: dict = dict(mcp._tool_manager._tools)
 _GROUP_MAP: dict[str, str] = mcp_phases.build_group_map(_ALL_TOOLS)
-#: What ``tools/list`` currently advertises. FastMCP serves the listing from one
+#: What ``tools/list`` currently advertises. MCPServer serves the listing from one
 #: ``mcp._tool_manager._tools`` dict it does not partition per session, so this
 #: is unavoidably last-writer-wins. It is a **listing** state and nothing else:
 #: enforcement must never read it (see :func:`_groups_for_session`).
@@ -9505,7 +9911,7 @@ _default_groups: set[str] | None = None
 # non-existent.
 #
 # **What is and is not fixed.** ``tools/list`` is served from a single
-# ``mcp._tool_manager._tools`` dict that FastMCP does not partition per session,
+# ``mcp._tool_manager._tools`` dict that MCPServer does not partition per session,
 # so the *advertised* surface still reflects whichever session called
 # ``set_phase`` last. What is now per-session is **enforcement**: a call is
 # checked against the *calling session's* phase, and a tool that session is
@@ -9516,20 +9922,21 @@ _active_groups_by_session: dict[str, set[str] | None] = {}
 
 
 def _session_key(context: object | None) -> str:
-    """A stable per-connection key, or ``"default"`` outside a session.
+    """What stays the same over the calls of one client, or ``"default"``.
 
-    Identity of the session object is enough: it lives for the connection, and
-    two concurrent agents on this server hold different ones. Falling back to a
-    single default keeps the direct ``mcp.call_tool`` path (tests, in-process
-    callers) behaving exactly as before.
+    Not the session object: the SDK builds one per request. Over stdio the process
+    serves one client, so there is nothing to tell apart, as for a caller in this
+    process. Over HTTP it is the session the server opened for this client. Protocol
+    2026-07-28 has no sessions, so there the client is all there is, and two agents
+    that share a token share their phase. The client comes from the token and never
+    from a header, so no client can name another one's session.
     """
-    if context is None:
-        return "default"
     try:
-        session = context.session  # type: ignore[attr-defined]
-    except Exception:  # noqa: BLE001 — no active request context
+        request = context.request_context.request  # type: ignore[union-attr,attr-defined]
+        client = request.scope[mcp_phases.CLIENT_KEY]
+    except Exception:  # noqa: BLE001 — no HTTP request behind this call
         return "default"
-    return f"s{id(session):x}" if session is not None else "default"
+    return f"{client}/{request.headers.get('mcp-session-id', '')}"
 
 
 def _groups_for_session(key: str) -> set[str] | None:
@@ -9550,7 +9957,7 @@ def _groups_for_session(key: str) -> set[str] | None:
 def _advertised_groups() -> set[str] | None:
     """The groups the shared ``tools/list`` should advertise. (#3473)
 
-    The **union** of every session's phase, not the last writer's. FastMCP does
+    The **union** of every session's phase, not the last writer's. MCPServer does
     not partition ``tools/list`` per session, so `set_phase` used to assign the
     caller's phase to the shared registry outright: a `triage-analyst` subagent
     mid-p3 had its advertised surface replaced by the main session's p2, and the
@@ -9684,7 +10091,9 @@ def _phase_order_gate(name: str, arguments: dict):
     return check_phase_order(name, output_dir)
 
 
-def _record_phase_run(name: str, arguments: dict, result: object = None) -> None:
+def _record_phase_run(
+    name: str, arguments: dict, result: object = None, seconds: float | None = None,
+) -> None:
     """Record a completed tool call in the phase ledger.
 
     Reached only after the tool returned: a call that raises records nothing, so
@@ -9730,9 +10139,26 @@ def _record_phase_run(name: str, arguments: dict, result: object = None) -> None
                 str(u) for u in report.unmet) if report.unmet else ""
     try:
         record_run(output_dir, key, via="mcp", status=status, reason=reason,
-                   undecided=undecided_reason(result))
+                   undecided=undecided_reason(result), seconds=seconds)
     except OSError:
         pass
+
+
+#: Set by the HTTP server: refuses arguments that name files outside its
+#: workspace. ``None`` over stdio, where the caller is the local user. (AUDIT-212)
+argument_check: Callable[[dict], None] | None = None
+
+
+#: Runs the tools while this process serves clients. ``None`` for a caller in the
+#: same process, who gets the tool on their own loop.
+_tool_thread: ToolThread | None = None
+
+#: What must not wait for a tool that is running. These read state, or change what
+#: this session is shown; none runs a phase.
+_ANSWERED_AT_ONCE = frozenset({
+    "phase_status", "list_artifacts", "list_tool_groups", "set_phase", "set_verbosity",
+    "list_external_servers", "check_external_server_env",
+})
 
 
 def _install_gated_call_diagnostic() -> None:
@@ -9753,14 +10179,14 @@ def _install_gated_call_diagnostic() -> None:
     *calling* session's phase, and a tool that session is entitled to is
     dispatched from the ``_ALL_TOOLS`` snapshot even when another session has
     narrowed the shared registry — so a concurrent agent can no longer make a
-    permitted call fail. Only ``tools/list`` remains shared, because FastMCP
+    permitted call fail. Only ``tools/list`` remains shared, because MCPServer
     serves it from one registry dict. (#3301)
     """
     tm = mcp._tool_manager
     if getattr(tm, "_audit_core_gate_diagnostic", False):
         return
 
-    from mcp.server.fastmcp.exceptions import ToolError
+    from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
     original = tm.call_tool
 
@@ -9775,10 +10201,45 @@ def _install_gated_call_diagnostic() -> None:
         context: Context | None = None,
         convert_result: bool = False,
     ):
+        if _tool_thread is None or name in _ANSWERED_AT_ONCE:
+            return await gated_call(name, arguments, context, convert_result)
+        return await _tool_thread.run(
+            lambda: gated_call(name, arguments, context, convert_result))
+
+    async def gated_call(
+        name: str,
+        arguments: dict,
+        context: Context | None,
+        convert_result: bool,
+    ):
+        try:
+            return await checked_call(
+                name, arguments, context or Context(mcp_server=mcp), convert_result)
+        except UnexpectedToolError as exc:
+            # The SDK keeps the text of any other exception from the client. Here that
+            # text is the answer: which path is no repository, which artifact is
+            # missing. A client may already read every file that a tool can name.
+            cause = exc.__cause__
+            logger.warning("tool %s failed", name, exc_info=cause)
+            raise ToolError(f"{exc}: {cause}") from cause
+
+    async def checked_call(
+        name: str,
+        arguments: dict,
+        context: Context,
+        convert_result: bool,
+    ):
         if name not in _ALL_TOOLS:
             # A genuinely unknown tool must keep reading as unknown.
             return await original(
                 name, arguments, context=context, convert_result=convert_result)
+
+        # Before the phase gate, which already reads the caller's output folder.
+        if argument_check is not None:
+            try:
+                argument_check(arguments)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from None
 
         # ── phase-order gate ────────────────────────────────────────────
         # Sequencing, not visibility: `set_phase` narrows what an agent *sees*
@@ -9796,6 +10257,7 @@ def _install_gated_call_diagnostic() -> None:
         from audit_core.phase_closure import reset_decisions
 
         reset_decisions()
+        started = time.monotonic()
 
         # THIS SESSION'S phase decides, and the registry only decides where to
         # dispatch from. The order used to be the other way round -- present in
@@ -9828,7 +10290,7 @@ def _install_gated_call_diagnostic() -> None:
                 result = await _ALL_TOOLS[name].run(
                     arguments, context=context, convert_result=convert_result,
                 )
-            _record_phase_run(name, arguments, result)
+            _record_phase_run(name, arguments, result, time.monotonic() - started)
             return result
         # Not permitted. A tool absent from `_ALL_TOOLS` entirely is not a
         # gating question at all -- hand it back to the original dispatcher so
@@ -9836,7 +10298,7 @@ def _install_gated_call_diagnostic() -> None:
         if name not in _ALL_TOOLS:
             result = await original(
                 name, arguments, context=context, convert_result=convert_result)
-            _record_phase_run(name, arguments, result)
+            _record_phase_run(name, arguments, result, time.monotonic() - started)
             return result
         selectors = " / ".join(f"set_phase({g!r})" for g in _groups_exposing(name))
         active = sorted(groups) if groups else "all"
@@ -9847,7 +10309,7 @@ def _install_gated_call_diagnostic() -> None:
             f"{selectors}, then retry."
         )
 
-    tm.call_tool = call_tool  # type: ignore[method-assign]
+    tm.call_tool = call_tool  # type: ignore[method-assign,assignment]
     tm._audit_core_gate_diagnostic = True  # type: ignore[attr-defined]
 
 
@@ -9857,8 +10319,39 @@ _install_gated_call_diagnostic()
 # ── Entrypoint ─────────────────────────────────────────────────────────
 
 
+def _guard_calls(check: Callable[[dict], None]) -> None:
+    global argument_check
+    argument_check = check
+
+
+def _http_args(args: list[str]) -> list[str]:
+    """*args* without the options :func:`main` reads itself."""
+    rest: list[str] = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg in ("--output-dir", "--phase"):
+            skip = True
+        elif arg not in ("--http", "--terse"):
+            rest.append(arg)
+    return rest
+
+
+@contextlib.contextmanager
+def _tools_off_loop() -> Iterator[None]:
+    """Keep the server answering while a tool runs."""
+    global _tool_thread
+    _tool_thread = ToolThread()
+    try:
+        yield
+    finally:
+        _tool_thread.close()
+        _tool_thread = None
+
+
 def main() -> None:
-    """Run the MCP server (stdio transport)."""
+    """Run the MCP server: over stdio, or with ``--http`` for other services."""
     import os
     import sys
 
@@ -9906,7 +10399,18 @@ def main() -> None:
     _default_groups = _active_groups
     _apply_gating()
 
-    mcp.run()
+    if "--http" in args:
+        import logging
+
+        from audit_core.mcp_http import serve
+
+        logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                            format="%(asctime)s %(levelname)s %(name)s %(message)s")
+        with _tools_off_loop():
+            serve(mcp, _http_args(args), _guard_calls)
+        return
+    with _tools_off_loop():
+        mcp.run()
 
 
 if __name__ == "__main__":

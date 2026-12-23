@@ -161,7 +161,7 @@ def _load_mcp():
     tools = getattr(getattr(mcp, "_tool_manager", None), "_tools", None)
     if not isinstance(tools, dict):
         raise _IntrospectionError(
-            "mcp._tool_manager._tools is not a dict — the FastMCP internals "
+            "mcp._tool_manager._tools is not a dict — the SDK internals "
             "moved; update this script's MCP entry point."
         )
     if not isinstance(_GROUP_MAP, dict):

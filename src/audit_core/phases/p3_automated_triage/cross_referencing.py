@@ -992,6 +992,18 @@ def run_cross_referencing(
         f"{len(existing_dismissed)} dismissed"
     )
 
+    # ── typed-model threat pairings (rows 3.10, 3.11) ───────────────────
+    # Off, `typed` is None and both loops below run as they always have.
+    typed = _typed_threat_pairs(
+        [*existing_confirmed, *existing_suspicious],
+        {"risk_clusters": risk_clusters, "top_risk_contracts": top_risk_contracts,
+         "review_queue": review_queue, "zero_coverage_files": zero_coverage,
+         "custom_rules": rules, "hypotheses": hypotheses, "invariants": invariants_data,
+         "attack_trees": attack_trees, "privilege_matrix": privilege_matrix,
+         "related_exploits": related_exploits},
+        repo, output_dir,
+    )
+
     # ── re-evaluate confirmed leads (enrich reasons) ────────────────────
     enriched_confirmed: list[ConfirmedLead] = []
     for c in existing_confirmed:
@@ -1031,6 +1043,10 @@ def run_cross_referencing(
         if new_parts:
             reason = reason + "; " + "; ".join(new_parts) if reason else "; ".join(new_parts)
 
+        confidence = max(c.confidence, xref.confidence_score())
+        block = c.jev
+        if typed is not None:
+            confidence, block = _typed_xref(c, xref, confidence, typed)
         cluster = c.matchesRiskCluster or xref.risk_cluster
         # ``replace`` rather than a field-by-field rebuild: the explicit form
         # silently dropped ``llmReasoning`` and ``tool`` — data 3.2.1 writes and
@@ -1039,7 +1055,8 @@ def run_cross_referencing(
             c,
             matchesRiskCluster=cluster,
             reason=reason,
-            confidence=max(c.confidence, xref.confidence_score()),
+            confidence=confidence,
+            jev=block,
         ))
 
     # ── build unguarded-write file set from printers ──────────────────
@@ -1071,6 +1088,7 @@ def run_cross_referencing(
                 # Carried, not dropped: 3.2.3 reads the reasoning 3.2.1
                 # attached to the item. (#2755)
                 llmReasoning=s.llmReasoning,
+                jev=s.jev,
             ))
             continue
 
@@ -1083,7 +1101,12 @@ def run_cross_referencing(
         # A style or gas row is never promoted by a FILE-level cross-reference.
         # Only an explicit custom rule or a high-signal detector can lift one,
         # and neither of those is a proximity match. (#3583)
-        if is_style_or_gas(s.detector) and s.detector not in _HIGH_SIGNAL_DETECTORS:
+        # With the typed model on, the recorded style/gas answer (row 3.7)
+        # decides instead of the name, and an unknown leaves the name. (#3777)
+        style = is_style_or_gas(s.detector)
+        if typed is not None:
+            style = _typed_style(s, style)
+        if style and s.detector not in _HIGH_SIGNAL_DETECTORS:
             remaining_suspicious.append(s)
             continue
 
@@ -1113,7 +1136,19 @@ def run_cross_referencing(
                 "near-zero FP rate in DeFi. Warrants manual review"
             )
 
-        if xref.should_promote or in_unguarded or high_signal_reason:
+        confidence = max(s.confidence, xref.confidence_score())
+        block = s.jev
+        promote = bool(xref.should_promote or in_unguarded or high_signal_reason)
+        if typed is not None:
+            confidence, block = _typed_xref(s, xref, confidence, typed)
+            promote = bool(xref.should_promote or in_unguarded or high_signal_reason)
+            if promote and _tp_state(s) == "no":
+                # Promotion needs the cross-reference and the true-positive
+                # answer (row 3.8) to agree. (#3783, #3793)
+                block = {**block, "heldBack": "confirmed"}
+                promote = False
+
+        if promote:
             promo_reason = xref.promotion_reason()
             if high_signal_reason:
                 promo_reason = (
@@ -1138,8 +1173,9 @@ def run_cross_referencing(
                 reason=promo_reason,
                 # Never drop below the upstream confidence — cross-ref evidence
                 # can only raise it. An item with no matching cross-ref must not
-                # have its confidence overwritten to 0.0. (#1042)
-                confidence=max(s.confidence, xref.confidence_score()),
+                # have its confidence overwritten to 0.0. (#1042) With the typed
+                # model on, the combined probability replaces that max (#3799).
+                confidence=confidence,
                 category=s.category,
                 correlationGroup=s.correlationGroup,
                 # Promotion changes the item's *class*, not its provenance: the
@@ -1148,6 +1184,7 @@ def run_cross_referencing(
                 # (#1051, #2755)
                 llmReasoning=s.llmReasoning,
                 tool=s.tool,
+                jev=block,
             ))
             promoted_count += 1
         else:
@@ -1162,7 +1199,8 @@ def run_cross_referencing(
                 reason=reason,
                 # Preserve the upstream confidence; a suspicious item matching
                 # no cross-ref must not silently drop to 0.0. (#1042)
-                confidence=max(s.confidence, xref.confidence_score()),
+                confidence=confidence,
+                jev=block,
             ))
 
     _log(
@@ -1260,6 +1298,81 @@ def run_cross_referencing(
     return result
 
 
+# ── typed-model hooks (rows 3.7, 3.8, 3.10, 3.11; #3715) ────────────────────
+
+
+class _TypedXref:  # mutable builder: one run's pairings
+    """The threat items and the answered pairs, keyed by row identity."""
+
+    __slots__ = ("items", "answers")
+
+    def __init__(self, items: dict, answers: dict) -> None:
+        self.items = items
+        self.answers = answers
+
+
+def _typed_threat_pairs(rows: list, ctx: dict, repo: Path | None,
+                        output_dir: Path | None) -> _TypedXref | None:
+    """Ask row 3.10 for every row, or ``None`` when the model is off."""
+    from audit_core import jev
+
+    if repo is None or not jev.enabled() or not rows:
+        return None
+    from audit_core.phases.p3_automated_triage import jev_p3
+
+    items = jev_p3.threat_items(
+        ctx["risk_clusters"], ctx["hypotheses"], ctx["invariants"] or {},
+        ctx["attack_trees"], ctx["privilege_matrix"])
+    heuristic = []
+    for r in rows:
+        x = cross_reference_item(r.detector, r.file, r.reason, **ctx)
+        heuristic.append({k: getattr(x, k) for k in jev_p3.THREAT_KINDS})
+    answers = jev_p3.ask_threat_pairs(
+        repo, rows, heuristic, items, output_dir=output_dir,
+        desc=jev_p3.descriptions(output_dir))
+    return _TypedXref({it.key: it for it in items},
+                      {id(rows[i]): a for i, a in answers.items()})
+
+
+def _tp_state(row) -> str:
+    from audit_core.jev_questions import recorded_noul_state, true_positive_record
+
+    return recorded_noul_state(true_positive_record(row))
+
+
+def _typed_style(row, heuristic: bool) -> bool:
+    from audit_core.phases.p3_automated_triage.jev_p3 import style_gas_state
+
+    st = style_gas_state(row)
+    return heuristic if st == "unknown" else st == "yes"
+
+
+def _typed_xref(row, xref: CrossRefResult, heuristic_conf: float,
+                typed: _TypedXref) -> tuple[float, dict]:
+    """Apply row 3.10's answers to *xref* and row 3.11's confidence to *row*."""
+    from audit_core.jev_questions import TRUE_POSITIVE_KEY
+    from audit_core.phases.p3_automated_triage import jev_p3
+
+    answers = typed.answers.get(id(row), {})
+    block = dict(row.jev or {})
+    recs = jev_p3.apply_threat_answers(xref, answers, typed.items)
+    if recs:
+        block["threat"] = recs
+    tp = jev_p3.tp_probability(row)
+    conf = jev_p3.xref_confidence(tp, answers.values())
+    if conf is None:
+        return heuristic_conf, block
+    if answers:
+        best = max(answers.values(), key=lambda a: a.probability)
+        rec = best.record(heuristicValue=heuristic_conf, combined=conf)
+    else:
+        rec = {**block[TRUE_POSITIVE_KEY], "heuristicValue": heuristic_conf, "combined": conf}
+    if TRUE_POSITIVE_KEY in block:
+        rec["truePositiveDecision"] = block[TRUE_POSITIVE_KEY]["decisionId"]
+    block["xrefConfidence"] = rec
+    return conf, block
+
+
 # ── internal helpers ───────────────────────────────────────────────────────
 
 _EXTRA_TARGET_FIELDS = ("file", "function", "reason")
@@ -1293,6 +1406,7 @@ def _reconstruct_dismissed(d: dict):
         # Carried forward means *all* of it — dropping ``llmReasoning`` here
         # wiped the reasoning 3.2.1 wrote on every round-trip. (#2755)
         llmReasoning=d.get("llmReasoning", ""),
+        jev=dict(d.get("jev") or {}),
     )
 
 
@@ -1386,8 +1500,32 @@ def cross_ref_custody_with_triage(value_flow: dict, triage: dict) -> list[dict]:
     return results
 
 
+def _lead_threatens(related: list[str], lead: dict) -> bool:
+    """The whole-word test: a related function named in the lead's file or reason."""
+    # Null file / reason / matchesRiskCluster likewise defeat the
+    # defaults and would crash the concatenation / .lower(). (#1847)
+    lead_file = (lead.get("file") or "").lower()
+    lead_reason = (
+        (lead.get("reason") or "") + " " + (lead.get("matchesRiskCluster") or "")
+    ).lower()
+    # Whole-word match so related fn "mint" does not hit "mintable"
+    # (or a file like "Minting.sol"). (#1048)
+    return any(func and (_word_in(func, lead_file) or _word_in(func, lead_reason))
+               for func in related)
+
+
+def invariant_lead_pairs(invariants: dict, triage: dict) -> set[tuple[int, int]]:
+    """``(invariant position, lead index)`` pairs the whole-word test matches."""
+    from audit_core.phases.p3_automated_triage.jev_p3 import all_invariants
+
+    leads = triage.get("confirmedLeads") or []
+    return {(n, j) for n, inv in enumerate(all_invariants(invariants))
+            for j, lead in enumerate(leads)
+            if isinstance(lead, dict) and _lead_threatens(inv.get("related") or [], lead)}
+
+
 def find_invariants_threatened_by_triage(
-    invariants: dict, triage: dict
+    invariants: dict, triage: dict, *, typed=None,
 ) -> list[dict]:
     """Check every invariant (all categories) against confirmed triage leads.
 
@@ -1410,7 +1548,7 @@ def find_invariants_threatened_by_triage(
     confirmed: list[dict] = triage.get("confirmedLeads", [])
 
     results: list[dict] = []
-    for inv in all_invariants:
+    for n, inv in enumerate(all_invariants):
         inv_id = inv.get("id", "")
         description = inv.get("description", "")
         category = inv.get("category", "")
@@ -1418,34 +1556,39 @@ def find_invariants_threatened_by_triage(
         related: list[str] = inv.get("related") or []
 
         threatening: list[dict] = []
-        for lead in confirmed:
-            # Null file / reason / matchesRiskCluster likewise defeat the
-            # defaults and would crash the concatenation / .lower(). (#1847)
-            lead_file = (lead.get("file") or "").lower()
-            lead_reason = (
-                (lead.get("reason") or "") + " " + (lead.get("matchesRiskCluster") or "")
-            ).lower()
-            for func in related:
-                if not func:
-                    continue
-                # Whole-word match so related fn "mint" does not hit "mintable"
-                # (or a file like "Minting.sol"). (#1048)
-                if _word_in(func, lead_file) or _word_in(func, lead_reason):
-                    threatening.append({
-                        "detector": lead.get("detector", ""),
-                        "file": lead.get("file", ""),
-                        "line": lead.get("line", 0),
-                    })
-                    break  # one match per lead is sufficient
+        records: list[dict] = []
+        for j, lead in enumerate(confirmed):
+            hit = _lead_threatens(related, lead)
+            if typed is not None:
+                # Row 3.16: a decided "does this lead threaten this
+                # invariant?" replaces the whole-word test. (#3834)
+                from audit_core.phases.p3_automated_triage.jev_p3 import (
+                    finding_ref,
+                    pair_verdict,
+                )
+
+                a = typed.invariants.get((n, j))
+                if a is not None:
+                    records.append(a.record(lead=finding_ref(lead), heuristicValue=hit))
+                hit = pair_verdict(hit, a)
+            if hit:
+                threatening.append({
+                    "detector": lead.get("detector", ""),
+                    "file": lead.get("file", ""),
+                    "line": lead.get("line", 0),
+                })
 
         if threatening:
-            results.append({
+            entry = {
                 "invariantId": inv_id,
                 "description": description,
                 "category": category,
                 "relatedFunctions": related,
                 "threateningFindings": threatening,
-            })
+            }
+            if records:
+                entry["jev"] = {"threateningFindings": records}
+            results.append(entry)
 
     return results
 
@@ -1472,7 +1615,32 @@ def find_uncovered_risk_clusters(threat_model: dict, triage: dict) -> list[str]:
     ]
 
 
-def score_attack_tree_leaf_coverage(threat_model: dict, triage: dict) -> dict:
+def _leaf_hit(leaf: str, text: str) -> bool:
+    """≥2 distinct significant words of *leaf* in *text*."""
+    significant = {w for w in leaf.lower().split() if len(w) > 4}
+    return sum(1 for w in significant if w in text) >= 2
+
+
+def _lead_text(lead: dict) -> str:
+    return " ".join([
+        lead.get("reason", ""),
+        lead.get("detector", ""),
+        lead.get("matchesRiskCluster", ""),
+        lead.get("category", ""),
+    ]).lower()
+
+
+def leaf_lead_pairs(threat_model: dict, triage: dict) -> set[tuple[int, str, int]]:
+    """``(tree position, leaf goal, lead index)`` pairs whose text overlaps."""
+    from audit_core.phases.p3_automated_triage.jev_p3 import tree_leaves
+
+    leads = triage.get("confirmedLeads") or []
+    return {(t, goal, j) for t, goal in tree_leaves(threat_model)
+            for j, lead in enumerate(leads)
+            if isinstance(lead, dict) and _leaf_hit(goal, _lead_text(lead))}
+
+
+def score_attack_tree_leaf_coverage(threat_model: dict, triage: dict, *, typed=None) -> dict:
     """For each attack tree, count how many leaf nodes have a confirmed finding.
 
     A leaf node is any node in the tree that has no children.  Matching is
@@ -1515,7 +1683,7 @@ def score_attack_tree_leaf_coverage(threat_model: dict, triage: dict) -> dict:
         return leaves
 
     result: dict = {}
-    for tree in attack_trees:
+    for t_pos, tree in enumerate(attack_trees):
         # Key by the tree's id (fall back to protocolType), consistent with
         # match_attack_tree. The AttackTree model has no "name" field, so an
         # index fallback keeps distinct keys if both are somehow blank.
@@ -1525,15 +1693,17 @@ def score_attack_tree_leaf_coverage(threat_model: dict, triage: dict) -> dict:
 
         covered_leaves: list[str] = []
         uncovered_leaves: list[str] = []
+        leaf_records: dict[str, dict] = {}
         for leaf in leaves:
             # Require ≥2 distinct significant words (> 4 chars) to hit — the same
             # threshold match_attack_tree uses.  A single shared word ("price")
             # is too weak to call an attack path "covered"; counting it as
             # covered would drop a genuine blind spot out of uncoveredLeaves,
             # i.e. a blind-spot detector that hides blind spots. (#1847)
-            significant = {w for w in leaf.lower().split() if len(w) > 4}
-            hits = sum(1 for w in significant if w in confirmed_text)
-            if hits >= 2:
+            hit = _leaf_hit(leaf, confirmed_text)
+            if typed is not None:
+                hit = _typed_leaf(typed, t_pos, leaf, len(confirmed), hit, leaf_records)
+            if hit:
                 covered_leaves.append(leaf)
             else:
                 uncovered_leaves.append(leaf)
@@ -1551,8 +1721,31 @@ def score_attack_tree_leaf_coverage(threat_model: dict, triage: dict) -> dict:
             "covered": len(covered_leaves),
             "uncoveredLeaves": uncovered_leaves,
         }
+        if leaf_records:
+            result[key]["jev"] = {"covered": leaf_records}
 
     return result
+
+
+def _typed_leaf(typed, t_pos: int, leaf: str, n_leads: int, heuristic: bool,
+                records: dict) -> bool:
+    """Row 3.16 for one leaf: any lead covering it says yes; all saying no
+    uncovers it; otherwise the word test stands. (#3834)"""
+    from audit_core import jev
+
+    answers = [a for j in range(n_leads)
+               if (a := typed.leaves.get((t_pos, leaf, j))) is not None]
+    if not answers:
+        return heuristic
+    states = [jev.noul_state(a) for a in answers]
+    if "yes" in states:
+        value, a = True, max(answers, key=lambda x: x.probability)
+    elif all(st == "no" for st in states):
+        value, a = False, min(answers, key=lambda x: x.probability)
+    else:
+        value, a = heuristic, max(answers, key=lambda x: x.probability)
+    records[leaf] = a.record(heuristicValue=heuristic, applied=value != heuristic)
+    return value
 
 
 # Ceiling used to invert the threat-model ``priority`` scale.  That scale is
@@ -1568,6 +1761,8 @@ def synthesize_review_priority_queue(
     triage: dict,
     coverage: dict,
     kex: dict,
+    *,
+    typed=None,
 ) -> list[dict]:
     """Re-score threat-model reviewQueue entries using Phase 3 evidence.
 
@@ -1665,7 +1860,7 @@ def synthesize_review_priority_queue(
             boost.append(f"+{kex_bonus} high-confidence KEX pattern overlap")
 
         total_boost = (2 if ep_leads else 0) + lead_bonus + cov_bonus + kex_bonus
-        results.append({
+        row = {
             "entryPoint": ep,
             "callChain": entry.get("callChain", []),
             "accessControl": entry.get("accessControl", ""),
@@ -1676,10 +1871,34 @@ def synthesize_review_priority_queue(
             # medium entry (priority=3) with a couple boosts rose to the top. (#1847)
             "finalPriority": (_PRIORITY_CEILING - base) + total_boost,
             "boostReasons": boost,
-        })
+        }
+        if typed is not None:
+            _typed_queue_score(row, typed.queue.get(ep), base)
+        results.append(row)
 
     results.sort(key=lambda e: e["finalPriority"], reverse=True)
     return results
+
+
+def _typed_queue_score(row: dict, a, base: int) -> None:
+    """Row 3.16: a confident Score replaces the boost stack, for ordering only.
+
+    Two boost points per rubric level (0 to 8 on the five-level locus-risk
+    rubric), the same range as the stack's 0 to 9, added to the same inverted
+    base. A Score under the confidence bar leaves the stack's value. (#3834)
+    """
+    from audit_core import jev
+
+    if a is None:
+        return
+    heuristic = row["finalPriority"]
+    applied = a.confidence >= jev.CHOICE_MIN_CONFIDENCE
+    if applied:
+        row["finalPriority"] = (_PRIORITY_CEILING - base) + round(2 * float(a.value))
+        row["boostReasons"] = [*row["boostReasons"],
+                               f"typed-model review urgency {float(a.value):.2f} "
+                               f"replaces the boosts above"]
+    row["jev"] = {"finalPriority": a.record(heuristicValue=heuristic, applied=applied)}
 
 
 def find_unvalidated_hypotheses(
@@ -1804,6 +2023,8 @@ def build_audit_synopsis(
     triage: dict,
     coverage: dict,
     kex: dict,
+    *,
+    typed=None,
 ) -> dict:
     """Top-level briefing dict aggregating all Phase 2/3 signal.
 
@@ -1858,10 +2079,11 @@ def build_audit_synopsis(
     hypo_rate = validated_count / len(hypotheses) if hypotheses else 0.0
 
     # Invariants threatened
-    threatened = find_invariants_threatened_by_triage(invariants, triage)
+    threatened = find_invariants_threatened_by_triage(invariants, triage, typed=typed)
 
     # Top priority entry points (top 5)
-    priority_queue = synthesize_review_priority_queue(threat_model, triage, coverage, kex)
+    priority_queue = synthesize_review_priority_queue(
+        threat_model, triage, coverage, kex, typed=typed)
     top5 = priority_queue[:5]
 
     # High-confidence KEX matches

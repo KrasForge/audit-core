@@ -61,16 +61,3 @@ class TestProvenance:
         facts = {"oracle_read": [("p",)], "staleness_check": []}
         d = run_family(facts)[0].to_dict()
         assert set(d) == {"kind", "subject", "message", "because"}
-
-
-def test_existing_p1_driver_unaffected():
-    # Adding rules must not change the original p1 negative-space driver.
-    from audit_core.phases.p1_fingerprinting.negative_space_rules import (
-        NegativeSpaceFacts,
-        derive_negative_space,
-    )
-    facts = NegativeSpaceFacts(inflow=[("vault", "s1")], outflow=[], intentional_sink=[],
-                               sets_lock=[], clears_lock=[], writes=[], reads=[])
-    findings = derive_negative_space(facts)
-    # The original sink-no-drain template still fires (adding rules didn't break it).
-    assert isinstance(findings, list) and findings

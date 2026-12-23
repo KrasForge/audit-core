@@ -25,6 +25,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import ExpectedPolicies, ExpectedPolicy
 from audit_core.phases.p1_fingerprinting.doc_recon import (
     _collect_docs,
@@ -283,8 +284,103 @@ def _formula_policy(sentence: str) -> tuple[str, bool] | None:
     return cat, True
 
 
-def _extract_doc_policies(doc_text: str) -> list[ExpectedPolicy]:
-    """Project-level policy sentences from README / spec prose."""
+# ── doc policy → implementing function (#3911) ───────────────────────────────
+#
+# A doc policy used to land with ``locus=""`` and ``function=""``, and
+# ``review_allocation.policy_targets`` collects only those fields, so a policy
+# written in the README (the usual home of a published formula or a reward
+# rule) contributed nothing to the spec-conformance lane: the lane was routed
+# by NatSpec alone. The candidate pass below is deterministic identifier
+# overlap between the sentence and the declared function names, scoped to the
+# contract the sentence names when it names one. Row 2.21 of
+# ``docs/jev-integration.md`` (a model-assisted Choice over functions) lands on
+# top of the same field.
+
+_CONTRACT_RE = re.compile(
+    r"\b(?:abstract\s+contract|contract|library|interface)\s+([A-Za-z_]\w*)")
+_CAMEL_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+_WORD_RE = re.compile(r"[A-Za-z]+")
+# Name fragments too generic to tie a sentence to a function on their own.
+_GENERIC_NAME_TOKENS = frozenset({
+    "get", "set", "is", "has", "the", "for", "and", "to", "of", "on", "in",
+    "by", "from", "with", "do", "can", "all", "max", "min", "total", "amount",
+    "internal", "external", "public", "view", "update", "calc", "compute",
+})
+_MAX_CANDIDATES = 5
+
+
+def _declared_functions(sources) -> list[tuple[str, str]]:
+    """``(contract, function)`` for every function declaration, in order."""
+    out: list[tuple[str, str]] = []
+    for _path, raw in sources or ():
+        if not isinstance(raw, str):
+            continue
+        contract = ""
+        for line in raw.splitlines():
+            cm = _CONTRACT_RE.search(line)
+            if cm:
+                contract = cm.group(1)
+            fm = _FUNC_RE.search(line)
+            if fm:
+                out.append((contract, fm.group(1)))
+    return out
+
+
+def _name_tokens(name: str) -> list[str]:
+    return [
+        t.lower() for t in _CAMEL_RE.findall(name.replace("_", " "))
+        if len(t) >= 3 and t.lower() not in _GENERIC_NAME_TOKENS
+    ]
+
+
+def _token_matches(name_tok: str, words: set[str]) -> bool:
+    """A name token matches a sentence word exactly or as a shared stem
+    (``distribute`` ~ ``distributed``, ``stake`` ~ ``staked``)."""
+    if name_tok in words:
+        return True
+    if len(name_tok) < 4:
+        return False
+    return any(
+        len(w) >= 4 and (w.startswith(name_tok) or name_tok.startswith(w))
+        and abs(len(w) - len(name_tok)) <= 3
+        for w in words
+    )
+
+
+def _function_candidates(
+    sentence: str, functions: list[tuple[str, str]],
+) -> list[str]:
+    """Functions the sentence plausibly speaks about, best first."""
+    words = {w.lower() for w in _WORD_RE.findall(sentence)}
+    named = {c for c, _ in functions if c and c.lower() in words}
+    pool = [(c, f) for c, f in functions if not named or c in named]
+    scored: list[tuple[int, float, str]] = []
+    seen: set[str] = set()
+    for _contract, fn in pool:
+        if fn in seen:
+            continue
+        seen.add(fn)
+        toks = _name_tokens(fn)
+        if not toks:
+            continue
+        hit = sum(1 for t in toks if _token_matches(t, words))
+        if hit:
+            scored.append((hit, hit / len(toks), fn))
+    scored.sort(key=lambda r: (-r[0], -r[1], r[2]))
+    return [fn for _h, _c, fn in scored[:_MAX_CANDIDATES]]
+
+
+def _extract_doc_policies(
+    doc_text: str, sources=None,
+) -> list[ExpectedPolicy]:
+    """Project-level policy sentences from README / spec prose.
+
+    With *sources*, each policy is resolved to its best implementing function
+    (``function``) with the ranked ``candidateFunctions`` kept beside it; the
+    function stays blank only when no declared name overlaps the sentence.
+    (#3911)
+    """
+    functions = _declared_functions(sources)
     out: list[ExpectedPolicy] = []
     seen: set[str] = set()
     for sent in _split_sentences(doc_text):
@@ -305,9 +401,12 @@ def _extract_doc_policies(doc_text: str) -> list[ExpectedPolicy]:
         if key in seen:
             continue
         seen.add(key)
+        candidates = _function_candidates(sent, functions)
         out.append(ExpectedPolicy(
             source="doc",
             locus="",
+            function=candidates[0] if candidates else "",
+            candidateFunctions=candidates,
             statement=sent,
             category=cat,
             valueAffecting=True,
@@ -321,6 +420,140 @@ def _extract_doc_policies(doc_text: str) -> list[ExpectedPolicy]:
                 "confirm it matches. Docs can be aspirational, so verify."
             ),
         ))
+    return out
+
+
+# ── typed-model doc pass (#3832) ───────────────────────────────────────────
+#
+# The doc gate is a stem regex (it once rejected every reward sentence,
+# #2503), the category is a keyword ladder, and a doc policy has no function,
+# so `review_allocation.policy_targets` could never route it and the p4
+# spec-conformance lane started empty. With the model on, each candidate doc
+# sentence gets one request with four questions. The answers are ranking
+# inputs: a sentence the regex admitted is never dropped by a model "no", a
+# sentence it rejected is admitted only on a confident policy AND
+# value-affecting yes, and the function Choice fills `function` / `locus` only
+# when they are blank.
+
+POLICY_CATEGORIES: dict[str, str] = {
+    "reward-basis": "how rewards, emissions or yield are computed or distributed",
+    "loss-allocation": "who bears a loss, a liquidation, bad debt or a slash",
+    "fee-routing": "where fees go and how much is charged",
+    "access-intent": "who may call or change something",
+    "behavioral": "any other rule the code must honour",
+}
+
+_NO_FUNCTION = "none"
+
+
+def _paragraph(doc_text: str, sentence: str, cap: int = 1500) -> str:
+    for block in re.split(r"\n\s*\n", doc_text):
+        if sentence in block:
+            return block.strip()[:cap]
+    return sentence
+
+
+def _doc_questions(functions: list[str]) -> dict:
+    from audit_core.jev import Choice, Noul
+
+    qs: dict = {
+        "isPolicy": Noul(
+            "Does this sentence state a policy the code must honour: a rule, "
+            "a formula or a guarantee, rather than a description?"),
+        "category": Choice.of("Which kind of policy is it?", POLICY_CATEGORIES),
+        "valueAffecting": Noul(
+            "If the code diverged from this sentence, would value move to the "
+            "wrong party or be lost?"),
+    }
+    if functions:
+        qs["function"] = Choice.of(
+            "Which in-scope function implements this policy?",
+            [*functions[:254], _NO_FUNCTION])
+    return qs
+
+
+def jev_doc_pass(
+    policies: list[ExpectedPolicy],
+    doc_text: str,
+    repo: Path,
+    output_dir: Path | None,
+) -> list[ExpectedPolicy]:
+    """*policies* with the doc sentences re-judged by the typed model. (#3832)
+
+    Returns *policies* unchanged with the model off.
+    """
+    from audit_core import jev
+    from audit_core.jev_questions import locate, signatures
+
+    if not jev.enabled() or not doc_text:
+        return policies
+    functions = signatures(repo, limit=254)
+    by_statement = {p.statement.lower(): p for p in policies if p.source == "doc"}
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for sent in _split_sentences(doc_text):
+        if len(sent) < 20 or len(sent) > 300 or sent.lower() in seen:
+            continue
+        seen.add(sent.lower())
+        candidates.append(sent)
+    if not candidates:
+        return policies
+    qs = _doc_questions(functions)
+    reqs = [({"sentence": s, "paragraph": _paragraph(doc_text, s), "functions": functions},
+             qs, f"p2_threat_modeling/expected-policies.json#docSentence[{i}]")
+            for i, s in enumerate(candidates)]
+    out = list(policies)
+    for sent, r in zip(candidates, jev.ask_many(reqs, output_dir=output_dir, phase="p2"), strict=True):
+        if not r:
+            continue
+        policy = by_statement.get(sent.lower())
+        gate = r.get("isPolicy")
+        value = r.get("valueAffecting")
+        rec: dict = {}
+        if policy is None:
+            if gate is None or value is None or jev.noul_state(gate) != "yes" \
+                    or jev.noul_state(value) != "yes":
+                continue
+            policy = ExpectedPolicy(
+                source="doc", locus="", statement=sent,
+                category=_categorise(sent)[0], valueAffecting=True,
+                checkHint=(
+                    "locate the code path that implements this documented rule "
+                    "and confirm it matches. Docs can be aspirational, so verify."),
+            )
+            out.append(policy)
+            rec["isPolicy"] = gate.record(state="yes", heuristicValue=False)
+            rec["valueAffecting"] = value.record(state="yes", heuristicValue=False)
+        else:
+            if gate is not None:
+                rec["isPolicy"] = gate.record(state=jev.noul_state(gate), heuristicValue=True)
+            if value is not None:
+                state = jev.noul_state(value)
+                rec["valueAffecting"] = value.record(
+                    state=state, heuristicValue=policy.valueAffecting)
+                if state != "unknown":
+                    policy.valueAffecting = state == "yes"
+        cat = r.get("category")
+        if cat is not None:
+            label = jev.choice_label(cat)
+            rec["category"] = cat.record(heuristicValue=policy.category)
+            if label in POLICY_CATEGORIES:
+                policy.category = label
+        fn = r.get("function")
+        if fn is not None:
+            label = jev.choice_label(fn)
+            rec["function"] = fn.record(heuristicValue=policy.function)
+            if label not in ("unknown", _NO_FUNCTION) and not policy.function:
+                policy.function = label.rsplit(".", 1)[-1]
+            # The name-overlap resolver (#3911) can fill `function` and leave
+            # `locus` blank; a confident Choice naming that same function
+            # supplies the locus it lacks.
+            if (label not in ("unknown", _NO_FUNCTION) and not policy.locus
+                    and policy.function == label.rsplit(".", 1)[-1]):
+                loc = locate(repo, label)
+                if loc is not None:
+                    policy.locus = f"{loc[0]}:{loc[1]}"
+        policy.jev = rec
     return out
 
 
@@ -351,7 +584,8 @@ def run_expected_policies(
     except OSError:
         doc_text = ""
     if doc_text:
-        policies.extend(_extract_doc_policies(doc_text))
+        policies.extend(_extract_doc_policies(doc_text, sources))
+        policies = jev_doc_pass(policies, doc_text, Path(repo), output_dir)
 
     # Deduplicate on (source, locus, statement); then rank value-affecting first,
     # preserving discovery order within each rank so the catalog is stable.
@@ -406,5 +640,5 @@ def run_expected_policies(
 
         out = output_dir / "expected-policies.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+        write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()

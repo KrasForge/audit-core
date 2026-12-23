@@ -163,9 +163,36 @@ class TestInvariantChecks:
         out = _init(tmp_path)
         _write(out / "p6_exploit_development" / "validated-findings.json",
                lambda d: d.__setitem__(
-                   "findings", [{"id": "F-1", "poc": {"file": "t.sol"}}]))
+                   "findings", [{"id": "F-1", "poc": {
+                       "file": "t.sol", "verified": True,
+                       "gates": {"lint": "pass", "counterfactual": "pass",
+                                 "fork": "pass"}}}]))
         result = validate_audit_output(out)
         assert result["errorCount"] == 0
+
+    def test_proven_without_a_passing_poc_is_an_error(self, tmp_path):
+        """6C wrote "proven" from a prove-worthy heuristic verdict alone. (#3913)"""
+        out = _init(tmp_path)
+        _write(out / "p6_exploit_development" / "validated-findings.json",
+               lambda d: d.__setitem__("findings", [
+                   {"id": "CAND-001", "status": "proven",
+                    "poc": {"file": "t.sol", "verified": False}}]))
+        result = validate_audit_output(out)
+        assert any(i["path"] == "findings[0].status" for i in result["issues"])
+
+    def test_proven_with_verified_poc_or_passing_run_is_ok(self, tmp_path):
+        out = _init(tmp_path)
+        _write(out / "p6_exploit_development" / "validated-findings.json",
+               lambda d: d.__setitem__("findings", [
+                   {"id": "CAND-001", "status": "proven",
+                    "poc": {"file": "t.sol", "verified": True}},
+                   {"id": "CAND-002", "status": "proven",
+                    "poc": {"file": "u.sol", "verified": False}}]))
+        _write(out / "p6_exploit_development" / "exploit-validation.json",
+               lambda d: d.__setitem__("pocRuns", [
+                   {"candidateId": "CAND-002", "status": "passing"}]))
+        result = validate_audit_output(out)
+        assert not any(i["path"].endswith(".status") for i in result["issues"])
 
     def test_chain_addresses_list_is_warning(self, tmp_path):
         out = _init(tmp_path)

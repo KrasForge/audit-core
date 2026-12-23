@@ -27,10 +27,21 @@ them through the ordinary recorders in :mod:`.manual_findings`, which allocate
 ids under the existing ``artifact_lock``.  A promotion referring to a
 shard-local finding key is rewritten to the id that finding actually got.
 
-Single-host behaviour is unchanged: nothing shards unless a caller asks for it,
-or unless the store itself reports that it cannot serialise writers — in which
-case sharding is strictly better than the silent lost update it replaces, and
-better than refusing to record the auditor's finding.
+**This is the only write path.** (AUDIT-207) A recorder call always appends to
+its own shard first, so a record is durable before anything is shared. What
+differs is who folds it in:
+
+* a call with no ``lane_shard`` folds at once, through :func:`record`. Folding is
+  claimed, not queued for: one writer holds the claim and folds *everything*
+  pending, and the others find their record already folded when they look. The
+  caller gets its real id back, as it always did;
+* a call that names a ``lane_shard`` leaves its shard for
+  :func:`merge_lane_shards`, because its lanes are on other hosts.
+
+A shard belongs to its writer, so a merger never edits one. What has been folded
+is kept in the merge index instead, keyed by record. That makes a second merge a
+no-op whether or not the shards are still there, and lets a promotion name a
+finding that was folded long ago.
 """
 
 from __future__ import annotations
@@ -39,10 +50,14 @@ import json
 import os
 import re
 import socket
-from collections.abc import Iterable, Mapping, Sequence
+import time
+import uuid
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from audit_core.artifact_io import atomic_write_text
 from audit_core.filelock import artifact_lock
 from audit_core.models import LaneShardMerge, LaneShardSummary
 
@@ -66,6 +81,14 @@ SHARD_DIRNAME = "lane-shards"
 #: Prefix of a shard-local record key.  Deliberately not ``F-``/``S-``/``UI-``:
 #: a shard-local key must never be mistakable for an allocated id.
 LOCAL_PREFIX = "L-"
+
+#: Holds the merge index and the fold claim. Hidden, and one level down, so the
+#: shard glob does not read either as a shard.
+_STATE_DIRNAME = ".merge"
+
+#: A fold touches its claim after every record, so one this old has no owner.
+_CLAIM_STALE_S = 30.0
+_CLAIM_POLL_S = 0.01
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
@@ -120,8 +143,12 @@ def clean_fields(fields: Mapping[str, object]) -> dict:
 
 
 def next_local_id(existing: Sequence[ShardRecord]) -> str:
-    """The next shard-local key.  Scoped to one shard, so no coordination."""
-    return f"{LOCAL_PREFIX}{len(existing) + 1:03d}"
+    """The next record key: a readable counter, and a token that makes it unique.
+
+    The counter alone repeats in every shard, so a lane whose CLI calls are
+    separate processes, and so separate shards, could not name its own finding.
+    """
+    return f"{LOCAL_PREFIX}{len(existing) + 1:03d}-{uuid.uuid4().hex[:8]}"
 
 
 def shard_to_dict(shard: LaneShard) -> dict:
@@ -197,12 +224,12 @@ def resolve_finding_ref(value: object, local_to_id: Mapping[str, str]) -> str:
 # ── shell ───────────────────────────────────────────────────────────────────
 
 
-def writer_id() -> str:
-    """A token unique to this process on this machine.
+#: Containers can share a hostname, and every one of them starts at pid 1.
+_PROCESS_TOKEN = uuid.uuid4().hex[:6]
 
-    Host plus pid: two containers have different hostnames, two processes on one
-    host have different pids, so no two writers share a shard path.
-    """
+
+def writer_id() -> str:
+    """A token unique to this process: host, pid and a random part."""
     override = os.environ.get("AUDIT_CORE_P4_WRITER")
     if override:
         return override
@@ -210,7 +237,7 @@ def writer_id() -> str:
         host = socket.gethostname() or "host"
     except OSError:  # pragma: no cover - gethostname practically never fails
         host = "host"
-    return f"{host}-{os.getpid()}"
+    return f"{host}-{os.getpid()}-{_PROCESS_TOKEN}"
 
 
 def shard_dir(output_dir: Path) -> Path:
@@ -231,17 +258,7 @@ def read_shard(path: Path) -> LaneShard | None:
 
 
 def _write_shard(path: Path, shard: LaneShard) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    try:
-        tmp.write_text(json.dumps(shard_to_dict(shard), indent=2) + "\n",
-                       encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+    atomic_write_text(path, json.dumps(shard_to_dict(shard), indent=2) + "\n")
 
 
 def record_to_shard(
@@ -369,23 +386,220 @@ def _allocated_id(kind: str, result: object, fields: Mapping[str, object]) -> st
 
 
 def _record_one(
-    output_dir: Path, record: ShardRecord, local_to_id: Mapping[str, str],
-) -> tuple[str, str]:
-    """Replay one shard record through the real recorder.  Returns (id, error)."""
+    output_dir: Path, record: ShardRecord, finding_id: str,
+) -> str:
+    """Replay one shard record through the real recorder. Returns its id."""
     from audit_core.phases.p4_manual_review import manual_findings
 
     fn = getattr(manual_findings, _RECORDERS[record.kind])
     kwargs = dict(record.fields)
     if record.kind == KIND_CANDIDATE:
-        kwargs["findingId"] = resolve_finding_ref(
-            kwargs.get("findingId"), local_to_id)
+        kwargs["findingId"] = finding_id
+    return _allocated_id(record.kind, fn(output_dir, **kwargs), kwargs)
+
+
+# ── the fold ────────────────────────────────────────────────────────────────
+
+
+def _state_dir(output_dir: Path) -> Path:
+    return shard_dir(output_dir) / _STATE_DIRNAME
+
+
+def _key(shard: LaneShard, record: ShardRecord) -> str:
+    return f"{slugify(shard.lane)}/{slugify(shard.writer)}/{record.localId}"
+
+
+def load_index(output_dir: Path) -> dict[str, dict]:
+    """``{record key: {"id", "error"}}`` for every record already folded."""
     try:
-        result = fn(output_dir, **kwargs)
-    except (OSError, ValueError, TypeError) as exc:
-        # One bad record must not cost the other lanes their findings, which is
-        # the whole reason this merge exists. Report it and keep going.
-        return "", f"{type(exc).__name__}: {exc}"
-    return _allocated_id(record.kind, result, kwargs), ""
+        raw = json.loads((_state_dir(output_dir) / "index.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
+
+
+def _local_ids(index: Mapping[str, dict], shard: LaneShard) -> dict[str, str]:
+    """Local key → allocated id, as *shard* may use it.
+
+    Its own records win. A key of another shard counts only when it is unique,
+    which a shard written before keys carried a token cannot promise.
+    """
+    own = f"{slugify(shard.lane)}/{slugify(shard.writer)}/"
+    seen: dict[str, set[str]] = {}
+    out: dict[str, str] = {}
+    for key, row in index.items():
+        if row.get("id"):
+            seen.setdefault(key.rsplit("/", 1)[-1], set()).add(str(row["id"]))
+    out.update({k: next(iter(v)) for k, v in seen.items() if len(v) == 1})
+    for key, row in index.items():
+        if key.startswith(own) and row.get("id"):
+            local = key[len(own):]
+            # The counter alone is enough inside the shard that counted it.
+            out[local] = out[local.rsplit("-", 1)[0] if local.count("-") > 1 else local] = (
+                str(row["id"]))
+    return out
+
+
+def pending_records(output_dir: Path) -> int:
+    """How many recorded findings, sites, … are not in the shared artefacts yet."""
+    index = load_index(output_dir)
+    shards, unreadable = read_shards(output_dir)
+    return len(unreadable) + sum(
+        1 for s in shards for r in s.records if _key(s, r) not in index)
+
+
+class _Claim:
+    """The right to fold. Exclusive file creation, so it holds across hosts."""
+
+    def __init__(self, output_dir: Path) -> None:
+        self.path = _state_dir(output_dir) / "claim"
+        self.token = uuid.uuid4().hex
+
+    def take(self) -> bool:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            self._evict_if_dead()
+            return False
+        with os.fdopen(fd, "w") as fh:
+            fh.write(self.token)
+        return True
+
+    def _evict_if_dead(self) -> None:
+        try:
+            if time.time() - self.path.stat().st_mtime < _CLAIM_STALE_S:
+                return
+            # Rename, so that of two writers evicting it only one succeeds.
+            grave = self.path.with_name(f"claim-{self.token}")
+            os.rename(self.path, grave)
+            grave.unlink()
+        except OSError:
+            pass
+
+    def touch(self) -> None:
+        try:
+            os.utime(self.path)
+        except OSError:
+            pass
+
+    def release(self) -> None:
+        try:
+            if self.path.read_text() == self.token:
+                self.path.unlink()
+        except OSError:
+            pass
+
+
+@contextmanager
+def _claimed(output_dir: Path) -> Iterator[_Claim | None]:
+    """The claim, or ``None`` when another writer is folding right now."""
+    claim = _Claim(output_dir)
+    held = claim.take()
+    try:
+        yield claim if held else None
+    finally:
+        if held:
+            claim.release()
+
+
+@dataclass(slots=True)
+class _Fold:
+    """What one pass over the pending shards did."""
+
+    shards: list[LaneShard] = field(default_factory=list)
+    unreadable: list[str] = field(default_factory=list)
+    counts: dict[str, dict[str, int]] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+    #: Keys left pending because the shared artefact itself is unusable.
+    blocked: dict[str, Exception] = field(default_factory=dict)
+
+
+def _fold(output_dir: Path, claim: _Claim) -> _Fold:
+    """Replay every pending record. The caller holds *claim*."""
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        UnreadableArtifactError,
+    )
+
+    index = load_index(output_dir)
+    shards, unreadable = read_shards(output_dir)
+    done = _Fold(shards=merge_order(shards), unreadable=unreadable)
+    for shard in done.shards:
+        counts = done.counts.setdefault(shard.path, dict.fromkeys(KINDS, 0))
+        # Findings first, so a promotion can resolve the one it refers to.
+        for record in sorted(shard.records, key=lambda r: KINDS.index(r.kind)):
+            key = _key(shard, record)
+            if key in index:
+                continue
+            ref = resolve_finding_ref(
+                record.fields.get("findingId"), _local_ids(index, shard)
+            ) if record.kind == KIND_CANDIDATE else ""
+            error = ""
+            allocated = ""
+            try:
+                allocated = _record_one(output_dir, record, ref)
+            except (UnreadableArtifactError, OSError) as exc:
+                # Nothing is wrong with the record. It stays pending, and is
+                # folded once somebody has repaired the artefact.
+                done.blocked[key] = exc
+                done.errors.append(f"{shard.lane}/{shard.writer} {record.localId}: {exc}")
+                continue
+            except (ValueError, TypeError) as exc:
+                # One bad record must not cost the other lanes their findings.
+                error = str(exc)
+                done.errors.append(
+                    f"{shard.lane}/{shard.writer} {record.localId}: "
+                    f"{type(exc).__name__}: {exc}")
+            else:
+                counts[record.kind] += 1
+            index[key] = {"id": allocated, **({"error": error} if error else {})}
+            # After each record, not at the end: a crash part-way must not
+            # replay what is already in the shared artefact.
+            atomic_write_text(_state_dir(output_dir) / "index.json",
+                              json.dumps(index, indent=1) + "\n")
+            claim.touch()
+    return done
+
+
+def _drop_folded(output_dir: Path, shards: Iterable[LaneShard]) -> None:
+    """Delete the shards whose every record is folded."""
+    index = load_index(output_dir)
+    for shard in shards:
+        with artifact_lock(Path(shard.path)):
+            now = read_shard(Path(shard.path))
+            if now and all(_key(now, r) in index for r in now.records):
+                Path(shard.path).unlink(missing_ok=True)
+
+
+def record(output_dir: Path, lane: str, kind: str, fields: Mapping[str, object]) -> str:
+    """Record on the shared artefacts, and return the allocated id.
+
+    Shard first, then fold. When another writer holds the claim it is folding
+    this record too, or is about to look again, so this waits for the answer and
+    not for a turn. Raises ``ValueError`` when the recorder refused the record.
+    """
+    out = Path(output_dir)
+    shard = record_to_shard(out, lane or "unfiled", kind, fields)
+    key = _key(shard, shard.records[-1])
+    deadline = time.monotonic() + 2 * _CLAIM_STALE_S
+    while True:
+        with _claimed(out) as claim:
+            if claim is not None:
+                blocked = _fold(out, claim).blocked.get(key)
+                if blocked is not None:
+                    raise blocked
+        row = load_index(out).get(key)
+        if row is not None:
+            break
+        if time.monotonic() > deadline:
+            raise TimeoutError(
+                f"recorded to {shard.path}, but another writer has held the fold "
+                f"claim throughout. The record is safe: run merge-lane-shards")
+        time.sleep(_CLAIM_POLL_S)
+    _drop_folded(out, [shard])
+    if row.get("error"):
+        raise ValueError(row["error"])
+    return str(row.get("id") or "")
 
 
 def merge_lane_shards(
@@ -393,83 +607,56 @@ def merge_lane_shards(
 ) -> LaneShardMerge:
     """The single writer: fold every lane shard into the shared artefacts.
 
-    Called once, after the fan-out joins.  Every shard is replayed through the
-    ordinary recorders, so their idempotency (a re-run of one lane updates in
-    place rather than duplicating), their ``lineage`` events and their monotonic
-    id high-water marks all apply unchanged — this adds a safe way to *reach*
-    them from many writers, it does not replace them.
+    Called once, after the fan-out joins. Every record is replayed through the
+    ordinary recorders, so their idempotency, ``lineage`` events and id
+    high-water marks all apply unchanged.
 
-    *clear* removes a merged shard so a second merge is a no-op rather than a
-    double-record.  The recorders' own idempotency means a replay would update
-    in place rather than duplicate, but only where the record carries a
-    dedupable key, so not relying on that is cheaper than explaining when it
-    holds.
+    *clear* removes a shard once every record in it is folded. A shard holding
+    one that could not be is always kept: it is the only copy.
     """
     from audit_core.runner import log
 
     out = Path(output_dir)
-    shards, unreadable = read_shards(out)
-    ordered = merge_order(shards)
+    done = _Fold()
+    if any(shard_dir(out).glob("*.json")):
+        deadline = time.monotonic() + 2 * _CLAIM_STALE_S
+        while True:
+            with _claimed(out) as claim:
+                if claim is not None:
+                    done = _fold(out, claim)
+                    break
+            if time.monotonic() > deadline:
+                raise TimeoutError("another writer has held the fold claim throughout")
+            time.sleep(_CLAIM_POLL_S)
+        if clear:
+            _drop_folded(out, done.shards)
 
-    counts = dict.fromkeys(KINDS, 0)
-    errors: list[str] = []
-    summaries: list[LaneShardSummary] = []
-
-    for shard in ordered:
-        # Shard-scoped, deliberately rebuilt per shard: every shard numbers its
-        # records from L-001, so carrying the map across shards would resolve
-        # one lane's promotion to another lane's finding.
-        local_to_id: dict[str, str] = {}
-        # Findings first within each shard, so a promotion in the same shard can
-        # resolve the shard-local key of the finding it refers to.
-        by_kind = {k: [r for r in shard.records if r.kind == k] for k in KINDS}
-        shard_counts = dict.fromkeys(KINDS, 0)
-        for kind in KINDS:
-            for record in by_kind[kind]:
-                allocated, error = _record_one(out, record, local_to_id)
-                if error:
-                    errors.append(f"{shard.lane}/{shard.writer} {record.localId}: {error}")
-                    continue
-                if allocated and record.localId:
-                    local_to_id[record.localId] = allocated
-                counts[kind] += 1
-                shard_counts[kind] += 1
-        summaries.append(LaneShardSummary(
-            lane=shard.lane, writer=shard.writer, path=shard.path,
-            findings=shard_counts[KIND_FINDING],
-            sites=shard_counts[KIND_SITE],
-            candidates=shard_counts[KIND_CANDIDATE],
-            invariants=shard_counts[KIND_INVARIANT],
-        ))
-
-    if clear:
-        for shard in ordered:
-            try:
-                Path(shard.path).unlink()
-            except OSError:
-                pass
-
+    summaries = [LaneShardSummary(
+        lane=shard.lane, writer=shard.writer, path=shard.path,
+        findings=c[KIND_FINDING], sites=c[KIND_SITE],
+        candidates=c[KIND_CANDIDATE], invariants=c[KIND_INVARIANT],
+    ) for shard in done.shards for c in [done.counts[shard.path]]]
+    counts = {k: sum(c[k] for c in done.counts.values()) for k in KINDS}
     total = sum(counts.values())
-    status = "run" if (ordered or unreadable) else "no-shards"
+    status = "run" if (done.shards or done.unreadable) else "no-shards"
     if status == "no-shards":
         notes = (
-            "no lane shards to merge. That is the normal single-host case: the "
-            "recorders write the shared artefacts directly under an "
-            "artifact_lock, and only a caller that asked to shard (or a store "
-            "that cannot serialise writers) produces shards for this to fold in."
+            "no lane shards to merge. That is the normal single-host case: a "
+            "recorder call folds its own shard as it returns, and only a lane "
+            "that named a lane_shard leaves one for this step."
         )
     else:
         notes = (
-            f"merged {total} record(s) from {len(ordered)} lane shard(s) as the "
+            f"merged {total} record(s) from {len(done.shards)} lane shard(s) as the "
             f"single writer; every id was allocated here, once"
         )
-        if unreadable:
+        if done.unreadable:
             notes += (
-                f". {len(unreadable)} shard(s) could not be read and were NOT "
+                f". {len(done.unreadable)} shard(s) could not be read and were NOT "
                 f"merged: their lanes' records are missing from this run"
             )
-        if errors:
-            notes += f". {len(errors)} record(s) failed to replay"
+        if done.errors:
+            notes += f". {len(done.errors)} record(s) failed to replay"
 
     log(PHASE, notes)
     return LaneShardMerge(
@@ -480,11 +667,11 @@ def merge_lane_shards(
         sites=counts[KIND_SITE],
         candidates=counts[KIND_CANDIDATE],
         invariants=counts[KIND_INVARIANT],
-        unreadableShards=unreadable,
-        errors=errors,
+        unreadableShards=done.unreadable,
+        errors=done.errors,
         # "empty != clean": a merge that folded nothing because every shard was
         # unreadable must not look like a merge that folded nothing because
         # there was nothing to fold.
-        degraded=bool(unreadable or errors),
+        degraded=bool(done.unreadable or done.errors),
         notes=notes,
     )

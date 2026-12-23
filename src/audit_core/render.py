@@ -605,8 +605,11 @@ def _render_intake(d: dict) -> str:
         preferred = ("bountyCompetitionUrl", "githubRepoUrl", "platform",
                      "client", "commit", "protocolTypes", "deploymentTargets",
                      "coreInvariants", "specAvailable", "natspecCoverage")
+        # `jev` is the typed-model provenance of pre-filled answers (#3790), not
+        # a question; a pre-filled answer is marked instead.
+        prefilled = set(_as_dict(q.get("jev")))
         for key in [k for k in preferred if k in q] + \
-                   [k for k in q if k not in preferred]:
+                   [k for k in q if k not in preferred and k != "jev"]:
             val = q[key]
             if isinstance(val, bool):
                 val = "yes" if val else "no"
@@ -614,6 +617,8 @@ def _render_intake(d: dict) -> str:
                 val = ", ".join(str(v) for v in val) or "none"
             elif isinstance(val, dict):
                 val = ", ".join(f"{k}={v}" for k, v in val.items()) or "none"
+            if key in prefilled and val:
+                val = f"{val} (pre-filled by the typed model; confirm)"
             parts.append(_kv(key, val or "none") or f"**{key}:** none")
     parts.append(_notes(d))
     return "\n".join(parts)
@@ -1992,6 +1997,12 @@ def _render_invariant_suite(d: dict) -> str:
         f"| **Regression properties:** {d.get('regressionProperties', 0)}"
         + (f" | **Test dir:** `{d['testDir']}`" if d.get("testDir") else "")
     )
+    gate = d.get("compileGate") or {}
+    if gate.get("survivalRate") is not None:
+        parts.append(
+            f"**Compile gate:** {gate.get('status', '')}, {gate['survivalRate']:.0%} of "
+            f"{gate.get('attempted', 0)} compile (floor {gate.get('floor', 0):.0%}), "
+            f"{gate.get('repairsOpen', 0)} repair(s) open")
     if d.get("notes"):
         parts.append(f"\n> {d['notes']}")
 
@@ -3047,6 +3058,20 @@ def _render_test_results(d: dict) -> str:
                  f"**Violations:** {len(violations)} | "
                  f"**Proven Properties:** {len(proven)}")
 
+    gate = d.get("handlerCoverage") or {}
+    if gate.get("status") in ("fail", "partial"):
+        failed = gate["status"] == "fail"
+        parts.append(f"\n> **Handler coverage gate: {'FAILED' if failed else 'partial'}.** "
+                     f"{gate.get('reason', '')}")
+    flagged = [h for h in gate.get("handlers") or [] if h.get("flag")]
+    if flagged:
+        parts.append(_h2(f"Low-coverage handlers ({len(flagged)})"))
+        parts.append(_table(
+            ["Campaign", "Handler", "Calls", "Not reverting"],
+            [[h.get("campaign", ""), h.get("handler", ""), str(h.get("calls", 0)),
+              f"{h.get('nonRevertingRate', 0):.1%}"] for h in flagged],
+        ))
+
     if violations:
         parts.append(_h2(f"Violations ({len(violations)})"))
         parts.append(_table(
@@ -3454,9 +3479,11 @@ def _render_exploit_validation(d: dict) -> str:
         passing = sum(1 for r in poc_runs if r.get("status") == "passing")
         pending = sum(1 for r in poc_runs if r.get("status") == "not-implemented")
         parts.append(_h2(f"PoC Execution ({len(poc_runs)})"))
+        rejected = sum(1 for r in poc_runs if r.get("status") == "rejected")
         parts.append(
-            f"**Passing:** {passing} | **Still a scaffold:** {pending} | "
-            f"**Failing or undecided:** {len(poc_runs) - passing - pending}"
+            f"**Passing:** {passing} | **Green but rejected by a gate:** {rejected} | "
+            f"**Still a scaffold:** {pending} | **Failing or undecided:** "
+            f"{len(poc_runs) - passing - pending - rejected}"
         )
         parts.append(_table(
             ["ID", "Status", "Tests Executed", "Notes"],
@@ -3500,10 +3527,12 @@ def _render_validated_findings(d: dict) -> str:
     findings = _as_list(d.get("findings"))
     discarded = _as_list(d.get("discarded"))
 
-    parts.append(f"**Proven:** {len(findings)} | **Discarded:** {len(discarded)}")
+    unproven = _as_list(d.get("unproven"))
+    parts.append(f"**Validated:** {len(findings)} | **Unproven:** {len(unproven)} | "
+                 f"**Discarded:** {len(discarded)}")
 
     if findings:
-        parts.append(_h2(f"Proven Findings ({len(findings)})"))
+        parts.append(_h2(f"Validated Findings ({len(findings)})"))
         for f in findings:
             parts.append(f"\n### [{f.get('classification', '')}] {f.get('title', '')} (`{f.get('id', '')}`)")
             parts.append(f"- **Status:** {f.get('status', '')}")
@@ -3524,6 +3553,14 @@ def _render_validated_findings(d: dict) -> str:
             econ = f.get("economics", {})
             if econ.get("profitable"):
                 parts.append(f"- **Profitable:** Yes | Capital: {econ.get('capitalRequired', '')}")
+
+    if unproven:
+        parts.append(_h2(f"Unproven ({len(unproven)})"))
+        parts.append(_table(
+            ["ID", "Title", "What is missing"],
+            [[u.get("id", ""), u.get("title", ""), u.get("unprovenReason", "")]
+             for u in unproven if isinstance(u, dict)],
+        ))
 
     if discarded:
         parts.append(_h2(f"Discarded ({len(discarded)})"))
@@ -4987,6 +5024,28 @@ def _render_reference_differential(d: dict) -> str:
         for seed in _as_list(d.get("pocSeeds")):
             parts.append(f"- {seed}")
 
+    libraries = _as_list(d.get("libraries"))
+    if libraries:
+        parts.append(_h2("Math libraries against exact arithmetic"))
+        if d.get("librarySkippedReason"):
+            parts.append(f"> ⚠️ Nothing was compared: {d['librarySkippedReason']}")
+        parts.append(_table(
+            ["Function", "Location", "Inputs", "Reverted", "Result"],
+            [[f"{x.get('library', '')}.{x.get('function', '')}",
+              f"{x.get('file', '')}:{x.get('line', 0)}",
+              str(x.get("inputsRun", 0)), str(x.get("reverted", 0)),
+              "; ".join(f"{p.get('kind', '')} ({p.get('count', 0)})"
+                        for p in _as_list(x.get("problems")))
+              or x.get("notComparable") or ("ok" if x.get("inputsRun") else "not run")]
+             for x in libraries],
+        ))
+        for x in libraries:
+            for p in _as_list(x.get("problems")):
+                parts.append(
+                    f"- `{x.get('library', '')}.{x.get('function', '')}` {p.get('note', '')}. "
+                    f"Input `{p.get('input', '')}`: got `{p.get('got', '')}`, "
+                    f"exact `{p.get('expected', '')}`")
+
     fragment = _as_list(d.get("fragment"))
     if fragment:
         parts.append(_h2("Cross-checked fragment"))
@@ -5146,6 +5205,67 @@ def _render_metamorphic(d: dict) -> str:
             "false-positive rate: " + ", ".join(str(x) for x in not_impl)
         )
     return "\n".join(parts)
+
+
+def _render_attribution(d: dict) -> str:
+    """Render attribution.json: what each tool and lane contributed. (AUDIT-208)"""
+    tools = _as_list(d.get("tools"))
+    engagements = _as_list(d.get("engagements"))
+    parts = [_h1("Tool Attribution"),
+             f"**Engagements:** {len(engagements)} | "
+             f"**Rated findings:** {len(_as_list(d.get('findings')))} | "
+             f"**Zero-yield:** {', '.join(_as_list(d.get('zeroYield'))) or 'none'} | "
+             f"**Below chance:** {', '.join(_as_list(d.get('belowChance'))) or 'none'}"]
+    parts += [f"> {note}" for note in _as_list(d.get("notes"))]
+
+    def num(value: object) -> str:
+        return "" if value is None else str(value)
+
+    fired = [t for t in tools if t.get("hits")]
+    if fired:
+        parts += [_h2("Scanners"), _table(
+            ["Tool", "Fired / run", "Hits", "Findings near", "Only this tool",
+             "By chance", "Lift", "Upgraded", "Noise", "Seconds", "Verdict"],
+            [[t.get("tool", ""), f"{t.get('engagementsFired')} / {t.get('engagementsRun')}",
+              num(t.get("hits")), num(t.get("findingsNear")), num(t.get("findingsOnlyNear")),
+              num(t.get("expectedNear")), num(t.get("lift")), num(t.get("upgraded")),
+              num(t.get("noiseRatio")), num(t.get("seconds")), t.get("verdict", "")]
+             for t in fired])]
+    held_out = _as_dict(d.get("heldOut"))
+    if held_out.get("audits"):
+        first = held_out.get("firstHits")
+        parts += [_h2("Order learned from these audits"), (
+            f"Of the first {first} hits of an audit, "
+            f"{100 * (held_out.get('bySeverity') or 0):.1f}% are near a finding in order "
+            f"of severity, and {100 * (held_out.get('withHistory') or 0):.1f}% when the "
+            f"other audits order the hits of one severity. That is better on "
+            f"{held_out.get('auditsBetter')} of {held_out.get('audits')} audits and worse on "
+            f"{held_out.get('auditsWorse')}. "
+            + ("Triage uses it when `AUDIT_CORE_HISTORY` names this file."
+               if held_out.get("usable") else "Triage does not use it."))]
+        detectors = _as_list(d.get("detectors"))
+        ends = detectors if len(detectors) <= 30 else detectors[:15] + detectors[-15:]
+        parts.append(_table(
+            ["Detector", "Audits", "Findings near", "By chance", "Weight"],
+            [[x.get("detector", ""), num(x.get("audits")), num(x.get("near")),
+              num(x.get("expectedNear")), num(x.get("weight"))] for x in ends]))
+    silent = [t.get("tool", "") for t in tools if not t.get("hits")]
+    if silent:
+        parts += [_h2(f"Ran and never fired ({len(silent)})"), ", ".join(silent)]
+    lanes = _as_list(d.get("lanes"))
+    if lanes:
+        parts += [_h2("Review lanes"), _table(
+            ["Lane", "Rated findings", "Only this lane", "High or critical"],
+            [[x.get("lane", ""), num(x.get("findings")), num(x.get("onlyThisLane")),
+              num(x.get("highOrCritical"))] for x in lanes])]
+    surface = [x for x in _as_list(d.get("surface"))
+               if x.get("verdict") in ("not-run", "emits-no-findings")]
+    if surface:
+        parts += [_h2(f"Not measurable from findings ({len(surface)})"), _table(
+            ["Tool", "Phase", "Engagements", "Why"],
+            [[x.get("tool", ""), x.get("phase", ""), num(x.get("engagementsRun")),
+              x.get("verdict", "")] for x in surface])]
+    return "\n\n".join(parts) + "\n"
 
 
 def _render_bugbench(d: dict) -> str:
@@ -5570,9 +5690,17 @@ def _chain_scorecard_block(d: dict) -> list[str]:
          "pool-restricted"],
         ["Atoms code-grounded",
          f"{card.get('atomsGrounded', False)} "
-         f"({card.get('atomCount', 0)} atoms, "
-         f"{card.get('atomSource', '') or 'none read'})",
+         f"({card.get('atomSource', '') or 'none read'})",
          "true"],
+        # The atoms the FINDINGS carry, against what the same findings carry
+        # as prose. This row used to print the identifier table's size as
+        # "(N atoms)", which could not show whether grounding cut anything.
+        # (#3693)
+        ["Atoms in the pool",
+         f"{card.get('atomCount', 0)} (prose: "
+         f"{card.get('proseAtomCount', 0)}, "
+         f"{card.get('atomReduction', 0)}x fewer)",
+         "> 10x fewer than prose"],
     ]
     cov = card.get("requiresBrokenCoverage") or {}
     if cov:
@@ -5722,7 +5850,7 @@ def _render_profitability_ledger(d: dict) -> str:
 def _render_economic_optimum(d: dict) -> str:
     """Render economic-optimum.json (#2012)."""
     unit = d.get("unit", "USD")
-    parts: list[str] = [_h1("Optimal Attack Portfolio (clingo knapsack)")]
+    parts: list[str] = [_h1("Optimal Attack Portfolio")]
     parts.append(_kv("Status", d.get("status", "")))
     if d.get("skippedReason"):
         parts.append(_kv("Skipped", d["skippedReason"]))
@@ -6000,6 +6128,27 @@ def _render_reaudit_delta(d: dict) -> str:
             str(counts.get("carriedForward", 0)),
         ]],
     ))
+
+    broken = (d.get("invariants") or {}).get("broken") or []
+    if broken:
+        parts.append(_h2(f"Invariants the Change Broke ({len(broken)})"))
+        parts.extend(_bullet(str(name)) for name in broken)
+    flows = (d.get("flows") or {}).get("newFlows") or []
+    if flows:
+        parts.append(_h2(f"New Attacker-Chosen Values in State ({len(flows)})"))
+        parts.extend(_bullet(f"`{f.get('variable', '')}`") for f in flows)
+
+    decisions = [x for x in (d.get("changeDecisions") or []) if isinstance(x, dict)]
+    if decisions:
+        parts.append(_h2(f"Per-Change Decisions ({len(decisions)})"))
+        parts.append(_table(
+            ["Change", "Class", "Action", "Re-enter Phase", "Reason"],
+            [[
+                str(x.get("change", "")), str(x.get("kind", "")),
+                str(x.get("action", "")), str(x.get("reAuditPhase", "") or "n/a"),
+                str(x.get("reason", "")),
+            ] for x in decisions],
+        ))
 
     new = d.get("new", []) or []
     if new:
@@ -6499,8 +6648,8 @@ def _render_rule_equivalence(d: dict) -> str:
     )
     if not d.get("souffleAvailable"):
         out.append(
-            "> The souffle binary is absent, so the packs were checked against "
-            "their goldens only and the two backends were not diffed."
+            "> Soufflé was not compared (Logos runs it), so the packs were not "
+            "diffed against a second backend."
         )
     packs = _as_list(d.get("packs"))
     if packs:
@@ -6516,6 +6665,10 @@ def _render_rule_equivalence(d: dict) -> str:
               "; ".join(_as_list(p.get("mismatches"))) or "none"]
              for p in packs],
         ))
+    issues = _as_list(d.get("ruleIssues"))
+    if issues:
+        out.append(_h2("Mistakes in the shipped rules"))
+        out.append("\n".join(f"- {issue}" for issue in issues))
     out.append(_notes(d))
     return "\n".join(x for x in out if x)
 
@@ -6875,6 +7028,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "metamorphic.json": _render_metamorphic,
     "scenario-seeds.json": _render_scenario_seeds,
     "bugbench.json": _render_bugbench,
+    "attribution.json": _render_attribution,
     "findings.json": _render_findings,
     "suspicious-sites.json": _render_suspicious_sites,
     "exploit-candidates.json": _render_exploit_candidates,

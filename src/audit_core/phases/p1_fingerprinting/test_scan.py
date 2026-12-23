@@ -954,6 +954,18 @@ def run_test_scan(
         ),
     )
 
+    # Which categories a test exercises, from its body rather than its name.
+    # Adds a category on a confident yes only; removes none. (#3878)
+    from audit_core import jev
+
+    if jev.enabled() and sol_scans:
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        decided = jev_p1.decide_test_categories(
+            repo, [s.path for s in sol_scans], unique_categories, output_dir=output_dir)
+        if decided is not None:
+            ts.categoriesTested, ts.jev = decided
+
     _log(
         f"done: {total_tests} tests, {total_reverts} revert, "
         f"{total_invariants} invariant, adversarial={adversarial}"

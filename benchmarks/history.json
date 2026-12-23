@@ -1,0 +1,329 @@
+{
+ "schema": "audit-core.release-benchmark/v1",
+ "releases": [
+  {
+   "release": "0.1.0",
+   "surface": "scan",
+   "metrics": {
+    "targets": 16,
+    "labelled": 150,
+    "findings": 1246,
+    "recallPct": 34.7,
+    "recallUpperPct": 57.3,
+    "precisionPct": 9.2,
+    "precisionUpperPct": 23.6,
+    "verifiedFindings": null,
+    "costTargets": 0,
+    "tokens": null,
+    "tokensPerVerifiedFinding": null
+   },
+   "perTarget": {
+    "2023-07-pooltogether": {
+     "labelled": 2,
+     "hit": 2,
+     "pendingBugs": 0,
+     "findings": 51,
+     "matched": 2,
+     "pendingFindings": 0,
+     "missed": [],
+     "verified": null,
+     "tokens": null,
+     "labels": "3849f1cd2956670c"
+    },
+    "2024-01-curves": {
+     "labelled": 4,
+     "hit": 1,
+     "pendingBugs": 0,
+     "findings": 16,
+     "matched": 4,
+     "pendingFindings": 1,
+     "missed": [
+      "H-03",
+      "H-04",
+      "H-05"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "7725ca9338d9c0be"
+    },
+    "2024-03-taiko": {
+     "labelled": 5,
+     "hit": 4,
+     "pendingBugs": 1,
+     "findings": 175,
+     "matched": 16,
+     "pendingFindings": 1,
+     "missed": [
+      "H-05"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "4335838f3e5a90c6"
+    },
+    "2024-04-noya": {
+     "labelled": 20,
+     "hit": 7,
+     "pendingBugs": 7,
+     "findings": 135,
+     "matched": 13,
+     "pendingFindings": 63,
+     "missed": [
+      "H-05",
+      "H-07",
+      "H-08",
+      "H-09",
+      "H-10",
+      "H-11",
+      "H-12",
+      "H-13",
+      "H-14",
+      "H-15",
+      "H-18",
+      "H-19",
+      "H-23"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "446e4a91a9f3a291"
+    },
+    "2024-06-size": {
+     "labelled": 4,
+     "hit": 2,
+     "pendingBugs": 2,
+     "findings": 40,
+     "matched": 6,
+     "pendingFindings": 8,
+     "missed": [
+      "H-01",
+      "H-02"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "838e5fcebb39b197"
+    },
+    "2024-07-benddao": {
+     "labelled": 7,
+     "hit": 0,
+     "pendingBugs": 2,
+     "findings": 115,
+     "matched": 0,
+     "pendingFindings": 8,
+     "missed": [
+      "H-01",
+      "H-02",
+      "H-03",
+      "H-04",
+      "H-06",
+      "H-07",
+      "H-08"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "f6aded190452990d"
+    },
+    "2025-04-forte": {
+     "labelled": 5,
+     "hit": 0,
+     "pendingBugs": 0,
+     "findings": 0,
+     "matched": 0,
+     "pendingFindings": 0,
+     "missed": [
+      "H-01",
+      "H-02",
+      "H-03",
+      "H-04",
+      "H-05"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "d7ff69d599afd8f4"
+    },
+    "2025-04-virtuals": {
+     "labelled": 4,
+     "hit": 0,
+     "pendingBugs": 4,
+     "findings": 224,
+     "matched": 0,
+     "pendingFindings": 18,
+     "missed": [
+      "H-01",
+      "H-03",
+      "H-04",
+      "H-05"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "302fab56484684e1"
+    },
+    "web3bugs-14": {
+     "labelled": 5,
+     "hit": 0,
+     "pendingBugs": 4,
+     "findings": 39,
+     "matched": 0,
+     "pendingFindings": 18,
+     "missed": [
+      "H-01",
+      "H-02",
+      "H-03",
+      "H-04",
+      "H-05"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "775de30ffd1b0279"
+    },
+    "web3bugs-16": {
+     "labelled": 6,
+     "hit": 2,
+     "pendingBugs": 0,
+     "findings": 54,
+     "matched": 6,
+     "pendingFindings": 2,
+     "missed": [
+      "H-02",
+      "H-03",
+      "H-04",
+      "H-05"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "5915cc3f58f38bfc"
+    },
+    "web3bugs-17": {
+     "labelled": 4,
+     "hit": 2,
+     "pendingBugs": 0,
+     "findings": 42,
+     "matched": 1,
+     "pendingFindings": 0,
+     "missed": [
+      "H-03",
+      "H-04"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "f7b2465ed0880682"
+    },
+    "web3bugs-3": {
+     "labelled": 10,
+     "hit": 3,
+     "pendingBugs": 0,
+     "findings": 30,
+     "matched": 2,
+     "pendingFindings": 7,
+     "missed": [
+      "H-01",
+      "H-02",
+      "H-03",
+      "H-05",
+      "H-06",
+      "H-07",
+      "H-08"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "7d04995e864db585"
+    },
+    "web3bugs-36": {
+     "labelled": 3,
+     "hit": 2,
+     "pendingBugs": 0,
+     "findings": 24,
+     "matched": 5,
+     "pendingFindings": 0,
+     "missed": [
+      "H-02"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "e58b0848d4aa6716"
+    },
+    "web3bugs-42": {
+     "labelled": 13,
+     "hit": 12,
+     "pendingBugs": 0,
+     "findings": 164,
+     "matched": 35,
+     "pendingFindings": 31,
+     "missed": [
+      "H-08"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "41e260108bcd44a7"
+    },
+    "web3bugs-5": {
+     "labelled": 24,
+     "hit": 7,
+     "pendingBugs": 0,
+     "findings": 45,
+     "matched": 9,
+     "pendingFindings": 0,
+     "missed": [
+      "H-03",
+      "H-04",
+      "H-05",
+      "H-06",
+      "H-07",
+      "H-08",
+      "H-11",
+      "H-12",
+      "H-13",
+      "H-14",
+      "H-15",
+      "H-16",
+      "H-17",
+      "H-18",
+      "H-19",
+      "H-22",
+      "H-23"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "ba72f5ce1eb648db"
+    },
+    "web3bugs-52": {
+     "labelled": 34,
+     "hit": 8,
+     "pendingBugs": 14,
+     "findings": 92,
+     "matched": 16,
+     "pendingFindings": 22,
+     "missed": [
+      "H-01",
+      "H-02",
+      "H-05",
+      "H-06",
+      "H-07",
+      "H-08",
+      "H-09",
+      "H-10",
+      "H-11",
+      "H-12",
+      "H-13",
+      "H-14",
+      "H-15",
+      "H-16",
+      "H-19",
+      "H-20",
+      "H-21",
+      "H-22",
+      "H-23",
+      "H-24",
+      "H-25",
+      "H-26",
+      "H-29",
+      "H-31",
+      "H-32",
+      "H-33"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "3ec39cd79a2a7601"
+    }
+   }
+  }
+ ]
+}

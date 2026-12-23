@@ -47,6 +47,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.phases.p8_reporting.poc_prose import (
     normalise_poc_prose,
     retracted_wording,
@@ -80,6 +81,29 @@ _NOT_RUNNABLE_RE = re.compile(
 
 _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3,
                    "informational": 4, "info": 4}
+
+#: The key a finding COPY carries its typed answers under while it is rendered.
+#: Private to this module: ``write_immunefi_reports`` makes the copy, and the
+#: finding dict is never written back, so the key reaches no artefact. Absent
+#: without ``TYPESAFE_API_KEY``, and then every helper below takes exactly the
+#: path it took before. (#3837)
+_JEV = "__jevAnswers__"
+
+
+def _jev_answer(finding: dict, name: str):
+    answers = finding.get(_JEV)
+    return answers.get(name) if isinstance(answers, dict) else None
+
+
+def _jev_yes_no(finding: dict, name: str, rule: bool) -> bool:
+    """The rule, or the Noul *name*'s yes / no when it clears the bar. (#3837)"""
+    a = _jev_answer(finding, name)
+    if a is None:
+        return rule
+    from audit_core.jev import noul_state
+
+    state = noul_state(a)
+    return rule if state == "unknown" else state == "yes"
 
 
 def _text(value: object) -> str:
@@ -227,7 +251,7 @@ def _trusted_role_concern(finding: dict) -> str:
     haystack = " ".join((
         _text(finding.get("attackScenario")), _text(finding.get("impact")),
         _text(finding.get("description")), _text(finding.get("rootCause"))))
-    if _ESCALATION_RE.search(haystack):
+    if _escalates(finding, haystack):
         return (
             f"the attacker must hold: {privilege}. The report cites a control "
             "this defeats, so the escalation argument exists. State it "
@@ -240,8 +264,42 @@ def _trusted_role_concern(finding: dict) -> str:
         "not submit")
 
 
+def _escalates(finding: dict, haystack: str) -> bool:
+    """Whether a role-gated attack escalates past the role's intended power.
+
+    The regex reads a citation of a control ("timelock", "merkle root") as the
+    escalation argument. With the typed model on, a Noul over the finding and
+    the function body answers the question itself; the regex stands when the
+    answer is not confident. (#3837)
+    """
+    return _jev_yes_no(finding, "escalates", bool(_ESCALATION_RE.search(haystack)))
+
+
+#: The caveat a typed "yes, it rests on an unverified precondition" renders as
+#: when the regex found no wording to quote. Canned: no model text reaches the
+#: submission. (#3837)
+_UNVERIFIED_UNQUOTED = (
+    "the write-up relies on a precondition the PoC does not set up or "
+    "demonstrate. Name it in the attack scenario before sending")
+
+
 def _unverified_preconditions(finding: dict) -> list[str]:
-    """Preconditions the audit could not establish, quoted from the finding."""
+    """Preconditions the audit could not establish, quoted from the finding.
+
+    The typed model, when on, gates the list: a confident "no" empties it, a
+    confident "yes" with nothing to quote adds the canned caveat, and an
+    unsure answer leaves the quotes as the regex found them. (#3837)
+    """
+    quotes = _unverified_quotes(finding)
+    a = _jev_answer(finding, "unverifiedPrecondition")
+    if a is None:
+        return quotes
+    if not _jev_yes_no(finding, "unverifiedPrecondition", bool(quotes)):
+        return []
+    return quotes or [_UNVERIFIED_UNQUOTED]
+
+
+def _unverified_quotes(finding: dict) -> list[str]:
     out: list[str] = []
     for field in ("attackScenario", "impact", "poc", "description"):
         for m in _UNVERIFIED_RE.finditer(_text(finding.get(field))):
@@ -435,7 +493,15 @@ _POC_CMD_RE = re.compile(r"`(forge [^`]+|npx [^`]+|python[^`]*)`")
 
 def _has_runnable_poc(finding: dict) -> bool:
     poc = _text(finding.get("poc"))
-    return bool(poc) and not _NOT_RUNNABLE_RE.search(poc)
+    rule = bool(poc) and not _NOT_RUNNABLE_RE.search(poc)
+    # A recorded PoC verdict is a measurement, so the typed answer is not
+    # consulted when one exists; nor when there is no PoC to judge. (#3837)
+    raw = finding.get("poc")
+    verified = bool(finding.get("pocVerified")) or bool(
+        isinstance(raw, dict) and raw.get("verified"))
+    if not poc or verified:
+        return rule
+    return _jev_yes_no(finding, "runnablePoc", rule)
 
 
 #: The separator between the two line numbers of a locus range. An auditor
@@ -925,7 +991,7 @@ def _scope_and_preconditions(finding: dict) -> str:
         haystack = " ".join((
             _text(finding.get("attackScenario")), _text(finding.get("impact")),
             _text(finding.get("description")), _text(finding.get("rootCause"))))
-        if _ESCALATION_RE.search(haystack):
+        if _escalates(finding, haystack):
             parts.append(
                 f"This attack requires the caller to hold **{privilege}**, and it is "
                 "in scope because it escapes that role's intended authority. The "
@@ -1108,6 +1174,25 @@ def _required_privilege(finding: dict) -> str:
     recorded = _recorded_access(finding)
     if recorded == "permissionless":
         return "none, permissionless"
+    heuristic = _privilege_from_prose(finding)
+    # The typed answer sits BELOW the explicit field, the passing PoC and the
+    # recorded access level, and above the prose scan that labelled 6 of 9
+    # permissionless findings owner / admin (#3290). A recorded "privileged"
+    # still wins over a typed "permissionless": the model may name the role,
+    # never remove it. Below the bar the scan stands. (#3837)
+    a = _jev_answer(finding, "requiredPrivilege")
+    if a is not None:
+        from audit_core.jev import choice_label
+
+        label = choice_label(a)
+        if label != "unknown" and not (
+                recorded == "privileged" and is_permissionless(label)):
+            return label
+    return heuristic
+
+
+def _privilege_from_prose(finding: dict) -> str:
+    """The keyword scan behind :func:`_required_privilege`. (#3290, #3837)"""
     haystack = " ".join((
         _text(finding.get("attackScenario")), _text(finding.get("impact")),
         _text(finding.get("description")), _text(finding.get("rootCause"))))
@@ -1171,6 +1256,16 @@ def _one_liner(text: str, limit: int = _ROW_CHARS) -> str:
 
 
 def _complexity(finding: dict) -> str:
+    # A confident typed label replaces the keyword guess with a canned
+    # sentence; below the bar the guess stands. (#3837)
+    a = _jev_answer(finding, "complexity")
+    if a is not None:
+        from audit_core.jev import choice_label
+        from audit_core.phases.p8_reporting.jev_p8 import COMPLEXITY_TEXT
+
+        label = choice_label(a)
+        if label in COMPLEXITY_TEXT:
+            return COMPLEXITY_TEXT[label]
     haystack = " ".join((
         _text(finding.get("attackScenario")), _text(finding.get("description"))))
     if re.search(r"flash[- ]loan|sandwich|same[- ]block|atomic", haystack,
@@ -1255,8 +1350,15 @@ def write_immunefi_reports(
     taken: set[str] = set()
     leaked: list[dict] = []
     retracted: list[dict] = []
+    jev_answers = _ask_jev(findings, roots, output_dir)
+    jev_records: dict[str, dict] = {}
     for finding in findings:
         fid = _text(finding.get("id") or finding.get("findingId")) or "FINDING"
+        answers = jev_answers.get(fid)
+        if answers:
+            plain = finding
+            finding = {**finding, _JEV: answers}
+            jev_records[fid] = _jev_records(plain, finding, answers)
         # Decided BEFORE readiness, so a report that cites code it cannot show
         # is not marked ready to submit. The embed runs later, during render.
         # (#3455)
@@ -1292,7 +1394,7 @@ def write_immunefi_reports(
         # claim is retracted, and reads as machine-verified fact. (#3496)
         for hit in poc_retracted_wording(finding, Path(repo) if repo else None):
             retracted.append({"id": fid, "file": name, **hit})
-        (out_dir / name).write_text(body)
+        write_text(out_dir / name, body)
         files.append(name)
         written_findings.append(finding)
         states[fid] = state
@@ -1352,8 +1454,7 @@ def write_immunefi_reports(
     # The index IS a consolidated table, so the tier labels stay -- that is the
     # column they index. The internal namespaces still go, because the caveat
     # and exclusion prose is generated upstream and quotes them freely. (#3466)
-    index_path.write_text(
-        scrub_submission("\n".join(index), aliases, tier_ids=False) + "\n")
+    write_text(index_path, scrub_submission("\n".join(index), aliases, tier_ids=False) + "\n")
 
     return {
         "written": len(files),
@@ -1399,4 +1500,82 @@ def write_immunefi_reports(
             ) if retracted else "",
         ])),
         "indexPath": str(index_path),
+        # The typed answers behind requiredPrivilege, the escalation and
+        # unverified-precondition caveats, the PoC flag and the complexity, each
+        # beside the heuristic value. Absent without TYPESAFE_API_KEY. (#3837)
+        **({"jev": jev_records} if jev_records else {}),
     }
+
+
+def _code_state(finding: dict, roots: list[Path]) -> dict | None:
+    """The function body at the first resolvable locus of ``affectedCode``."""
+    from audit_core.jev_state import function_state
+
+    for rel, start, _end, name in _LOCUS_RE.findall(_text(finding.get("affectedCode"))):
+        path = _resolve_source(rel, roots)
+        if path is None:
+            continue
+        state = function_state(path.parent, str(path), int(start) if start else name)
+        if "skippedReason" not in state:
+            state["file"] = rel
+            return state
+    return None
+
+
+def _ask_jev(findings: list[dict], roots: list[Path],
+             output_dir: Path) -> dict[str, dict]:
+    """One typed request per finding that will get a report. ``{}`` when off. (#3837)
+
+    Asked only for a finding that is in scope and complete, since a blocked one
+    produces no report and nothing to answer for. The state is the finding text,
+    the function body at its cited locus, the p1 actor roles and the recorded
+    p7 access level.
+    """
+    from audit_core import jev
+
+    if not jev.enabled():
+        return {}
+    from audit_core.phases.p8_reporting.jev_p8 import actor_roles, ask_immunefi
+
+    rows: list[tuple[str, dict, dict | None]] = []
+    seen: set[str] = set()
+    for f in findings:
+        fid = _text(f.get("id") or f.get("findingId"))
+        if not fid or fid in seen or _out_of_scope(f) or not is_submittable(
+                f, affected_code_readable=affected_code_readable(f, roots))[0]:
+            continue
+        seen.add(fid)
+        rows.append((fid, f, _code_state(f, roots)))
+    roles = actor_roles(output_dir) or [label for label, _i, _b in _PRIVILEGE_PATTERNS]
+    return ask_immunefi(rows, roles, output_dir=output_dir)
+
+
+def _jev_records(plain: dict, finding: dict, answers: dict) -> dict:
+    """Each answer's record beside the value the heuristic gave. (#3837)"""
+    from audit_core.jev import choice_label, noul_state
+
+    haystack = " ".join((
+        _text(plain.get("attackScenario")), _text(plain.get("impact")),
+        _text(plain.get("description")), _text(plain.get("rootCause"))))
+    heuristic = {
+        "requiredPrivilege": _required_privilege(plain),
+        "escalates": bool(_ESCALATION_RE.search(haystack)),
+        "unverifiedPrecondition": bool(_unverified_preconditions(plain)),
+        "runnablePoc": _has_runnable_poc(plain),
+        "complexity": _complexity(plain),
+    }
+    resolved = {
+        "requiredPrivilege": _required_privilege(finding),
+        "escalates": _escalates(finding, haystack),
+        "unverifiedPrecondition": bool(_unverified_preconditions(finding)),
+        "runnablePoc": _has_runnable_poc(finding),
+        "complexity": _complexity(finding),
+    }
+    out: dict[str, dict] = {}
+    for name, a in answers.items():
+        if name not in heuristic:
+            continue
+        read = (noul_state(a) if a.primitive == "noul" else choice_label(a))
+        out[name] = a.record(state=read, value=resolved[name],
+                             heuristicValue=heuristic[name])
+    return out

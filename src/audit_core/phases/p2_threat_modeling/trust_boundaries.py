@@ -9,9 +9,12 @@ trust boundaries.  Each boundary becomes a threat vector for 2.1.2.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
+from audit_core import jev
+from audit_core.jev import Choice, JevResult, Noul, Question, Score
 from audit_core.models import ThreatModel, TrustBoundary
 from audit_core.runner import log, save_raw
 
@@ -57,8 +60,36 @@ _COMPOSITION_BOUNDARIES: dict[str, tuple[str, str]] = {
 }
 
 
-def _boundaries_from_actors(actors: dict) -> list[TrustBoundary]:
-    """Extract boundaries implied by actor roles."""
+def _actor_template(actor: dict) -> tuple[str, str] | None:
+    """The heuristic ``(template key, riskLevel)`` for *actor*, or ``None``."""
+    # Normalise away separators so "Proxy Admin" / "proxy_admin" /
+    # "ProxyAdmin" all compare equal, and match the most-specific
+    # (longest) template first so "ProxyAdmin" maps to the proxy boundary
+    # rather than the generic "admin" one. (#1005)
+    name_norm = (actor.get("name") or "").lower().replace(" ", "").replace("_", "")
+    trust = (actor.get("trustLevel") or "").lower()
+    for key, _template in sorted(
+        _ACTOR_BOUNDARY_TEMPLATES.items(),
+        key=lambda kv: len(kv[0].replace("_", "")),
+        reverse=True,
+    ):
+        if key.replace("_", "") in name_norm:
+            risk = "high" if actor.get("instant") else "medium"
+            if trust in ("untrusted", "external"):
+                risk = "high"
+            return key, risk
+    return None
+
+
+def _boundaries_from_actors(
+    actors: dict, answers: Mapping[int, JevResult] | None = None,
+) -> list[TrustBoundary]:
+    """Extract boundaries implied by actor roles.
+
+    *answers* maps an actor's index in ``actors.json`` to the typed-model
+    answer about it (#3741). Without it, which is every run with the model
+    off, the substring match below decides alone, exactly as it always has.
+    """
     results: list[TrustBoundary] = []
 
     # Explicit trust boundaries listed in actors.json
@@ -70,32 +101,25 @@ def _boundaries_from_actors(actors: dict) -> list[TrustBoundary]:
         ))
 
     # Boundaries implied by actor types
-    for actor in actors.get("actors", []) or []:
-        # Normalise away separators so "Proxy Admin" / "proxy_admin" /
-        # "ProxyAdmin" all compare equal, and match the most-specific
-        # (longest) template first so "ProxyAdmin" maps to the proxy boundary
-        # rather than the generic "admin" one. (#1005)
-        name_norm = (actor.get("name") or "").lower().replace(" ", "").replace("_", "")
+    for idx, actor in enumerate(actors.get("actors", []) or []):
         trust = (actor.get("trustLevel") or "").lower()
         actor_name = actor.get("name", "")
-
-        for key, (boundary_name, crossing_data) in sorted(
-            _ACTOR_BOUNDARY_TEMPLATES.items(),
-            key=lambda kv: len(kv[0].replace("_", "")),
-            reverse=True,
-        ):
-            if key.replace("_", "") in name_norm:
-                risk = "high" if actor.get("instant") else "medium"
-                if trust in ("untrusted", "external"):
-                    risk = "high"
-                results.append(TrustBoundary(
-                    name=boundary_name,
-                    crossingData=crossing_data,
-                    validation=f"Actor: {actor_name}",
-                    assumptions=[f"Trust level: {trust}"] if trust else [],
-                    riskLevel=risk,
-                ))
-                break
+        picked = _actor_template(actor)
+        record: dict = {}
+        if answers and idx in answers:
+            picked, record = _apply_actor_answer(picked, answers[idx])
+        if picked is None:
+            continue
+        key, risk = picked
+        boundary_name, crossing_data = _ACTOR_BOUNDARY_TEMPLATES[key]
+        results.append(TrustBoundary(
+            name=boundary_name,
+            crossingData=crossing_data,
+            validation=f"Actor: {actor_name}",
+            assumptions=[f"Trust level: {trust}"] if trust else [],
+            riskLevel=risk,
+            jev={"actors": {str(actor_name): record}} if record else {},
+        ))
 
     # Auth model → user ↔ protocol boundary.
     #
@@ -116,6 +140,95 @@ def _boundaries_from_actors(actors: dict) -> list[TrustBoundary]:
         ))
 
     return results
+
+
+# ── typed-decision model: template and risk per actor (#3741) ───────────────
+#
+# The substring match above is the heuristic the model sits beside. One request
+# per actor carries three questions about the same state (the actor record and
+# the bodies of the functions it can call): which template, how risky, and
+# whether this is a real actor at all. The last one gates only what the MODEL
+# would add: a "none detected" actor once emitted an empty boundary (#3511),
+# and a model-labelled one would be the same row with more authority.
+
+_RISK_LEVELS: tuple[str, ...] = ("low", "medium", "high", "critical")
+
+_ACTOR_QUESTIONS: dict[str, Question] = {
+    "realActor": Noul(
+        "Is this a real actor of the protocol: a principal that holds at least "
+        "one power over the code shown, rather than an empty or placeholder "
+        "record?"),
+    "template": Choice.of(
+        "Which trust boundary does this actor's power cross? Judge from the "
+        "powers and the functions it can call, not from its name.",
+        {k: f"{name}: {crossing}" for k, (name, crossing) in _ACTOR_BOUNDARY_TEMPLATES.items()},
+    ),
+    "riskLevel": Score(
+        "How much damage can this actor do to users' funds or the protocol's "
+        "liveness with the powers shown, if it acts against them?",
+        _RISK_LEVELS,
+    ),
+}
+
+
+def _ask_actor_answers(
+    repo: Path, actors: dict, attack_surface: dict, output_dir: Path | None,
+) -> dict[int, JevResult]:
+    """One request per actor. Empty with the model off: nothing is asked."""
+    if not jev.enabled():
+        return {}
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    flows = [f for f in (attack_surface or {}).get("valueFlows") or [] if isinstance(f, dict)][:20]
+    requests = []
+    index: list[int] = []
+    for idx, actor in enumerate((actors or {}).get("actors", []) or []):
+        if not isinstance(actor, dict) or not actor.get("name"):
+            continue
+        terms = jev_p2.terms_of(actor.get("name"), list((actor.get("enforcedBy") or {}).values()),
+                                actor.get("powers") or [])
+        refs = jev_p2.candidate_functions(repo, terms)
+        state = jev_p2.code_state(repo, refs, context={"actor": actor, "valueFlows": flows})
+        requests.append((state, _ACTOR_QUESTIONS,
+                         f"{jev_p2.THREAT_MODEL}#trustBoundaries[actor={actor.get('name')}]"))
+        index.append(idx)
+    results = jev_p2.session(output_dir).ask_many(requests)
+    return {idx: r for idx, r in zip(index, results, strict=True) if r}
+
+
+def _apply_actor_answer(
+    picked: tuple[str, str] | None, result: JevResult,
+) -> tuple[tuple[str, str] | None, dict]:
+    """Fold one actor's answers into the heuristic ``(key, risk)``.
+
+    The template answer replaces the substring answer only when its confidence
+    clears the bar, and adds a boundary the substring match missed only when
+    the actor is answered real. The risk Score replaces the risk only above the
+    bar. Every answer used is recorded beside the value it fed.
+    """
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    h_key, h_risk = picked if picked else ("", "")
+    key, risk = h_key, h_risk
+    record: dict = {}
+    real = result.get("realActor")
+    if real is not None:
+        record["realActor"] = real.record(state=jev.noul_state(real))
+    tmpl = result.get("template")
+    if tmpl is not None:
+        label = jev.choice_label(tmpl)
+        if label in _ACTOR_BOUNDARY_TEMPLATES and (h_key or jev.noul_state(real) == "yes"):
+            key = label
+        record["template"] = tmpl.record(heuristicValue=h_key)
+    if not key:
+        return None, record
+    lvl = result.get("riskLevel")
+    if lvl is not None:
+        label = jev_p2.score_label(lvl, _RISK_LEVELS)
+        if label:
+            risk = label
+        record["riskLevel"] = lvl.record(heuristicValue=h_risk)
+    return (key, risk or "medium"), record
 
 
 #: What a p1 producer writes when it read nothing, as opposed to a real answer.
@@ -384,15 +497,22 @@ def _boundaries_from_soroban_patterns(
     return results
 
 
-def _boundaries_from_attack_surface(attack_surface: dict) -> list[TrustBoundary]:
+def _boundaries_from_attack_surface(
+    attack_surface: dict,
+    answers: Mapping[int, tuple[JevResult, bool]] | None = None,
+    filtered: list[dict] | None = None,
+) -> list[TrustBoundary]:
     """Extract boundaries from dependencies and async boundaries.
 
     Only dependencies with evidence of runtime use become boundaries: see
-    :func:`_is_runtime_dependency`.
+    :func:`_is_runtime_dependency`. *answers* maps a dependency's index to the
+    typed-model answer about it and whether in-scope source imports it
+    (#3742); every dependency kept out while the model was asked is appended
+    to *filtered* with its probability and decision id.
     """
     results: list[TrustBoundary] = []
 
-    for dep in attack_surface.get("dependencies", []) or []:
+    for idx, dep in enumerate(attack_surface.get("dependencies", []) or []):
         dep_name = dep.get("name", "")
         dep_type = dep.get("type", "")
         # A build-time devDependency is not a runtime trust boundary. Emitting
@@ -401,7 +521,13 @@ def _boundaries_from_attack_surface(attack_surface: dict) -> list[TrustBoundary]
         # scenarios named "Exploit boundary: Protocol to eslint". Only a
         # dependency whose code the contracts actually import can carry data
         # across a trust boundary at runtime. (#3313)
-        if dep_name and not _is_runtime_dependency(dep):
+        runtime = _is_runtime_dependency(dep)
+        record: dict = {}
+        if dep_name and answers and idx in answers:
+            runtime, record = _apply_dependency_answer(runtime, *answers[idx])
+            if not runtime and filtered is not None:
+                filtered.append({"name": dep_name, **record})
+        if dep_name and not runtime:
             continue
         if dep_name:
             results.append(TrustBoundary(
@@ -409,6 +535,7 @@ def _boundaries_from_attack_surface(attack_surface: dict) -> list[TrustBoundary]
                 crossingData=f"External dependency ({dep_type})",
                 assumptions=dep.get("bugFamilies", []),
                 riskLevel="medium",
+                jev={"runtimeDependency": record} if record else {},
             ))
 
     for ab in attack_surface.get("asyncBoundaries", []) or []:
@@ -447,6 +574,66 @@ def _is_runtime_dependency(dep: dict) -> bool:
     return bool(dep.get("files")) or bool(dep.get("bugFamilies"))
 
 
+# ── typed-decision model: is the dependency crossed at runtime? (#3742) ─────
+#
+# The evidence test above reads package metadata. The model reads the import
+# sites and the functions that name the dependency, and answers whether
+# in-scope code calls it at runtime. A "no" keeps the dependency out and lists
+# it under threat-model.json `jev.filteredDependencies` with its decision id;
+# a "yes" can add a dependency the metadata test dropped only when in-scope
+# source imports it, so the boundary count never exceeds what the code
+# imports; an unsure answer leaves the metadata test standing.
+
+_RUNTIME_DEPENDENCY = {
+    "runtime": Noul(
+        "Is this dependency called at runtime by the in-scope contracts shown "
+        "(its code is linked, inherited or called on-chain), rather than used "
+        "only for building, testing, linting or deployment?"),
+}
+
+
+def _ask_dependency_answers(
+    repo: Path, attack_surface: dict, output_dir: Path | None,
+) -> dict[int, tuple[JevResult, bool]]:
+    """One request per named dependency. Empty with the model off."""
+    if not jev.enabled():
+        return {}
+    from audit_core.phases.p2_threat_modeling import jev_p2
+
+    requests = []
+    meta: list[tuple[int, bool]] = []
+    for idx, dep in enumerate((attack_surface or {}).get("dependencies", []) or []):
+        name = str((dep or {}).get("name") or "") if isinstance(dep, dict) else ""
+        if not name:
+            continue
+        sites = jev_p2.import_sites(repo, name)
+        refs = jev_p2.candidate_functions(repo, jev_p2.terms_of(name))
+        state = jev_p2.code_state(repo, refs, context={
+            "dependency": {k: dep.get(k) for k in ("name", "type", "files", "declaredRange")},
+            "importSites": sites,
+        })
+        requests.append((state, _RUNTIME_DEPENDENCY,
+                         f"{jev_p2.THREAT_MODEL}#trustBoundaries[dependency={name}]"))
+        meta.append((idx, bool(sites)))
+    results = jev_p2.session(output_dir).ask_many(requests)
+    return {idx: (r, imported) for (idx, imported), r in zip(meta, results, strict=True) if r}
+
+
+def _apply_dependency_answer(
+    heuristic: bool, result: JevResult, imported: bool,
+) -> tuple[bool, dict]:
+    a = result.get("runtime")
+    if a is None:
+        return heuristic, {}
+    state = jev.noul_state(a)
+    keep = heuristic
+    if state == "no":
+        keep = False
+    elif state == "yes" and imported:
+        keep = True
+    return keep, a.record(heuristicValue=heuristic, importedInScope=imported)
+
+
 def _merge_text(existing: str, addition: str) -> str:
     """Union two boundary text fields, dropping empties and repeats."""
     parts = [p for p in existing.split("; ") if p]
@@ -475,9 +662,13 @@ def _dedup_boundaries(boundaries: list[TrustBoundary]) -> list[TrustBoundary]:
         prior = merged.get(b.name)
         if prior is None:
             # Copy so merging never mutates the caller's boundary objects.
-            merged[b.name] = replace(b, assumptions=list(b.assumptions))
+            merged[b.name] = replace(b, assumptions=list(b.assumptions),
+                                     jev={k: dict(v) for k, v in b.jev.items()})
             order.append(b.name)
             continue
+        # Two actors that map onto one boundary each keep their own answer.
+        for k, v in b.jev.items():
+            prior.jev.setdefault(k, {}).update(v)
         if _RISK_RANK.get(b.riskLevel, 0) > _RISK_RANK.get(prior.riskLevel, 0):
             prior.riskLevel = b.riskLevel
         prior.crossingData = _merge_text(prior.crossingData, b.crossingData)
@@ -541,7 +732,8 @@ def run_trust_boundaries(
     _log("starting trust boundary identification")
 
     boundaries: list[TrustBoundary] = []
-    boundaries.extend(_boundaries_from_actors(actors))
+    boundaries.extend(_boundaries_from_actors(
+        actors, _ask_actor_answers(repo, actors, attack_surface, output_dir)))
     boundaries.extend(_boundaries_from_fingerprint(fingerprint))
 
     # Framework lives in environment.json (detect_framework → env.framework),
@@ -564,7 +756,10 @@ def run_trust_boundaries(
     else:
         boundaries.extend(_boundaries_from_chain_checks(fingerprint, environment))
 
-    boundaries.extend(_boundaries_from_attack_surface(attack_surface))
+    filtered_deps: list[dict] = []
+    boundaries.extend(_boundaries_from_attack_surface(
+        attack_surface, _ask_dependency_answers(repo, attack_surface, output_dir),
+        filtered_deps))
     boundaries = _dedup_boundaries(boundaries)
 
     _log(f"identified {len(boundaries)} trust boundaries")
@@ -593,6 +788,10 @@ def run_trust_boundaries(
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)
+    if filtered_deps:
+        from audit_core.phases.p2_threat_modeling.jev_p2 import merge_tm_jev
+
+        merge_tm_jev(result, existing_tm, "filteredDependencies", filtered_deps)
 
     # Summary
     lines = [

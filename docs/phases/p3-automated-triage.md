@@ -87,8 +87,8 @@ its severities, and its per-detector logic.
 
 ## Tools
 
-`set_phase("p3")` keeps the orchestration group visible (20 tools, or 38 counting the
-always-on `core` utilities) and hides the 73 scanners. `scan_all` deliberately lives in
+`set_phase("p3")` keeps the orchestration group visible (20 tools, or 45 counting the
+always-on `core` utilities) and hides the 74 scanners. `scan_all` deliberately lives in
 `p3` rather than `p3-scan`, so it stays visible and still runs every curated pass. Full
 schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI names in
 [CLI reference › p3](../cli-reference.md).
@@ -99,7 +99,7 @@ schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI name
 | `custom_pattern_matching` | Semgrep categories / CodeQL / custom Slither detectors, folds into `static-analysis.json` |
 | `bytecode_evm_analysis` | Bytecode / EVM analysis (Heimdall, Mythril bytecode) |
 | `mythril_analysis` | Mythril symbolic execution: its own pass, not part of `standard_static_analyzers`. Minutes per contract, self-caps at 10 targets |
-| `circomspect_analysis` | circomspect over the target's Circom sources: unconstrained / under-constrained signals, non-strict `Num2Bits`, unconstrained `LessThan` and division. The only pass that reads circuit *constraints* — `precompile_crypto_scan` and `fiat_shamir_scan` read the Solidity verifier instead. Applies only to a target shipping `*.circom` |
+| `circomspect_analysis` | circomspect over the target's Circom sources: unconstrained / under-constrained signals, non-strict `Num2Bits`, unconstrained `LessThan` and division. With `circom_scan` (the toolchain-free constraint-shape floor, run by `scan_all`) one of the two passes that read circuit *constraints* — `precompile_crypto_scan` and `fiat_shamir_scan` read the Solidity verifier instead. Applies only to a target shipping `*.circom` |
 | `smtcheck` | solc's built-in SMTChecker (CHC/BMC): per-line overflow / underflow / divByZero / out-of-bounds / reachable-assert. Picks the newest cached solc the target pragmas all admit, probes which model-checker options that binary accepts, and folds one run row into `static-analysis.json` |
 | `viz_arch_extraction` | Visualization & architecture extraction, writes `visualizations.json` |
 | `scan_all` | Run every curated source-level `*_scan` pass in one shot |
@@ -116,7 +116,7 @@ schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI name
 | `monotonicity` | Per-variable monotonicity over the transition relation: `non-decreasing` / `non-increasing` verdicts become Houdini candidates, a name that promises a direction the code does not hold becomes a p4 lead, and a decided direction lowers to a p10 monitor seed, writes `monotonicity.json` |
 | `detector_benchmark` | Precision / recall of every source-level detector over the labeled corpus |
 
-**The `p3-scan:*` scanner sub-groups (73).** Because Phase 3 alone owns the scanner
+**The `p3-scan:*` scanner sub-groups (74).** Because Phase 3 alone owns the scanner
 surface, the individual `*_scan` producers are gated into four domain sub-groups. You opt
 into one only for a targeted single-scanner re-run (e.g. after fingerprinting
 flagged a specific risk area). Otherwise `scan_all` covers them:
@@ -126,10 +126,10 @@ flagged a specific risk area). Otherwise `scan_all` covers them:
 | `p3-scan:core` | 41 | `set_phase("p3-scan:core")` | General Solidity vuln classes (`access_scan`, `arithmetic_scan`, `oracle_scan`, `proxy_scan`, `mev_scan`, `dos_scan`, …) |
 | `p3-scan:erc` | 13 | `set_phase("p3-scan:erc")` | Token / vault / permit / signature standards (`erc20_scan`, `erc777_scan`, `vault_scan`, `permit_scan`, …) |
 | `p3-scan:aa` | 7 | `set_phase("p3-scan:aa")` | Account abstraction & smart accounts (`aa_scan`, `eip7702_scan`, `safe_module_scan`, …) |
-| `p3-scan:crypto` | 12 | `set_phase("p3-scan:crypto")` | Precompiles / ZK / hooks / cross-chain / restaking, plus the EVM-opcode-semantics passes (`restaking_scan`, `precompile_crypto_scan`, `transient_scan`, `blob_scan`, …) |
+| `p3-scan:crypto` | 13 | `set_phase("p3-scan:crypto")` | Precompiles / ZK / hooks / cross-chain / restaking, plus the EVM-opcode-semantics passes (`restaking_scan`, `precompile_crypto_scan`, `transient_scan`, `blob_scan`, …) |
 
 `set_phase("p3-scan")` exposes all four at once, and `list_tool_groups` prints every group
-with its count. The [MCP reference](../mcp-reference.md) enumerates the 73 scanner handles,
+with its count. The [MCP reference](../mcp-reference.md) enumerates the 74 scanner handles,
 and [detectors](../detectors.md) documents what each one **finds**. This doc does not
 re-describe them.
 
@@ -217,15 +217,15 @@ A deduped, FP-classified, risk-ordered manual-review queue where:
   `file:line`. The label is a lead, not a verdict.
 - **Filter category-benign noise.** The classic case is a "reentrancy" hit on a function
   already inside a lock. `reentrancyLockScope` exists precisely to filter these.
-- **`scan_all` ≠ the whole scanner surface.** It runs 64 of the 72. Nine passes
+- **`scan_all` ≠ the whole scanner surface.** It runs 64 of the 74. Ten passes
   (`vyper_scan`, `code_hygiene_scan`, `process_defect_scan`, `pause_coverage_scan`,
   `spec_conformance_scan`, `taint_scan`, `interval_scan`, `conservation_scan`,
-  `effect_scan`) are held out to keep the
+  `effect_scan`, `pragma_scan`) are held out to keep the
   aggregate zero-FP. Run them as opt-in standalone passes when you actually want
   hygiene/advisory signal, or, for `interval_scan`, a soundness proof over
   arithmetic sites rather than a heuristic.
 - **Opt into a `p3-scan:*` sub-group only for a targeted re-run.** For a full pass, `scan_all`
-  already runs the curated set. Do not unhide 73 scanners you will not call.
+  already runs the curated set. Do not unhide 74 scanners you will not call.
 
 ---
 

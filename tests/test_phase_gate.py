@@ -301,7 +301,7 @@ def _call(tool: str, args: dict) -> object:
 
 
 def test_mcp_refuses_a_later_phase(repo: Path, out: Path) -> None:
-    from mcp.server.fastmcp.exceptions import ToolError
+    from mcp.server.mcpserver.exceptions import ToolError
 
     with pytest.raises(ToolError, match="phase p3 is gated"):
         _call("balance_scan", {"repo": str(repo), "output_dir": str(out)})

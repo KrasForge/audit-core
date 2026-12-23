@@ -19,6 +19,8 @@ chosen; rank where severity is decided.
 
 from __future__ import annotations
 
+import pytest
+
 from audit_core.phase_surface import TOOLS
 from audit_core.phases.p6_exploit_development.exploit_frontier import (
     build_exploit_frontier,
@@ -78,6 +80,7 @@ _LEDGER = {"entries": [
 ]}
 
 
+@pytest.mark.usefixtures("reference_logos")
 class TestSingleStepExploitsAreRanked:
 
     def test_a_proven_finding_becomes_a_frontier_candidate(self):

@@ -27,6 +27,7 @@ this does not depend on the full lineage system (#1292).
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 from audit_core.exploit_chaining import severity_rank
 from audit_core.models import canonical_finding_id
@@ -248,7 +249,12 @@ def _rootcause_tokens(finding: dict) -> set[str]:
     }
 
 
-def _mechanisms_compatible(a: dict, b: dict) -> bool:
+#: ``judge(a, b) -> True / False / None``: an outside verdict on whether two
+#: rooted, same-locus records share a mechanism; ``None`` means no verdict.
+MechanismJudge = Callable[[dict, dict], "bool | None"]
+
+
+def _mechanisms_compatible(a: dict, b: dict, judge: MechanismJudge | None = None) -> bool:
     """True when *a* and *b* describe the same underlying mechanism. (#1965)
 
     A record with no root-cause tokens (a bare static hit / a fuzzer confirmation)
@@ -256,15 +262,25 @@ def _mechanisms_compatible(a: dict, b: dict) -> bool:
     described bug. Two records that BOTH carry a root cause merge only when their
     descriptions share enough distinctive tokens; otherwise they are different
     bugs and must not be folded together.
+
+    *judge* (the typed model's "same mechanism?" Noul, row 7.9) decides a
+    rooted pair it has a verdict for, in place of the 0.4 overlap threshold.
+    It is only ever consulted for a pair the locus gate already grouped, so it
+    can split or join same-locus records and nothing else. (#3774)
     """
     ta, tb = _rootcause_tokens(a), _rootcause_tokens(b)
     if not ta or not tb:
         return True
+    if judge is not None:
+        verdict = judge(a, b)
+        if verdict is not None:
+            return verdict
     overlap = len(ta & tb)
     return overlap / min(len(ta), len(tb)) >= _MECHANISM_MERGE_THRESHOLD
 
 
-def _partition_by_mechanism(members: list[dict]) -> list[list[dict]]:
+def _partition_by_mechanism(members: list[dict],
+                            judge: MechanismJudge | None = None) -> list[list[dict]]:
     """Split a same-locus group into per-mechanism clusters. (#1965)
 
     Greedy: each member joins the first cluster all of whose members it is
@@ -275,7 +291,7 @@ def _partition_by_mechanism(members: list[dict]) -> list[list[dict]]:
     clusters: list[list[dict]] = []
     for m in members:
         for cluster in clusters:
-            if all(_mechanisms_compatible(m, x) for x in cluster):
+            if all(_mechanisms_compatible(m, x, judge) for x in cluster):
                 cluster.append(m)
                 break
         else:
@@ -334,7 +350,8 @@ def _union_into(survivor: dict, other: dict) -> None:
         survivor["confidence"] = other["confidence"]
 
 
-def merge_findings_by_locus(findings: list[dict]) -> list[dict]:
+def merge_findings_by_locus(findings: list[dict], *,
+                            mechanism_judge: MechanismJudge | None = None) -> list[dict]:
     """Merge cross-tier duplicate findings by code-locus fingerprint (#1305).
 
     Groups ``findings`` by :func:`locus_fingerprint` (file + function +
@@ -347,6 +364,10 @@ def merge_findings_by_locus(findings: list[dict]) -> list[dict]:
 
     Findings with no usable code locus (empty fingerprint) and singleton groups
     pass through untouched. Order is preserved by first appearance.
+
+    *mechanism_judge* is handed to :func:`_mechanisms_compatible`; ``None``
+    (the default, and always when the typed model is off) is today's
+    overlap threshold.
     """
     order: list[str] = []
     groups: dict[str, list[dict]] = {}
@@ -376,7 +397,7 @@ def merge_findings_by_locus(findings: list[dict]) -> list[dict]:
         member_groups = [
             cluster
             for members in file_groups
-            for cluster in _partition_by_mechanism(members)
+            for cluster in _partition_by_mechanism(members, mechanism_judge)
         ]
         for members in member_groups:
             if len(members) == 1:

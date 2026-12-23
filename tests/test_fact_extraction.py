@@ -1,66 +1,87 @@
-"""AST → Datalog taint-fact extraction, lighting up taint.dl (#2055)."""
+"""Data dependencies read from the source, and the taint scan that runs on them."""
 
 from __future__ import annotations
 
-from audit_core.logic.fact_extraction import extract_taint_facts, taint_flows_from_ast
+from unittest.mock import patch
 
-# A tainted parameter (`target`) flows through a local assignment into a
-# selfdestruct sink — the canonical source→sink reachability the ruleset flags.
-VULN = """
-contract Kill {
-    function boom(address target) external {
-        address dest = target;
-        selfdestruct(dest);
+from audit_core.logic.fact_extraction import dependency_facts
+from audit_core.phases.p3_automated_triage import taint_datalog
+
+SOURCE = """pragma solidity ^0.8.0;
+interface IToken { function name() external; }
+contract Base { mapping(address => mapping(address => uint256)) public balances; }
+contract Vault is Base {
+    struct Row { uint256 amount; }
+    mapping(uint256 => Row) public rows;
+    uint256[] public queue;
+    uint256 public total;
+    uint256 public fee;
+
+    function deposit(address token, uint256 amount) external {
+        if (amount == 0 || amount >= 10 ** 30) revert();
+        uint256 net = amount - fee;
+        balances[token][msg.sender] += net;
+        _count(net);
     }
+    function _count(uint256 value) internal { total = total + value; }
+    function edit(uint256 id, uint256 value) external {
+        Row storage row = rows[id];
+        row.amount = value;
+    }
+    function add(uint256 value) external { queue.push(value); }
+    function split(uint256 value) external { (uint256 a, uint256 b) = (value, 1); fee = b; }
+    function shadow(uint256 total) external { total = total + 1; }
+    function pick(uint256 id) external { fee = rows[id].amount; }
 }
 """
 
-# Safe: the selfdestruct target is a hardcoded owner, not attacker input.
-SAFE = """
-contract Safe {
-    address owner;
-    function boom() external {
-        selfdestruct(owner);
-    }
-}
-"""
+
+def _edges(function: str) -> dict[str, list[str]]:
+    return {f.variable: f.dependsOn for f in dependency_facts([("Vault.sol", SOURCE)])
+            if (f.contract, f.function) == ("Vault", function)}
 
 
-class TestFactExtraction:
-    def test_param_of_and_source(self):
-        facts = extract_taint_facts([("Kill.sol", VULN)])
-        assert ("boom", 0, "Kill.boom:target") in facts["param_of"]
-        assert ("Kill.boom:target",) in facts["source"]
-
-    def test_assign_edge(self):
-        facts = extract_taint_facts([("Kill.sol", VULN)])
-        assert ("Kill.boom:dest", "Kill.boom:target") in facts["assign"]
-
-    def test_sink_extracted(self):
-        facts = extract_taint_facts([("Kill.sol", VULN)])
-        assert ("Kill.boom:dest", "selfdestruct") in facts["sink"]
-
-    def test_internal_function_params_are_not_sources(self):
-        src = "contract C { function h(uint256 x) internal { } }"
-        facts = extract_taint_facts([("C.sol", src)])
-        assert facts["source"] == []
-        assert ("h", 0, "C.h:x") in facts["param_of"]
+def test_a_compound_write_to_an_inherited_nested_mapping():
+    assert _edges("deposit") == {"net": ["Vault.fee", "amount"], "Base.balances": ["net"]}
 
 
-class TestEndToEndTaint:
-    def test_vulnerable_flow_is_flagged(self):
-        flows = taint_flows_from_ast([("Kill.sol", VULN)])
-        assert flows, "attacker-controlled selfdestruct target must flag"
-        assert any(f.sink == "selfdestruct" for f in flows)
-        assert any("target" in f.variable or "dest" in f.variable for f in flows)
+def test_a_write_through_a_storage_pointer_reaches_the_state():
+    assert _edges("edit")["Vault.rows"] == ["value"]
 
-    def test_safe_flow_is_not_flagged(self):
-        flows = taint_flows_from_ast([("Safe.sol", SAFE)])
-        assert flows == []
 
-    def test_accepts_prebuilt_source_units(self):
-        from audit_core.frontend import parse_sources
+def test_push_and_tuple_and_shadowed_names():
+    assert _edges("add") == {"Vault.queue": ["value"]}
+    assert _edges("split") == {"a": ["value"], "b": ["value"], "Vault.fee": ["b"]}
+    assert _edges("shadow") == {"total": ["total"]}
 
-        units = parse_sources([("Kill.sol", VULN)])
-        facts = extract_taint_facts(units)
-        assert ("Kill.boom:target",) in facts["source"]
+
+def test_a_key_is_not_a_dependency():
+    assert _edges("pick") == {"Vault.fee": ["Vault.rows"]}
+
+
+def test_the_scan_finds_flows_with_no_slither_and_no_spec(tmp_path):
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts/Vault.sol").write_text(SOURCE)
+    with patch.object(taint_datalog, "which", return_value=None):
+        scan = taint_datalog.run_taint_scan(tmp_path)
+    assert scan.status == "run"
+    found = {f.variable for f in scan.flows}
+    assert "Vault.deposit:Base.balances" in found
+    assert "Vault._count:Vault.total" in found, "through the internal call"
+    assert {f.sink for f in scan.flows} == {taint_datalog.DEFAULT_SINK_LABEL}
+    assert "read from the source" in scan.coverageLimitation
+
+
+def test_the_source_adds_what_slither_leaves_out(tmp_path):
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts/Vault.sol").write_text(SOURCE)
+    with patch.object(taint_datalog, "which", return_value="slither"), \
+            patch.object(taint_datalog, "slither_dependency_graph", return_value=([], "")):
+        flows = taint_datalog.run_taint_scan(tmp_path).flows
+    assert "Vault.deposit:Base.balances" in {f.variable for f in flows}
+
+
+def test_nothing_to_read_is_still_a_skip(tmp_path):
+    with patch.object(taint_datalog, "which", return_value=None):
+        scan = taint_datalog.run_taint_scan(tmp_path)
+    assert scan.status == "skipped" and "slither not found" in scan.skippedReason

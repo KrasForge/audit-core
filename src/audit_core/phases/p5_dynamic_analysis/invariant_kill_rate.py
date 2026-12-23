@@ -515,13 +515,102 @@ def run_invariant_kill_rate(
     discharge: Mapping | None = None,
     max_mutants: int = DEFAULT_MAX_MUTANTS,
     skip_tools: bool = False,
+    output_dir: Path | None = None,
 ) -> InvariantKillRate:
     """Score the generated invariants by how many seeded mutants they kill.
 
     Every degradation keeps the plan and reports the reason, because "the plan
     exists and the score is unmeasured" and "the invariants killed nothing" are
     opposite conclusions that the same empty artefact would otherwise carry.
+
+    With the typed-decision model on, each discharge divergence also carries a
+    proposed cause (:func:`explain_divergences`); *output_dir* is only read
+    for that.
     """
+    result = _run_invariant_kill_rate(
+        repo, mutation=mutation, suite=suite, consolidated=consolidated,
+        derivation=derivation, discharge=discharge, max_mutants=max_mutants,
+        skip_tools=skip_tools)
+    explain_divergences(result, discharge, output_dir=output_dir)
+    return result
+
+
+_DIVERGENCE_CAUSES: dict[str, str] = {
+    "kill-rate-wrong": "the mutation pass is wrong: the harness function does "
+                       "not encode this invariant, or the kills came from a "
+                       "setup revert rather than the property",
+    "discharge-wrong": "the discharge pass is wrong: its abstraction dropped a "
+                       "constraint the real code has, or kept one it lacks",
+    "both-consistent-different-scope": "both are right about different things: "
+                                       "the mutants touch state the discharge "
+                                       "model does not cover, or the reverse",
+    "unknown": "the evidence here does not settle which pass is wrong",
+}
+
+_DIVERGENCE_QUESTION = (
+    "The mutation kill-rate and the symbolic discharge verdict disagree about "
+    "this invariant. Given the invariant, the discharge verdict and its note, "
+    "the kill count and the surviving mutants, which pass is wrong?")
+
+#: Surviving mutants carried into one divergence's state.
+_MAX_SURVIVORS_IN_STATE = 20
+
+
+def explain_divergences(
+    result: InvariantKillRate, discharge: Mapping | None, *, output_dir: Path | None,
+) -> InvariantKillRate:
+    """A proposed cause beside each flagged divergence. In place. (#3794)
+
+    A divergence was "flagged, not resolved, left for a human", and it still
+    is: ``divergence`` stays set, and the kill counts and the z3 verdict are
+    measured and proved and never read back from an answer. One Choice per
+    divergent invariant lands under the row's ``jev`` key as a proposal for
+    that human. Off: no-op.
+    """
+    from audit_core import jev
+    from audit_core.jev import Choice
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    rows = [r for r in result.dischargeCrossCheck if r.divergence]
+    if not jev.enabled() or not rows:
+        return result
+    verdicts = {
+        str(v.get("id") or v.get("invariantId") or ""): v
+        for v in ((discharge or {}).get("verdicts") or []) if isinstance(v, Mapping)
+    }
+    survivors = [
+        {"file": m.file, "line": m.line, "operator": m.operator, "snippet": m.snippet}
+        for m in result.unkilled[:_MAX_SURVIVORS_IN_STATE]
+    ]
+    q = {"cause": Choice.of(_DIVERGENCE_QUESTION, _DIVERGENCE_CAUSES)}
+    results = jev_p5.ask_rows(
+        [({"invariantId": r.invariantId,
+           "discharge": {k: verdicts.get(r.invariantId, {}).get(k) for k in
+                         ("expression", "verdict", "note", "degenerate")},
+           "mutantsKilled": r.mutantsKilled, "flag": r.note,
+           "survivingMutants": survivors},
+          q, f"p5_dynamic_analysis/invariant-kill-rate.json#dischargeCrossCheck[{r.invariantId}]")
+         for r in rows],
+        output_dir=output_dir)
+    for r, res in zip(rows, results, strict=True):
+        a = res.get("cause") if res else None
+        if a is not None:
+            r.jev = {**r.jev, "cause": a.record(proposed=jev.choice_label(a))}
+    return result
+
+
+def _run_invariant_kill_rate(
+    repo: Path,
+    *,
+    mutation: Mapping | None = None,
+    suite: Mapping | None = None,
+    consolidated: Mapping | None = None,
+    derivation: Mapping | None = None,
+    discharge: Mapping | None = None,
+    max_mutants: int = DEFAULT_MAX_MUTANTS,
+    skip_tools: bool = False,
+) -> InvariantKillRate:
+    """The kill-rate campaign itself (see :func:`run_invariant_kill_rate`)."""
     from audit_core.phases.p5_dynamic_analysis.mutation_testing import applied_mutant
 
     methods = method_labels(consolidated, derivation)

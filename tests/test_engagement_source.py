@@ -302,7 +302,7 @@ def test_mcp_engagement_source_tool(tmp_path: Path) -> None:
         "competition_url": "https://code4rena.com/audits/2024-foo",
         "repo_url": "https://github.com/O/R",
     }))
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert data["source"]["platform"] == "code4rena"
     assert data["source"]["repositoryUrl"] == "https://github.com/O/R"
     scope_path = default_output_dir(tmp_path) / "p0_scoping" / "scope.json"
@@ -315,7 +315,7 @@ def test_mcp_engagement_source_repo_only(tmp_path: Path) -> None:
         "repo": str(tmp_path),
         "repo_url": "https://github.com/O/R",
     }))
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert data["source"]["repositoryUrl"] == "https://github.com/O/R"
     assert data["source"]["competitionUrl"] == ""
     assert data["source"]["platform"] == ""

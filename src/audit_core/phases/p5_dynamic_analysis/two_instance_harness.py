@@ -22,7 +22,9 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import Any
 
+from audit_core.artifact_io import write_text
 from audit_core.foundry_env import forge_std_available, target_pragma
 from audit_core.models import TwoInstanceHarness
 from audit_core.phases.p5_dynamic_analysis.harness_shim import (
@@ -467,7 +469,7 @@ def run_two_instance_harness(
         if output_dir is not None:
             out = output_dir / "two-instance-harness.json"
             out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(json.dumps(result, indent=2) + "\n")
+            write_text(out, json.dumps(result, indent=2) + "\n")
         return result
 
     target = str((fingerprint or {}).get("primaryContract", "")
@@ -516,9 +518,9 @@ def run_two_instance_harness(
         # the same way `sim_harness` does, so the scaffold is self-sufficient
         # rather than depending on the invariant suite having run first.
         if needs_shim(pragma):
-            (harness_dir / SHIM_FILENAME).write_text(shim_source(pragma))
+            write_text(harness_dir / SHIM_FILENAME, shim_source(pragma))
             generated.append(audit_core_test_rel(Path(repo), SHIM_FILENAME))
-        (harness_dir / _HARNESS_NAME).write_text(source)
+        write_text(harness_dir / _HARNESS_NAME, source)
         scaffold_path = harness_rel
         generated.append(harness_rel)
 
@@ -621,7 +623,7 @@ def run_two_instance_harness(
     if output_dir is not None:
         out = output_dir / "two-instance-harness.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result, indent=2) + "\n")
+        write_text(out, json.dumps(result, indent=2) + "\n")
     return result
 
 
@@ -665,7 +667,7 @@ def harness_violations(
         counterexample = str(v.get("counterexample") or "")
         if any(m in counterexample.lower() for m in _UNWIRED_MARKERS):
             continue
-        out.append({
+        row: dict[str, Any] = {
             "property": prop,
             "invariantIds": asserted,
             "counterexample": counterexample,
@@ -675,7 +677,16 @@ def harness_violations(
                 str(m) for m in ((manifest or {}).get("relayerAdversary") or [])
                 if isinstance(m, str)
             ],
-        })
+        }
+        # The 5C collector triages every violation in test-results.json; a
+        # two-instance break is one of them, so its class travels with it
+        # rather than being asked a second time. Copied only when present, so
+        # a keyless row is unchanged. (#3750)
+        if v.get("triageClass"):
+            row["triageClass"] = str(v["triageClass"])
+        if isinstance(v.get("jev"), dict) and v["jev"].get("triageClass"):
+            row["jev"] = {"triageClass": v["jev"]["triageClass"]}
+        out.append(row)
     return out
 
 

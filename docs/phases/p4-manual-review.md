@@ -26,7 +26,7 @@ that consumes all of that and turns it into confirmed findings:
 - **Record with evidence.** Nothing lives only in your head: every confirmed bug, every unproven
   lead, and every invariant you couldn't check goes into a typed artifact via the recorder tools.
 
-The framework makes **no LLM API call** here. The 4A and 4B tiers pre-compute review scaffolding
+The framework makes **no generative-model call** here. The 4A and 4B tiers pre-compute review scaffolding
 and leave every finding cell blank for you to fill by reading code. The optional finding-proposal
 handshake turns that blank-page work into review-and-confirm, without ever auto-confirming
 anything.

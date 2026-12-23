@@ -21,6 +21,7 @@ import csv
 import tempfile
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.logic.datalog import (
     Atom,
     Const,
@@ -119,7 +120,7 @@ def _run_via_souffle(
     with tempfile.TemporaryDirectory() as tmp:  # pragma: no cover - needs the binary
         tdir = Path(tmp)
         prog = tdir / "program.dl"
-        prog.write_text(program)
+        write_text(prog, program)
         proc = run([_SOUFFLE, "-D", str(tdir), str(prog)], cwd=tdir, timeout=timeout)
         if proc.returncode != 0:
             return None

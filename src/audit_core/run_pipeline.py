@@ -26,6 +26,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from audit_core.engagement_mode import get_mode
 from audit_core.validate import validate_audit_output
 
 # Ordered automated sweep. (phase, subcommand). Phase 3 finishes with the
@@ -108,6 +109,15 @@ PIPELINE: list[tuple[int, str]] = [
     (3, "standard-static-analyzers"),
     (3, "scan-all"),
     (3, "triage-workflow"),
+    # `triage-output` declares `correlation.json` and
+    # `known-exploit-matches.json` as required inputs, but the sweep never ran
+    # their producers, so every `audit-core run` stamped `triage.json` and
+    # `phase3-synthesis.json` incomplete and `validate` reported two errors on
+    # any target. Both are offline and need no operator input. They read the
+    # `triage.json` that `triage-workflow` has just written, and
+    # `triage-output` reads what they write, so they go between the two.
+    (3, "correlate"),
+    (3, "known-exploits"),
     (3, "coverage-analysis"),
     (3, "triage-output"),
 ]
@@ -165,19 +175,41 @@ def run_pipeline(
     skip_tools: bool = False,
     keep_going: bool = False,
     validate_between: bool = True,
+    mode: str = "",
+    base: str = "",
 ) -> dict:
-    """Run the automated sweep and return a structured run summary."""
+    """Run the automated sweep and return a structured run summary.
+
+    *mode* is recorded in the ledger first, so the steps it waives are left out.
+    Without one the mode already recorded applies.
+    """
+    from audit_core.phase_closure import (
+        TOOL_PHASE,
+        canonical_tool,
+        engagement_mode,
+        set_engagement_mode,
+    )
+
     repo = Path(repo).resolve()
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    steps = select_steps(frm, to, only)
+    if mode:
+        set_engagement_mode(output_dir, mode, base=base, via="run")
+    active = get_mode(engagement_mode(output_dir).get("name"))
+
+    def waived(cmd: str) -> bool:
+        tool = canonical_tool(cmd)
+        return tool is not None and active.waives(tool, TOOL_PHASE[tool])
+
+    steps = [(p, c) for p, c in select_steps(frm, to, only) if not waived(c)]
     summary: dict = {
         "repo": str(repo),
         "outputDir": str(output_dir),
         "steps": [],
         "validations": [],
         "toolsSkipped": skip_tools,
+        "mode": active.name,
         "aborted": False,
     }
 

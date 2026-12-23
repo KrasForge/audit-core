@@ -1,0 +1,26 @@
+# The tools an audit uses most. `mise install` fetches these versions; the runner image pins the same ones by digest
+# (deploy/oci/). Everything else is optional: `audit-core tools` lists it, scripts/install-audit-toolchains.sh installs it.
+# Not here, because neither has a release to download:
+#   Aderyn: cargo install --git https://github.com/Cyfrin/aderyn --tag aderyn-v0.6.8 --locked aderyn
+#   Logos:  uv tool install ../Logos   (or git+https://github.com/KrasForge/Logos, which is private)
+[tools]
+python = "3.12"
+uv = "0.11.30"
+foundry = "1.7.1"
+"pipx:slither-analyzer" = "0.11.6"
+"pipx:solc-select" = "1.2.0"
+"pipx:halmos" = "0.3.3"
+"github:crytic/medusa" = "1.5.1"
+"github:crytic/echidna" = "2.4.0"
+
+[tasks.setup]
+description = "Create .venv with the development dependencies"
+run = "uv venv --allow-existing && uv pip install -e '.[dev]'"
+
+[tasks.check]
+description = "What CI runs"
+run = ["ruff check .", "mypy", "pytest -q"]
+
+[tasks.image]
+description = "Build the runner image and audit offline inside it"
+run = ["docker build -f deploy/oci/Dockerfile --build-arg LOGOS_IMAGE=${LOGOS_IMAGE:-logos:dev} -t audit-core:dev .", "deploy/oci/offline.sh audit-core:dev"]

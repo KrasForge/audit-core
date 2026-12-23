@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from audit_core import jev
 from audit_core.models import Actor, Actors
 from audit_core.runner import log, run, save_raw, slither_compile_flags, which
 
@@ -1629,13 +1630,64 @@ def run_control_plane_scan(
     )
     _log(f"missing-auth functions: {len(missing_auth)}")
 
-    return Actors(
+    result = Actors(
         actors=actors,
         trustBoundaries=trust_boundaries,
         authModel=auth_model,
         missingAuthFunctions=missing_auth,
         coverageLimitation=limitation,
     )
+    if jev.enabled():
+        _apply_jev(repo, result, scan_results, source_files, output_dir)
+    return result
+
+
+def _apply_jev(
+    repo: Path,
+    result: Actors,
+    scan_results: list[_FileScanResult],
+    source_files: list[Path],
+    output_dir: Path | None,
+) -> None:
+    """The typed-model passes over the control plane. Runs only with the key.
+
+    Which actor holds each power (#3831), each actor's trust level (#3835),
+    and how reachable each listed unguarded function is (#3840). Each keeps
+    the table's value beside the answer; none drops an actor's power or a
+    listed function.
+    """
+    from audit_core.phases.p1_fingerprinting import jev_p1
+
+    notes: list[str] = []
+    result.actors, note = jev_p1.assign_powers(
+        repo, result.actors, source_files, _rescue_function_names(scan_results),
+        output_dir=output_dir)
+    notes.append(note)
+    # After the powers settle, so the trust question sees the final powers.
+    jev_p1.assign_trust_levels(repo, result.actors, source_files, output_dir=output_dir)
+
+    # Each listed unguarded function keeps its place; the probability that an
+    # unprivileged caller reaches its state write sits beside it. (#3840)
+    candidates: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for f in source_files:
+        try:
+            text = f.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for fn in evm_missing_auth_functions(text):
+            if fn in result.missingAuthFunctions and fn not in seen:
+                seen.add(fn)
+                candidates.append(("missingAuthFunctions", fn, str(f.relative_to(repo))))
+    for res in scan_results:
+        for s in res.unprotected_setters:
+            candidates.append(("unprotectedSetters", s, res.path))
+    ranked = jev_p1.rank_unguarded(repo, candidates, output_dir=output_dir)
+    if ranked:
+        result.jev.update(ranked)
+    if notes := [n for n in notes if n]:
+        result.coverageLimitation = "; ".join([result.coverageLimitation, *notes]
+                                              if result.coverageLimitation else notes)
 
 
 def _run_soroban_control_plane_scan(
@@ -1676,23 +1728,32 @@ def _run_soroban_control_plane_scan(
     # #[contractimpl] functions that mutate state / move value without a
     # require_auth call — feeds the Phase 2 missing-require_auth trust boundary
     # (which additionally gates on authModel mentioning require_auth). (#1268)
-    from audit_core.soroban import source as _sb
-    from audit_core.soroban.detectors import SourceFile
+    #
     # `_scan_rs_file` strips `#[cfg(test)] mod … { … }` before analysing, but
     # this list re-read every file RAW — so a test module's helper functions
     # reappeared as production functions missing `require_auth`, seeding a
     # Phase-2 trust boundary from test code. Strip the same blocks here. (#3007)
-    sb_sources: list[SourceFile] = []
-    for f in source_files:
-        try:
-            sb_sources.append(SourceFile(
-                str(f.relative_to(repo)),
-                _strip_cfg_test_modules(f.read_text(errors="replace")),
-            ))
-        except OSError:
-            continue
-    missing_auth = _sb.missing_auth_functions(sb_sources)
-    _log(f"missing require_auth functions: {missing_auth}")
+    from audit_core.pack_api import PackUnavailable, pack_module
+    missing_auth: list[str] = []
+    limitation = ""
+    try:
+        source_file = pack_module("soroban", "detectors").SourceFile
+        _sb = pack_module("soroban", "source")
+    except PackUnavailable as exc:
+        limitation = f"missing require_auth functions NOT MEASURED: {exc}"
+        _log(limitation)
+    else:
+        sb_sources = []
+        for f in source_files:
+            try:
+                sb_sources.append(source_file(
+                    str(f.relative_to(repo)),
+                    _strip_cfg_test_modules(f.read_text(errors="replace")),
+                ))
+            except OSError:
+                continue
+        missing_auth = _sb.missing_auth_functions(sb_sources)
+        _log(f"missing require_auth functions: {missing_auth}")
 
     _log(f"actors discovered: {[a.name for a in actors]}")
     _log(f"auth model: {auth_model}")
@@ -1717,4 +1778,5 @@ def _run_soroban_control_plane_scan(
         trustBoundaries=trust_boundaries,
         authModel=auth_model,
         missingAuthFunctions=missing_auth,
+        coverageLimitation=limitation,
     )

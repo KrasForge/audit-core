@@ -445,6 +445,31 @@ class TestFalsePositiveMatching:
         )
         assert reason is not None
 
+    def test_unused_return_on_unchecked_transfer_is_not_an_fp(self):
+        """The blanket unused-return row had no `_unused_return_is_safe` guard
+        here, so 3.2.1 dismissed a real unchecked transfer before 3.2.3's
+        guarded copy of the same rule saw it. (#3902)"""
+        reason = _match_fp_rule(
+            {"detector": "unused-return", "description": "ignores return value",
+             "snippet": "token.transfer(to, amt);", "file": "x.sol"}
+        )
+        assert reason is None
+
+    def test_unused_return_on_known_safe_call_is_an_fp(self):
+        reason = _match_fp_rule(
+            {"detector": "unused-return", "description": "ignores return value",
+             "snippet": "known-safe call: oracle.latestRoundData();",
+             "file": "x.sol"}
+        )
+        assert reason == "Unused return value on known-safe call"
+
+    def test_one_fp_table_shared_with_fp_classification(self):
+        from audit_core.phases.p3_automated_triage import (
+            fp_classification,
+            triage_workflow,
+        )
+        assert triage_workflow._FP_RULES is fp_classification._STATIC_FP_RULES
+
 
 # ── test file detection ────────────────────────────────────────────────────
 
@@ -618,6 +643,29 @@ class TestRunTriageWorkflow:
         result = run_triage_workflow(sa, {}, {}, {}, output_dir=tmp_path)
         assert len(result.dismissed) == 1
         assert "pragma" in result.dismissed[0].dismissalReason.lower() or "version" in result.dismissed[0].dismissalReason.lower()
+
+    def test_unchecked_transfer_unused_return_is_not_dismissed(self, tmp_path):
+        """(#3902)"""
+        sa = _static_analysis(_run("slither", [
+            {"detector": "unused-return", "severity": "Low", "file": "src/A.sol",
+             "line": 7, "description": "ignores return value",
+             "snippet": "token.transfer(to, amt);"},
+        ]))
+        result = run_triage_workflow(sa, {}, {}, {}, output_dir=tmp_path)
+        assert result.dismissed == []
+        assert len(result.suspicious) == 1
+
+    def test_known_safe_unused_return_is_dismissed(self, tmp_path):
+        """(#3902)"""
+        sa = _static_analysis(_run("slither", [
+            {"detector": "unused-return", "severity": "Low", "file": "src/A.sol",
+             "line": 7, "description": "ignores return value",
+             "snippet": "known-safe call: oracle.latestRoundData();"},
+        ]))
+        result = run_triage_workflow(sa, {}, {}, {}, output_dir=tmp_path)
+        assert [d.dismissalReason for d in result.dismissed] == [
+            "Unused return value on known-safe call",
+        ]
 
     def test_risk_cluster_confirmed(self, tmp_path):
         sa = _static_analysis(

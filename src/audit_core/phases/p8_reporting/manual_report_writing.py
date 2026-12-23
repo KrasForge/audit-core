@@ -18,7 +18,9 @@ import dataclasses
 import json
 import re
 from pathlib import Path
+from typing import Any
 
+from audit_core import jev
 from audit_core.exploit_chaining import severity_rank
 from audit_core.models import (
     Report,
@@ -27,6 +29,7 @@ from audit_core.models import (
     RunProvenance,
     ToolRun,
     TraceLink,
+    effective_severity,
 )
 from audit_core.phases.p2_threat_modeling.mitigation_cutset import (
     report_section as mitigation_report_section,
@@ -35,7 +38,18 @@ from audit_core.phases.p8_reporting.automated_report_prep import (
     gas_optimizations,
     is_scaffold_poc,
 )
-from audit_core.phases.p8_reporting.cwe_swc import cwe_swc_for
+from audit_core.phases.p8_reporting.cwe_swc import (
+    FINDING_CLASSES,
+    class_from_label,
+    cwe_swc_for,
+    explicit_finding_class,
+    keyword_finding_class,
+)
+from audit_core.phases.p8_reporting.jev_p8 import (
+    ask_chain_escalation,
+    ask_finding_classes,
+    ask_theme_scores,
+)
 from audit_core.phases.p8_reporting.platform import (
     DEFAULT_TEMPLATE,
     PLATFORM_TEMPLATES,
@@ -242,8 +256,13 @@ def compose_executive_summary(
     fingerprint: dict,
     threat_model: dict,
     findings: list[ReportFinding] | None = None,
+    theme_order: list[str] | None = None,
 ) -> tuple[ReportMeta, str, str]:
     """8C.1 — Build meta, executive summary, and system overview.
+
+    *theme_order* (from :func:`rank_risk_themes`, only when the typed model is
+    on) orders the risk themes; it must name exactly the themes found here, or
+    the alphabetical order stands. The set of themes never changes. (#3851)
 
     ``findings`` is the assembled report body (the polished ``ReportFinding``
     list this run emits). The exec-summary severity histogram is computed from it
@@ -299,7 +318,13 @@ def compose_executive_summary(
         cat = (f.get("impactCategory") or f.get("classification") or "").strip()
         if cat:
             risk_themes.add(cat)
-    themes_text = ", ".join(sorted(risk_themes)) if risk_themes else "N/A"
+    # Alphabetical put "access control" first whatever the audit found. A
+    # typed Score per theme orders them when the model is on; the order is
+    # used only when it is a permutation of exactly this set. (#3851)
+    if theme_order and set(theme_order) == risk_themes and len(theme_order) == len(risk_themes):
+        themes_text = ", ".join(theme_order)
+    else:
+        themes_text = ", ".join(sorted(risk_themes)) if risk_themes else "N/A"
 
     exec_summary = (
         f"Audit of {meta.scope or 'target protocol'} "
@@ -344,15 +369,88 @@ def compose_executive_summary(
     return meta, exec_summary, system_overview
 
 
+def risk_theme_stats(triaged_findings: dict) -> list[dict]:
+    """``{theme, count, topSeverity, titles}`` per executive-summary risk theme.
+
+    The same set :func:`compose_executive_summary` lists, in alphabetical
+    order: the state a theme ranking is asked about. Pure. (#3851)
+    """
+    stats: dict[str, dict] = {}
+    for f in triaged_findings.get("findings") or []:
+        if not isinstance(f, dict):
+            continue
+        cat = (f.get("impactCategory") or f.get("classification") or "").strip()
+        if not cat:
+            continue
+        row = stats.setdefault(cat, {"theme": cat, "count": 0, "topSeverity": "",
+                                     "titles": []})
+        row["count"] += 1
+        sev = str(effective_severity(f) or f.get("severity") or "")
+        if sev and (not row["topSeverity"]
+                    or severity_rank(sev) > severity_rank(row["topSeverity"])):
+            row["topSeverity"] = sev
+        title = str(f.get("title") or "").strip()
+        if title and len(row["titles"]) < 20:
+            row["titles"].append(title)
+    return [stats[k] for k in sorted(stats)]
+
+
+def rank_risk_themes(
+    triaged_findings: dict, output_dir: Path | None,
+) -> tuple[list[str] | None, dict]:
+    """``(theme order, jev records)``, or ``(None, {})`` when the model is off.
+
+    One request, one Score per theme. Descending Score, ties by top severity,
+    then by count, then alphabetical, so the order is deterministic given the
+    same decisions. Each record keeps the theme's alphabetical position as
+    ``heuristicValue``. A theme the model did not answer sorts as level 0. (#3851)
+    """
+    if not jev.enabled():
+        return None, {}
+    stats = risk_theme_stats(triaged_findings)
+    if len(stats) < 2:
+        return None, {}
+    answers = ask_theme_scores(stats, output_dir=output_dir)
+    if not answers:
+        return None, {}
+
+    def _key(row: dict) -> tuple:
+        a = answers.get(row["theme"])
+        return (-(float(a.value) if a is not None else 0.0),
+                -severity_rank(row["topSeverity"]), -row["count"], row["theme"])
+
+    ordered = [r["theme"] for r in sorted(stats, key=_key)]
+    alphabetical = [r["theme"] for r in stats]
+    records = {t: a.record(rank=ordered.index(t) + 1,
+                           heuristicValue=alphabetical.index(t) + 1)
+               for t, a in answers.items() if t in alphabetical}
+    return ordered, {"riskThemes": records}
+
+
 # ── 8C.2  Finding Prose Polishing ────────────────────────────────────────
 
 
 def polish_findings(
     report_prep: dict,
     report_validation: dict,
+    *,
+    output_dir: Path | None = None,
 ) -> list[ReportFinding]:
-    """8C.2 — Convert pre-filled findings into polished ReportFinding objects."""
+    """8C.2 — Convert pre-filled findings into polished ReportFinding objects.
+
+    With the typed model on, a finding whose explicit class fields resolve to
+    nothing is asked one Choice over the canonical class keys, and a confident
+    answer replaces the first keyword hit, which is kept as ``heuristicValue``.
+    A finding with a resolvable explicit class is never asked. (#3842)
+    """
     pre_filled: list[dict] = report_prep.get("preFilled") or []
+    class_answers: dict = {}
+    if jev.enabled():
+        class_answers = ask_finding_classes(
+            [(str(f.get("assignedId") or ""), f) for f in pre_filled
+             if isinstance(f, dict) and f.get("assignedId")
+             and not explicit_finding_class(f)],
+            FINDING_CLASSES, output_dir=output_dir)
 
     # Build lookup of hardening flags and completeness for annotations
     hardening_by_id: dict[str, list[str]] = {}
@@ -398,7 +496,17 @@ def polish_findings(
         # 8A.6 — derive CWE/SWC tags from the finding's vulnerability class
         # (falling back to title/root-cause keywords when the upstream class is
         # absent), and carry a per-finding status (default "open"). (#1208)
-        cwe, swc = cwe_swc_for(f)
+        class_answer = class_answers.get(aid)
+        class_record: dict = {}
+        if class_answer is not None:
+            keyword = keyword_finding_class(f)
+            label = jev.choice_label(class_answer)
+            resolved = class_from_label(label, keyword)
+            cwe, swc = cwe_swc_for(f, resolved)
+            class_record = {"findingClass": class_answer.record(
+                label=label, value=resolved, heuristicValue=keyword)}
+        else:
+            cwe, swc = cwe_swc_for(f)
 
         results.append(ReportFinding(
             id=aid,
@@ -449,6 +557,7 @@ def polish_findings(
             requiredPrivilege=str(f.get("requiredPrivilege") or ""),
             access=str(f.get("access") or ""),
             pocVerified=bool(f.get("pocVerified")),
+            jev=class_record,
         ))
 
     # 8A assigns ids by (severity, confidence, title) and numbers 01..NN in that
@@ -697,7 +806,7 @@ def _chain_over_length(chain: dict) -> bool:
     return isinstance(steps, list) and len(steps) > _MAX_CHAIN_STEPS
 
 
-def _chain_escalates(chain: dict) -> bool:
+def _chain_escalates(chain: dict, answer: Any = None) -> bool:
     """True when a chain is a real capability→impact escalation, not co-located.
 
     Phase 6.7 emits a chain even when its constituents merely share state without
@@ -720,6 +829,19 @@ def _chain_escalates(chain: dict) -> bool:
     """
     if "escalated" in chain:
         return bool(chain.get("escalated"))
+    heuristic = _chain_escalates_by_prose(chain)
+    # Only on the legacy branch: a typed "does this chain manufacture a higher
+    # impact than any member alone?" answer, when the model is on and confident.
+    # Below the bar the grep stands. The structured verdict above is never
+    # second-guessed, and the model is not even asked when it exists. (#3845)
+    if answer is None:
+        return heuristic
+    state = jev.noul_state(answer)
+    return heuristic if state == "unknown" else state == "yes"
+
+
+def _chain_escalates_by_prose(chain: dict) -> bool:
+    """The legacy rationale grep and step-role backstop. (#1967, #3845)"""
     rationale = str(chain.get("rationale") or "").lower()
     if ("no capability" in rationale or "not escalated" in rationale
             or "not graded" in rationale):
@@ -735,7 +857,12 @@ def _chain_escalates(chain: dict) -> bool:
     return True
 
 
-def build_chained_exploits(exploit_chains: dict | None) -> list[dict]:
+def build_chained_exploits(
+    exploit_chains: dict | None,
+    *,
+    triaged_findings: dict | None = None,
+    output_dir: Path | None = None,
+) -> list[dict]:
     """8C.7 — fold Phase 6.7's multi-step exploit chains into the report.
 
     Phase 6.7 constructs ranked multi-step exploit chains into
@@ -752,20 +879,38 @@ def build_chained_exploits(exploit_chains: dict | None) -> list[dict]:
     if not isinstance(chains, list):
         return []
 
-    def _keep(c: object) -> bool:
-        return (
-            isinstance(c, dict)
-            and _chain_escalates(c)
-            and not _chain_over_length(c)
-        )
+    # A legacy chain (no structured `escalated`) gets one typed Noul when the
+    # model is on, with its steps, rationale and member findings as state.
+    # Off, `answers` is empty and every chain takes the path it took before.
+    # (#3845)
+    answers: dict = {}
+    if jev.enabled():
+        pending = [(i, c) for i, c in enumerate(chains)
+                   if isinstance(c, dict) and "escalated" not in c]
+        if pending:
+            members: dict[str, dict] = {}
+            for f in (triaged_findings or {}).get("findings") or []:
+                if isinstance(f, dict):
+                    for k in ("id", "findingId", "sourceId"):
+                        if f.get(k):
+                            members.setdefault(str(f[k]), f)
+            answers = ask_chain_escalation(pending, members, output_dir=output_dir)
+    escalates = {i: _chain_escalates(c, answers.get(i))
+                 for i, c in enumerate(chains) if isinstance(c, dict)}
 
-    surfaced = [c for c in chains if _keep(c)]
+    surfaced = []
+    for i, c in enumerate(chains):
+        if not (isinstance(c, dict) and escalates[i] and not _chain_over_length(c)):
+            continue
+        a = answers.get(i)
+        surfaced.append(c if a is None else {**c, "jev": {"escalates": a.record(
+            state=jev.noul_state(a), heuristicValue=_chain_escalates_by_prose(c))}})
     co_located = sum(
-        1 for c in chains if isinstance(c, dict) and not _chain_escalates(c)
+        1 for i, c in enumerate(chains) if isinstance(c, dict) and not escalates[i]
     )
     over_len = sum(
-        1 for c in chains
-        if isinstance(c, dict) and _chain_escalates(c) and _chain_over_length(c)
+        1 for i, c in enumerate(chains)
+        if isinstance(c, dict) and escalates[i] and _chain_over_length(c)
     )
     note = f"folded {len(surfaced)} exploit chain(s) into the report"
     if co_located:
@@ -777,6 +922,30 @@ def build_chained_exploits(exploit_chains: dict | None) -> list[dict]:
         )
     _log(note)
     return surfaced
+
+
+def chain_publication_limit(exploit_chains: dict | None) -> str:
+    """A coverage-limitation line when the chain scorecard is not publishable.
+
+    This is the scorecard GATE realised in the deliverable, the way the
+    escalation floor is realised through `escalated`. The scorecard computes
+    `publishable` every run (no transition executed, one finding carrying too
+    many chains as enabler, stopword-linked edges, ungrounded atoms), and
+    `build_chained_exploits` already drops ungraded chains -- but a reader of
+    the report had no way to learn that the chain lane itself did not clear its
+    own bar. An empty Chained-Exploits section and a section held back by the
+    gate look identical without this. Returns "" when the scorecard is absent
+    or the run is publishable. (#3698)
+    """
+    card = (exploit_chains or {}).get("scorecard") or {}
+    if not card or card.get("publishable"):
+        return ""
+    why = str(card.get("notPublishableBecause") or "").strip()
+    base = (
+        "Exploit chains are not published as severity-bearing: the chain-quality "
+        "gate did not pass"
+    )
+    return f"{base} ({why})." if why else f"{base}."
 
 
 # ── 8C.8  Token & Signature Compatibility ────────────────────────────────
@@ -1329,12 +1498,16 @@ def run_manual_report_writing(
     # 8C.2 — polish first so the exec summary (8C.1) can count its severity
     # histogram from the actual assembled report body. (#1962)
     _log("── 8C.2 Finding Prose Polishing ──")
-    findings = polish_findings(report_prep, report_validation)
+    findings = polish_findings(report_prep, report_validation, output_dir=output_dir)
 
     # 8C.1
     _log("── 8C.1 Executive Summary & System Overview ──")
+    # The theme order: a typed Score per theme when the model is on, else None
+    # and the alphabetical order. (#3851)
+    theme_order, theme_records = rank_risk_themes(triaged_findings, output_dir)
     meta, exec_summary, system_overview = compose_executive_summary(
         report_prep, triaged_findings, fingerprint, threat_model, findings,
+        theme_order=theme_order,
     )
 
     # The tools appendix. `phase-ledger.json` records every tool this run
@@ -1352,6 +1525,13 @@ def run_manual_report_writing(
     defect_note = _defect_note(Path(output_dir).parent if output_dir else None)
     if defect_note:
         ledger_notes = [*ledger_notes, defect_note]
+    # A run that sent target source to the typed-decision model says so, and
+    # says the answers were ranking signals. Usage only, never a verdict. (#3869)
+    from audit_core.jev import coverage_note as _jev_note
+
+    jev_note = _jev_note(Path(output_dir).parent if output_dir else None)
+    if jev_note:
+        ledger_notes = [*ledger_notes, jev_note]
     if ledger_tools and not meta.toolsUsed:
         meta.toolsUsed = ledger_tools
     for note in ledger_notes:
@@ -1397,7 +1577,14 @@ def run_manual_report_writing(
 
     # 8C.7
     _log("── 8C.7 Chained Exploits ──")
-    chained_exploits = build_chained_exploits(exploit_chains)
+    chained_exploits = build_chained_exploits(
+        exploit_chains, triaged_findings=triaged_findings, output_dir=output_dir)
+    # The scorecard gate, surfaced to the reader. A chain set that did not clear
+    # its own quality bar is a coverage fact about the audit, so it belongs
+    # beside the other limitations rather than only in exploit-chains.json. (#3698)
+    chain_limit = chain_publication_limit(exploit_chains)
+    if chain_limit and chain_limit not in meta.coverageLimitations:
+        meta.coverageLimitations.append(chain_limit)
 
     # 8C.8
     _log("── 8C.8 Token & Signature Compatibility ──")
@@ -1446,6 +1633,7 @@ def run_manual_report_writing(
         mitigationCutSet=mitigation_section,
         residualTrustAssumptions=residual_trust,
         provenance=provenance,
+        jev=theme_records,
     )
 
     if output_dir:

@@ -55,7 +55,7 @@ See [artifacts](../artifacts.md) for every field these consume.
 
 ## Methodology
 
-The framework makes no LLM call. You draft the prose, and the tools marshal and
+The framework makes no generative-model call. You draft the prose, and the tools marshal and
 validate it. `/report` opens with `set_phase("p8")` and follows three sub-phases,
 8A, then 8B, then 8C, plus two supporting tools.
 

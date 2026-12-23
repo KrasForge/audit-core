@@ -15,6 +15,12 @@
 //   clears_lock(Site, Lock)     // Site resets it false / deletes it
 //   writes(Site, Mapping)       // Site writes a value mapping
 //   reads(Site, Mapping)        // Site reads it
+//
+// inputs: clears_lock/2, has_guard/1, has_pause_gate/1, inflow/2, intentional_sink/1
+// inputs: mutating_entry/1, oracle_read/1, outflow/2, reads/2, sensitive_sink/1, sets_lock/2
+// inputs: staleness_check/1, writes/2
+// outputs: lock_never_cleared, oracle_no_staleness, read_never_written, sink_no_drain
+// outputs: suppressed_sink, unguarded_sink, unpausable_mutation, write_only_mapping
 
 has_drain(N) :- outflow(N, _).
 

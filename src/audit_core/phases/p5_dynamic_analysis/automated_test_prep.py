@@ -21,6 +21,7 @@ import re
 import textwrap
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     DifferentialScaffold,
     DiscoveredInvariant,
@@ -1268,7 +1269,7 @@ def run_differential_scaffold_generation(
                 scaffold_dir = output_dir / "scaffolds"
                 scaffold_dir.mkdir(parents=True, exist_ok=True)
                 scaffold_path = scaffold_dir / scaffold_filename
-                scaffold_path.write_text(scaffold_code)
+                write_text(scaffold_path, scaffold_code)
                 _log(f"wrote Titanoboa fork scaffold: {scaffold_filename}")
             else:
                 scaffold_path = Path(scaffold_filename)
@@ -1293,7 +1294,7 @@ def run_differential_scaffold_generation(
                 scaffold_dir = output_dir / "scaffolds"
                 scaffold_dir.mkdir(parents=True, exist_ok=True)
                 scaffold_path = scaffold_dir / scaffold_filename
-                scaffold_path.write_text(scaffold_code)
+                write_text(scaffold_path, scaffold_code)
                 _log(f"wrote SEP-41 differential scaffold: {scaffold_filename}")
             else:
                 scaffold_path = Path(scaffold_filename)
@@ -1327,7 +1328,7 @@ def run_differential_scaffold_generation(
             scaffold_dir = output_dir / "scaffolds"
             scaffold_dir.mkdir(parents=True, exist_ok=True)
             scaffold_path = scaffold_dir / scaffold_filename
-            scaffold_path.write_text(scaffold_code)
+            write_text(scaffold_path, scaffold_code)
             _log(f"wrote ERC-4626 scaffold: {scaffold_filename}")
         else:
             scaffold_path = Path(scaffold_filename)

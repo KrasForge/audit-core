@@ -21,6 +21,7 @@ from collections import Counter, defaultdict
 from math import log2
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     StaticAnalysis,
     StaticAnalysisFinding,
@@ -834,7 +835,7 @@ def run_whatsabi(
             )
         else:
             shim = workdir / "whatsabi_shim.js"
-            shim.write_text(_WHATSABI_SHIM)
+            write_text(shim, _WHATSABI_SHIM)
             for target in targets:
                 label = target["label"]
                 bc = _clean_hex(target["bytecode"])
@@ -4337,9 +4338,9 @@ def run_bytecode_evm_analysis(
             f"raise budget_seconds to complete the pass"
         )
         _log(limitation)
-        for run in runs:
-            if run.tool in exhausted:
-                run.coverageLimitation = limitation
+        for tool_run in runs:
+            if tool_run.tool in exhausted:
+                tool_run.coverageLimitation = limitation
         result.notes = (result.notes + "\n" + limitation).strip()
 
     # ── save summary ────────────────────────────────────────────────────

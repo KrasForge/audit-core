@@ -13,9 +13,16 @@
 //   never_promote_detector(Detector)    // p3 _NEVER_PROMOTE_DETECTORS
 //   threat_review_lane(File)            // a file in a p2 review lane / review queue
 //   risk_cluster_file(File)             // a file named by a p2 risk cluster
+//   tp_rejected(Id)                     // the p3 true-positive answer (row 3.8)
+//                                       // says this finding is not a bug; only
+//                                       // ever present when the typed model ran
 //
 // Derived:
 //   promote(Id) / needs_review(Id) / blocked(Id)
+//
+// inputs: always_promote_detector/1, finding/3, never_promote_detector/1, risk_cluster_file/1
+// inputs: threat_review_lane/1, tp_rejected/1
+// outputs: blocked, needs_review, promote
 
 // A finding from a never-promote detector (Slither's benign/events reentrancy
 // variants) is blocked regardless of any threat-model match.
@@ -27,8 +34,11 @@ in_threat_scope(F) :- finding(F, File, _), risk_cluster_file(File).
 
 // Promote a high-signal detector's finding anywhere (near-zero FP), unless blocked.
 promote(F) :- finding(F, _, D), always_promote_detector(D), not blocked(F).
-// Promote an in-threat-scope finding, unless blocked.
-promote(F) :- in_threat_scope(F), not blocked(F).
+// Promote an in-threat-scope finding, unless blocked, and unless the typed
+// model's true-positive answer for THIS finding is "no": the file-level
+// condition alone promoted every finding in a review-lane file (#3822). With
+// no tp_rejected fact (the model off) this is the rule it always was.
+promote(F) :- in_threat_scope(F), not blocked(F), not tp_rejected(F).
 
 // Everything else that is neither promoted nor blocked is queued for manual review.
 needs_review(F) :- finding(F, _, _), not promote(F), not blocked(F).

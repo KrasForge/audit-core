@@ -24,6 +24,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.kernel import strip_noncode
 from audit_core.models import (
     AccountingEquation,
@@ -41,6 +42,7 @@ from audit_core.models import (
     ReviewWorkspace,
     TokenFlowEdge,
 )
+from audit_core.phases.p4_manual_review import jev_review
 from audit_core.phases.p4_manual_review.automated_review_prep import (
     _resolve_is_soroban,
 )
@@ -359,6 +361,8 @@ def extract_accounting_equations(
     fingerprint: dict | None = None,
     environment: dict | None = None,
     scope: dict | None = None,
+    *,
+    output_dir: Path | None = None,
 ) -> list[AccountingEquation]:
     """4B.1 — Find accounting-related variables and flag rounding.
 
@@ -452,6 +456,12 @@ def extract_accounting_equations(
             eq.suspiciousRounding.extend(rounding_hits)
             if share_equations and not eq.shareEquation:
                 eq.shareEquation = share_equations[0]
+
+    # The role comes from an exact-name dictionary, so a ledger named outside
+    # it (`_shares`, `userDeposits`) is never an AccountingVar, gets no
+    # property stub, and the cross-contract passes skip it. With the typed
+    # model on, a role Choice per unlisted state variable adds it. (#3882)
+    jev_review.classify_accounting_roles(repo, per_contract, output_dir=output_dir)
 
     equations = list(per_contract.values())
     for eq in equations:
@@ -803,7 +813,7 @@ def _write_scaffold(output_dir: Path | None, filename: str, body: str) -> str:
         scaffold_dir = output_dir / "scaffolds"
         scaffold_dir.mkdir(parents=True, exist_ok=True)
         path = scaffold_dir / filename
-        path.write_text(body)
+        write_text(path, body)
     except OSError:
         return ""
     return str(path)
@@ -920,6 +930,8 @@ def detect_mev_surfaces(
     environment: dict | None = None,
     scope: dict | None = None,
     value_flow: dict | None = None,
+    *,
+    output_dir: Path | None = None,
 ) -> list[MevSurface]:
     """4B.3 — Find value-changing functions missing slippage/deadline.
 
@@ -1021,6 +1033,12 @@ def detect_mev_surfaces(
                 isValueChanging=is_value_changing,
             ))
 
+    # The window test cannot see a deadline checked in an internal helper the
+    # body calls. With the typed model on, a protection Choice per surface
+    # over the body and its callees sits beside the window verdict, and p1's
+    # MEV-vector answers (row 1.10) can add a surface the verbs missed. (#3880)
+    surfaces = jev_review.judge_mev_surfaces(
+        repo, surfaces, value_flow, output_dir=output_dir)
     _log(f"found {len(surfaces)} MEV surfaces")
     return surfaces
 
@@ -1029,7 +1047,13 @@ def detect_mev_surfaces(
 
 
 def _findings_cover_cluster(cluster_name: str, findings: list) -> bool:
-    """Return ``True`` when a confirmed/suspicious *finding* covers the cluster.
+    """Return ``True`` when a confirmed/suspicious *finding* covers the cluster."""
+    return bool(_covering_findings(cluster_name, findings))
+
+
+def _covering_findings(cluster_name: str, findings: list) -> list[tuple[dict, str]]:
+    """Every ``(finding, how)`` that covers the cluster, ``how`` in
+    ``explicit`` / ``named`` / ``keyword``.
 
     A cluster counts as *tested* when any finding references it: explicitly via
     a confirmed lead's ``matchesRiskCluster``, by naming the cluster in its
@@ -1038,18 +1062,24 @@ def _findings_cover_cluster(cluster_name: str, findings: list) -> bool:
     used elsewhere in this module). Used by the raw-triage fallback of
     :func:`aggregate_coverage_gaps` so only genuinely uncovered clusters land
     in ``untestedRiskClusters`` (#1103).
+
+    Returns every covering finding rather than stopping at the first, so the
+    typed-model pass (#3877) can ask about each (cluster, finding) pair the
+    keywords linked.
     """
     cn = cluster_name.strip().lower()
     if not cn:
-        return False
+        return []
     cluster_cats = {k for k in _CATEGORY_TO_OBJECTIVES if k and k in cn}
+    out: list[tuple[dict, str]] = []
     for finding in findings:
         if not isinstance(finding, dict):
             continue
         # 1. Explicit cross-reference carried by confirmed leads.
         matched = str(finding.get("matchesRiskCluster", "") or "").strip().lower()
         if matched and matched == cn:
-            return True
+            out.append((finding, "explicit"))
+            continue
         category = str(finding.get("category", "") or "").lower()
         text = " ".join([
             category,
@@ -1058,12 +1088,13 @@ def _findings_cover_cluster(cluster_name: str, findings: list) -> bool:
         ]).lower()
         # 2. Cluster named in the finding text.
         if cn in text:
-            return True
+            out.append((finding, "named"))
+            continue
         # 3. Shared DASP category keyword (connects category-tagged findings —
         #    e.g. suspicious items — to same-topic clusters).
         if cluster_cats and any(cat_key in category for cat_key in cluster_cats):
-            return True
-    return False
+            out.append((finding, "keyword"))
+    return out
 
 
 def aggregate_coverage_gaps(
@@ -1073,6 +1104,9 @@ def aggregate_coverage_gaps(
     review_prep: dict | None = None,
     coverage_analysis: dict | None = None,
     phase3_synthesis: dict | None = None,
+    *,
+    repo: Path | None = None,
+    output_dir: Path | None = None,
 ) -> CoverageGapAgg:
     """4B.4 — Aggregate blind spots from all prior phases.
 
@@ -1154,9 +1188,31 @@ def aggregate_coverage_gaps(
             ) if isinstance(f, dict)
         ]
         tm = threat_model if isinstance(threat_model, dict) else {}
+        # A shared DASP keyword made any reentrancy finding "cover" every
+        # reentrancy cluster, so an unreviewed cluster read as reviewed. With
+        # the typed model on, each keyword-linked (cluster, finding) pair gets
+        # a Noul, and a cluster whose every pair is a confident no goes back
+        # into `untestedRiskClusters`. An explicit `matchesRiskCluster` link is
+        # a confirmed lead's claim and is not asked about; a cluster the
+        # keywords left uncovered is never removed. (#3877)
+        cluster_rows: list[tuple[str, dict]] = []
         for cluster in _as_list(tm.get("riskClusters")):
             name = cluster.get("name", str(cluster)) if isinstance(cluster, dict) else str(cluster)
-            if not _findings_cover_cluster(name, findings):
+            cluster_rows.append((name, cluster if isinstance(cluster, dict) else {}))
+        to_judge = []
+        for name, cluster in cluster_rows:
+            covering = _covering_findings(name, findings)
+            if covering and all(how != "explicit" for _f, how in covering):
+                to_judge.append((name, cluster, [f for f, _how in covering]))
+        verdicts = jev_review.judge_cluster_coverage(repo, to_judge, output_dir=output_dir)
+        for name, _cluster in cluster_rows:
+            covered = _findings_cover_cluster(name, findings)
+            if name in verdicts:
+                model_covered, record = verdicts[name]
+                gaps.jev.setdefault("clusterCoverage", {})[name] = record
+                if model_covered is False:
+                    covered = False
+            if not covered:
                 gaps.untestedRiskClusters.append(name)
 
     # Zero-coverage functions from Phase 3.3
@@ -1178,6 +1234,13 @@ def aggregate_coverage_gaps(
             gaps.unguardedStateWriters.append(
                 f"{entry.get('file', '')}:{entry.get('function', '')}"
             )
+        elif isinstance(entry, dict) and jev_review.open_guard(entry):
+            # A `whenNotPaused`-only function carries a modifier, so the line
+            # above never listed it; its typed guard kind says the write is
+            # open to any caller. A flag added, never one removed. (#3861)
+            label = f"{entry.get('file', '')}:{entry.get('function', '')}"
+            gaps.unguardedStateWriters.append(label)
+            gaps.jev.setdefault("openGuards", {})[label] = entry["jev"]["guardKind"]
 
     _log(
         f"aggregated coverage gaps: {len(gaps.unresolvedSuspicious)} suspicious, "
@@ -1510,6 +1573,9 @@ def generate_attack_checklist(
     target_profile: dict | None = None,
     triage: dict | None = None,
     phase3_synthesis: dict | None = None,
+    *,
+    repo: Path | None = None,
+    output_dir: Path | None = None,
 ) -> list[AttackChecklistItem]:
     """4B.6 — Generate 12-objective × topRiskContracts checklist.
 
@@ -1527,24 +1593,36 @@ def generate_attack_checklist(
     priority_objs = _priority_objective_nums(target_profile)
     checklist: list[AttackChecklistItem] = []
 
+    names: list[str] = []
     for contract in top_contracts:
         # Support both {name:...} and {target:...} shapes
         if isinstance(contract, dict):
-            name = contract.get("name") or contract.get("target") or str(contract)
+            names.append(contract.get("name") or contract.get("target") or str(contract))
         else:
-            name = str(contract)
+            names.append(str(contract))
+    # The keyword map flips to all-True when nothing fires, so an unrecognised
+    # contract got every objective and flooded the proposal tasks. With the
+    # typed model on, twelve Nouls per contract over its skeleton and its
+    # fund-moving bodies answer each objective; the keyword set is never
+    # shrunk, and only the all-True fallback yields to a confident no. (#3873)
+    answers = jev_review.answer_objectives(
+        repo, names, [label for _n, label in _OBJECTIVES], output_dir=output_dir)
+
+    for name in names:
         relevant_objs = _infer_relevant_objectives(
             name, threat_model, triage, phase3_synthesis=phase3_synthesis,
         )
         for obj_num, obj_label in _OBJECTIVES:
             is_priority = obj_num in priority_objs
-            base_relevant = obj_num in relevant_objs if relevant_objs else True
+            base_relevant, record = jev_review.objective_relevant(
+                answers.get(name), obj_num, relevant_objs)
             checklist.append(AttackChecklistItem(
                 contract=name,
                 objective=obj_num,
                 objectiveLabel=obj_label,
                 relevant=base_relevant or is_priority,
                 notes="target-profile priority objective" if is_priority else "",
+                jev={"relevant": record} if record else {},
             ))
 
     _log(f"generated attack checklist: {len(checklist)} items")
@@ -2459,6 +2537,7 @@ def analyze_cross_contract_accounting(
     code_scan: dict | None = None,
     environment: dict | None = None,
     scope: dict | None = None,
+    output_dir: Path | None = None,
 ) -> CrossContractAccountingReport:
     """4B.8 — Correlate cross-contract chains with accounting equations.
 
@@ -2546,6 +2625,25 @@ def analyze_cross_contract_accounting(
         flows, equations, code_scan or {},
     )
 
+    # Pass 1 calls a chain "suspicious" whenever one contract on it has no
+    # transfer, which a routing-only helper never has; pass 5 fires on `var in
+    # text` anywhere in a file with a callback. With the typed model on, pass 1
+    # gets a status Choice and an ordering-only risk Score per flow, and pass 5
+    # a Noul per (variable, callback) pair. The presence-test values stay as
+    # `heuristicValue`, and a hazard the model rules out is recorded under
+    # `jev.suppressedCallbackHazards`, not dropped. (#3889)
+    report_jev: dict = {}
+    if not is_soroban:
+        roles: dict[str, dict[str, str]] = {}
+        for eq in equations:
+            for v in eq.variables:
+                roles.setdefault(eq.contract, {})[v.name] = v.role
+        flows = jev_review.judge_flows(repo, flows, roles, output_dir=output_dir)
+        cb_hazards, dropped = jev_review.judge_callback_hazards(
+            repo, cb_hazards, roles, output_dir=output_dir)
+        if dropped:
+            report_jev["suppressedCallbackHazards"] = dropped
+
     suspicious = sum(1 for f in flows if f.conservationStatus == "suspicious")
 
     report = CrossContractAccountingReport(
@@ -2558,6 +2656,7 @@ def analyze_cross_contract_accounting(
         totalFlowsAnalyzed=len(flows),
         suspiciousFlows=suspicious,
         notes="; ".join(report_notes),
+        jev=report_jev,
     )
 
     _log(
@@ -2642,7 +2741,7 @@ def run_semi_automated_review(
     # 4B.1
     ws.accountingEquations = extract_accounting_equations(
         repo, value_flow=value_flow, invariants=invariants, fingerprint=fingerprint,
-        environment=environment, scope=scope,
+        environment=environment, scope=scope, output_dir=output_dir,
     )
 
     # 4B.2
@@ -2655,6 +2754,7 @@ def run_semi_automated_review(
     ws.mevSurfaces = detect_mev_surfaces(
         repo, review_prep=review_prep, fingerprint=fingerprint,
         environment=environment, scope=scope, value_flow=value_flow,
+        output_dir=output_dir,
     )
 
     # 4B.4
@@ -2665,6 +2765,8 @@ def run_semi_automated_review(
         review_prep=review_prep,
         coverage_analysis=coverage_analysis,
         phase3_synthesis=phase3_synthesis,
+        repo=repo,
+        output_dir=output_dir,
     )
 
     # 4B.5
@@ -2680,6 +2782,8 @@ def run_semi_automated_review(
         target_profile=target_profile,
         triage=triage,
         phase3_synthesis=phase3_synthesis,
+        repo=repo,
+        output_dir=output_dir,
     )
 
     # 4B.7
@@ -2699,6 +2803,7 @@ def run_semi_automated_review(
         code_scan=code_scan,
         environment=environment,
         scope=scope,
+        output_dir=output_dir,
     )
 
     if output_dir:

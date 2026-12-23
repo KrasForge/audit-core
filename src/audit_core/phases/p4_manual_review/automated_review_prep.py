@@ -24,6 +24,7 @@ import re
 import subprocess
 from pathlib import Path
 
+from audit_core.jev import strip_empty_jev
 from audit_core.models import (
     AuthEntry,
     CveFinding,
@@ -34,6 +35,7 @@ from audit_core.models import (
     TransferSite,
     UpgradeCheck,
 )
+from audit_core.phases.p4_manual_review import jev_review
 from audit_core.review_routing import lane_routing_block
 from audit_core.runner import (
     log,
@@ -2407,9 +2409,16 @@ def run_automated_review_prep(
         repo, skip_tools=skip_tools, fingerprint=fingerprint,
         environment=environment, scope=scope,
     )
+    # Any identifier in the signature tail counts as a guard, so a
+    # `whenNotPaused`-only function read as access-controlled (#2456, #2457).
+    # With the typed model on, each function gets a guard-kind Choice and the
+    # shared row-1.8 reach Noul beside its modifiers. (#3861)
+    jev_review.classify_guards(repo, prep.authSurface, output_dir=output_dir)
     if prep.authSurface and output_dir:
+        # `strip_empty_jev`: the raw dump goes through `__dict__`, not
+        # `to_dict`, so the empty `jev` field would otherwise reach the file.
         save_raw(output_dir, "auth-surface", json.dumps(
-            [a.__dict__ for a in prep.authSurface], indent=2,
+            [strip_empty_jev(a.__dict__) for a in prep.authSurface], indent=2,
         ))
 
     # 4A.3
@@ -2472,6 +2481,13 @@ def run_automated_review_prep(
                 f"4A.6 phase3-synthesis.json absent; rebuilt "
                 f"{len(prep.synthesisLeads)} lead(s) from static-analysis.json"
             )
+    # The queue order is the fork / reviewQueue sequencing over p3's order, or
+    # a severity-then-locus sort when rebuilt, so a reviewer opened leads in
+    # file-name order within a bucket (#3524). With the typed model on, one
+    # Score per lead re-sorts the scored leads among the slots they hold;
+    # each keeps its incoming position as `heuristicValue`. (#3864)
+    prep.synthesisLeads = jev_review.order_leads(
+        repo, prep.synthesisLeads, output_dir=output_dir)
     lead_note = _synthesis_lead_note(phase3_synthesis, prep.synthesisLeads)
     if lead_note:
         _log("4A.6 " + lead_note)
@@ -2488,7 +2504,7 @@ def run_automated_review_prep(
     # why-provenance the module exists to provide was never realised. This is
     # the artifact-facing half: each selected lane travels in review-prep.json
     # next to the signals that selected it. (#2415)
-    block = lane_routing_block(fingerprint, threat_model)
+    block = lane_routing_block(fingerprint, threat_model, output_dir=output_dir)
     prep.laneRouting = LaneRouting(
         signals=[str(s) for s in block.get("signals", [])],
         lanes=[
@@ -2499,6 +2515,7 @@ def run_automated_review_prep(
             for e in block.get("lanes", [])
         ],
         skippedReason=str(block.get("skippedReason", "")),
+        jev=dict(block.get("jev") or {}),
     )
     if prep.laneRouting.skippedReason:
         _log("4A.7 review-lane routing did not run: " + prep.laneRouting.skippedReason)

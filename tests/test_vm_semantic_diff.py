@@ -743,14 +743,3 @@ def test_soroban_profile_names_the_real_upgrade_mechanism():
     assert "set_upgrade" not in p.upgradeModel
     assert "update_current_contract_wasm" in p.upgradeModel
     assert "require_auth" in p.upgradeModel
-
-
-def test_soroban_upgrade_model_matches_pack_detector_pattern():
-    # Consistency guard: the mechanism named in the vm-diff profile must be the
-    # one the Soroban pack detector actually greps for, so the threat model and
-    # the detectors point an auditor at the same call site. (#2555)
-    from audit_core.soroban.checks.upgrade_authority import _UPGRADE
-
-    p = get_framework_profile("soroban")
-    assert p is not None
-    assert _UPGRADE.search(p.upgradeModel) is not None

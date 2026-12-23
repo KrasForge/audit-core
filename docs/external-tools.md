@@ -2,7 +2,7 @@
 
 <!-- BEGIN GENERATED: external-tools-intro (do not edit; see .claude/skills/sync-references/generate_external_tools.py) -->
 
-`audit-core` orchestrates 65 industry analysis tools but bundles none of them.
+`audit-core` orchestrates 64 industry analysis tools but bundles none of them.
 Every wrapped binary is optional: the framework is offline-first and its own
 phases never require an external tool to be present. When a tool is missing
 the wrapping subcommand no-ops with a `skippedReason` and the run keeps going,
@@ -162,7 +162,7 @@ tool listed for several phases is reused across them.
 > (`logic/absint/invariant_synth`), so the capability is owned, not shelled
 > out.
 
-### Formal verification (9)
+### Formal verification (7)
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
@@ -172,15 +172,13 @@ tool listed for several phases is reused across them.
 | Kani | `kani` | 5 | Rust model checker (CBMC-backed) for Rust/Wasm packs |
 | Scribble | `scribble` | 2, 5 | Spec-annotation to runtime-assertion instrumentation |
 | solc SMTChecker | `solc` | 3, 5 | solc's built-in SMT-based model checker |
-| Quint | `quint` | 2 | Design-level temporal model checker (`design-model-check`) |
-| Apalache | `apalache-mc` | 2 | Symbolic TLA+ model checker (`design-model-check`) |
-| TLC | `tlc` | 2 | Explicit-state TLA+ model checker (`design-model-check`) |
+| Logos | `logos` | 0, 2, 7 | Solver for `design-model-check`, `mitigation-cutset`, `economic-optimum`, `exploit-frontier` and the Soufflé arm of `rule-equivalence` |
 
-> The three model checkers are alternatives, not a set: `modelcheck.driver`
-> picks the first that answers `which`, so installing any one of them lights
-> up the Phase-2 checker step. With none installed `design-model-check` still
-> writes the model, the temporal properties and the AG(EF exit) reachability
-> verdicts, and records why the checker did not run.
+> Logos solves what is not about smart contracts, and is part of the same
+> system: install it with audit-core. Without it `design-model-check` still
+> writes the model, the properties and the AG(EF exit) verdicts,
+> `rule-equivalence` still checks the goldens, and the cut set, the frontier
+> and the portfolio are skipped with a reason.
 
 ### ZK circuits & trusted setup (3)
 
@@ -258,13 +256,19 @@ tool listed for several phases is reused across them.
 | cargo-contract (ink!) | `cargo-contract` | 1 | ink! contract build tooling |
 | cosmwasm-check | `cosmwasm-check` | 1 | Validate CosmWasm Wasm artifacts |
 
-**65 tools in all.** `audit-core tools` probes every one of them and reports
+### Decision model (1)
+
+| Tool | Binary | Phases | Role |
+|---|---|---|---|
+| Jev | `typesafe` | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 | Typed-decision model (Noul / Choice / Score) over function state; off until TYPESAFE_API_KEY is set |
+
+**64 tools in all.** `audit-core tools` probes every one of them and reports
 the same categories, phases and counts; the two cannot disagree because both
 read `tools_report.py::TOOLS`.
 
 <!-- END GENERATED: external-tools-registry -->
 
-**Source-level detectors are not in this table.** The 73 `*_scan` passes that
+**Source-level detectors are not in this table.** The 74 `*_scan` passes that
 fold into `p3_automated_triage/static-analysis.json` are pure-Python and always
 run. They are documented in [detectors.md](detectors.md), not here.
 
@@ -446,7 +450,7 @@ wired servers read:
 ## See also
 
 - [getting-started.md](getting-started.md), install and run the three ways
-- [detectors.md](detectors.md), the 73 source-level `*_scan` passes (60 in `scan_all`, 7 opt-in)
+- [detectors.md](detectors.md), the 74 source-level `*_scan` passes (60 in `scan_all`, 7 opt-in)
 - [tool-surface.md](tool-surface.md), the CLI + MCP surfaces and phase gating
 - [ecosystem-packs.md](ecosystem-packs.md), non-EVM packs and their `<pack>-doctor`
 - [phases.md](phases.md), per-phase tool playbooks

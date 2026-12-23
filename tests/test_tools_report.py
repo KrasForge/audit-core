@@ -206,7 +206,9 @@ class TestReportDict:
         with patch("audit_core.tools_report.which", return_value=False):
             d = report_dict()
         phases = [s["phase"] for s in d["phaseSummary"]]
-        assert phases == sorted(phases)  # p0 < p1 < ... preserves pipeline order
+        # p0 < p1 < ... < p10 preserves pipeline order (numerically: p10 is the
+        # last phase, not the one after p1)
+        assert phases == sorted(phases, key=lambda p: int(p[1:]))
 
 
 class TestFormatReport:

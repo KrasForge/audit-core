@@ -1214,6 +1214,91 @@ def run_smtchecker(
     skip_tools: bool = False,
     respect_primary: bool = True,
 ) -> dict:
+    """Run solc's SMTChecker, then put a typed answer beside each counterexample.
+
+    See :func:`_run_smtchecker` for the run itself. With the typed-decision
+    model on, every counterexample also gets the p5 triage class (#3750) and a
+    "reachable, not spurious?" probability (#3759), both from ONE request over
+    the function the diagnostic points at. Both are advisory: the findings, the
+    violations and their severities are exactly what solc produced. Off, this
+    returns the run's dict untouched.
+    """
+    result = _run_smtchecker(
+        repo, output_dir=output_dir, engine=engine, timeout=timeout,
+        skip_tools=skip_tools, respect_primary=respect_primary)
+    annotate_counterexamples(result, repo=Path(repo), output_dir=output_dir)
+    return result
+
+
+#: SMTChecker's counterexample is a *may*: CHC and BMC both over-approximate,
+#: so a reported trace can be spurious (an abstraction artefact, an
+#: unconstrained external call). The question asks the one thing the
+#: counterexample string cannot say. (#3759)
+_REACHABLE_QUESTION_TEXT = (
+    "SMTChecker reported the counterexample below for this function. Is it "
+    "reachable in a real execution of the contract, rather than spurious: an "
+    "artefact of the solver's abstraction of external calls, loops or "
+    "storage?")
+
+
+def annotate_counterexamples(
+    result: dict, *, repo: Path, output_dir: Path | None,
+) -> dict:
+    """Triage + reachability for each SMTChecker finding, in place. (#3750, #3759)
+
+    ``result["findings"]`` and ``result["violations"]`` are built 1:1 by
+    :func:`_to_violations`, so answer ``i`` lands on both rows ``i``. A no-op
+    without the model, or with nothing found.
+    """
+    from audit_core import jev
+    from audit_core.jev import Noul
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    findings = [f for f in (result.get("findings") or []) if isinstance(f, dict)]
+    violations = result.get("violations") or []
+    if not jev.enabled() or not findings:
+        return result
+    reachable = {"reachable": Noul(
+        _REACHABLE_QUESTION_TEXT,
+        true="a real execution reaches it", false="spurious")}
+    rows = [
+        {"property": f.get("target", ""), "counterexample": f.get("counterexample", ""),
+         "message": f.get("message", ""), "tool": "smtchecker", "method": "formal",
+         "engine": f.get("engine", ""), "file": f.get("file", ""),
+         "line": f.get("line", 0)}
+        for f in findings
+    ]
+    qs = jev_p5.triage_questions(reachable)
+    res = jev_p5.ask_rows(
+        [(jev_p5.counterexample_state(repo, r), qs,
+          f"{jev_p5.P5}/test-results.json#violations(smtchecker)[{i}]")
+         for i, r in enumerate(rows)],
+        output_dir=output_dir)
+    for i, r in enumerate(res):
+        if not r:
+            continue
+        viol = violations[i] if i < len(violations) and isinstance(violations[i], dict) else None
+        if viol is not None:
+            jev_p5.apply_triage(viol, r)
+        a = r.get("reachable")
+        if a is None:
+            continue
+        rec = a.record(state=jev.noul_state(a))
+        for row in (findings[i], viol):
+            if row is not None:
+                row["jev"] = {**(row.get("jev") or {}), "reachable": rec}
+    return result
+
+
+def _run_smtchecker(
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+    engine: str = "chc",
+    timeout: int = 0,
+    skip_tools: bool = False,
+    respect_primary: bool = True,
+) -> dict:
     """Run solc's SMTChecker over the in-scope sources and fold the result.
 
     Gathers the in-scope Solidity sources, builds a Standard-JSON input with the
@@ -1487,7 +1572,36 @@ def fold_into_static_analysis(existing: dict | None, result: dict) -> dict:
     from audit_core.phases.p3_automated_triage._sa_merge import merge_into
 
     incoming = StaticAnalysis(runs=[build_run(result)]).to_dict()
+    _carry_reachability(incoming, result)
     return merge_into(existing, incoming)
+
+
+def _carry_reachability(incoming: dict, result: dict) -> None:
+    """Copy each finding's advisory reachability record onto its p3 row. (#3759)
+
+    :func:`build_run` stays the pure mapping it was, and its rows are the same
+    rows with or without the model; the record is joined on afterwards by
+    ``(file, line, detector)``. Only a finding that HAS a record is touched, so
+    a keyless fold is byte-identical.
+    """
+    recs: dict[tuple[str, int, str], dict] = {}
+    for f in result.get("findings") or []:
+        if not (isinstance(f, dict) and isinstance(f.get("jev"), dict) and f["jev"]):
+            continue
+        try:
+            line = int(f.get("line") or 0)
+        except (TypeError, ValueError):
+            continue
+        key = (str(f.get("file") or "").strip(), line,
+               str(f.get("target") or "smtchecker"))
+        recs[key] = f["jev"]
+    if not recs:
+        return
+    for run in incoming.get("runs") or []:
+        for row in run.get("findings") or []:
+            rec = recs.get((row.get("file"), row.get("line"), row.get("detector")))
+            if rec:
+                row["jev"] = dict(rec)
 
 
 def fold_into_test_results(existing: dict | None, result: dict) -> dict:

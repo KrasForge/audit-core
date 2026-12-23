@@ -571,6 +571,96 @@ def run_invariant_derivation(
     writes_by_function: dict[str, list[str]] | None = None,
     sample_provenance: dict | None = None,
     changed_surface: frozenset[str] | None = None,
+    output_dir: Path | None = None,
+) -> InvariantDerivation:
+    """Derive ranked candidate invariants, then order them for fuzzing.
+
+    :func:`_derive` is the derivation. With the typed-decision model on, the
+    ranked list is re-ordered by a per-target fuzz-priority Score
+    (:func:`order_by_fuzz_priority`); *output_dir* is only read for that.
+    """
+    result = _derive(
+        repo, sources, fingerprint, value_flow, ruleset_text,
+        state_samples=state_samples, ordered_samples=ordered_samples,
+        seeds=seeds, writes_by_function=writes_by_function,
+        sample_provenance=sample_provenance, changed_surface=changed_surface)
+    return order_by_fuzz_priority(result, sources, output_dir=output_dir)
+
+
+_FUZZ_PRIORITY_LEVELS = (
+    "skip: the target cannot plausibly violate this",
+    "low: a violation is possible but unlikely here",
+    "medium: worth fuzzing after the high-priority set",
+    "high: this target's code makes a violation plausible",
+    "first: the target's code looks likely to violate it",
+)
+
+_FUZZ_PRIORITY = (
+    "Given this target contract's code, how high should this derived "
+    "invariant be in the fuzzing queue: how plausible is it that THIS "
+    "implementation violates it?")
+
+
+def order_by_fuzz_priority(
+    result: InvariantDerivation,
+    sources: list[tuple[str, str]],
+    *,
+    output_dir: Path | None,
+) -> InvariantDerivation:
+    """Re-order ``candidateInvariants`` by a per-target Score. In place. (#3734)
+
+    The Datalog template's severity orders the list today, and the code says
+    what that number is: "a RANKING and nothing else" (#3353), a property of
+    the template rather than of this target. One Score per derived invariant,
+    with the property, its family and the target contract's skeleton in state,
+    replaces it as the primary sort key; family, contract and id stay as the
+    deterministic tie-breaks, and the template severity sits beside the answer
+    as ``heuristicValue``. The SET of invariants is never changed. Off: no-op.
+    """
+    from audit_core import jev
+    from audit_core.jev import Score
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    invs = result.candidateInvariants
+    if not jev.enabled() or not invs:
+        return result
+    real = [(p, t) for p, t in sources if not _SKIP_PATH_RE.search(p)]
+    skeletons = {c: jev_p5.contract_skeleton(real, c) for c in {i.contract for i in invs}}
+    q = {"fuzzPriority": Score(_FUZZ_PRIORITY, _FUZZ_PRIORITY_LEVELS)}
+    results = jev_p5.ask_rows(
+        [({"invariant": i.description, "expression": i.expression, "family": i.family,
+           "contract": i.contract, "preconditions": list(i.preconditions),
+           "contract_context": skeletons.get(i.contract, "")},
+          q, f"p5_dynamic_analysis/invariant-derivation.json#candidateInvariants[{i.id}]")
+         for i in invs],
+        output_dir=output_dir)
+    scores: dict[int, float] = {}
+    for k, (inv, res) in enumerate(zip(invs, results, strict=True)):
+        a = res.get("fuzzPriority") if res else None
+        if a is None:
+            continue
+        scores[k] = float(a.value)
+        inv.jev = {**inv.jev, "fuzzPriority": a.record(heuristicValue=inv.severity)}
+    if scores:
+        order = sorted(range(len(invs)), key=lambda k: (
+            -scores.get(k, -1.0), invs[k].family, invs[k].contract, invs[k].id, k))
+        result.candidateInvariants = [invs[k] for k in order]
+    return result
+
+
+def _derive(
+    repo: Path,
+    sources: list[tuple[str, str]],
+    fingerprint: dict | None = None,
+    value_flow: dict | None = None,
+    ruleset_text: str | None = None,
+    *,
+    state_samples: list[dict] | None = None,
+    ordered_samples: bool = False,
+    seeds: list[dict] | None = None,
+    writes_by_function: dict[str, list[str]] | None = None,
+    sample_provenance: dict | None = None,
+    changed_surface: frozenset[str] | None = None,
 ) -> InvariantDerivation:
     """Derive ranked candidate invariants + harness skeletons for a target.
 

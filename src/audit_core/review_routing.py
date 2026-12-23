@@ -170,7 +170,12 @@ def _routing_skip(reason: str) -> dict:
     return {"signals": [], "lanes": [], "skippedReason": reason}
 
 
-def lane_routing_block(fingerprint: dict | None, threat: dict | None = None) -> dict:
+def lane_routing_block(
+    fingerprint: dict | None,
+    threat: dict | None = None,
+    *,
+    output_dir=None,
+) -> dict:
     """The ``laneRouting`` block for ``review-prep.json``.
 
     Carries the distilled ``signals``, one ``{lane, because}`` entry per selected
@@ -195,8 +200,29 @@ def lane_routing_block(fingerprint: dict | None, threat: dict | None = None) -> 
         decisions = route_lanes(signals)
     except Exception as exc:  # ruleset missing/malformed, engine failure
         return _routing_skip(f"review-lane routing failed: {exc}")
-    return {
+    block: dict = {
         "signals": sorted(signals),
         "lanes": [d.to_dict() for d in decisions],
         "skippedReason": "",
     }
+    # The substring distiller decides from words in the artifact values, so a
+    # lane whose surface the target has but whose keyword it never spells is
+    # never routed. With the typed model on, one Noul per lane over the
+    # fingerprint adds a `model:<lane>` signal on a confident yes. The rules
+    # are monotone in the signal set, so a lane the distiller selected is
+    # never removed, and the distilled signals stay as `heuristicValue`.
+    # (#3856)
+    from audit_core.phases.p4_manual_review import jev_review
+
+    extra, records = jev_review.lane_signals(
+        fp, th, {d.lane for d in decisions}, output_dir=output_dir)
+    if records:
+        block["jev"] = {"lanes": records, "heuristicValue": sorted(signals)}
+    if extra:
+        try:
+            decisions = route_lanes(signals | extra)
+        except Exception:  # noqa: BLE001 - keep the distiller's routing
+            return block
+        block["signals"] = sorted(signals | extra)
+        block["lanes"] = [d.to_dict() for d in decisions]
+    return block

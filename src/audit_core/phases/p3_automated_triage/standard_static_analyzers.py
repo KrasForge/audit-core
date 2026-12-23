@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     CrossContractGap,
     DegradedTool,
@@ -1393,7 +1394,7 @@ def _stage_wake_project(repo: Path, sol_files: list[str]) -> Path | None:
         cfg = "[compiler.solc]\n"
         if remaps:
             cfg += "remappings = [" + ", ".join(f'"{r}"' for r in remaps) + "]\n"
-        (root / "wake.toml").write_text(cfg)
+        write_text(root / "wake.toml", cfg)
     except OSError:
         shutil.rmtree(root, ignore_errors=True)
         return None
@@ -1615,7 +1616,7 @@ def _solhint_fallback_config(output_dir: Path | None, repo: Path) -> Path | None
             if base is not None:
                 base.mkdir(parents=True, exist_ok=True)
                 path = base / "solhint-fallback.json"
-                path.write_text(body, encoding="utf-8")
+                write_text(path, body, encoding="utf-8")
             else:
                 fd, name = tempfile.mkstemp(prefix="solhint-", suffix=".json")
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -2086,7 +2087,7 @@ def _mythril_solc_settings(repo: Path, workdir: Path) -> Path | None:
     # `<(...)` is not seekable, which fails as a JSONDecodeError that reads like
     # malformed content rather than an unreadable stream.
     path = workdir / "solc-settings.json"
-    path.write_text(json.dumps({"remappings": remaps}), encoding="utf-8")
+    write_text(path, json.dumps({"remappings": remaps}), encoding="utf-8")
     return path
 
 
@@ -2725,7 +2726,7 @@ def _write_scope_file(
     try:
         output_dir.mkdir(parents=True, exist_ok=True)
         path = output_dir / name
-        path.write_text("\n".join(sol_files) + "\n")
+        write_text(path, "\n".join(sol_files) + "\n")
     except OSError:
         return None
     return path
@@ -3127,7 +3128,7 @@ def _pyrometer_remappings(repo: Path, workdir: Path) -> Path | None:
     if not mapped:
         return None
     path = workdir / "remappings.txt"
-    path.write_text("\n".join(mapped) + "\n", encoding="utf-8")
+    write_text(path, "\n".join(mapped) + "\n", encoding="utf-8")
     return path
 
 

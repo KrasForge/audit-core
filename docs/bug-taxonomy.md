@@ -3,7 +3,7 @@
 The catalogue of bug classes audit-core covers, and *how* it covers each across
 the pipeline. This is the conceptual map; its companions are the concrete surfaces:
 
-- **[detectors.md](detectors.md)**, the 73 Phase-3 `*_scan` detector *shapes* (the
+- **[detectors.md](detectors.md)**, the 74 Phase-3 `*_scan` detector *shapes* (the
   automated half of the coverage below), with severity/confidence per shape.
 - **[phases.md](phases.md)**, the pipeline that produces the coverage (p3 automated
   triage, p4 manual review lanes, p5 dynamic/formal, p6 exploit/economic).
@@ -211,7 +211,7 @@ reason when it does not.
 
 ## 14. Cryptography, ZK & precompiles
 
-*DASP-10.* On-chain crypto and verifiers.
+*DASP-10.* On-chain crypto and verifiers, and the ZK circuits the verifiers check.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
@@ -219,6 +219,7 @@ reason when it does not.
 | Fiat-Shamir incompleteness | Transcript omits a public input/commitment ("Frozen Heart") | `fiat_shamir_scan` |
 | Attested settlement / Merkle distributor | Swappable root, payout-to-wrong-earner, replayable nullifier | `attested_settlement_scan` |
 | VRF / verifiable randomness misuse | Unvalidated proof, request/fulfill assumptions | `vrf_scan` |
+| Under-constrained circuit | A `<--` no constraint binds, `assert()` used as a constraint, a comparator input with no range check, a division by an unproven-non-zero divisor, an unbound public signal: the prover's witness satisfies the circuit while the statement is false | `circom_scan`, `circomspect_analysis`, the `circom-*` pack, p2 `zk-exploit` attack tree |
 
 ## 15. Governance
 

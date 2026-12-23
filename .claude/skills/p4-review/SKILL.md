@@ -19,7 +19,9 @@ hunt the bugs no generic detector catches, and record confirmed findings.
    `async_composition`).
 4. **Actually perform the review:** open the cited contracts/functions, check the listed
    invariants, and record with `add_finding` / `add_suspicious_site` /
-   `promote_to_exploit_candidate` / `add_untested_invariant`.
+   `promote_to_exploit_candidate` / `add_untested_invariant`. When one call by a stranger
+   triggers the bug, state its `bugCondition` in the promotion: `exploit_prep` then
+   searches for the input with Halmos.
 5. Delegate to the **`manual-reviewer`** lead, which fans out to its ten lane
    specialists; `/review` drives this flow.
 

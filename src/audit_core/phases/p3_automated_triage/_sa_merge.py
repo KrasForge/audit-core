@@ -45,6 +45,35 @@ EMPTY_CORPUS_NOTE = (
 )
 
 
+#: Source-level passes whose corpus is the target's ZK circuits
+#: (``fork_delta.iter_circuit_paths``), not its Solidity. Counting Solidity files
+#: for them stamped a circuit pass over a circuit-only repo as
+#: "analysed 0 in-scope Solidity files … UNDECIDED", and one over a mixed repo as
+#: having analysed however many contracts it never read. (#3705)
+CIRCUIT_CORPUS_TOOLS: frozenset[str] = frozenset({"circom-scan"})
+
+#: Recorded on a circuit pass's row when the target ships no circuit. Not
+#: applicable rather than undecided: the enumerator ran and found nothing to
+#: read, which is a fact about the target, not a gap in the run — and `skipped`
+#: with a reason is how ``circomspect_analysis`` records the same situation.
+NO_CIRCUIT_REASON = (
+    "the target ships no in-scope ZK circuit source (*.circom); a circuit pass "
+    "has nothing to read here. Not applicable, not clean.")
+
+
+def _annotate_circuit_coverage(runs: list[dict], repo: Path) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import iter_circuit_paths
+
+    count = sum(1 for p in iter_circuit_paths(repo) if p.suffix == ".circom")
+    for run in runs:
+        run["analysedTargets"] = count
+        run["totalTargets"] = count
+        if count == 0 and not run.get("findings"):
+            run["status"] = "skipped"
+            if not run.get("skippedReason"):
+                run["skippedReason"] = NO_CIRCUIT_REASON
+
+
 def annotate_source_coverage(
     runs: list[dict], repo: Path | None, sources_analysed: int | None = None,
 ) -> list[dict]:
@@ -62,11 +91,17 @@ def annotate_source_coverage(
     """
     if repo is None and sources_analysed is None:
         return runs
+    circuit_runs = [r for r in runs if _tool_of(r) in CIRCUIT_CORPUS_TOOLS]
+    if circuit_runs and repo is not None:
+        _annotate_circuit_coverage(circuit_runs, Path(repo))
+    runs_sol = [r for r in runs if _tool_of(r) not in CIRCUIT_CORPUS_TOOLS]
+    if not runs_sol:
+        return runs
     if sources_analysed is None:
         from audit_core.phases.p1_fingerprinting.fork_delta import iter_source_paths
 
         sources_analysed = len(iter_source_paths(Path(repo)))  # type: ignore[arg-type]
-    for run in runs:
+    for run in runs_sol:
         run["analysedTargets"] = sources_analysed
         run["totalTargets"] = sources_analysed
         if sources_analysed == 0:
@@ -176,6 +211,17 @@ def merge_into(
     for key, value in incoming.items():
         if key in ("runs", "degraded", "degradedTools"):
             continue
+        if key == "jev" and isinstance(value, dict) and isinstance(out.get("jev"), dict):
+            # Two producers' typed-model records (3.2's rule categories, 3.3's
+            # scope answers) live side by side; a later producer adds its own
+            # rather than replacing the other's. (#3740, #3748)
+            block = dict(out["jev"])
+            for sub, rows in value.items():
+                prev = block.get(sub)
+                block[sub] = {**prev, **rows} if isinstance(prev, dict) and \
+                    isinstance(rows, dict) else rows
+            out["jev"] = block
+            continue
         if value or key not in out:
             out[key] = value
     out["degraded"] = bool(existing.get("degraded")) or bool(incoming.get("degraded"))
@@ -216,8 +262,15 @@ def drop_out_of_scope_findings(data: dict, scope: dict | None = None) -> dict:
     whose audited contracts live under `test/`, while retaining 863 on the
     generated tree the same scope.json lists as `outOfScope`. (#3514)
     """
+    from audit_core import jev
     from audit_core.sol_scope import out_of_scope_finding
 
+    # p0's per-file "is this audited target code?" answer (row 0.2) replaces
+    # the directory-name guess, read from scope.json under the decision id p0
+    # recorded. Only with the model on and an answer on record; otherwise this
+    # loop is the one it was. (#3748)
+    typed = jev.enabled() and bool((scope or {}).get("jev"))
+    records: dict[str, dict] = {}
     dropped = 0
     reasons: dict[str, int] = {}
     for run in data.get("runs") or []:
@@ -229,6 +282,13 @@ def drop_out_of_scope_findings(data: dict, scope: dict | None = None) -> dict:
                 out_of_scope_finding(finding.get("file", ""), scope)
                 if isinstance(finding, dict) else ""
             )
+            if typed and isinstance(finding, dict):
+                from audit_core.phases.p3_automated_triage.jev_p3 import scope_drop
+
+                path = str(finding.get("file", "") or "")
+                reason, rec = scope_drop(scope, path, reason)
+                if rec is not None:
+                    records[path] = rec
             if reason:
                 dropped += 1
                 reasons[reason] = reasons.get(reason, 0) + 1
@@ -251,6 +311,10 @@ def drop_out_of_scope_findings(data: dict, scope: dict | None = None) -> dict:
     for key, count in reasons.items():
         merged[key] = _as_count(merged.get(key)) + count
     data["outOfScopeDropReasons"] = dict(sorted(merged.items()))
+    if records:
+        block = dict(data.get("jev") or {})
+        block["inScope"] = {**dict(block.get("inScope") or {}), **records}
+        data["jev"] = block
     return data
 
 

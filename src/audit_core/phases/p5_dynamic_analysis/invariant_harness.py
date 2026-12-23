@@ -44,6 +44,8 @@ _ACTORS = ("0xA11CE", "0xB0B", "0xCAFE")
 # first because "unstake" contains "stake" (an inflow keyword). (#1142)
 _GHOST_DEPOSITS = "ghost_sumDeposits"
 _GHOST_WITHDRAWALS = "ghost_sumWithdrawals"
+_GHOST_CALLED = "ghost_called"
+_GHOST_REVERTED = "ghost_reverted"
 _INFLOW_RE = re.compile(r"deposit|mint|stake|supply", re.IGNORECASE)
 _OUTFLOW_RE = re.compile(r"withdraw|redeem|unstake|burn", re.IGNORECASE)
 # Half of that quartet is denominated in *shares*, not assets: ERC-4626
@@ -242,7 +244,7 @@ def _ghost_update(ep: EntryPoint, *, converter: str = "") -> tuple[list[str], st
             [
                 f"uint256 {_GHOST_LOCAL};",
                 f"try target.{converter}({amount}) returns (uint256 _a) "
-                f"{{ {_GHOST_LOCAL} = _a; }} catch {{ return; }}",
+                f"{{ {_GHOST_LOCAL} = _a; }} catch {{ {_GHOST_REVERTED}[msg.sig]++; return; }}",
             ],
             f"{ghost} += {_GHOST_LOCAL};",
         )
@@ -463,6 +465,9 @@ def _handler_function(
     # placed after it would consume the prank and leave the driven call
     # unpranked. (#2338)
     ghost_pre, ghost = _ghost_update(ep, converter=converter)
+    # Counted before the probe: a probe that reverts returns early, and that is
+    # a call which reached nothing. (AUDIT-211)
+    body.append(f"{_GHOST_CALLED}[msg.sig]++;")
     body += ghost_pre
     body.append("vm.prank(actor);")
     # Wrap the call in try/catch: under a `fail_on_revert = true` invariant
@@ -482,7 +487,7 @@ def _handler_function(
         value_call = "{value: pValue}"
     body.append(
         f"try target.{ep.name}{value_call}({', '.join(args)}) "
-        f"{{{success}}} catch {{}}")
+        f"{{{success}}} catch {{ {_GHOST_REVERTED}[msg.sig]++; }}")
 
     lines = [f"    function h_{hname}({', '.join(sig)}) public {{"]
     lines += [f"        {b}" for b in body]
@@ -530,6 +535,7 @@ def _driven_entry_points(entry_points: list[EntryPoint]) -> list[EntryPoint]:
     ]
 
 
+from audit_core.artifact_io import write_text  # noqa: E402
 from audit_core.phases.p5_dynamic_analysis.harness_shim import (  # noqa: E402
     SHIM_FILENAME,
     invariant_base_import,
@@ -581,6 +587,23 @@ def _type_imports(source_text: str, target_contract: str) -> list[str]:
     return names
 
 
+def report_coverage_function(contract: str, functions: list[str]) -> list[str]:
+    """``reportCoverage()``: log every function's counters for ``handler_coverage``.
+
+    Called from the suite's ``afterInvariant``, which is the one point where
+    forge still holds the state a run reached. (AUDIT-211)
+    """
+    lines = ["    function reportCoverage() external {"]
+    for name in functions:
+        for what, ghost in (("calls", _GHOST_CALLED), ("reverts", _GHOST_REVERTED)):
+            lines += [
+                "        emit log_named_uint(",
+                f'            "audit-core:{what}:{contract}.{name}",',
+                f"            {ghost}[this.{name}.selector]);",
+            ]
+    return [*lines, "    }"]
+
+
 def generate_handler(
     target_contract: str, import_path: str, entry_points: list[EntryPoint],
     source_text: str = "",
@@ -606,7 +629,7 @@ def generate_handler(
     )
 
     state_changing = _driven_entry_points(entry_points)
-    facts, families = derive(source_text or "")
+    facts, families = derive(source_text or "", target_contract)
     accessors: list[str] = []
     seen_accessors: set[str] = set()
     for fam in families:
@@ -646,6 +669,12 @@ def generate_handler(
         f"    uint256 public {_GHOST_DEPOSITS};",
         f"    uint256 public {_GHOST_WITHDRAWALS};",
         "",
+        "    // Calls driven and calls the target reverted, per handler function.",
+        "    // The catch below hides a revert from forge, so without these a",
+        "    // campaign that never got past a precondition reads as a clean pass.",
+        f"    mapping(bytes4 => uint256) public {_GHOST_CALLED};",
+        f"    mapping(bytes4 => uint256) public {_GHOST_REVERTED};",
+        "",
         # Solidity <0.7 requires explicit constructor visibility; omitting it is
         # a hard SyntaxError, not a warning, so the generated handler could never
         # compile on a pre-0.7 target. (#3278)
@@ -676,6 +705,9 @@ def generate_handler(
     for acc in accessors:
         lines.append("")
         lines.append(acc)
+    if handler_names:
+        lines += ["", *report_coverage_function(
+            "Handler", [f"h_{n}" for n in handler_names])]
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -728,12 +760,19 @@ class DischargeDecision:
     verdict: str = ""       # tautology | contradiction | contingent | unparsed
     decision: str = "keep"  # keep | drop | prioritise
     reason: str = ""
+    #: The typed-model priority Score of a ``prioritise`` decision (#3737): it
+    #: orders the contingent pool and nothing else. ``None`` without the model.
+    priority: float | None = None
+    jev: Mapping = field(default_factory=dict, hash=False)
 
     def to_dict(self) -> dict:
-        return {
+        out: dict[str, object] = {
             "id": self.id, "verdictId": self.verdictId, "verdict": self.verdict,
             "decision": self.decision, "reason": self.reason,
         }
+        if self.jev:
+            out["jev"] = dict(self.jev)
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -759,11 +798,19 @@ class DischargeGate:
         return tuple(d for d in self.decisions if d.decision == "prioritise")
 
     def order(self) -> tuple[int, ...]:
-        """Surviving candidate indexes, contingent ones first, otherwise stable."""
+        """Surviving candidate indexes, contingent ones first, otherwise stable.
+
+        Inside the contingent pool a typed-model priority, when there is one,
+        orders the pool highest first (#3737); without it every priority is
+        ``None`` and the key reduces to the insertion order it always was.
+        """
         kept = [d for d in self.decisions if d.decision != "drop"]
         return tuple(
             d.index for d in sorted(
-                kept, key=lambda d: (0 if d.decision == "prioritise" else 1, d.index))
+                kept, key=lambda d: (
+                    0 if d.decision == "prioritise" else 1,
+                    -(d.priority or 0.0) if d.decision == "prioritise" else 0.0,
+                    d.index))
         )
 
     def to_dict(self) -> dict:
@@ -794,6 +841,8 @@ _GATE_NOT_RUN = (
 def gate_on_discharge(
     candidates: Sequence[tuple[str, str]],
     discharge: Mapping | None,
+    *,
+    priorities: Mapping[str, tuple[float, Mapping]] | None = None,
 ) -> DischargeGate:
     """Apply ``invariant-discharge.json`` verdicts to ``(id, expression)`` pairs.
 
@@ -856,11 +905,16 @@ def gate_on_discharge(
                 reason=f"discharge classified this {kind}, so it decides nothing: "
                        f"fuzzing it burns campaign budget and reports a false green"))
         elif kind == CONTINGENT:
+            # *priorities* reach ONLY this branch: a tautology or contradiction
+            # is proved, not judged, and no answer is read or written for it.
+            # (#3737, docs/jev-integration.md §2.5)
+            prio, rec = (priorities or {}).get(cid, (None, {}))
             decisions.append(DischargeDecision(
                 index=i, id=cid, verdictId=vid, verdict=kind,
                 decision="prioritise",
                 reason="discharge classified this contingent: a genuine property "
-                       "whose truth depends on the transition semantics"))
+                       "whose truth depends on the transition semantics",
+                priority=prio, jev=dict(rec)))
         else:
             note = str(verdict.get("note") or "")
             decisions.append(DischargeDecision(
@@ -872,11 +926,71 @@ def gate_on_discharge(
 
 def apply_discharge_gate(
     invariants: Sequence[Invariant], discharge: Mapping | None,
+    *,
+    priorities: Mapping[str, tuple[float, Mapping]] | None = None,
 ) -> tuple[list[Invariant], DischargeGate]:
     """The harness pool with the degenerate candidates removed, plus the gate."""
     gate = gate_on_discharge(
-        [(inv.id, inv.expression) for inv in invariants], discharge)
+        [(inv.id, inv.expression) for inv in invariants], discharge,
+        priorities=priorities)
     return [invariants[i] for i in gate.order()], gate
+
+
+_CONTINGENT_PRIORITY_LEVELS = (
+    "last: unlikely to be falsified by any reachable call sequence",
+    "low",
+    "medium",
+    "high",
+    "first: a short call sequence through the functions it constrains could "
+    "plausibly falsify it",
+)
+
+_CONTINGENT_PRIORITY = (
+    "This invariant is satisfiable and falsifiable over the abstract model, so "
+    "a fuzz campaign can decide it. Given the expression and the functions it "
+    "constrains, how early in the campaign should it be fuzzed?")
+
+_MEMBER_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+
+
+def score_contingent(
+    candidates: Sequence[tuple[str, str, str]],
+    discharge: Mapping | None,
+    *,
+    output_dir: Path | None,
+    consumer: str,
+) -> dict[str, tuple[float, Mapping]]:
+    """A priority Score per ``contingent`` candidate, keyed by candidate id. (#3737)
+
+    *candidates* are ``(id, expression, description)``. The pure gate runs
+    first so only the candidates it already PRIORITISES are asked about; a
+    tautology, a contradiction, a kept or an unclassified candidate is never in
+    a request. The result feeds ``gate_on_discharge(priorities=...)``, which
+    reads it for the contingent pool's order and nothing else. Off: ``{}``.
+    """
+    from audit_core import jev
+    from audit_core.jev import Score
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    if not jev.enabled() or not candidates:
+        return {}
+    gate = gate_on_discharge([(c[0], c[1]) for c in candidates], discharge)
+    pool = [candidates[d.index] for d in gate.prioritised]
+    if not pool:
+        return {}
+    q = {"priority": Score(_CONTINGENT_PRIORITY, _CONTINGENT_PRIORITY_LEVELS)}
+    results = jev_p5.ask_rows(
+        [({"id": cid, "expression": expr, "description": desc,
+           "constrains": sorted(set(_MEMBER_RE.findall(expr)))},
+          q, f"{consumer}[{cid}]")
+         for cid, expr, desc in pool],
+        output_dir=output_dir)
+    out: dict[str, tuple[float, Mapping]] = {}
+    for (cid, _e, _d), res in zip(pool, results, strict=True):
+        a = res.get("priority") if res else None
+        if a is not None:
+            out[str(cid)] = (float(a.value), {"priority": a.record()})
+    return out
 
 def ghost_invariants(
     entry_points: list[EntryPoint],
@@ -1187,17 +1301,25 @@ def generate_invariants(
     # handler only when the target names a token and the pre-0.8 shim is not in
     # play, and calling a member that does not exist is a compile error.
     from audit_core.phases.p5_dynamic_analysis.invariant_families import (
-        extract_facts,
+        derive,
     )
 
     lines += _setup_wiring(
         handlers, deal_eth,
         fund_tokens=bool(
-            extract_facts(source_text or "").token_accessor
+            derive(source_text or "", target_contract)[0].token_accessor
             and not needs_shim(_compatible_pragma(source_text))
         ),
     )
     lines.append("    }")
+    if handlers:
+        lines += [
+            "",
+            "    /// @dev forge calls this after each run; test-results reads the log.",
+            "    function afterInvariant() public {",
+            "        handler.reportCoverage();",
+            "    }",
+        ]
 
     seen: set[str] = set()
     for inv in invariants:
@@ -1450,7 +1572,8 @@ def run_invariants(
         result["skippedReason"] = "forge not found on PATH"
         return result
 
-    proc = run(["forge", "test", "--match-path", audit_core_test_rel(repo, "*")],
+    # `-vv` prints the logs, which is where the handler counters are.
+    proc = run(["forge", "test", "-vv", "--match-path", audit_core_test_rel(repo, "*")],
                cwd=repo, timeout=timeout)
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
     failures = parse_invariant_failures(text)
@@ -1479,6 +1602,8 @@ def run_invariants(
             "unverified, not a clean result")
         return result
     result["ran"] = True
+    result["handlerLog"] = "\n".join(
+        line for line in text.splitlines() if "audit-core:" in line)
     violations = _to_violations(failures)
     # `ok` keys on REAL violations: a suite whose only failures are unencoded
     # stubs has not broken any property, so it must not be reported as a failed
@@ -1583,13 +1708,11 @@ def write_harness(
     # `forge build` for the whole repository, not just itself. (#3278)
     pragma = _compatible_pragma(source_text)
     if needs_shim(pragma):
-        (harness_dir / SHIM_FILENAME).write_text(shim_source(pragma))
-    (harness_dir / "Handler.sol").write_text(
-        generate_handler(
+        write_text(harness_dir / SHIM_FILENAME, shim_source(pragma))
+    write_text(harness_dir / "Handler.sol", generate_handler(
             target_contract, import_path, entry_points, source_text=source_text,
         ))
-    (harness_dir / "Invariants.t.sol").write_text(
-        generate_invariants(
+    write_text(harness_dir / "Invariants.t.sol", generate_invariants(
             target_contract, import_path, invariants, entry_points,
             constructor_params=constructor_params, source_text=source_text))
     coverage = invariant_coverage(invariants)
@@ -2539,7 +2662,7 @@ def invariants_from_artefacts(data: dict) -> list[Invariant]:
 
 
 def _augment_with_library(
-    invariants: list[Invariant], source_text: str,
+    invariants: list[Invariant], source_text: str, target: str = "",
 ) -> list[Invariant]:
     """Append protocol-type library invariants not already present.
 
@@ -2556,9 +2679,10 @@ def _augment_with_library(
     merged = list(invariants)
 
     def _add(inv: Invariant) -> None:
-        if inv.expression.strip() in seen_expr or inv.id in seen_ids:
+        expression = inv.expression.strip()
+        if inv.id in seen_ids or (expression and expression in seen_expr):
             return
-        seen_expr.add(inv.expression.strip())
+        seen_expr.add(expression)
         seen_ids.add(inv.id)
         merged.append(inv)
 
@@ -2571,11 +2695,15 @@ def _augment_with_library(
     # across 102 Code4rena targets, the shape-keyed library alone left 79% of
     # them with zero machine-checkable invariants; adding these takes that to
     # 19%. Authored once as SpecIR terms and lowered per backend.
-    _, families = derive(source_text)
+    #
+    # Prose here: the terms read `handler.ledgerTotal()` or `token.allowance(...)`, and
+    # Halmos, Certora and Scribble, the callers of this function, have no handler. With the
+    # expression, their whole file fails to compile.
+    _, families = derive(source_text, target)
     for fam in families:
         if fam.expression:
             _add(Invariant(
-                id=fam.id, expression=fam.expression, description=fam.description,
+                id=fam.id, expression="", description=fam.description,
             ))
     return merged
 

@@ -18,6 +18,7 @@ import re
 import shutil
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.dyn_dedupe import dedupe_dynamic_results, record_undecided
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     EntryPoint,
@@ -538,7 +539,7 @@ def write_halmos_harness(
     rel = audit_core_test_rel(repo, name)
     stale = harness_dir / (_CHECK_PARKED_NAME if compilable else _CHECK_NAME)
     stale.unlink(missing_ok=True)
-    (harness_dir / name).write_text(source)
+    write_text(harness_dir / name, source)
 
     # `_halmos_cheatcodes_available` is a proxy — it greps for the name in
     # remappings.txt / foundry.toml — so it says "resolvable" for a repo where
@@ -559,7 +560,7 @@ def write_halmos_harness(
             compilable = False
             name = _CHECK_PARKED_NAME
             rel = audit_core_test_rel(repo, name)
-            (harness_dir / name).write_text(source)
+            write_text(harness_dir / name, source)
     coverage = invariant_coverage(invariants)
     manifest = {
         "contract": contract,
@@ -663,7 +664,7 @@ def run_halmos(
     invs = list(invariants) if invariants is not None else invariants_from_artefacts(
         invariants_data or {})
     if seed_library:
-        invs = _augment_with_library(invs, text)
+        invs = _augment_with_library(invs, text, contract)
 
     # Thread the target's constructor parameter types so a constructor-arg
     # contract deploys as `new C(...)` with setUp-valid defaults, not the invalid
@@ -715,6 +716,14 @@ def run_halmos(
     parsed = parse_halmos_output(out)
     result["ran"] = True
     result["violations"] = _to_violations(parsed["violations"])
+    # Counterexample triage (#3750): a symbolic counterexample is as likely to
+    # be an unconstrained harness input as a breach. The class lands beside the
+    # violation; its severity is unchanged. A no-op without TYPESAFE_API_KEY.
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    jev_p5.triage_dict_rows(
+        result["violations"], repo=repo, output_dir=output_dir,
+        consumer=f"{jev_p5.P5}/test-results.json#violations(halmos)")
     result["provenProperties"] = _to_proven(parsed["proven"])
     result["inconclusiveProperties"] = [
         {"property": u["name"], "tool": "halmos", "verdict": u["verdict"]}

@@ -471,6 +471,42 @@ def select_rule_categories(
     return activated
 
 
+def _typed_rule_categories(
+    activated: list[dict],
+    fingerprint: dict,
+    attack_surface: dict,
+    threat_model: dict,
+    output_dir: Path | None,
+) -> tuple[list[dict], dict]:
+    """Row 3.2: arbitrate the activated set with p1's protocol-category answers.
+
+    The answers are p1's (row 1.2), read from the run's decision record, so
+    this asks nothing. Off, or with no answer on record, the token
+    intersection stands unchanged and no ``jev`` block is written. (#3740)
+    """
+    from audit_core import jev
+
+    if not jev.enabled() or output_dir is None:
+        return activated, {}
+    from audit_core.phases.p3_automated_triage.jev_p3 import (
+        arbitrate_rule_categories,
+        category_evidence,
+    )
+
+    evidence = category_evidence(output_dir)
+    if not evidence:
+        return activated, {}
+    tokens = _collect_tokens(fingerprint, attack_surface, threat_model)
+    other = _collect_tokens({**fingerprint, "category": ""}, attack_surface, threat_model)
+    category_only = {
+        cat for cat, triggers in CATEGORY_TRIGGERS.items()
+        if (tokens & triggers) and not (other & triggers)
+    }
+    chosen, records = arbitrate_rule_categories(
+        activated, evidence, category_only=category_only)
+    return chosen, ({"ruleCategories": records} if records else {})
+
+
 # ── semgrep custom runner ─────────────────────────────────────────────────
 
 def _parse_semgrep_json(raw: str) -> list[StaticAnalysisFinding]:
@@ -762,6 +798,9 @@ def run_custom_pattern_matching(
 
     # ── select categories ───────────────────────────────────────────────
     activated = select_rule_categories(fingerprint, attack_surface, threat_model)
+    jev_block: dict = {}
+    activated, jev_block = _typed_rule_categories(
+        activated, fingerprint, attack_surface, threat_model, output_dir)
     _log(f"activated categories: {len(activated)}")
 
     runs: list[StaticAnalysisRun] = []
@@ -779,6 +818,7 @@ def run_custom_pattern_matching(
             runs=runs,
             customRuleSets=custom_rule_sets,
             notes=notes,
+            jev=jev_block,
         )
 
     # ── resolve rules dir ───────────────────────────────────────────────
@@ -846,6 +886,7 @@ def run_custom_pattern_matching(
         runs=runs,
         customRuleSets=custom_rule_sets,
         notes=notes,
+        jev=jev_block,
     )
 
     # ── save summary ────────────────────────────────────────────────────

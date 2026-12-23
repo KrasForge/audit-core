@@ -28,8 +28,8 @@ class TestPacks:
         assert results
         assert all(r.ok for r in results)
 
-    def test_result_records_backend(self):
-        # Soufflé absent in CI → compared against golden, arm recorded as skipped.
+    def test_result_records_backend(self, no_logos):
+        # Without Logos: compared against golden, the other arm recorded as skipped.
         result = check_equivalence(REACHABILITY)
         assert result.compared_backend == "python-only"
         assert result.skipped_reason
@@ -52,7 +52,7 @@ class TestEvaluate:
         assert not check_equivalence(bad).matches_golden
 
 
-def test_to_dict():
+def test_to_dict(no_logos):
     d = check_equivalence(REACHABILITY).to_dict()
     assert d["pack"] == "reachability"
     assert d["matchesGolden"] is True

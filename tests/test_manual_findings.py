@@ -270,7 +270,7 @@ def test_add_finding_mcp_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert len(data["findings"]) == 1
     assert data["findings"][0]["id"] == "F-001"
     assert (default_output_dir(tmp_path) / "p4_manual_review"
@@ -290,7 +290,7 @@ def test_add_suspicious_site_mcp_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert len(data["sites"]) == 1
     assert (default_output_dir(tmp_path) / "p4_manual_review"
             / "suspicious-sites.json").exists()
@@ -310,7 +310,7 @@ def test_promote_to_exploit_candidate_mcp_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert len(data["candidates"]) == 1
     assert (default_output_dir(tmp_path) / "p4_manual_review"
             / "exploit-candidates.json").exists()
@@ -327,7 +327,7 @@ def test_add_untested_invariant_mcp_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert len(data["invariants"]) == 1
     assert data["invariants"][0]["id"] == "UI-001"
     assert (default_output_dir(tmp_path) / "p4_manual_review"
@@ -403,15 +403,13 @@ def test_save_atomic_leaves_prior_intact_on_interrupted_write(
     (the pre-fix `path.write_text` truncated in place, losing prior findings)."""
     import pytest
 
-    import audit_core.phases.p4_manual_review.manual_findings as mf
-
     add_finding(tmp_path, title="Prior", file="V.sol", line=1, description="keep me")
     original = (tmp_path / "findings.json").read_text()
 
     def boom(src, dst):  # simulate a crash during the atomic rename
         raise OSError("simulated crash during rename")
 
-    monkeypatch.setattr(mf.os, "replace", boom)
+    monkeypatch.setattr("audit_core.artifact_io.os.replace", boom)
     with pytest.raises(OSError):
         add_finding(tmp_path, title="New", file="X.sol", line=2, description="lost")
 

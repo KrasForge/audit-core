@@ -11,6 +11,7 @@ that into a ranked manual-review lane.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 from audit_core.exploit_chaining import severity_rank
 from audit_core.models import LifecycleReview, LifecycleReviewItem
@@ -181,9 +182,78 @@ def _pick_invariant(hazard: str, state: str, candidates: list[str]) -> str:
     return _DEFAULT_INVARIANT.get(hazard, _DEFAULT_INVARIANT["transition-guard"])
 
 
+def _apply_typed(item: LifecycleReviewItem, answers: dict, *, explicit: bool,
+                 entry: list[str], exit_: list[str], name: str,
+                 candidates: list[str]) -> None:
+    """Fold the four typed answers into *item*; the stem / overlap values stay
+    as ``heuristicValue``. (#3901)
+
+    The terminal answer only fills the case no measured signal settles: an
+    explicit upstream flag or a one-way ``A → B`` pseudo-state is never asked
+    about. A confident hazard label replaces the set-derived one, a confident
+    severity level replaces the hazard's default, and a confident invariant
+    pick replaces the first word-overlap match.
+    """
+    from audit_core import jev
+    from audit_core.phases.p4_manual_review import jev_review as jr
+
+    rec: dict = {}
+    term_heur = _is_terminal(name, explicit)
+    # Measured, not judged: an upstream flag, or a one-way pseudo-state that
+    # has no exit by construction (#2368). No answer moves either.
+    authoritative = explicit or any(m in name for m in _ONE_WAY_MARKERS)
+    hazard, severity = item.hazard, item.severity
+    a = answers.get("terminal")
+    p2 = answers.get("terminalRecord")
+    term_state = ""
+    if a is not None:
+        term_state = jev.noul_state(a)
+        rec["terminal"] = a.record(state=term_state, heuristicValue=term_heur)
+    elif p2 is not None:
+        term_state = str(p2.get("state") or "")
+        rec["terminal"] = {**p2, "heuristicValue": term_heur}
+    if term_state in ("yes", "no") and not authoritative:
+        hazard, severity = _classify(entry, exit_, terminal=term_state == "yes")
+    a = answers.get("hazard")
+    if a is not None:
+        label = jr._label(a)
+        rec["hazard"] = a.record(label=label, heuristicValue=item.hazard)
+        if label != "unknown" and label != hazard and not (
+                authoritative and hazard == "terminal-state"):
+            hazard = label
+            severity = {"no-exit": "high", "terminal-state": "informational",
+                        "no-transitions": "informational"}.get(label, "medium")
+    a = answers.get("severity")
+    if a is not None:
+        sev = jr._level_label(a, jr.SEVERITY_LEVELS)
+        rec["severity"] = a.record(label=sev or "unknown", heuristicValue=item.severity)
+        if sev:
+            severity = sev
+    a = answers.get("invariant")
+    invariant = item.invariant
+    if a is not None:
+        label = jr._label(a)
+        rec["invariant"] = a.record(label=label, heuristicValue=item.invariant)
+        picked = answers.get("inv_labels", {}).get(label)
+        if picked:
+            invariant = picked
+        elif hazard != item.hazard and item.invariant not in candidates:
+            invariant = _DEFAULT_INVARIANT.get(hazard, _DEFAULT_INVARIANT["transition-guard"])
+    elif hazard != item.hazard and item.invariant not in candidates:
+        invariant = _DEFAULT_INVARIANT.get(hazard, _DEFAULT_INVARIANT["transition-guard"])
+    item.hazard, item.severity, item.invariant = hazard, severity, invariant
+    item.reviewerPrompt = (
+        f"In state '{name}' (enter: {', '.join(entry) or 'none'}; "
+        f"exit: {', '.join(exit_) or 'none'}), confirm: {invariant}")
+    item.jev = rec
+
+
 def run_lifecycle_review(
     attack_surface: dict | None,
     state_machines: dict | None = None,
+    *,
+    repo: Path | None = None,
+    output_dir: Path | None = None,
 ) -> dict:
     """Build the lifecycle-state review lane from ``attack-surface.json``.
 
@@ -204,6 +274,7 @@ def run_lifecycle_review(
     ]
 
     items: list[LifecycleReviewItem] = []
+    rows: list[dict] = []
     for s in states:
         if not isinstance(s, dict):
             continue
@@ -212,6 +283,8 @@ def run_lifecycle_review(
             continue
         entry = _as_str_list(s.get("entryFunctions"))
         exit_ = _as_str_list(s.get("exitFunctions"))
+        rows.append({"state": name, "entry": entry, "exit": exit_,
+                     "explicit": bool(s.get("terminal"))})
         terminal = _is_terminal(name, bool(s.get("terminal")))
         hazard, severity = _classify(entry, exit_, terminal=terminal)
         invariant = _pick_invariant(hazard, name, upstream_inv)
@@ -227,6 +300,20 @@ def run_lifecycle_review(
             ),
             severity=severity,
         ))
+
+    # Terminal-stem prefixes, five set-derived hazard labels and the first
+    # word-overlap invariant (#1106, #2424, #2368) decided every row. With the
+    # typed model on, each state with a transition body gets a terminal Noul
+    # (row 2.28's, carried from p2 when it already asked), a hazard Choice, a
+    # severity Score and an invariant Choice. (#3901)
+    from audit_core.phases.p4_manual_review import jev_review
+
+    typed = jev_review.judge_lifecycle(
+        repo, rows, upstream_inv, state_machines, output_dir=output_dir)
+    for idx, answers in typed.items():
+        r = rows[idx]
+        _apply_typed(items[idx], answers, explicit=r["explicit"], entry=r["entry"],
+                     exit_=r["exit"], name=r["state"], candidates=upstream_inv)
 
     items.sort(key=lambda x: (-severity_rank(x.severity), x.state))
     for i, item in enumerate(items, start=1):

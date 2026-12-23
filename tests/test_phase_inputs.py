@@ -10,7 +10,9 @@ again produce different results depending on the entrypoint (#1259 / #1260 /
 from __future__ import annotations
 
 import ast
+import re
 import textwrap
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -27,6 +29,7 @@ from audit_core.phase_inputs import (
     load_phase_artifacts,
     resolve_paths,
 )
+from audit_core.prerequisites import APPLY_PREREQUISITES
 
 ALL_KEYS = sorted(PHASE_INPUTS)
 
@@ -42,6 +45,13 @@ def _top_level_functions(src: str, tree: ast.Module) -> dict[str, str]:
     return out
 
 
+@cache
+def _module_functions(path: str) -> dict[str, str]:
+    """Parsed once per file: the CLI is 13k lines and every case reads it."""
+    src = Path(path).read_text()
+    return _top_level_functions(src, ast.parse(src))
+
+
 def _function_source(module, name: str) -> str:
     """Source of the top-level function *name*, plus the helpers it calls.
 
@@ -53,9 +63,7 @@ def _function_source(module, name: str) -> str:
     punish it; following the call keeps the real contract enforced (the tool
     must still reach every declared artifact) without forbidding a helper.
     """
-    src = Path(module.__file__).read_text()
-    tree = ast.parse(src)
-    funcs = _top_level_functions(src, tree)
+    funcs = _module_functions(module.__file__)
     if name not in funcs:
         raise AssertionError(f"{name} not found in {module.__name__}")
     seg = funcs[name]
@@ -76,7 +84,10 @@ def _covers(source: str, spec: PhaseInputSpec) -> list[str]:
     """
     if "load_phase_artifacts" in source and f'"{spec.key}"' in source:
         return []
-    return [fn for fn in spec.filenames() if fn not in source]
+    # An apply step names its input once, in APPLY_PREREQUISITES. (AUDIT-202)
+    step = re.search(r'require_apply_input\(\s*"(\w+)"', source)
+    declared = set(APPLY_PREREQUISITES[step.group(1)].files) if step else set()
+    return [fn for fn in spec.filenames() if fn not in source and fn not in declared]
 
 
 # ── structural integrity ─────────────────────────────────────────────────────

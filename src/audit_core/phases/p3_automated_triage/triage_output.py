@@ -11,9 +11,13 @@ Phase 4 (manual review) and Phase 5 (dynamic testing).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import fields
 from pathlib import Path
+from typing import Any
 
+from audit_core.artifact_io import write_text
+from audit_core.attribution import load_history
 from audit_core.models import (
     ConfirmedLead,
     DismissedItem,
@@ -329,6 +333,7 @@ def build_review_queue_additions(triage: Triage) -> list[dict]:
                 f"{entry['reason']}; {detail}" if entry["reason"] else detail
             )
 
+    files: list[str] = list(confirmed_by_file)
     for e in triage.extraReviewTargets:
         key = e.file
         if key and key not in seen:
@@ -338,18 +343,76 @@ def build_review_queue_additions(triage: Triage) -> list[dict]:
                 "reason": e.reason,
                 "source": "triage-extra",
             })
+            files.append(key)
             seen.add(key)
 
+    from audit_core import jev
+
+    if jev.enabled():
+        additions = _typed_priorities(additions, files, triage)
     return additions
 
 
+def _typed_priorities(additions: list[dict], files: list[str], triage: Triage) -> list[dict]:
+    """Row 3.15: order the additions by their leads' true-positive probabilities.
+
+    No new question: each file's priority is ``2 - p``, where ``p`` is the
+    highest recorded row 3.8 probability among the file's confirmed and
+    suspicious leads, so a file with one strong lead outranks one with ten weak
+    ones and the 1-is-most-urgent scale is kept. A file with no recorded answer
+    keeps its 1 or 2. The binary value is kept as ``heuristicValue``, and the
+    list is re-sorted on the result (stable, so ties keep today's order).
+    (#3826)
+    """
+    from audit_core.jev_questions import true_positive_record
+
+    best: dict[str, dict] = {}
+    rows: list[Any] = [*triage.confirmedLeads, *triage.suspicious]
+    for row in rows:
+        rec = true_positive_record(row)
+        if rec is None or not row.file:
+            continue
+        try:
+            p = float(rec.get("probability"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if row.file not in best or p > best[row.file]["probability"]:
+            best[row.file] = {"decisionId": rec["decisionId"], "probability": round(p, 4)}
+    if not best:
+        return additions
+    for entry, file in zip(additions, files, strict=True):
+        ev = best.get(file)
+        if ev is None:
+            continue
+        heuristic = entry["priority"]
+        entry["priority"] = round(2 - ev["probability"], 4)
+        entry["jev"] = {"priority": {**ev, "heuristicValue": heuristic}}
+    return sorted(additions, key=lambda e: e["priority"])
+
+
 # ── orchestrator ───────────────────────────────────────────────────────────
+
+def order_by_history(triage: Triage, weights: Mapping[str, float]) -> None:
+    """Order both queues by severity, then by the detector's record. Drops nothing."""
+    # Here, because triage_workflow imports this module through fp_classification.
+    from audit_core.phases.p3_automated_triage.triage_workflow import _severity_rank
+
+    def key(row: ConfirmedLead | SuspiciousItem) -> tuple[int, float]:
+        # A detector with no record is neither good nor bad.
+        return _severity_rank(row.severity), -(row.pastLift or 1.0)
+
+    for queue in (triage.confirmedLeads, triage.suspicious):
+        for row in queue:
+            row.pastLift = weights.get(row.detector or row.tool)
+        queue.sort(key=key)
+
 
 def run_triage_output(
     triage: dict,
     *,
     correlation: dict | None = None,
     output_dir: Path | None = None,
+    history: tuple[Mapping[str, float], str] | None = None,
 ) -> Triage:
     """Phase 3.2.4 — triage output.
 
@@ -360,6 +423,9 @@ def run_triage_output(
     than sitting beside it as a parallel opinion: each finding carries the
     decision and its ground facts, a ``blocked`` verdict suppresses, and any
     disagreement with the imperative path is recorded. (#3315)
+
+    ``history`` is what past audits say about each detector, as
+    :func:`audit_core.attribution.load_history` returns it (the default).
 
     Returns the validated :class:`Triage`.
     """
@@ -399,6 +465,15 @@ def run_triage_output(
         ],
         notes=triage.get("notes", ""),
     )
+
+    weights, note = load_history() if history is None else history
+    if note:
+        _log(note)
+        # The pipeline runs this step on its own output, so say it once.
+        if note not in result.notes:
+            result.notes = f"{result.notes}; {note}" if result.notes else note
+    if weights:
+        order_by_history(result, weights)
 
     # ── statistics ──────────────────────────────────────────────────────
     stats = compute_stats(result)
@@ -468,6 +543,7 @@ def run_phase3_synthesis(
     *,
     graph_analysis: dict | None = None,
     output_dir: Path | None = None,
+    repo: Path | None = None,
 ) -> dict:
     """Phase 3 synthesis — consolidate all Phase 3 artifacts into one JSON.
 
@@ -538,19 +614,39 @@ def run_phase3_synthesis(
         prioritize_exploit_matches,
     )
 
+    # ── typed-model answers (row 3.16) ──────────────────────────────
+    # Off, or without the repo, `typed` is None and every ranker below is
+    # the boost stack and token test it always was. (#3834)
+    typed = None
+    from audit_core import jev
+
+    if repo is not None and jev.enabled():
+        from audit_core.phases.p3_automated_triage.cross_referencing import (
+            invariant_lead_pairs,
+            leaf_lead_pairs,
+        )
+        from audit_core.phases.p3_automated_triage.jev_p3 import ask_synthesis
+
+        typed = ask_synthesis(
+            repo, threat_model or {}, invariants or {}, triage or {},
+            heuristic_inv=invariant_lead_pairs(invariants or {}, triage or {}),
+            heuristic_leaf=leaf_lead_pairs(threat_model or {}, triage or {}),
+            output_dir=output_dir)
+
     # ── run cross_referencing synthesis ─────────────────────────────
     _log("running cross-referencing synthesis")
     custody_cross_ref = cross_ref_custody_with_triage(value_flow, triage)
-    threatened_invariants = find_invariants_threatened_by_triage(invariants, triage)
+    threatened_invariants = find_invariants_threatened_by_triage(
+        invariants, triage, typed=typed)
     uncovered_clusters = find_uncovered_risk_clusters(threat_model, triage)
-    attack_tree_coverage = score_attack_tree_leaf_coverage(threat_model, triage)
+    attack_tree_coverage = score_attack_tree_leaf_coverage(threat_model, triage, typed=typed)
     review_priority_queue = synthesize_review_priority_queue(
-        threat_model, triage, coverage_analysis, known_exploits,
+        threat_model, triage, coverage_analysis, known_exploits, typed=typed,
     )
     unvalidated_hypotheses = find_unvalidated_hypotheses(threat_model, triage)
     spec_drift_correlations = correlate_spec_drift_with_triage(threat_model, triage)
     audit_synopsis = build_audit_synopsis(
-        threat_model, invariants, triage, coverage_analysis, known_exploits,
+        threat_model, invariants, triage, coverage_analysis, known_exploits, typed=typed,
     )
 
     # ── run bytecode synthesis ───────────────────────────────────────
@@ -662,8 +758,7 @@ def run_phase3_synthesis(
     # keeps only a human digest of it. (#2596)
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / "phase3-synthesis.json").write_text(
-            json.dumps(result, indent=2)
+        write_text(output_dir / "phase3-synthesis.json", json.dumps(result, indent=2)
         )
         _log(f"phase3-synthesis.json written to {output_dir}")
     else:
@@ -766,7 +861,7 @@ def apply_correlation(triage: dict, correlation: dict | None) -> dict:
                 "correlationWhy": verdict["why"],
             }
             if verdict["decision"] == "blocked":
-                blocked_rows.append({
+                blocked = {
                     "detector": row.get("detector", ""),
                     "file": row.get("file", ""),
                     "line": _as_int(row.get("line", 0)),
@@ -774,7 +869,14 @@ def apply_correlation(triage: dict, correlation: dict | None) -> dict:
                         "blocked by the correlation ruleset: "
                         + ("; ".join(verdict["why"]) or "no ground facts recorded")
                     ),
-                })
+                }
+                # The row's typed-model provenance travels with it (row
+                # 3.19); a keyless row carries neither key's value. (#3850)
+                if row.get("llmReasoning"):
+                    blocked["llmReasoning"] = row["llmReasoning"]
+                if row.get("jev"):
+                    blocked["jev"] = row["jev"]
+                blocked_rows.append(blocked)
                 continue
             if verdict["decision"] != imperative:
                 disagreements.append({

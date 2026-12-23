@@ -34,9 +34,9 @@ the complete tool and artifact set, the subagent team and the gotchas:
 [p8 Reporting](phases/p8-reporting.md), [p9 Remediation](phases/p9-remediation.md),
 [p10 Monitoring](phases/p10-monitoring.md).
 
-The framework makes no LLM API calls. The agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: 266 MCP tools
-and 265 core CLI subcommands, or 427 with the 12 non-EVM packs, including 73
+The framework makes no generative-model calls. The agent (you) is the reasoning layer that
+sequences the tools and interprets the artifacts. The surface is large: 276 MCP tools
+and 275 core CLI subcommands, plus those of the 12 non-EVM packs in `audit-packs`, including 74
 source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
 
 ## Reading conventions
@@ -50,7 +50,7 @@ source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
   phase you are in. The `core` group of control and cross-phase utilities is always on.
   Nothing is ever removed, and a hidden tool is one `set_phase` away. `list_tool_groups`
   shows the groups, and you can also start pre-gated with `--phase p3` or
-  `AUDIT_CORE_MCP_PHASES=p3`. **p3 is the one fat phase.** Its 73 `*_scan` producers
+  `AUDIT_CORE_MCP_PHASES=p3`. **p3 is the one fat phase.** Its 74 `*_scan` producers
   split into `p3-scan:{core,erc,aa,crypto}` sub-groups that you opt into only for a
   targeted single-scanner re-run, and `scan_all` stays visible in plain `p3`. The gating flags, the
 terse-return env vars, and the `.mcp.json` knobs are catalogued in
@@ -123,7 +123,7 @@ rather than discovered as a silently degraded phase later.
 | `target_profile` | Protocol type, attacker objectives, in/out-of-scope selection, writes `target-profile.json` |
 | `effort_estimate`, `sbom`, `deployment_set` | (formal engagement) hour budget, SBOM, deployed address set |
 | `engagement_terms`, `intake`, `scope_conflicts`, `scope_signoff` | Rules of engagement, intake readiness, conflict/sign-off gate |
-| `rule_equivalence` | **Pre-flight**: checks the packaged Datalog rule packs against their golden models, and against `souffle` when the binary is present, writes `rule-equivalence.json`. Every declarative producer downstream degrades to "derived nothing" if a ruleset regressed, which reads exactly like a clean target |
+| `rule_equivalence` | **Pre-flight**: checks the packaged Datalog rule packs against their golden models, and against Soufflé when `logos` has it, writes `rule-equivalence.json`. Every declarative producer downstream degrades to "derived nothing" if a ruleset regressed, which reads exactly like a clean target |
 
 **Consumes:** the repo itself (build files, deploy scripts, submodules, vendored `lib/`).
 **Produces:** `scope.json`, `provenance.json`, `target-profile.json`, and (optional)
@@ -271,7 +271,7 @@ p7 can dispute bounty claims later.
 
 ## p3: Automated triage (`p3_automated_triage/`)
 
-**Purpose.** Run the wrapped static analyzers + the 73 source-level `*_scan`
+**Purpose.** Run the wrapped static analyzers + the 74 source-level `*_scan`
 detectors, fold everything into `static-analysis.json`, then dedup / cross-reference /
 FP-classify into a risk-ordered manual-review queue.
 
@@ -287,7 +287,7 @@ FP-classify into a risk-ordered manual-review queue.
 | `coverage_analysis` | Test-coverage gaps over the in-scope surface, writes `coverage-analysis.json` |
 | `triage_workflow` | Dedup, cluster, FP-classify, writes `triage.json` (+ `triage-summary.md`) |
 | Individual scanners | `oracle_scan`, `access_scan`, `arithmetic_scan`, `proxy_scan`, `mev_scan`, `bridge_scan`, `governance_scan`, …: opt in via `set_phase("p3-scan:<domain>")` for a targeted re-run |
-| Standalone (not in `scan_all`) | `code_hygiene_scan`, `conservation_scan`, `effect_scan`, `interval_scan`, `pause_coverage_scan`, `process_defect_scan`, `spec_conformance_scan`, `taint_scan`, `vyper_scan`: opt-in passes kept out of the curated aggregate so it stays zero-FP. A `scan_all` run does **not** account for them — each stays open in `phase_status` until it is run or waived (`phase_surface.SCAN_ALL_STANDALONE` is the derived source of truth) |
+| Standalone (not in `scan_all`) | `code_hygiene_scan`, `conservation_scan`, `effect_scan`, `interval_scan`, `pause_coverage_scan`, `pragma_scan`, `process_defect_scan`, `spec_conformance_scan`, `taint_scan`, `vyper_scan`: opt-in passes kept out of the curated aggregate so it stays zero-FP. A `scan_all` run does **not** account for them — each stays open in `phase_status` until it is run or waived (`phase_surface.SCAN_ALL_STANDALONE` is the derived source of truth) |
 | `solql_query` | SolQL-lite declarative detectors over the AST fact schema, each finding carrying the facts its rule fired on, writes `solql.json` and folds into `static-analysis.json` |
 | `negative_space` | The missing-mechanism family by negation-as-failure, writes `negative-space.json` and folds into `static-analysis.json`. Advisory, so it is a standalone pass rather than part of the curated `scan_all` sweep |
 
@@ -479,7 +479,7 @@ impact × likelihood, using the earlier phases' economic/PoC evidence. See
 | `severity_prep` | Impact categorisation, confidence scoring, platform-rubric prefill, duplicate-likelihood, writes `severity-prep.json` |
 | `severity_calibration` | Impact × likelihood, chain-severity, condition annotation, design-vs-implementation flag, payout bands, writes `severity-calibration.json` |
 | `severity_triage` | Merge the calibrated severities into `triaged-findings.json` (seeds each finding's severity from the p4 `add_finding` prior. The 7A/7B heuristic is kept as `suggestedSeverity`) |
-| `economic_optimum` | 7D: optimal attack portfolio under a capital budget (knapsack, via clingo). **Profitability IS likelihood** for a rational attacker, so a profit ranking is one of the two axes p7 already scores on rather than a separate output (#3546) |
+| `economic_optimum` | 7D: optimal attack portfolio under a capital budget (knapsack, via `logos`). **Profitability IS likelihood** for a rational attacker, so a profit ranking is one of the two axes p7 already scores on rather than a separate output (#3546) |
 | `exploit_frontier` | 7E: the non-dominated exploit set over (profit, capital, detectability) — the trade-off surface rather than one arbitrary point on it. Ranks PoC-proven single-step findings beside the composed chains. Deciding that net profit is the wrong frame for a griefing finding, and scoring it on value DENIED instead, is a severity judgement, so it belongs here (#3546) |
 | `prepare_severity_decisions` / `apply_severity_decisions` | The propose-then-apply bridge for severity decisions. **Run `severity_triage` first.** `apply` writes `finalSeverity` onto the records `severity_triage` created in `triaged-findings.json`. If `apply` runs before `severity_triage`, every proposal is skipped |
 

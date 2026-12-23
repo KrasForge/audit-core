@@ -10,6 +10,7 @@ static-analyzer wrappers are run separately, not here.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import asdict
 from importlib import import_module
 from pathlib import Path
@@ -45,7 +46,6 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("validation-scan", "validation_scan", "scan_findings"),
     ("nft-scan", "nft_scan", "scan_findings"),
     ("emergency-scan", "emergency_scan", "scan_findings"),
-    ("pragma-scan", "pragma_scan", "scan_findings"),
     ("ethvalue-scan", "ethvalue_scan", "scan_findings"),
     ("storage-scan", "storage_scan", "scan_findings"),
     ("storage-copy-scan", "storage_copy_scan", "scan_findings"),
@@ -83,6 +83,7 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("attested-settlement-scan", "attested_settlement_scan", "scan_findings"),
     ("precompile-crypto-scan", "precompile_crypto_scan", "scan_findings"),
     ("fiat-shamir-scan", "fiat_shamir_scan", "scan_findings"),
+    ("circom-scan", "circom_scan", "scan_findings"),
     ("selfdestruct-scan", "selfdestruct_scan", "scan_findings"),
     ("l2-scan", "l2_scan", "scan_findings"),
     ("accrual-scan", "accrual_scan", "scan_findings"),
@@ -93,6 +94,23 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("blob-scan", "blob_scan", "scan_findings"),
     ("erc777-scan", "erc777_scan", "scan_findings"),
 )
+#: Passes taken out of the default sweep because ``audit-core attribution`` found
+#: no yield in them. (AUDIT-208) Still run by name, by the
+#: detector benchmark, and when a Phase 9 fix is re-checked. Nobody owes one:
+#: ``phase_status`` settles it as N/A with the reason given in :data:`DEMOTED`.
+_DEMOTED_PASSES: tuple[tuple[str, str, str], ...] = (
+    ("pragma-scan", "pragma_scan", "scan_findings"),
+)
+
+#: tool → the measurement that demoted it. Dated, because the way back in is a
+#: newer measurement.
+DEMOTED: dict[str, str] = {
+    "pragma-scan": (
+        "2026-12: 1981 hits over 26 engagements, 2 rated findings nearby where "
+        "chance predicts 20, and no rated finding about a pragma or compiler version"
+    ),
+}
+
 # NOTE: a few source-level detectors expose scan_findings() but are deliberately
 # NOT in _PASSES, so the aggregate stays a zero-false-positive vulnerability
 # sweep (see tests/test_evm_precision.py, #746):
@@ -138,6 +156,20 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
 # keeps this NOTE in step with it.
 
 
+#: Passes whose corpus is the target's ZK circuits rather than its Solidity.
+#: :func:`run_findings` hands them only the circuit rows and every other pass
+#: only the rest, so adding circuit text to the gathered corpus cannot reach a
+#: detector whose regexes were written for Solidity (the reason #3703 kept the
+#: circuit enumerator a sibling of ``iter_source_paths``). (#3705)
+_CIRCUIT_PASSES: frozenset[str] = frozenset({"circom-scan"})
+_CIRCUIT_SUFFIXES: tuple[str, ...] = (".circom",)
+
+
+def _is_circuit(row: object) -> bool:
+    return (isinstance(row, (list, tuple)) and len(row) == 2
+            and str(row[0]).endswith(_CIRCUIT_SUFFIXES))
+
+
 def registered_tools() -> list[str]:
     """The run tool names produced by an aggregate scan, in order."""
     return [tool for tool, _mod, _fn in _PASSES]
@@ -145,29 +177,46 @@ def registered_tools() -> list[str]:
 
 def run_findings(
     sources: list[tuple[str, str]],
+    *,
+    include_demoted: bool = False,
+    seconds: dict[str, float] | None = None,
 ) -> list[tuple[str, list[StaticAnalysisFinding]]]:
     """Run every registered pass over pre-gathered sources.
+
+    *include_demoted* adds :data:`_DEMOTED_PASSES`. *seconds*, when given, is
+    filled with what each pass cost.
 
     Each pass is isolated: honouring the graceful-degradation contract, a pass
     that raises (a bad import, or an internal crash on a malformed source) is
     logged and degrades to an empty run rather than aborting the whole
     aggregate, so the remaining passes still contribute their findings and the
     one-entry-per-pass shape is preserved.
+
+    *sources* may mix Solidity and circuit rows; each pass sees only its own
+    corpus (:data:`_CIRCUIT_PASSES`). A Solidity-only list — every caller
+    before #3705 — reaches the Solidity passes byte-identically.
     """
+    rows = list(sources or [])
+    circuits = [r for r in rows if _is_circuit(r)]
+    solidity = [r for r in rows if not _is_circuit(r)]
     results: list[tuple[str, list[StaticAnalysisFinding]]] = []
-    for tool, mod, fn in _PASSES:
+    for tool, mod, fn in _PASSES + (_DEMOTED_PASSES if include_demoted else ()):
+        started = time.monotonic()
         try:
             func = getattr(import_module(_BASE + mod), fn)
-            findings = func(sources)
+            findings = func(circuits if tool in _CIRCUIT_PASSES else solidity)
         except Exception as exc:  # noqa: BLE001 - one bad pass must not sink the rest
             _logger.warning("[scan-all] pass %s failed, skipping: %s", tool, exc)
             findings = []
+        if seconds is not None:
+            seconds[tool] = time.monotonic() - started
         results.append((tool, findings))
     return results
 
 
 def scan_repo(
-    repo: Path, scope: dict | None = None,
+    repo: Path, scope: dict | None = None, *,
+    seconds: dict[str, float] | None = None,
 ) -> list[tuple[str, list[StaticAnalysisFinding]]]:
     """Run every registered pass over the repo's IN-SCOPE sources. (#3723)
 
@@ -187,14 +236,24 @@ def scan_repo(
     spending a pass on code whose output is discarded downstream. Passing no
     scope keeps the previous corpus exactly.
     """
-    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p1_fingerprinting.fork_delta import (
+        gather_circuit_sources,
+        gather_sources,
+    )
     from audit_core.sol_scope import out_of_scope_finding
 
     sources = [
         (rel, text) for rel, text in gather_sources(Path(repo), scope)
         if not out_of_scope_finding(rel, scope)
     ]
-    return run_findings(sources)
+    # The circuit corpus rides along for the circuit passes only; run_findings
+    # partitions it back out, so no Solidity pass sees a `.circom` row. (#3705)
+    sources += [
+        (rel, text) for rel, text in gather_circuit_sources(Path(repo))
+        if str(rel).endswith(_CIRCUIT_SUFFIXES)
+        and not out_of_scope_finding(rel, scope)
+    ]
+    return run_findings(sources, seconds=seconds)
 
 
 def fold_into_static_analysis(

@@ -45,13 +45,13 @@ from __future__ import annotations
 
 import functools
 import json
-import os
 from collections.abc import Callable
 from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Concatenate, ParamSpec, TypeVar
 
 from audit_core import lineage
+from audit_core.artifact_io import atomic_write_text, write_text
 from audit_core.exploit_chaining import (
     OFF_LADDER_LABELS,
     SEVERITY_ALIASES,
@@ -78,6 +78,10 @@ T = TypeVar("T")
 # ── helpers ─────────────────────────────────────────────────────────────
 
 
+class UnreadableArtifactError(ValueError):
+    """The shared artefact is corrupt. Nothing is wrong with the new record."""
+
+
 def _refuse_to_overwrite(path: Path, text: str, reason: str) -> ValueError:
     """Back ``path`` up to ``<name>.corrupt`` and build a ``ValueError`` refusing
     to overwrite it.
@@ -90,10 +94,10 @@ def _refuse_to_overwrite(path: Path, text: str, reason: str) -> ValueError:
     """
     backup = path.with_name(path.name + ".corrupt")
     try:
-        backup.write_text(text)
+        write_text(backup, text)
     except OSError:
         backup = None  # type: ignore[assignment]
-    return ValueError(
+    return UnreadableArtifactError(
         f"{path} {reason}; "
         + (f"backed it up to {backup} and " if backup else "")
         + "refusing to overwrite it. Restore or fix the file, then retry."
@@ -161,22 +165,7 @@ def _save(path: Path, data: dict) -> None:
     the prior artifact (the auditor's work product) is replaced whole or not at
     all, never truncated in place as ``path.write_text`` would. (#1923)
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, indent=2) + "\n"
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    finally:
-        # os.replace consumes tmp on success; on a failed write clean up the
-        # leftover sibling so a crash never strands a partial file.
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+    atomic_write_text(path, json.dumps(data, indent=2) + "\n")
 
 
 def _observed_max(prefix: str, existing: list) -> int:
@@ -302,7 +291,10 @@ def _under_artifact_lock(
 
 
 def shard_route(output_dir: Path, lane_shard: str) -> str:
-    """The lane to shard this record under, or ``""`` to write the artefact.
+    """The lane whose shard is left for the merge, or ``""`` to fold it now.
+
+    Every record goes through a shard either way. This decides who folds it:
+    the recorder as it returns, or ``merge_lane_shards`` after the join.
 
     Two ways in.  An explicit *lane_shard* is a caller that knows its lanes are
     distributed — nothing can detect that from inside one container, so it has
@@ -443,14 +435,19 @@ def add_finding(
     point is that on a distributed store the lock proves nothing.
     """
     lane = shard_route(Path(output_dir), lane_shard)
-    if not lane:
-        return _add_finding_locked(output_dir, **kwargs)  # type: ignore[arg-type]
-
     from audit_core.phases.p4_manual_review.finding_shards import (
         KIND_FINDING,
+        record,
         record_to_shard,
         shard_path,
     )
+
+    if not lane:
+        record(Path(output_dir), str(kwargs.get("lane") or ""), KIND_FINDING, kwargs)
+        path = Path(output_dir) / "findings.json"
+        raw = _load(path)
+        return ManualFindings(
+            findings=_rows_to_models(_load_rows(raw, "findings", path), Finding), notes=raw.get("notes", ""))
 
     record_to_shard(Path(output_dir), lane, KIND_FINDING, kwargs)
     rows = _shard_rows(Path(output_dir), lane, KIND_FINDING)
@@ -565,18 +562,65 @@ def _add_finding_locked(
     )
 
 
+@_under_artifact_lock("findings.json")
+def record_pack_findings(output_dir: Path, pack: str, rows: list[dict]) -> int:
+    """Record bridged pack hits as open p4 findings, in one write.
+
+    Keyed on the pack finding id, so a re-run updates in place, and a review
+    decision already on the record (``status``, ``severity``) is kept: the bridge
+    knows what a detector said, not what the reviewer concluded. (AUDIT-201)
+    """
+    path = output_dir / "findings.json"
+    raw = _load(path)
+    existing = _load_rows(raw, "findings", path)
+    for row in rows:
+        fid = str(row["id"])
+        idx = _match_index(existing, ("id",), (fid,))
+        fields = {
+            "title": row.get("title", ""), "file": row.get("file", ""),
+            "line": _int_or_zero(row.get("line")),
+            "description": row.get("message", ""),
+            "lane": f"pack:{pack}", "pack": pack, "detector": row.get("detector", ""),
+        }
+        if idx is None:
+            known = {k: v for k, v in fields.items() if k in Finding.__dataclass_fields__}
+            fields = {
+                **_overlay(Finding, known, fid=fid, is_new=True), **fields,
+                "status": "open", "needsPoc": True,
+                "severity": _validated_severity(str(row.get("severity") or "")) or "",
+            }
+        existing = _upsert_raw(existing, fields, idx)
+        if idx is None:
+            lineage.append_event(
+                existing[-1], "p4_manual_review", "detected", to_state="open")
+    _save(path, {**raw, "findings": existing, "notes": raw.get("notes", "")})
+    return len(rows)
+
+
+def _int_or_zero(value: object) -> int:
+    try:
+        return int(value)  # type: ignore[call-overload]
+    except (TypeError, ValueError):
+        return 0
+
+
 def add_suspicious_site(
     output_dir: Path, *, lane_shard: str = "", **kwargs: object,
 ) -> SuspiciousSites:
     """Record a suspicious site: shared artefact, or this lane's own shard."""
     lane = shard_route(Path(output_dir), lane_shard)
-    if not lane:
-        return _add_suspicious_site_locked(output_dir, **kwargs)  # type: ignore[arg-type]
-
     from audit_core.phases.p4_manual_review.finding_shards import (
         KIND_SITE,
+        record,
         record_to_shard,
     )
+
+    if not lane:
+        record(Path(output_dir), str(kwargs.get("lane") or ""), KIND_SITE, kwargs)
+        path = Path(output_dir) / "suspicious-sites.json"
+        raw = _load(path)
+        return SuspiciousSites(
+            sites=_rows_to_models(_load_rows(raw, "sites", path), SuspiciousSite))
 
     record_to_shard(Path(output_dir), lane, KIND_SITE, kwargs)
     return SuspiciousSites(sites=_rows_to_models(
@@ -672,13 +716,18 @@ def promote_to_exploit_candidate(
     at whatever bug happened to land on that number.
     """
     lane = shard_route(Path(output_dir), lane_shard)
-    if not lane:
-        return _promote_to_exploit_candidate_locked(output_dir, **kwargs)  # type: ignore[arg-type]
-
     from audit_core.phases.p4_manual_review.finding_shards import (
         KIND_CANDIDATE,
+        record,
         record_to_shard,
     )
+
+    if not lane:
+        record(Path(output_dir), str(kwargs.get("lane") or ""), KIND_CANDIDATE, kwargs)
+        path = Path(output_dir) / "exploit-candidates.json"
+        raw = _load(path)
+        return ReviewExploitCandidates(
+            candidates=_rows_to_models(_load_rows(raw, "candidates", path), ReviewExploitCandidate))
 
     record_to_shard(Path(output_dir), lane, KIND_CANDIDATE, kwargs)
     return ReviewExploitCandidates(candidates=_rows_to_models(
@@ -696,6 +745,9 @@ def _promote_to_exploit_candidate_locked(
     attackPath: str | None = None,
     readyForPoc: bool | None = None,
     pocPath: str | None = None,
+    trustedAdmin: bool | None = None,
+    nonExploit: dict | None = None,
+    bugCondition: dict | None = None,
 ) -> ReviewExploitCandidates:
     """Append an exploit candidate to ``exploit-candidates.json``.
 
@@ -712,7 +764,22 @@ def _promote_to_exploit_candidate_locked(
         # The one route by which a PoC the framework did not generate can be
         # bound to a finding. (#3608)
         "pocPath": pocPath,
+        "trustedAdmin": trustedAdmin,
+        "nonExploit": nonExploit,
+        "bugCondition": bugCondition,
     }
+    if bugCondition:
+        from audit_core.symbolic_poc import condition_error
+
+        if problem := condition_error(bugCondition):
+            raise ValueError(f"bugCondition: {problem}")
+    if nonExploit:
+        # Refused here, where the author can fix it, and not two phases later.
+        from audit_core.validation_gate import carve_out_error
+
+        problem = carve_out_error(nonExploit, severity=severity or "")
+        if problem:
+            raise ValueError(f"nonExploit: {problem}")
 
     # Idempotency: never promote the same findingId twice — update in place.
     # (An empty findingId can't be deduped, so it always appends.) (#1084)
@@ -741,13 +808,18 @@ def add_untested_invariant(
 ) -> UntestedInvariants:
     """Record an untested invariant: shared artefact, or this lane's own shard."""
     lane = shard_route(Path(output_dir), lane_shard)
-    if not lane:
-        return _add_untested_invariant_locked(output_dir, **kwargs)  # type: ignore[arg-type]
-
     from audit_core.phases.p4_manual_review.finding_shards import (
         KIND_INVARIANT,
+        record,
         record_to_shard,
     )
+
+    if not lane:
+        record(Path(output_dir), str(kwargs.get("lane") or ""), KIND_INVARIANT, kwargs)
+        path = Path(output_dir) / "untested-invariants.json"
+        raw = _load(path)
+        return UntestedInvariants(
+            invariants=_rows_to_models(_load_rows(raw, "invariants", path), UntestedInvariant))
 
     record_to_shard(Path(output_dir), lane, KIND_INVARIANT, kwargs)
     return UntestedInvariants(invariants=_rows_to_models(

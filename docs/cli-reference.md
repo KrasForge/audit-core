@@ -1,7 +1,7 @@
 # CLI reference
 
-The complete `audit-core` command surface: 427 subcommands (265 core +
-162 ecosystem-pack). This is the exhaustive lookup companion to the
+The complete `audit-core` command surface: 275 subcommands (275 core), plus
+those of `audit-packs` when it is installed. This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
 and for the non-EVM packs see [ecosystem packs](ecosystem-packs.md).
@@ -70,7 +70,7 @@ parallel skins over the same phase modules. A result is identical whichever way
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is 266 tools; the extra CLI subcommands are the ecosystem-pack commands, which
+is 276 tools; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -95,7 +95,7 @@ provenance integrity, staffing. See [phases › p0](phases.md).
 | `sbom` | `sb` | Lockfile / remapping ingestion, writes `sbom.json` |
 | `engagement-terms` | `roe` | Rules-of-engagement capture + RoE gate, writes `engagement-terms.json` |
 | `intake` | `ik` | Kickoff questionnaire + readiness gate, writes `intake.json` (blocks on unsigned terms) |
-| `rule-equivalence` | `rule-check` | Check the packaged Datalog rule packs against their golden models, and against the `souffle` backend when the binary is present, writes `rule-equivalence.json`. A toolchain pre-flight: takes no upstream artifact |
+| `rule-equivalence` | `rule-check` | Check the packaged Datalog rule packs against their golden models, and against Soufflé when `logos` has it, writes `rule-equivalence.json`. A toolchain pre-flight: takes no upstream artifact |
 | `scope-conflicts` | `scc` | Semi-automated scope reconciliation, writes `scope-conflicts.json` |
 | `scope-signoff` | `sso` | Client scope sign-off record, writes `scope-signoff.json` |
 | `targets` | `multi-target` | Fold per-target scopes into a roll-up, writes `targets.json` (repeat `--scope` per target). CLI-only, no MCP twin |
@@ -179,7 +179,7 @@ invariants, attack trees, review lanes. Most p2 producers fold into a shared
 | `assumption-liveness` | `al` | Assumption liveness analysis, writes `assumption-liveness.json` |
 | `scenario-harness` | `sh` | Scenario harness generator, writes `scenario-harnesses.json` |
 | `state-machine-analysis` | `sma` | State-machine extraction and risk analysis, writes `state-machine-analysis.json` |
-| `design-model-check` | `dmc` | Design-level model checking: extract the TLA+/Quint transition system with an adversary, check the temporal properties through the quint/apalache-mc/tlc seam, and emit the keyless AG(EF exit) reachability verdict, writes `design-model-check.json` |
+| `design-model-check` | `dmc` | Design-level model checking: extract the TLA+/Quint transition system with an adversary, check the temporal properties with `logos`, and emit the keyless AG(EF exit) reachability verdict, writes `design-model-check.json` |
 | `expected-policies` | `exp-pol` | Reconstruct the intended policy from NatSpec/docs into checkable expectations, writes `expected-policies.json` |
 | `message-catalog` | `msgcat` | Typed cross-chain message edges (from srcFn to payload to dstHandler) + delivery semantics, writes `message-catalog.json` |
 | `cross-instance-invariants` | `xinv` | Cross-instance invariant schemas (conservation/valuation/ordering/round-trip/liveness), writes `cross-instance-invariants.json` |
@@ -209,7 +209,7 @@ wrappers + triage orchestration. See [phases › p3](phases.md).
 | `triage-workflow` | `tw` | Dedup, cluster, FP-classify, writes `triage.json` |
 | `correlate` | none | Declarative triage promotion: findings ⋈ threat model (promote/needs-review/blocked with provenance), writes `correlation.json` |
 | `known-exploits` | `kem` | Match artifacts against known historical DeFi exploits (Euler, Curve, Nomad, Wormhole, …), writes `known-exploit-matches.json` |
-| `taint-scan` | none | Inter-procedural taint (source to sink) over Slither data-dependency IR, writes `taint.json` |
+| `taint-scan` | none | Inter-procedural taint (source to sink) over data dependencies from the source, and from Slither when present, writes `taint.json` |
 | `solql-query` | `solql` | SolQL-lite declarative detectors (reentrancy, missing access control, unchecked transfer) over the AST fact schema, each finding carrying the facts its rule fired on, writes `solql.json` and folds into `static-analysis.json` |
 | `negative-space` | `missing-checks` | The missing-mechanism family (stuck value, permanent lock, dead write, uninitialized read, unguarded sink, missing staleness check, unpausable mutation) derived by negation-as-failure, writes `negative-space.json` and folds into `static-analysis.json` |
 | `cross-referencing` | `xref` | Cross-reference findings vs threat model / custom rules, writes an enriched `triage.json` |
@@ -239,7 +239,7 @@ record findings with evidence. See [phases › p4](phases.md).
 | `add-untested-invariant` | `aui` | Record an untested invariant, writes `untested-invariants.json` |
 | `untested-invariant-expressions-prepare` | `uiep` | Prepare expression-authoring tasks for the invariants a review lane recorded |
 | `untested-invariant-expressions-apply` | `uiea` | Apply proposed expressions onto `untested-invariants.json` |
-| `promote-candidate` | `prc` | Promote a finding to exploit candidate, writes `exploit-candidates.json` (`--poc-path` binds a PoC you wrote yourself) |
+| `promote-candidate` | `prc` | Promote a finding to exploit candidate, writes `exploit-candidates.json` (`--poc-path` binds a PoC you wrote yourself, `--bug-condition` lets `exploit-prep` search for the triggering input) |
 | `finding-proposals-prepare` | `fpp` | Prepare finding-proposal tasks from the review queue, writes `finding-proposal-tasks.json` (no LLM call) |
 | `finding-proposals-apply` | `fpa` | Apply agent-proposed findings into `findings.json` as `status=proposed` |
 | `surface-sweep` | `ssw` | Every downstream consequence per attacker-controlled/privileged entrypoint, writes `surface-sweep.json` |
@@ -268,6 +268,8 @@ counterexamples. See [phases › p5](phases.md).
 | `interface-contracts` | `ifc` | Pair every recorded assumption with the callee guarantee that would make it hold, discharge the internal ones and surface the rest as residual trust assumptions, writes `interface-contracts.json` |
 | `bridge-contracts` | `brc` | Frame the cross-chain bridge interface as an assume-guarantee pair and report each destination assumption the source never guarantees, writes `bridge-interface-contracts.json` |
 | `invariant-suite` | none | Compile the consolidated invariants into fuzz (foundry/echidna) + formal (halmos) harnesses, writes `invariant-suite.json` |
+| `invariant-repairs-prepare` | none | For each invariant that did not compile, write the `solc` error for the agent to correct (at most 2 attempts). MCP: `prepare_invariant_repairs` |
+| `invariant-repairs-apply` | none | Take the corrected expressions (`--proposals`) and compile again. MCP: `apply_invariant_repairs` |
 | `concolic-seeds` | `concolic` | Solve for inputs crossing the branches the fuzzer never reached (`--coverage-history`), writes `concolic-seeds.json` |
 | `halmos-check` | none | Generate + run Halmos symbolic property tests |
 | `certora-prep` | none | Scaffold + run Certora CVL prover verification |
@@ -279,10 +281,10 @@ counterexamples. See [phases › p5](phases.md).
 | `fork-test` | `ft` | Mainnet-fork test harness + scenarios, writes `fork-testing.json` (`--rpc-url`, `--fork-block`) |
 | `incentive-sim` | none | Incentive / agent-strategy simulation, writes `incentive-simulation.json` (`--params`) |
 | `two-instance-harness` | `2ih` | Scaffold a two-instance adversarial cross-chain harness (2 instances + a controllable relayer), writes `two-instance-harness.json` |
-| `reference-differential` | `refdiff` | **Reference-implementation** differential: the target's arithmetic re-implemented independently in exact Python and diffed over the same fuzzed inputs, so the oracle is the other implementation and no invariant is needed (`--run` to execute), writes `reference-differential.json` |
+| `reference-differential` | `refdiff` | **Reference-implementation** differential: the target's arithmetic re-implemented independently in exact Python and diffed over the same fuzzed inputs, so the oracle is the other implementation and no invariant is needed. Math libraries are checked against exact arithmetic without one to write (`--run` to execute), writes `reference-differential.json` |
 | `differential-harness` | `diffh` | Weird-token **differential** harness: the same sequence against a compliant and a non-compliant ERC20, and a divergence is the finding (`--run` to execute), writes `differential-harness.json`. Replays the `scenario-seeds` sequences when they exist |
 | `scenario-seeds` | `seeds` | Compile the p2 attack scenarios into ordered fuzz **seed sequences** and write the deterministic replay suite; a scenario that cannot be lowered is reported with its reason, writes `scenario-seeds.json` |
-| `metamorphic` | `meta` | Metamorphic relations: split-equivalence, order-independence, replay-idempotence (`--relation` to narrow). **Opt-in** via `--enable`: off until each one's false-positive rate is measured across the corpus, writes `metamorphic.json` |
+| `metamorphic` | `meta` | Metamorphic relations: split-equivalence, order-independence, replay-idempotence, accrual-order (`--relation` to narrow). **Opt-in** via `--enable`: off until each one's false-positive rate is measured across the corpus, writes `metamorphic.json` |
 | `two-instance-harness` | `2ih` | Scaffold a two-instance adversarial cross-chain harness (2 instances + a controllable relayer), writes `two-instance-harness.json`. Takes `bridge-interface-contracts.json`'s mismatches as named witness scenarios |
 | `differential-harness` | `diffh` | Weird-token **differential** harness: the same sequence against a compliant and a non-compliant ERC20, and a divergence is the finding (`--run` to execute), writes `differential-harness.json` |
 | `metamorphic` | `meta` | Metamorphic relations (split-equivalence). **Opt-in** via `--enable`: off until its false-positive rate is measured across the corpus, writes `metamorphic.json` |
@@ -304,7 +306,7 @@ Turn confirmed findings into compiling PoCs and judge economic viability. See
 | `economic-paths` | `eap` | Phase 2: search profitable multi-step economic attack paths (sized), writes `economic-attack-paths.json` |
 | `profitability-ledger` | `pl` | Attack-cost vs attack-profit ledger, writes `profitability-ledger.json` (`--safety-factor`, `--rpc`) |
 | `exploit-frontier` | `frontier` | Phase 7: Pareto frontier over the exploit set (profit up, capital down, detectability down), writes `exploit-frontier.json` |
-| `economic-optimum` | `eo` | Phase 7: optimal attack portfolio under a capital budget via clingo, writes `economic-optimum.json` (`--capital-usd`) |
+| `economic-optimum` | `eo` | Phase 7: optimal attack portfolio under a capital budget via `logos`, writes `economic-optimum.json` (`--capital-usd`) |
 | `validated-findings` | `vfi` | Promote candidates that survive validation, writes `validated-findings.json` |
 | `author-fields-prepare` | `afp` | Prepare author-field drafting tasks, writes `author-field-tasks.json` (no LLM call) |
 | `author-fields-apply` | `afa` | Apply agent-drafted author fields into `validated-findings.json` (fill-empty-only) |
@@ -404,11 +406,18 @@ run hygiene. These are where a run usually starts and ends.
 | `manifest` | none | (Re)generate the reproducible `run-manifest.json` (`--repo` for commit/branch/submodule capture, `--json`) |
 | `fork-delta` | `fd` | "The bug lives in the diff": detect the canonical upstream, diff, rank changed hunks, writes `p1_fingerprinting/fork-delta.json`. MCP: `fork_delta` |
 | `review-diff` | none | PR-native diff review over changed Solidity + reverse-import closure, hunk-anchored findings (`<base>` required, `<head>` optional; `--no-dependents`, `--severity-min`, `--comments`, `--json`). MCP: `review_diff` |
-| `reaudit-delta` | `rd` | Diff-aware re-audit: bucket findings vs a baseline as new/changed/still-open/newly-fixed, writes `reaudit-delta.json` (`--baseline` required, `--since`/`--until`). MCP: `reaudit_delta` |
+| `reaudit-delta` | `rd` | Diff-aware re-audit: bucket findings vs a baseline as new/changed/still-open/newly-fixed, list new attacker flows and invariants that broke, writes `reaudit-delta.json` (`--baseline` required, `--since`/`--until`). MCP: `reaudit_delta` |
 | `sarif` | none | Export findings as SARIF 2.1.0, writes `<output>/findings.sarif` (`--baseline` for new-only). MCP: `export_sarif` |
-| `pack-bridge` | `pb` | Fold a non-EVM pack's `findings.json` into `validated-findings.json` for p7 (`<pack>` + `--program`). MCP: `pack_bridge` |
+| `pack-bridge` | `pb` | Turn a non-EVM pack's `findings.json` into p4 findings and p6 candidates (`<pack>` + `--program`). MCP: `pack_bridge` |
 | `detector-benchmark` | none | Precision / recall of every source-level detector over the labeled corpus, writes `detector-benchmark.json` (meta/QA; takes only `--output-dir`) |
 | `bugbench` | none | Score completed runs against a corpus of REAL labelled bugs: L-class recall, per-tool attribution, false-positive budget (`<ground-truth>` + `<runs>`, `--targets`). MCP: `bugbench` |
+| `pack-verify` | none | Run the PoC of a bridged pack finding and issue its receipt (`<pack>`, `--program`, `--finding`, `--poc`, `--test`, `--runner dynamic\|prove`) |
+| `engagement-mode` | none | Record the engagement mode (`--mode formal\|bounty\|pr-diff`, `--base`, `--head`), which decides what `phase-status` waives |
+| `attribution` | none | Trace the findings that survived p7 back to the tools that produced them (`<runs>…`), writes `attribution.json` |
+| `token-usage` | none | Add up the tokens of an audit's agent sessions (`<output-dir>` + `<transcripts>…`, `--since`, `--until`, `--prices`), writes `token-usage.json` |
+| `release-benchmark` | none | Recall, precision and cost per verified High/Medium of a release (`<ground-truth>` + `<runs>`, `--release`, `--surface`, `--history`, `--record`, `--check`) |
+| `reviewer-cards` | none | One triage card per finding for a human reviewer's inbox, writes `reviewer-cards.json` (`--engagement`) |
+| `runner-doctor` | none | Check that this machine can audit offline and contains a hostile target, by doing it; exits 1 if not (`--online`, `--json`) |
 | `phase-status` | none | What each phase still has open before the next may run: expected vs accounted (ran / skipped / degraded / waived) and the tools still open. MCP: `phase_status` |
 | `phase-waive` | none | Record a phase's tool as N/A for this target, with a reason (`--phase`, `--tool`, `--reason`; `--tool "*"` waives everything still open). MCP: `phase_waive` |
 | `record-specialist` | none | Record how one of a phase's specialist lanes was covered (`--phase`, `--specialist`, `--status dispatched\|lead\|not_applicable`, `--note`). A lane the lead did itself is a legitimate call; an unrecorded one is an unmeasured narrowing of the phase. MCP: `record_specialist` |
@@ -418,7 +427,7 @@ run hygiene. These are where a run usually starts and ends.
 
 ## Source-level detectors (`*-scan`)
 
-The 73 source-level detectors are the `*-scan` producers that fold
+The 74 source-level detectors are the `*-scan` producers that fold
 their findings into `p3_automated_triage/static-analysis.json`. **`scan-all` runs
 63 of them** in one zero-false-positive sweep; run an individual one only for a
 targeted re-run. Nine standalone passes (`code-hygiene-scan`,
@@ -473,7 +482,7 @@ reconciled against the live registry; never infer a sub-group from this section.
 
 **Cross-chain, ZK & precompiles:**
 `bridge-scan`, `l2-scan`, `intent-scan`, `hook-scan`, `restaking-scan`,
-`precompile-crypto-scan`, `fiat-shamir-scan`
+`precompile-crypto-scan`, `fiat-shamir-scan`, `circom-scan` (reads `*.circom`, not Solidity)
 
 **Inter-procedural taint:**
 `taint-scan`

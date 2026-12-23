@@ -35,11 +35,10 @@ Call `set_phase("p2")` first. **Run every tool below whose precondition the targ
 - [ ] `trust_boundaries` — Phase 2.1.1 — Trust boundaries: external calls, privilege, oracles, assembly.
 - [ ] `vm_semantic_diff` — Phase 2.5 — VM semantic diff: detect boundary-condition mismatches between chains.
 
-## External binaries this phase invokes (18)
+## External binaries this phase invokes (17)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
-- [ ] `apalache-mc` (Apalache) — install: `download from github.com/apalache-mc/apalache/releases`
 - [ ] `bulloak` (Bulloak) — install: `cargo install bulloak`
 - [ ] `certoraRun` (Certora) — install: `pipx install certora-cli   (needs CERTORAKEY)`
 - [ ] `echidna` (Echidna) — install: `bash scripts/install-audit-toolchains.sh`
@@ -47,13 +46,13 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `halmos` (Halmos) — install: `pipx install halmos   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `ityfuzz` (ityfuzz) — install: `curl -L https://ity.fuzz.land/ | bash && ityfuzzup`
 - [ ] `kontrol` (Kontrol) — install: `kup install kontrol`
+- [ ] `logos` (Logos) — install: `uv tool install git+https://github.com/KrasForge/Logos`
 - [ ] `medusa` (Medusa) — install: `go install github.com/crytic/medusa@latest   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `quint` (Quint) — install: `npm install -g @informalsystems/quint`
 - [ ] `scribble` (Scribble) — install: `npm install -g eth-scribble`
 - [ ] `slither` (Slither) — install: `pipx install slither-analyzer   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `sol2uml` (sol2uml) — install: `npm install -g sol2uml   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `solidity-code-metrics` (solidity-code-metrics) — install: `npm install -g solidity-code-metrics`
 - [ ] `soroban` (Soroban CLI) — install: `cargo install --locked soroban-cli`
 - [ ] `surya` (Surya) — install: `npm install -g surya   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `tlc` (TLC) — install: `download tla2tools.jar from github.com/tlaplus/tlaplus/releases and wrap it in a tlc launcher script on PATH`
+- [ ] `typesafe` (Jev) — install: `pip install audit-core[jev]`
 - [ ] `wake` (Wake) — install: `pipx install eth-wake   (or bash scripts/install-audit-toolchains.sh)`

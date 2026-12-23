@@ -1,83 +1,58 @@
-"""Lint the declarative surfaces — rules, SpecIR terms, detector specs (#2079)."""
+"""Mistakes in a Datalog ruleset, found before it runs."""
 
-from __future__ import annotations
+import re
+from pathlib import Path
+from unittest.mock import patch
 
-from audit_core.detector_spec import DetectorSpec
-from audit_core.logic.lint import (
-    has_errors,
-    lint_datalog,
-    lint_detector_spec,
-    lint_specir,
-)
-from audit_core.logic.rules import load as load_ruleset
-from audit_core.specir import forall, ge, get, var
+import pytest
 
+from audit_core.logic import rules
+from audit_core.logic.lint import declared, lint_datalog
+from audit_core.phases.p0_scoping import rule_equivalence
+from audit_core.render import _render_rule_equivalence
 
-class TestLintDatalog:
-    def test_clean_ruleset(self):
-        issues = lint_datalog("reach(A, B) :- edge(A, B).", outputs={"reach"})
-        assert not has_errors(issues)
-
-    def test_undefined_predicate(self):
-        # With the input vocabulary declared (none), `missing` is a typo.
-        issues = lint_datalog("bad(X) :- missing(X).", inputs=set(), outputs={"bad"})
-        codes = {i.code for i in issues}
-        assert "undefined-predicate" in codes
-
-    def test_body_only_predicate_is_input_by_default(self):
-        # Without a declared input set, body-only predicates are EDB inputs.
-        issues = lint_datalog("bad(X) :- edge(X).", outputs={"bad"})
-        assert not any(i.code == "undefined-predicate" for i in issues)
-
-    def test_unsafe_rule_is_error(self):
-        # Head variable Y not bound by any body literal.
-        issues = lint_datalog("p(X, Y) :- q(X).")
-        assert has_errors(issues)
-        assert issues[0].code == "parse-or-safety"
-
-    def test_unused_predicate_warns(self):
-        issues = lint_datalog("a(X) :- edge(X, X).\nb(X) :- edge(X, X).", outputs={"a"})
-        # b is derived but never used or output → warning (not error).
-        assert any(i.code == "unused-predicate" for i in issues)
-        assert not has_errors(issues)
-
-    def test_packaged_rulesets_are_clean(self):
-        for name in ("taint", "review_lanes", "negative_space"):
-            issues = lint_datalog(load_ruleset(name), outputs=None)
-            # Packaged rules may warn (their derived preds are the outputs) but
-            # must not have hard errors.
-            assert not has_errors(issues), f"{name}: {[str(i) for i in issues]}"
+GOOD = """// inputs: edge/2
+// outputs: reach
+reach(A, B) :- edge(A, B).
+reach(A, C) :- edge(A, B), reach(B, C).
+"""
 
 
-class TestLintSpecIR:
-    def test_clean_term(self):
-        assert lint_specir(ge(get("v", "totalAssets"), get("v", "cap"))) == []
-
-    def test_vacuous_quantifier_warns(self):
-        # 'u' is bound but never used in the body.
-        term = forall("u", "holders", ge(get("t", "a"), get("t", "b")))
-        issues = lint_specir(term)
-        assert any(i.code == "vacuous-quantifier" for i in issues)
-
-    def test_used_quantifier_is_clean(self):
-        term = forall("u", "holders", ge(get("t", "cap"), get("t", "balanceOf", var("u"))))
-        assert lint_specir(term) == []
-
-    def test_unresolved_accessor_against_getters(self):
-        getters = {"v": {"totalAssets"}}
-        issues = lint_specir(ge(get("v", "totalAssets"), get("v", "secret")), getters=getters)
-        assert any(i.code == "unresolved-accessor" for i in issues)
+@pytest.mark.parametrize(("old", "new", "issue"), [
+    ("", "", None),
+    ("edge(A, B).", "egde(A, B).", "egde is used in a rule, but no rule derives it"),
+    ("reach(A, B) :- edge(A, B).", "reech(A, B) :- edge(A, B).", "reech is derived, but no rule"),
+    ("edge/2", "edge/2, node/1", "node is an input that no rule uses"),
+    ("outputs: reach", "outputs: reach, loop", "loop is an output that no rule derives"),
+    ("edge(A, B).", "edge(A, B, _).", "edge is used with 3 arguments and with 2"),
+    ("reach(A, B) :- edge(A, B).", "reach(A, Z) :- edge(A, B).", "Z"),
+    ("// inputs: edge/2\n", "", "line is missing"),
+])
+def test_lint(old, new, issue):
+    issues = lint_datalog(GOOD.replace(old, new, 1))
+    assert any(issue in i for i in issues) if issue else issues == []
 
 
-class TestLintDetectorSpec:
-    def test_clean_spec(self):
-        spec = DetectorSpec(id="x", pattern=r"\btx\.origin\b", detector="d", dasp="DASP-2")
-        assert lint_detector_spec(spec) == []
+@pytest.mark.parametrize("name", rules.names())
+def test_every_shipped_ruleset_is_clean(name):
+    assert lint_datalog(rules.load(name)) == []
 
-    def test_invalid_regex(self):
-        spec = DetectorSpec(id="x", pattern=r"([unclosed", detector="d", dasp="DASP-0")
-        assert any(i.code == "invalid-regex" for i in lint_detector_spec(spec))
 
-    def test_bad_scope(self):
-        spec = DetectorSpec(id="x", pattern="a", detector="d", dasp="DASP-0", scope="nope")
-        assert any(i.code == "bad-scope" for i in lint_detector_spec(spec))
+@pytest.mark.parametrize("name", rules.names())
+def test_every_declared_input_and_output_is_named_in_the_code(name):
+    """The lines could be wrong together with the rules, so the code has the last word."""
+    source = "\n".join(p.read_text(encoding="utf-8")
+                       for p in Path(rules.__file__).parents[2].rglob("*.py"))
+    named = set(re.findall(r"""["'](\w+)["']""", source))
+    inputs, outputs = declared(rules.load(name))
+    assert {*inputs, *outputs} <= named
+
+
+def test_a_mistake_reaches_the_report():
+    broken = GOOD.replace("edge(A, B).", "egde(A, B).", 1)
+    with patch.object(rule_equivalence, "all_ruleset_names", lambda: ["graph"]), \
+            patch.object(rule_equivalence, "load_ruleset", lambda _n: broken):
+        report = rule_equivalence.run_rule_equivalence(rulesets=()).to_dict()
+    assert report["ruleIssues"][0].startswith("graph: egde is used")
+    assert "derives nothing" in report["notes"]
+    assert "graph: egde" in _render_rule_equivalence(report)

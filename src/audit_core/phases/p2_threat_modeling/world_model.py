@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     CrossInstanceInvariant,
     CrossInstanceInvariants,
@@ -80,6 +81,87 @@ def _is_cross_chain_target(fingerprint: dict | None) -> bool:
         str(fp.get(k) or "") for k in ("category", "protocolCategory", "protocol")
     ).lower()
     return any(c in blob for c in _CROSS_CHAIN_CATEGORIES)
+
+
+# ── typed per-edge delivery semantics (#3858) ─────────────────────────────
+#
+# The four delivery flags are protocol-level signals applied to every edge, so
+# a replay bug on the one edge that skips the nonce check hides behind the
+# protocol-wide `replayProtected`, and `failable` is hard True (#2556). With
+# the model on, each edge is asked about from its own send and receive bodies.
+# A protection the model is unsure of reads False, never True: an unmeasured
+# edge must not read as protected. `failable` reads True when unsure, the
+# conservative transport default.
+
+_EDGE_FLAGS: dict[str, str] = {
+    "ordered": (
+        "Does the receive side enforce in-order delivery of this message (an "
+        "ordered nonce checked against the next expected value)?"),
+    "replayProtected": (
+        "Does the receive side reject a second delivery of the same message "
+        "(a nonce, guid or hash recorded and checked before processing)?"),
+    "peerAuthenticated": (
+        "Does the receive side check that the message came from the trusted "
+        "peer or endpoint on the source chain?"),
+    "failable": (
+        "Can this message fail on the destination (revert, run out of gas, be "
+        "blocked) once it has been sent?"),
+}
+_PROTECTIONS = ("ordered", "replayProtected", "peerAuthenticated")
+_CHECK_PATTERNS = ("nonce-check", "guid-check", "verify", "retry")
+
+
+def jev_edge_semantics(edges: list[MessageEdge], patterns: list,
+                       receives: list, repo: Path,
+                       output_dir: Path | None) -> None:
+    """Answer the delivery flags per edge, in place. A no-op with the model off."""
+    from audit_core import jev
+    from audit_core.jev import Choice, Noul
+    from audit_core.jev_state import function_state
+
+    if not jev.enabled() or not edges:
+        return
+    handlers = sorted({_qual(r) for r in receives} | {"(remote handler)"})[:255]
+    reqs: list[tuple] = []
+    live: list[MessageEdge] = []
+    for e in edges:
+        state: dict = {"edge": {k: getattr(e, k) for k in (
+            "srcContract", "srcFunction", "dstContract", "dstHandler", "payloadShape")}}
+        for side, f, line in (("send", e.srcFile, e.srcLine), ("receive", e.dstFile, e.dstLine)):
+            if f and line:
+                s = function_state(repo, f, line)
+                if "function" in s:
+                    state[side] = {"function": s["function"], "contract": s.get("contract", "")}
+        if "send" not in state and "receive" not in state:
+            continue
+        state["checkSites"] = [
+            {k: p.get(k) for k in ("pattern", "file", "line", "snippet")}
+            for p in patterns if isinstance(p, dict) and p.get("pattern") in _CHECK_PATTERNS
+            and p.get("file") in (e.srcFile, e.dstFile)][:20]
+        qs: dict = {k: Noul(v) for k, v in _EDGE_FLAGS.items()}
+        if len(handlers) > 1:
+            qs["handler"] = Choice.of(
+                "Which handler receives the message this send emits?", handlers)
+        live.append(e)
+        reqs.append((state, qs, f"p2_threat_modeling/message-catalog.json#edges[{e.id}]"))
+    for e, r in zip(live, jev.ask_many(reqs, output_dir=output_dir, phase="p2"), strict=True):
+        if not r:
+            continue
+        for flag in _EDGE_FLAGS:
+            a = r.get(flag)
+            if a is None:
+                continue
+            verdict = jev.noul_state(a)
+            old = getattr(e, flag)
+            e.jev[flag] = a.record(state=verdict, heuristicValue=old)
+            if verdict == "unknown":
+                setattr(e, flag, flag not in _PROTECTIONS)
+            else:
+                setattr(e, flag, verdict == "yes")
+        h = r.get("handler")
+        if h is not None:
+            e.jev["handler"] = h.record(
+                heuristicValue=f"{e.dstContract}.{e.dstHandler}".strip("."))
 
 
 def run_message_catalog(
@@ -234,6 +316,8 @@ def run_message_catalog(
                 ),
             ))
 
+    jev_edge_semantics(edges, patterns, receives, Path(repo), output_dir)
+
     note = (
         f"{len(edges)} message edge(s) from {len(sends)} send / "
         f"{len(receives)} receive site(s), "
@@ -265,7 +349,7 @@ def run_message_catalog(
     if output_dir is not None:
         out = output_dir / "message-catalog.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+        write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
 
 
@@ -326,13 +410,27 @@ def _value_holding_state(repo: Path) -> list[str]:
     nothing can be read, which leaves the templates explicitly un-instantiated
     rather than silently wrong. (#3306)
     """
+    names: list[str] = []
+    for _rel, _text, found in _value_holding_by_file(repo):
+        for n in found:
+            if n not in names:
+                names.append(n)
+    return names
+
+
+def _value_holding_by_file(repo: Path) -> list[tuple[str, str, list[str]]]:
+    """``(relpath, text, value-holding names)`` per in-scope file, in walk order.
+
+    The per-contract view of :func:`_value_holding_state`, which the typed
+    ledger Choice needs: it ranges over one contract's candidates. (#3862)
+    """
     from audit_core.phases.p3_automated_triage.stuck_value_scan import (
         value_holding_names,
     )
     from audit_core.sol_scope import in_scope_sol_files
 
     root = Path(repo)  # callers pass either a Path or a str
-    names: list[str] = []
+    out: list[tuple[str, str, list[str]]] = []
     try:
         rels = in_scope_sol_files(root, None)
     except OSError:
@@ -342,10 +440,57 @@ def _value_holding_state(repo: Path) -> list[str]:
             text = (root / rel).read_text(errors="replace")
         except OSError:
             continue
-        for n in value_holding_names(text):
-            if n not in names:
-                names.append(n)
-    return names
+        found = list(value_holding_names(text))
+        if found:
+            out.append((str(rel), text, found))
+    return out
+
+
+_NO_BACKING = "none"
+
+
+def ask_ledger_binding(repo: Path, output_dir: Path | None):
+    """``(JevResult, candidates)`` for the contract the positional pick binds in.
+
+    Two Choices in one request over that contract's value-holding state:
+    which variable is the ledger, and which is the backing it must stay
+    covered by. State: the contract's skeleton and the bodies of the
+    functions that write a candidate. ``(None, [])`` with the model off.
+    (#3862)
+    """
+    import re
+
+    from audit_core import jev
+    from audit_core.jev import Choice
+    from audit_core.phases.p1_fingerprinting.skeleton import skeletonize_solidity
+    from audit_core.source_bodies import function_body
+
+    if not jev.enabled():
+        return None, []
+    per_file = _value_holding_by_file(repo)
+    if not per_file:
+        return None, []
+    rel, text, names = per_file[0]
+    writers: dict[str, str] = {}
+    for m in re.finditer(r"\bfunction\s+(\w+)\s*\(", text):
+        body = function_body(text, m.group(1)) or ""
+        if any(re.search(rf"\b{re.escape(n)}\b[^;=]*[-+*/]?=(?!=)", body) for n in names):
+            writers[m.group(1)] = body
+        if len(writers) >= 8:
+            break
+    state = {"file": rel, "skeleton": skeletonize_solidity(text).strip(),
+             "writers": writers, "candidates": names}
+    qs = {
+        "ledger": Choice.of(
+            "Which state variable is the ledger: the record of what users are "
+            "owed or hold, that must never exceed what backs it?", names[:255]),
+        "backing": Choice.of(
+            "Which state variable is the backing or reserve the ledger must "
+            "stay covered by?", [*names[:254], _NO_BACKING]),
+    }
+    r = jev.ask(state, qs, output_dir=output_dir, phase="p2",
+                consumer="p2_threat_modeling/cross-instance-invariants.json#binding")
+    return (r if r else None), names
 
 
 def _instance_count(deployment_set: dict | None, message_catalog: dict | None) -> int:
@@ -397,6 +542,28 @@ def run_cross_instance_invariants(
     # tell a derived property from boilerplate. (#3306)
     ledgers = _value_holding_state(repo)
     ledger = ledgers[0] if ledgers else ""
+    # The positional pick binds whichever mapping was declared first. With the
+    # model on, two Choices over that contract's candidates pick the ledger
+    # and its backing; a confident answer overrides, the positional pick is
+    # kept as heuristicValue, and the template text is not touched. (#3862)
+    backing = f"backingOf({ledger})" if ledger else ""
+    binding: dict = {}
+    if n >= 2 and ledger:
+        answers, candidates = ask_ledger_binding(Path(repo), output_dir)
+        if answers:
+            from audit_core import jev
+
+            a = answers.get("ledger")
+            if a is not None:
+                binding["ledger"] = a.record(heuristicValue=ledger)
+                if jev.choice_label(a) in candidates:
+                    ledger = jev.choice_label(a)
+                    backing = f"backingOf({ledger})"
+            b = answers.get("backing")
+            if b is not None:
+                binding["backing"] = b.record(heuristicValue=backing)
+                if jev.choice_label(b) in candidates and jev.choice_label(b) != ledger:
+                    backing = jev.choice_label(b)
 
     invariants: list[CrossInstanceInvariant] = []
     if n >= 2:
@@ -410,7 +577,7 @@ def run_cross_instance_invariants(
             parameterised = "{ledger}" in expr or "{backing}" in expr
             if parameterised and ledger:
                 bound = (expr.replace("{ledger}", ledger)
-                             .replace("{backing}", f"backingOf({ledger})"))
+                             .replace("{backing}", backing))
                 conf = f"bound to target state: {ledger}"
             elif parameterised:
                 bound = expr
@@ -433,6 +600,7 @@ def run_cross_instance_invariants(
                 coversExamples=list(covers),
                 confidence=conf,
                 tested=False,
+                jev=dict(binding) if parameterised and ledger else {},
             ))
 
     note = (
@@ -451,5 +619,5 @@ def run_cross_instance_invariants(
     if output_dir is not None:
         out = output_dir / "cross-instance-invariants.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+        write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()

@@ -39,7 +39,7 @@ Call `set_phase("p1")` first. **Run every tool below whose precondition the targ
 - [ ] `value_flow_scan` — Phase 1.2.3 — Token surface, custody, fees, MEV exposure.
 - [ ] `zk_provenance` — Phase 1.9 — ZK verifier-key / ceremony provenance (taxonomy 16.6).
 
-## External binaries this phase invokes (29)
+## External binaries this phase invokes (30)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
@@ -74,3 +74,4 @@ An entry marked **only when** carries a *target-side* precondition: it is **N/A*
 - [ ] `stellar` (Stellar CLI) — install: `cargo install --locked stellar-cli`
 - [ ] `surya` (Surya) — install: `npm install -g surya   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `tokei` (tokei) — install: `cargo install tokei`
+- [ ] `typesafe` (Jev) — install: `pip install audit-core[jev]`

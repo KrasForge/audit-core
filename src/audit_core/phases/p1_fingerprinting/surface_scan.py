@@ -11,6 +11,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core import jev
 from audit_core.models import Compiler, Fingerprint, Optimizer, Scope
 from audit_core.phases.p3_automated_triage._solparse import strip_noncode
 from audit_core.runner import log, run, save_raw, slither_compile_flags, which
@@ -785,6 +786,11 @@ def _derive_system_class(seen_tokens: set[str]) -> str:
     40 MB tree) — after the caller's own single pass had already read every one of
     those files. (#3195)
     """
+    return _compose_system_class(*_system_class_parts(seen_tokens))
+
+
+def _system_class_parts(seen_tokens: set[str]) -> tuple[str, list[str]]:
+    """``(primary, mixins)`` the token rules select. Pure."""
     def _present(tokens: tuple[str, ...]) -> bool:
         return any(tok in seen_tokens for tok in tokens)
 
@@ -792,6 +798,11 @@ def _derive_system_class(seen_tokens: set[str]) -> str:
         (label for label, toks in _SYSTEM_CLASS_PRIMARY if _present(toks)), "",
     )
     mixins = [label for label, toks in _SYSTEM_CLASS_MIXINS if _present(toks)]
+    return primary, mixins
+
+
+def _compose_system_class(primary: str, mixins: list[str]) -> str:
+    """The ``compositionModel`` string for a primary class and its mix-ins. Pure."""
     if primary and mixins:
         return f"{primary} ({', '.join(mixins)})"
     return primary or ", ".join(mixins)
@@ -859,6 +870,19 @@ _PROFILE_TO_BUCKET: dict[str, str] = {
 }
 
 
+def _target_profile(repo: Path, output_dir: Path | None) -> dict:
+    """Phase 0's ``target-profile.json``, or ``{}`` when absent or unreadable."""
+    base = output_dir.parent if output_dir else repo / "audit-output"
+    profile_path = base / "p0_scoping" / "target-profile.json"
+    if not profile_path.is_file():
+        return {}
+    try:
+        profile = json.loads(profile_path.read_text(errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    return profile if isinstance(profile, dict) else {}
+
+
 def _category_disagreement(
     category: str, repo: Path, output_dir: Path | None,
 ) -> str:
@@ -872,15 +896,7 @@ def _category_disagreement(
     for three phases as ``governance-timelock``. Returns "" when they agree, when
     either side is absent, or when the profile type has no p1 equivalent. (#3311)
     """
-    base = output_dir.parent if output_dir else repo / "audit-output"
-    profile_path = base / "p0_scoping" / "target-profile.json"
-    if not profile_path.is_file():
-        return ""
-    try:
-        profile = json.loads(profile_path.read_text(errors="replace"))
-    except (OSError, ValueError):
-        return ""
-    declared = str(profile.get("protocolType") or "").strip().lower()
+    declared = str(_target_profile(repo, output_dir).get("protocolType") or "").strip().lower()
     expected = _PROFILE_TO_BUCKET.get(declared)
     if not expected:
         return ""
@@ -977,7 +993,8 @@ def _strip_rust_comments(text: str) -> str:
 def _build_soroban_sources(source_files: list[Path], repo: Path) -> list:
     """Read *source_files* into ``soroban.detectors.SourceFile`` records so the
     shared Soroban Rust scanner can operate over the scope-filtered file set."""
-    from audit_core.soroban.detectors import SourceFile
+    from audit_core.pack_api import pack_module
+    source_file = pack_module("soroban", "detectors").SourceFile
     out = []
     for f in source_files:
         try:
@@ -988,7 +1005,7 @@ def _build_soroban_sources(source_files: list[Path], repo: Path) -> list:
             rel = str(f.relative_to(repo))
         except ValueError:
             rel = str(f)
-        out.append(SourceFile(rel, text))
+        out.append(source_file(rel, text))
     return out
 
 
@@ -1091,6 +1108,20 @@ def run_surface_scan(
     out_scope: list[str] = [str(s) for s in (scope.get("outOfScope") or []) if s]
     scope_filtered = bool(in_scope or out_scope)
 
+    # The typed model asks the question the path segment only guesses at: is
+    # this file the audited code? Shared with p0 (row 0.2), so the two phases
+    # cannot disagree about one file. Off without the key. (#3801)
+    jev_limitation = ""
+    if not is_soroban and jev.enabled():
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        source_files, test_files, dep_files, records, jev_limitation = (
+            jev_p1.reclassify_sol_files(
+                repo, source_files, test_files, dep_files,
+                in_scope=in_scope, out_scope=out_scope, output_dir=output_dir))
+        if records:
+            fp.jev["scope"] = records
+
     # scope.json outranks the path-name guess, so promote before narrowing.
     # Both branches below only ever narrow, which is why a correct scope.json
     # could not repair a misclassification. (#3499)
@@ -1122,6 +1153,10 @@ def run_surface_scan(
             f"List the real source paths in scope.json inScope to override it."
         )
         _log(fp.coverageLimitation)
+
+    if jev_limitation:
+        fp.coverageLimitation = "; ".join(
+            x for x in (fp.coverageLimitation, jev_limitation) if x)
 
     fp.scope = Scope(
         contracts=[
@@ -1211,10 +1246,15 @@ def run_surface_scan(
         # Soroban p1 signals for the Phase 2 storage-TTL / panic-unwrap-DoS
         # trust boundaries and environment-audit assumptions (#1268). Reuse the
         # shared Soroban Rust scanner over the already scope-filtered files.
-        from audit_core.soroban import source as _sb
-        sb_sources = _build_soroban_sources(source_files, repo)
-        fp.storagePatterns = _sb.storage_tier_counts(sb_sources)
-        fp.panicCount, fp.unwrapCount = _sb.panic_unwrap_counts(sb_sources)
+        from audit_core.pack_api import PackUnavailable, pack_module
+        try:
+            _sb = pack_module("soroban", "source")
+        except PackUnavailable as exc:
+            _log(f"soroban storage and panic signals NOT MEASURED: {exc}")
+        else:
+            sb_sources = _build_soroban_sources(source_files, repo)
+            fp.storagePatterns = _sb.storage_tier_counts(sb_sources)
+            fp.panicCount, fp.unwrapCount = _sb.panic_unwrap_counts(sb_sources)
         _log(
             f"soroban signals: storagePatterns={fp.storagePatterns} "
             f"panicCount={fp.panicCount} unwrapCount={fp.unwrapCount}"
@@ -1224,6 +1264,19 @@ def run_surface_scan(
          sys_tokens, primary_name) = _scan_source_content(source_files)
         fp.category = ", ".join(categories) if categories else ""
         fp.ercsDetected = ercs
+        # Per contract, "does it implement (not merely call) X?" arbitrates the
+        # regex, which reads SafeERC20 as ERC-721 and `_msgSender` as ERC-2771
+        # and missed a permit. The regex union stays as heuristicValue. (#3818)
+        if jev.enabled():
+            from audit_core.phases.p1_fingerprinting import jev_p1
+
+            decided = jev_p1.decide_ercs(
+                repo, source_files, ERC_PATTERNS, ercs, output_dir=output_dir)
+            if decided is not None:
+                fp.ercsDetected, fp.jev["ercsDetected"], erc_note = decided
+                if erc_note:
+                    fp.coverageLimitation = "; ".join(
+                        x for x in (fp.coverageLimitation, erc_note) if x)
         fp.assemblyUsed = assembly
         if upgrades:
             fp.upgradeModel = ", ".join(upgrades)
@@ -1237,10 +1290,75 @@ def run_surface_scan(
         # or a two-instance harness most usefully binds to. (#3574)
         fp.primaryContract = primary_name
 
+    # The three-state claim p0 already carries, so an empty p1 upgradeModel can
+    # no longer read as "not upgradeable". Without the key it is the regex's
+    # value; with it, row 0.1's per-family answers shared with p0. (#3823)
+    fp.upgradeSurface = (
+        "detected" if fp.upgradeModel
+        else "none-found" if source_files else "unknown")
+    if not is_soroban and jev.enabled():
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        decided_upgrade = jev_p1.decide_upgrade_model(
+            repo, source_files, fp.upgradeModel, output_dir=output_dir)
+        if decided_upgrade is not None:
+            fp.upgradeModel, fp.upgradeSurface, fp.jev["upgradeModel"] = decided_upgrade
+
+    # One Noul per bucket over the comment-stripped skeleton, with p0's
+    # protocol type as an upstream fact. A bucket the model answers with
+    # confidence replaces the keyword verdict; an unsure one keeps it. (#3806)
+    category_answers = None
+    heuristic_category = fp.category
+    if not is_soroban and jev.enabled():
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        profile = _target_profile(repo, output_dir)
+        category_answers = jev_p1.ask_categories(
+            repo, source_files, list(BUCKET_SIGNALS), profile, output_dir=output_dir)
+        if category_answers:
+            cats, rec = jev_p1.apply_categories(
+                list(BUCKET_SIGNALS), categories, fp.category, category_answers)
+            fp.category = ", ".join(cats)
+            fp.jev["category"] = rec
+
     _disagreement = _category_disagreement(fp.category, repo, output_dir)
+    if category_answers:
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        declared = str(_target_profile(repo, output_dir).get("protocolType") or "").strip().lower()
+        _disagreement, rec = jev_p1.resolve_disagreement(
+            _disagreement,
+            _category_disagreement(heuristic_category, repo, output_dir),
+            declared, _PROFILE_TO_BUCKET.get(declared, ""),
+            fp.category, category_answers)
+        if rec:
+            fp.jev["categoryDisagreement"] = rec
     if _disagreement:
         fp.categoryDisagreement = _disagreement
         _log(f"WARNING: {_disagreement}")
+
+    # Primary class as a Choice and a Noul per mix-in, with the bucket answers
+    # and the ERC set as upstream facts; the keyword label stays beside it.
+    # A SECP256K1 constant read as a passkey mix-in (#3193). (#3827)
+    if not is_soroban and jev.enabled():
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        h_primary, h_mixins = _system_class_parts(sys_tokens)
+        decided_class = jev_p1.decide_composition(
+            repo, source_files,
+            [label for label, _ in _SYSTEM_CLASS_PRIMARY],
+            [label for label, _ in _SYSTEM_CLASS_MIXINS],
+            h_primary, h_mixins,
+            {"category": fp.category, "ercsDetected": list(fp.ercsDetected),
+             **({"buckets": {b: r.get("probability") for b, r in
+                             fp.jev["category"]["buckets"].items()}}
+                if "category" in fp.jev else {})},
+            output_dir=output_dir)
+        if decided_class is not None:
+            primary, mixins, fp.jev["compositionModel"] = decided_class
+            fp.compositionModel = _compose_system_class(primary, mixins)
+            fp.jev["compositionModel"]["heuristicValue"] = _compose_system_class(
+                h_primary, h_mixins)
 
     _log(f"category: {fp.category or '(unclassified)'}")
     if not is_soroban:

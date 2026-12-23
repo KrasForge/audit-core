@@ -7,7 +7,8 @@ detect, exploit-gen, dynamic and prove) and then hands its findings to the *reus
 p7 to p10 back half of severity, report, remediation and monitoring. Route to a pack
 whenever the target is not EVM or Solidity, and keep `/audit` for Solidity.
 
-There are 12 packs, each self-contained under `src/audit_core/<pack>/` and each
+The packs live in their own repository, `audit-packs`, and appear on the `audit-core` CLI once it is
+installed next to audit-core. There are 12 packs, each self-contained and each
 exposing a family of `<pack>-*` CLI subcommands:
 
 | Pack | Prefix | Language / framework | Chain(s) |
@@ -27,7 +28,7 @@ exposing a family of `<pack>-*` CLI subcommands:
 
 ## The engine + packs model
 
-Every pack is built from the same seams, so all 11 share a **common verb vocabulary**.
+Every pack is built from the same seams, so all 12 share a **common verb vocabulary**.
 Learn it once and it transfers across ecosystems.
 
 | Verb | Phase | What it does |
@@ -47,7 +48,7 @@ Learn it once and it transfers across ecosystems.
 On top of that core, each pack registers wrapped external tools as their own verbs,
 such as `solana-sec3`, `cairo-caracal` and `ton-misti`, plus any pack-specific interface
 parser (`soroban-spec`, `stylus-abi`, `cardano-blueprint`, …). The pack surface is
-about 14 verbs per pack, roughly 150 across all 11.
+about 14 verbs per pack, roughly 150 across all 12.
 
 Two invariants hold everywhere:
 
@@ -60,7 +61,7 @@ Two invariants hold everywhere:
   severity, p8 report, p9 remediation and p10 monitoring. See
   [below](#how-pack_bridge-feeds-the-shared-pipeline).
 
-The framework makes **no LLM API calls**. As with the EVM pipeline, *you* (Claude Code)
+The framework makes **no generative-model calls**. As with the EVM pipeline, *you* (Claude Code)
 sequence the pack verbs and interpret the artefacts.
 
 ## Capability matrix
@@ -82,7 +83,7 @@ detectors, verified against each pack's detector registry and equal to its taxon
 | **ton**      | ✓ (ABI)       | **24** | `misti` | ✓ | ✓ | `ton-dynamic` (@ton/sandbox) | `sandbox-gen` | **absent** |
 | **cardano**  | ✓ (blueprint) | **23** | `aiken check` † | ✓ | ✓ | `cardano-dynamic` (aiken test) | `fuzz-gen` | ~ `cardano-prove` (aiken test scaffold) |
 | **rust_wasm**| ✓ (crates)    | **22** | `clippy` | ✓ | ✓ | `rust-wasm-dynamic` (cargo test) | `fuzz-gen` | ✓ Kani (BMC) |
-| **circom**   | ✓ (templates) | **2** | `circomspect` | ✓ | ~ scaffold (witness forgery) | **none** | **none** | ~ `circom-prove` (compile + ceremony verify) |
+| **circom**   | ✓ (templates) | **5** | `circomspect` | ✓ | ~ scaffold (witness forgery) | **none** | **none** | ~ `circom-prove` (compile + ceremony verify) |
 
 Reading the columns:
 
@@ -245,12 +246,17 @@ Reading the columns:
   interface from source — every `template`, its `signal input` / `signal output` declarations, the
   `component main {public [...]}` entry point, the include graph, and the ceremony artefacts
   (`*.zkey` / `*.ptau` / `*.r1cs`) sitting in the tree.
-- **Detectors (2):** deliberately few. Detection is mostly the wrapped `circomspect`, which ships
-  real dataflow (`taint_analysis`, `constraint_analysis`) where a source check can only
-  pattern-match; reimplementing its passes would trade a precision tool for noise. What lives in
-  the pack is what circomspect structurally does not do: `assert()` standing in for a constraint
-  (it has no such pass), and public-input binding (it never reads the `component main` public
-  list, so it cannot tell an unused private intermediate from an unbound public input).
+- **Detectors (5):** the five constraint shapes, defined once here and run by both
+  `circom-detect` and the p3 `circom_scan` detector (which maps them onto its
+  `circom-*` shape ids through `circom.taxonomy.SCAN_SHAPES`). Two are what circomspect
+  structurally does not do: `assert()` standing in for a constraint (it has no such pass), and
+  public-input binding (it never reads the `component main` public list, so it cannot tell an
+  unused private intermediate from an unbound public input). The other three — an unconstrained
+  `<--`, a comparator input with no range check, a division by an unproven-non-zero divisor —
+  are the toolchain-free floor under circomspect's own dataflow passes. They are statement-scoped
+  pattern checks written to err towards silence, and when circomspect analysed the whole corpus
+  its findings supersede them in `findings.json` rather than being filed twice. The circomlib
+  primitives produce no finding from any of the five.
 - **Wrapped tools:** `circomspect` for detection, `circom` + `snarkjs` for `circom-prove`. All
   three are optional and each degrades with a `skippedReason`.
 - **Dynamic / prove:** no fuzzing — a circuit has no transaction sequence to fuzz. `circom-prove`

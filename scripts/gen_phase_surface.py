@@ -41,6 +41,16 @@ _NAME_MAP: dict[str, str] = {
     "message_lifecycle_analysis": "message-lifecycle",
     "oapp_integration_misuse_analysis": "oapp-integration-misuse",
     "promote_to_exploit_candidate": "promote-candidate",
+    # Absent until AUDIT-211: with no CLI name in the table, running these four
+    # from the CLI recorded nothing and their phase stayed open.
+    "prepare_invariant_expressions": "invariant-expressions-prepare",
+    "apply_invariant_expressions": "invariant-expressions-apply",
+    "prepare_untested_invariant_expressions":
+        "untested-invariant-expressions-prepare",
+    "apply_untested_invariant_expressions":
+        "untested-invariant-expressions-apply",
+    "prepare_invariant_repairs": "invariant-repairs-prepare",
+    "apply_invariant_repairs": "invariant-repairs-apply",
     "prepare_severity_decisions": "severity-decisions-prepare",
     "apply_severity_decisions": "severity-decisions-apply",
     "prepare_author_fields": "author-fields-prepare",
@@ -130,7 +140,9 @@ def _build() -> str:
     parser = build_parser()
     cli_names = set(_subparser_action(parser).choices)
 
-    from audit_core.phases.p3_automated_triage.scan_all import registered_tools
+    from audit_core.phases.p3_automated_triage.scan_all import DEMOTED, registered_tools
+
+    demoted = {t.replace("-", "_") for t in DEMOTED}
 
     # What `scan_all` ACTUALLY runs, as ledger keys. Deriving this from the
     # aggregate's own registry is the whole point: see `_aggregate_closes`.
@@ -156,7 +168,7 @@ def _build() -> str:
         # `gate_phase`, not the group: the ORDER gate takes the earliest
         # phase a multi-phase tool may legitimately run in. (#3522)
         rows.append((tool, cli, mcp_phases.gate_phase(tool, group)))
-        if group.startswith("p3-scan:"):
+        if group.startswith("p3-scan:") and tool not in demoted:
             (scan_tools if tool in aggregated else standalone).append(tool)
 
     stale = [t for t, c in _NAME_MAP.items() if c not in cli_names]
@@ -193,6 +205,13 @@ def _build() -> str:
     out.append(_STANDALONE_NOTE)
     out.append("SCAN_ALL_STANDALONE: tuple[str, ...] = (")
     out += [f'    "{t}",' for t in sorted(standalone)]
+    out.append(")")
+    out.append("")
+    out.append("#: Detectors ``audit-core attribution`` measured out of the sweep. (AUDIT-208)")
+    out.append("#: They run by name, and no phase waits for one: the reasons are in")
+    out.append("#: ``scan_all.DEMOTED``.")
+    out.append("SCAN_ALL_DEMOTED: tuple[str, ...] = (")
+    out += [f'    "{t}",' for t in sorted(demoted)]
     out.append(")")
     out.append("")
     return "\n".join(out)

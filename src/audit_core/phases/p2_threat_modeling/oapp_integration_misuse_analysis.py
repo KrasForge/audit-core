@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import fields
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     HostileOAppProfile,
     IntegrationSurface,
@@ -910,7 +911,7 @@ def analyze_oapp_integration_misuse(
     if output_dir:
         output_dir.mkdir(parents=True, exist_ok=True)
         raw_path = output_dir / "oapp-integration-misuse.json"
-        raw_path.write_text(json.dumps(report.to_dict(), indent=2))
+        write_text(raw_path, json.dumps(report.to_dict(), indent=2))
         _log(f"Wrote {raw_path}")
 
     return report

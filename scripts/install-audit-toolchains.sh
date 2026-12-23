@@ -254,6 +254,21 @@ else
   warn "pip install z3-solver failed (network policy?) — invariant_discharge stays skipped"
 fi
 
+# Logos: cut sets, frontiers, portfolios, design model checks and the Soufflé arm of rule-equivalence. A checkout
+# next to this one is preferred (LOGOS_DIR), then the repository, which is private: git needs access to it.
+echo "[formal] logos   (uv/pipx)  (solvers of phases 0, 2 and 7)"
+logos_dir="${LOGOS_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/Logos}"
+logos_src="git+https://github.com/KrasForge/Logos"
+[ -f "$logos_dir/pyproject.toml" ] && logos_src="$logos_dir"
+if command -v logos >/dev/null 2>&1; then
+  ok "logos already installed"
+elif { command -v uv >/dev/null 2>&1 && uv tool install --quiet "$logos_src"; } || { command -v pipx >/dev/null 2>&1 && pipx install --quiet "$logos_src"; }; then
+  "${HOME}/.local/bin/logos" toolchain install --only souffle >/dev/null 2>&1 || warn "logos has no Soufflé: run \`logos toolchain install\`"
+  ok "installed logos from $logos_src"
+else
+  warn "logos not installed from $logos_src — phases 0, 2 and 7 stay incomplete"
+fi
+
 # 3. Python economic-sim enrichment (pip / PyPI) ------------------------------
 if [ "$mode" != "analysis" ]; then
   echo "[pip] equilibrium + radCAD enrichment (nashpy, radcad)"
@@ -263,6 +278,20 @@ if [ "$mode" != "analysis" ]; then
     ok "installed nashpy + radcad (pip install audit-core[sim])"
   else
     warn "pip install nashpy radcad failed (network policy?)"
+  fi
+fi
+
+# 3b. Typed-decision model SDK (pip / PyPI) -----------------------------------
+# Installing the SDK does not turn the model on: every call is also gated on
+# TYPESAFE_API_KEY, because it sends target source to TypeSafe. (#3887)
+if [ "$mode" != "analysis" ]; then
+  echo "[pip] typed-decision model SDK (typesafe-sdk)"
+  if python -c "import typesafe_sdk" 2>/dev/null; then
+    ok "typesafe-sdk already importable"
+  elif python -m pip install --quiet typesafe-sdk; then
+    ok "installed typesafe-sdk (pip install audit-core[jev]); set TYPESAFE_API_KEY to enable it"
+  else
+    warn "pip install typesafe-sdk failed (network policy?) — Jev stays off"
   fi
 fi
 

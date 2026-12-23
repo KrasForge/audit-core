@@ -21,6 +21,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.keccak import function_selector
 from audit_core.models import SimilarityFingerprint, SimilarityMatch
 
@@ -933,7 +934,7 @@ def _write_etherscan_source_to_disk(
                 continue
             try:
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(content, encoding="utf-8")
+                write_text(dest, content, encoding="utf-8")
             except OSError as exc:
                 # One unwritable key must not abort the phase — the remaining
                 # files are still worth having on disk. (#3137)
@@ -946,7 +947,7 @@ def _write_etherscan_source_to_disk(
         if not safe_name.endswith(".sol"):
             safe_name += ".sol"
         dest = src_dir / safe_name
-        dest.write_text(source_code, encoding="utf-8")
+        write_text(dest, source_code, encoding="utf-8")
         written.append(str(dest.relative_to(repo)))
 
     return written

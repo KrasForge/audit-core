@@ -22,10 +22,10 @@ The pieces it connects, and where each output goes:
   the checker is asked about actually resolve in the spec.
 * ``interleaving`` renders the multi-actor ordering model (design-level MEV) when
   the target has an adversarially movable observable.
-* ``model_check`` and ``driver`` run Quint / Apalache / TLC through the one
-  degradation seam. No binary on PATH is the normal case: every result is
-  ``skipped`` with a reason, and the model, the properties and the reachability
-  verdicts still ship.
+* ``driver`` asks Logos about each reconstructed machine (AUDIT-210) and
+  ``model_check`` joins the answer with the property library. Without Logos every
+  result is ``skipped`` with a reason, and the model, the properties and the
+  reachability verdicts still ship.
 * ``ctl`` (#3363) adds the fairness-independent ``AG(EF exit)`` reachability
   verdict, which needs no binary at all, beside the LTL liveness properties.
 * ``counterexample`` turns each violated result into a p6 PoC seed, and
@@ -43,12 +43,13 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.modelcheck import ctl
 from audit_core.modelcheck.counterexample import seed_from_result, trace_to_foundry
 from audit_core.modelcheck.driver import (
     ModelCheckResult,
-    available_checker,
-    run_check,
+    check_machines,
+    checker_available,
 )
 from audit_core.modelcheck.interleaving import interleaving_spec
 from audit_core.modelcheck.invariant_mining import verified_seeds, violated_invariants
@@ -449,31 +450,6 @@ def quint_spec(
     return body[:idx] + defs + body[idx:]
 
 
-def corroborate_reachability(
-    reports: tuple[ctl.ReachabilityReport, ...],
-    spec_path: str | None,
-    *,
-    skip_tools: bool = False,
-) -> list[ModelCheckResult]:
-    """Ask an installed checker to corroborate each permanent-lock verdict.
-
-    The pure FSM pass is exact over the extracted machine but the machine is an
-    abstraction, so a bounded run against the spec is the higher-assurance second
-    opinion the issue asks for. With no checker on PATH every entry is ``skipped``
-    with a reason and the FSM verdict stands on its own, which is the normal case.
-    """
-    names = ctl.reachability_invariant_names(reports)
-    if not names:
-        return []
-    if spec_path is None:
-        return [
-            ModelCheckResult("none", "skipped", n,
-                             skipped_reason="no spec written (spec_path not provided)")
-            for n in names
-        ]
-    return [run_check(spec_path, n, skip_tools=skip_tools) for n in names]
-
-
 def poc_seeds(results: list[ModelCheckResult], *, contract: str = "Target") -> list[dict]:
     """Every violated result as a p6 PoC seed plus its Foundry skeleton (#2088)."""
     seeds: list[dict] = []
@@ -558,7 +534,6 @@ def run_design_model_check(
         ).spec
 
     specs: dict[str, str] = {}
-    spec_path: str | None = None
     if output_dir is not None:
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
@@ -570,7 +545,7 @@ def run_design_model_check(
 
         def _record(filename: str, text: str) -> None:
             path = out / filename
-            path.write_text(text)
+            write_text(path, text)
             try:
                 specs[filename] = str(path.relative_to(root))
             except ValueError:  # pragma: no cover - out is always under root
@@ -580,11 +555,9 @@ def run_design_model_check(
         _record(QUINT_SPEC, quint_text)
         if interleaving_text:
             _record(INTERLEAVING_SPEC, interleaving_text)
-        spec_path = str(out / QUINT_SPEC)
 
-    checked = model_check(
-        model, spec_path=spec_path, properties=properties, skip_tools=skip_tools,
-    )
+    machines = check_machines(state_machine, skip_tools=skip_tools)
+    checked = model_check(model, properties=properties, deadlock=machines.deadlock)
     # `model_check` returns the results already serialised, and the two hand-offs
     # (`counterexample.seed_from_result`, `invariant_mining.mine_verified`) both
     # take the value object. Rebuilding it here keeps the single runner call
@@ -600,9 +573,6 @@ def run_design_model_check(
         )
         for r in checked["results"]
     ]
-    corroboration = corroborate_reachability(
-        reports, spec_path, skip_tools=skip_tools)
-
     leads = ctl.permanent_lock_leads(reports)
     reach_run = sum(1 for r in reports if r.status == "run")
     # `permanentLockLeads: 0` was a count over ZERO decided queries: all 8
@@ -628,7 +598,7 @@ def run_design_model_check(
     # asked and came back clean. It was never asked, and a `skippedReason` that
     # over-claims is worse than none: it is the one field an operator reads under
     # pressure to decide whether a phase ran. (#3408)
-    tool = available_checker()
+    tool = "logos" if checker_available() else ""
     status = "run"
     reasons: list[str] = []
     # Nothing was extracted, so nothing was checked, so `run` is a vacuous pass.
@@ -636,12 +606,9 @@ def run_design_model_check(
     # On a repo whose upstream artifacts are all absent the extraction yields no
     # state variable, no action and no temporal property, and this reported
     # `status="run"` with `violated: 0` — the reader's summary line for "the
-    # design model check ran and found nothing wrong". It asked no question. The
-    # only reason this was not visible is that it was masked by the
-    # no-checker-on-PATH branch above, which fires on a bare CI container and
-    # not on a machine with quint installed, so the same repo got `skipped` in CI
-    # and `run` on an audit box. Same class as the not-decisive check below:
-    # an honest refusal beats a vacuous pass. (#3408)
+    # design model check ran and found nothing wrong". It asked no question. Same
+    # class as the not-decisive check below: an honest refusal beats a vacuous
+    # pass. (#3408)
     if not model.state_vars and not model.actions:
         status = "skipped"
         reasons.append(
@@ -653,16 +620,9 @@ def run_design_model_check(
                 if sources.missing else ""
             )
         )
-    if skip_tools:
+    if machines.skipped_reason:
         status = "skipped"
-        reasons.append("checker run skipped (--skip-tools)")
-    elif tool is None:
-        status = "skipped"
-        reasons.append(
-            "no model checker (quint / apalache-mc / tlc) on PATH: the checker "
-            "run did not happen. Install quint with "
-            "`npm install -g @informalsystems/quint`"
-        )
+        reasons.append(f"no model checker run: {machines.skipped_reason}")
     reasons.append(
         f"the model ({len(model.state_vars)} state var(s), "
         f"{len(model.actions)} action(s)) and {len(properties)} temporal "
@@ -692,6 +652,12 @@ def run_design_model_check(
             f"it is a property of the model, not of the target. The state "
             f"machine is what supplies guards and effects, and none reached "
             f"this run"
+        ))
+    if machines.disagreements:
+        status = "degraded"
+        reasons.insert(0, (
+            "Logos and the reachability pass contradict each other, so one of "
+            "them is wrong: " + "; ".join(machines.disagreements)
         ))
     if sources.rejected_state_vars:
         reasons.append(
@@ -731,7 +697,7 @@ def run_design_model_check(
     artifact = DesignModelCheck(
         status=status,
         skippedReason=skipped_reason,
-        checker=tool or "",
+        checker=tool,
         model=model.to_dict(),
         modelSources=sources.to_dict(),
         specs=specs,
@@ -740,7 +706,7 @@ def run_design_model_check(
         scenarios=checked["scenarios"],
         reachability=[r.to_dict() for r in reports],
         permanentLockLeads=leads,
-        reachabilityCorroboration=[r.to_dict() for r in corroboration],
+        reachabilityCorroboration=[r.to_dict() for r in machines.corroboration],
         pocSeeds=poc_seeds(results, contract=contract),
         verifiedInvariants=verified_seeds(results),
         violatedInvariants=violated_invariants(results),

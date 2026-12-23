@@ -39,11 +39,13 @@ from audit_core.logic.equivalence import (
     PACKS,
     EquivalenceResult,
     RulePack,
-    check_equivalence,
+    check_packs,
     evaluate,
 )
+from audit_core.logic.lint import lint_datalog
 from audit_core.logic.rules import load as load_ruleset
-from audit_core.logic.souffle import backend_in_use, souffle_available
+from audit_core.logic.rules import names as all_ruleset_names
+from audit_core.logic.souffle import backend_in_use
 from audit_core.models import RuleEquivalence, RulePackCheck
 from audit_core.runner import log
 
@@ -194,6 +196,7 @@ def pack_check(
 
 def build_report(
     checks: list[RulePackCheck], *, souffle: bool, backend: str,
+    rule_issues: list[str] | None = None,
 ) -> RuleEquivalence:
     """The whole ``rule-equivalence.json`` payload. Pure."""
     if not checks:
@@ -214,9 +217,8 @@ def build_report(
     )
     if not souffle:
         notes += (
-            ". The souffle binary is absent, so the two backends were not "
-            "diffed; install souffle to check the accelerator against the "
-            "mandatory engine"
+            ". Soufflé was not compared, because Logos runs it and gave no "
+            "result; each pack's skippedReason says why"
         )
     if failing:
         notes += (
@@ -224,6 +226,9 @@ def build_report(
             f"derives what it is pinned to, so every phase that evaluates it is "
             f"suspect"
         )
+    if rule_issues:
+        notes += (f". {len(rule_issues)} mistake(s) in the shipped rules: a rule with one "
+                  f"derives nothing and raises no error")
     return RuleEquivalence(
         status="run",
         backend=backend,
@@ -232,6 +237,7 @@ def build_report(
         packsAgreeing=len(checks) - len(failing),
         packsFailing=len(failing),
         packs=checks,
+        ruleIssues=list(rule_issues or []),
         notes=notes,
     )
 
@@ -255,11 +261,15 @@ def run_rule_equivalence(
             log(PHASE, f"ruleset {name} could not be loaded, skipping its pack")
     packs = (*PACKS, *shipped_packs(texts))
     checks = [
-        pack_check(pack, check_equivalence(pack), evaluate(pack, backend="python"))
-        for pack in packs
+        pack_check(pack, found, evaluate(pack, backend="python"))
+        for pack, found in zip(packs, check_packs(packs), strict=True)
     ]
     result = build_report(
-        checks, souffle=souffle_available(), backend=backend_in_use(),
+        checks,
+        souffle=any(c.comparedBackend == "logos+souffle" for c in checks),
+        backend=backend_in_use(),
+        rule_issues=[f"{name}: {issue}" for name in all_ruleset_names()
+                     for issue in lint_datalog(load_ruleset(name))],
     )
     log(PHASE, result.notes)
     if output_dir is not None:

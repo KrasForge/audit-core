@@ -1,5 +1,7 @@
 # Configuration
 
+The variables of the sandbox and of the HTTP server are in [what v2 guarantees](hardening.md).
+
 Every configuration knob in `audit-core`: environment variables, the shipped
 MCP wiring, the Claude Code permission surface, the runtime gating/verbosity
 switches, the output location, and the `pyproject.toml` packaging. This page is
@@ -79,17 +81,17 @@ once). It defines the `audit-core` server plus eight external data-source server
 "audit-core": {
   "command": "bash",
   "args": ["-c",
-    "python3 -c 'import mcp.server.fastmcp' 2>/dev/null || python3 -m pip install -e . -q 2>/dev/null || python3 -m pip install -q --ignore-installed 'mcp>=1.0.0,<2'; exec python3 -m audit_core.mcp_server --output-dir audit-output"],
+    "python3 -c 'import mcp.server.mcpserver' 2>/dev/null || python3 -m pip install -e . -q 2>/dev/null || python3 -m pip install -q --ignore-installed 'mcp>=2.4,<3'; exec python3 -m audit_core.mcp_server --output-dir audit-output"],
   "env": { "PYTHONPATH": "src", "AUDIT_CORE_MCP_TERSE": "1" }
 }
 ```
 
 - **Self-bootstrapping:** the `bash -c` prelude installs the `mcp` dependency
-  (tries an editable install of this repo, then `mcp>=1.0.0,<2`) if
-  `mcp.server.fastmcp` is not importable, so a fresh container connects with no
-  manual `pip install`. The probe imports `mcp.server.fastmcp`, not bare `mcp`:
-  `mcp` 2.x removed that module, so a 2.x install passes an `import mcp` probe and
-  then crashes the server on startup.
+  (tries an editable install of this repo, then `mcp>=2.4,<3`) if
+  `mcp.server.mcpserver` is not importable, so a fresh container connects with no
+  manual `pip install`. The probe imports `mcp.server.mcpserver`, not bare `mcp`:
+  `mcp` 1.x does not have that module, so a 1.x install passes an `import mcp` probe
+  and then crashes the server on startup.
 - Launches `python3 -m audit_core.mcp_server` with `--output-dir audit-output`
   and `PYTHONPATH=src`, terse returns on.
 
@@ -147,14 +149,14 @@ Runs once when a Claude Code session starts, ensuring the `mcp` dependency (and
 the `audit_core` package) is importable before the server connects:
 
 ```bash
-cd "$CLAUDE_PROJECT_DIR" && { PYTHONPATH=src python3 -c 'import mcp.server.fastmcp, audit_core' 2>/dev/null \
+cd "$CLAUDE_PROJECT_DIR" && { PYTHONPATH=src python3 -c 'import mcp.server.mcpserver, audit_core' 2>/dev/null \
   || python3 -m pip install -e . -q 2>/dev/null \
-  || python3 -m pip install -q --ignore-installed 'mcp>=1.0.0,<2'; }
+  || python3 -m pip install -q --ignore-installed 'mcp>=2.4,<3'; }
 ```
 
 This is the belt-and-suspenders companion to the `.mcp.json` server prelude: if
 the import check passes it is a no-op; otherwise it self-bootstraps (editable
-install first, then `mcp>=1.0.0,<2`). `tests/test_mcp_bootstrap.py` keeps
+install first, then `mcp>=2.4,<3`). `tests/test_mcp_bootstrap.py` keeps
 both probes and pins in step with `pyproject.toml`.
 
 ### Pre-approved permission surface
@@ -198,7 +200,7 @@ Both are covered in depth in [MCP reference](mcp-reference.md); the switches:
 ### Phase gating (keep the surface small)
 
 The server tags every tool by phase. Narrow the visible set to the phase you are
-in. p3 drops the 266-tool surface to 38, and the 73 individual scanners collapse
+in. p3 drops the 276-tool surface to 45, and the 74 individual scanners collapse
 into `p3-scan:{core,erc,aa,crypto}` sub-groups you opt into only for targeted re-runs.
 
 | Mechanism | Where | Example |
@@ -256,7 +258,7 @@ The full artifact map is in [phases.md](phases.md).
 | Build backend | `hatchling` |
 | `name` / `version` | `audit-core` / `0.1.0` |
 | `requires-python` | `>=3.11` (3.11 / 3.12 / 3.13 supported) |
-| Runtime `dependencies` | `mcp>=1.0.0,<2`, the only hard dependency (2.x removed `mcp.server.fastmcp`) |
+| Runtime `dependencies` | `mcp>=2.4,<3`, the only hard dependency (1.x has no `mcp.server.mcpserver`) |
 
 ### Optional dependency groups
 
@@ -281,8 +283,8 @@ Declared under `[project.scripts]`, installed onto `PATH` by `pip install -e .`:
 
 | Script | Entry point | What it is |
 |---|---|---|
-| `audit-core` | `audit_core.cli:main` | The CLI (265 core subcommands) |
-| `audit-core-mcp` | `audit_core.mcp_server:main` | The MCP server (266 tools) |
+| `audit-core` | `audit_core.cli:main` | The CLI (275 core subcommands) |
+| `audit-core-mcp` | `audit_core.mcp_server:main` | The MCP server (276 tools) |
 
 Config for the dev tools also lives in `pyproject.toml`: `[tool.pytest.ini_options]`
 (`testpaths = ["tests"]`), `[tool.coverage.report]` (`fail_under = 85`),

@@ -25,6 +25,7 @@ of crashing three phases downstream.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass
 from importlib import resources
 from pathlib import Path
@@ -449,6 +450,8 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
     # validated-findings.findings[].poc must be an object (PoCInfo), not a str.
     vf = art("p6_exploit_development", "validated-findings.json")
     if isinstance(vf, dict):
+        passing = _passing_poc_runs(art("p6_exploit_development",
+                                        "exploit-validation.json"))
         for i, finding in enumerate(vf.get("findings") or []):
             if not isinstance(finding, dict):
                 continue
@@ -459,8 +462,33 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
                     f"findings[{i}].poc",
                     f"expected an object, got {_category(poc)}",
                 ))
+            # "proven" means a PoC ran green. 6C used to write it from a
+            # `prove-worthy` heuristic verdict alone, and every consumer that
+            # reads `status` took that for a demonstration. (#3913)
+            if str(finding.get("status") or "").strip().lower() == "proven":
+                verified = isinstance(poc, dict) and poc.get("verified") is True
+                fid = str(finding.get("id") or "").strip()
+                if not verified and fid not in passing:
+                    issues.append(ValidationIssue(
+                        "error", "p6_exploit_development/validated-findings.json",
+                        f"findings[{i}].status",
+                        f"{fid or 'finding'} is 'proven' with no passing PoC run "
+                        f"(poc.verified is not true and exploit-validation.json "
+                        f"has no passing pocRuns entry for it)",
+                    ))
 
     return issues
+
+
+def _passing_poc_runs(exploit_validation: object) -> frozenset[str]:
+    """Candidate ids with a ``passing`` row in ``exploit-validation.pocRuns``."""
+    if not isinstance(exploit_validation, dict):
+        return frozenset()
+    return frozenset(
+        str(r.get("candidateId") or "").strip()
+        for r in exploit_validation.get("pocRuns") or []
+        if isinstance(r, dict) and str(r.get("status") or "") == "passing"
+    )
 
 
 def _group_issues(issues: list[dict]) -> dict[tuple[str, str], list[dict]]:
@@ -696,70 +724,71 @@ def _check_findings_invariants(findings_path: Path, rel: str) -> list[Validation
     return issues
 
 
-def _check_solana(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.solana.artefacts import ARTEFACTS, SOLANA_DIR, templates_root
+def _check_packs(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
+    """Validate every pack subtree in the run, through the pack seam (AUDIT-209).
 
-    return _check_pack(output_dir, SOLANA_DIR, ARTEFACTS, templates_root())
+    A subtree whose pack is not installed is a *warning*: its artefacts are
+    there and nothing on this host can check them, which is not the same as
+    having checked them.
+    """
+    from audit_core.pack_api import KNOWN_PACKS, installed_packs, pack_module
 
-
-def _check_move(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.move_lang.artefacts import ARTEFACTS, MOVE_DIR, templates_root
-
-    return _check_pack(output_dir, MOVE_DIR, ARTEFACTS, templates_root())
-
-
-def _check_cairo(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.cairo.artefacts import ARTEFACTS, CAIRO_DIR, templates_root
-
-    return _check_pack(output_dir, CAIRO_DIR, ARTEFACTS, templates_root())
-
-
-def _check_ink(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.ink.artefacts import ARTEFACTS, INK_DIR, templates_root
-
-    return _check_pack(output_dir, INK_DIR, ARTEFACTS, templates_root())
-
-
-def _check_cosmwasm(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.cosmwasm.artefacts import ARTEFACTS, COSMWASM_DIR, templates_root
-
-    return _check_pack(output_dir, COSMWASM_DIR, ARTEFACTS, templates_root())
-
-
-def _check_soroban(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.soroban.artefacts import ARTEFACTS, SOROBAN_DIR, templates_root
-
-    return _check_pack(output_dir, SOROBAN_DIR, ARTEFACTS, templates_root())
+    issues: list[ValidationIssue] = []
+    present = expected = 0
+    packs = installed_packs()
+    for name in KNOWN_PACKS:
+        desc = packs.get(name)
+        if desc is None:
+            if (output_dir / name).is_dir():
+                issues.append(ValidationIssue(
+                    "warning", f"{name}/", "",
+                    f"written by the '{name}' pack, which is not installed here, "
+                    f"so these artefacts were NOT validated. Install audit-packs"))
+            continue
+        artefacts = pack_module(name, "artefacts")
+        found, p, e = _check_pack(
+            output_dir, desc.out_dir, artefacts.ARTEFACTS, artefacts.templates_root())
+        issues += found
+        present += p
+        expected += e
+    return issues, present, expected
 
 
-def _check_cardano(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.cardano.artefacts import ARTEFACTS, CARDANO_DIR, templates_root
+def _check_validated_admission(output_dir: Path) -> list[ValidationIssue]:
+    """Nothing sits in ``validated-findings.json`` without its proof (AUDIT-INV-01).
 
-    return _check_pack(output_dir, CARDANO_DIR, ARTEFACTS, templates_root())
+    The producers already partition on the same predicate. This is the backstop
+    for a file edited by hand, or written by a version that did not.
+    """
+    from audit_core.validation_gate import admission_error
+
+    rel = "p6_exploit_development/validated-findings.json"
+    data, err = _load_json(output_dir / rel)
+    rows = data.get("findings") if not err and isinstance(data, dict) else None
+    out: list[ValidationIssue] = []
+    for i, row in enumerate(rows if isinstance(rows, list) else []):
+        # The blank template row `init` writes names no finding.
+        if not isinstance(row, dict) or not (row.get("id") or row.get("title")):
+            continue
+        reason = admission_error(row)
+        if reason:
+            out.append(ValidationIssue(
+                "error", rel, f"findings[{i}]",
+                f"{row.get('id') or '(no id)'} is not validated: {reason}"))
+    return out
 
 
-def _check_rust_wasm(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.rust_wasm.artefacts import ARTEFACTS, RUST_WASM_DIR, templates_root
+def _check_pending_shards(output_dir: Path) -> list[ValidationIssue]:
+    """A lane whose records were never merged is a review that looks cleaner than
+    it was. (AUDIT-207)"""
+    from audit_core.phases.p4_manual_review.finding_shards import pending_records
 
-    return _check_pack(output_dir, RUST_WASM_DIR, ARTEFACTS, templates_root())
-
-
-def _check_stylus(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.stylus.artefacts import ARTEFACTS, STYLUS_DIR, templates_root
-
-    return _check_pack(output_dir, STYLUS_DIR, ARTEFACTS, templates_root())
-
-
-def _check_sway(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.sway.artefacts import ARTEFACTS, SWAY_DIR, templates_root
-
-    return _check_pack(output_dir, SWAY_DIR, ARTEFACTS, templates_root())
-
-
-def _check_ton(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.ton.artefacts import ARTEFACTS, TON_DIR, templates_root
-
-    return _check_pack(output_dir, TON_DIR, ARTEFACTS, templates_root())
+    pending = pending_records(output_dir / "p4_manual_review")
+    return [ValidationIssue(
+        "error", "p4_manual_review/lane-shards", "",
+        f"{pending} record(s) are in lane shards and in no artifact. Run "
+        f"`audit-core merge-lane-shards`",
+    )] if pending else []
 
 
 #: Statuses that mean "this producer reached no conclusion about the target".
@@ -880,6 +909,158 @@ def _check_tool_defects(output_dir: Path) -> list[ValidationIssue]:
         )
         for sev, msg in validation_issues(output_dir)
     ]
+
+
+def _llm_reasoning_ids(obj, path: str = ""):
+    """Every ``(field path, decision id)`` an ``llmReasoning`` string names."""
+    from audit_core.jev_questions import LLM_REASONING_RE
+
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            here = f"{path}.{k}" if path else str(k)
+            if k == "llmReasoning" and isinstance(v, str):
+                for m in LLM_REASONING_RE.finditer(v):
+                    yield here, m.group(1)
+            else:
+                yield from _llm_reasoning_ids(v, here)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from _llm_reasoning_ids(v, f"{path}[{i}]")
+
+
+def _check_jev_decisions(output_dir: Path) -> list[ValidationIssue]:
+    """Every field that claims a typed-model origin must have one on record. (#3874)
+
+    A consumer that writes a typed-model answer writes its decision id under a
+    ``jev`` key beside the value, and :mod:`audit_core.jev` writes the record
+    to ``jev-decisions.json`` before the consumer sees the answer. An id with no
+    record is a model-origin claim nothing backs, which makes the field
+    indistinguishable from a heuristic one: an **error**. A record nothing
+    consumed, or a key that was set while the model was never asked, is a
+    **warning**: either can be intended.
+    """
+    import json as _json
+    import os
+
+    from audit_core.jev import (
+        API_KEY_ENV,
+        CACHE_DIR,
+        DECISIONS_FILE,
+        decision_ids_in,
+        load_decisions,
+    )
+
+    issues: list[ValidationIssue] = []
+    root = Path(output_dir)
+    data = load_decisions(root)
+    records = [r for r in data.get("decisions") or [] if isinstance(r, dict)]
+    known = {str(r.get("id")) for r in records}
+    for path in sorted(root.rglob("*.json")):
+        rel = path.relative_to(root).as_posix()
+        if rel == DECISIONS_FILE or rel.startswith(f"{CACHE_DIR}/"):
+            continue
+        try:
+            obj = _json.loads(path.read_text(errors="replace"))
+        except (OSError, ValueError):
+            continue
+        for field_path, did in decision_ids_in(obj):
+            if did not in known:
+                issues.append(ValidationIssue(
+                    severity="error", artefact=rel, path=field_path,
+                    message=(f"carries Jev decision id {did}, which has no record in "
+                             f"{DECISIONS_FILE}. The field claims a model origin that "
+                             f"nothing on record backs"),
+                ))
+        # The p3 triage rows also state their true-positive decision in prose,
+        # in `llmReasoning` (row 3.19). A model-origin claim there is held to
+        # the same rule as one under a `jev` key. (#3850)
+        for field_path, did in _llm_reasoning_ids(obj):
+            if did not in known:
+                issues.append(ValidationIssue(
+                    severity="error", artefact=rel, path=field_path,
+                    message=(f"llmReasoning names Jev decision {did}, which has no "
+                             f"record in {DECISIONS_FILE}"),
+                ))
+    for r in records:
+        if not r.get("consumer"):
+            issues.append(ValidationIssue(
+                severity="warning", artefact=DECISIONS_FILE, path=str(r.get("id")),
+                message="records a Jev answer that no artifact field consumed",
+            ))
+    if os.environ.get(API_KEY_ENV) and not records:
+        issues.append(ValidationIssue(
+            severity="warning", artefact=DECISIONS_FILE, path="",
+            message=(f"{API_KEY_ENV} is set but this run recorded no Jev answers. "
+                     f"The model was available and not used"),
+        ))
+    return issues
+
+
+#: Fields that are measured or proved, so no typed-model answer may be their
+#: consumer: a decision record naming one is a model answer written over
+#: evidence. ``linkage.verified`` and the transition counts are set only by an
+#: executed chain transition (#3696); a pocRun status and ``poc.verified`` only
+#: by a PoC run (#3531). (#3860, docs/jev-integration.md §2.5)
+_JEV_FORBIDDEN_CONSUMER_RE = re.compile(
+    r"(?:\blinkage\.(?:verified|refuted|assumed|unconstrained|transitions)\b"
+    r"|\bpoc\.verified\b|\bpocRuns\[[^\]]*\]\.status\b|\bmeasuredDeltas\b)")
+
+
+def _check_jev_p6(output_dir: Path) -> list[ValidationIssue]:
+    """The two Phase 6 typed-model rules ``_check_jev_decisions`` cannot see. (#3718)
+
+    * A red-team check carries its answer as ``answer`` / ``decisionId``
+      fields, not under a ``jev`` key (the issue gives the check its own answer
+      field). An answer with no decision id, or with an id nothing records, is
+      a model-origin claim nothing backs: an **error**. A checklist with no
+      answers at all (the model off) is fine. (#3824)
+    * No decision record may name a measured field as its consumer. (#3860)
+    """
+    import json as _json
+
+    from audit_core.jev import DECISIONS_FILE, load_decisions
+
+    issues: list[ValidationIssue] = []
+    root = Path(output_dir)
+    records = [r for r in load_decisions(root).get("decisions") or []
+               if isinstance(r, dict)]
+    known = {str(r.get("id")) for r in records}
+    for r in records:
+        target = str(r.get("consumer") or "")
+        if _JEV_FORBIDDEN_CONSUMER_RE.search(target):
+            issues.append(ValidationIssue(
+                severity="error", artefact=DECISIONS_FILE, path=str(r.get("id")),
+                message=(f"names {target} as its consumer. That field is measured "
+                         f"or proved (an executed transition, a PoC run), and a "
+                         f"typed-model answer is a ranking signal that must never "
+                         f"write it"),
+            ))
+    rel = "p6_exploit_development/exploit-validation.json"
+    try:
+        ev = _json.loads((root / rel).read_text(errors="replace"))
+    except (OSError, ValueError):
+        return issues
+    for ci, cl in enumerate((ev or {}).get("redTeamChecklists") or []
+                            if isinstance(ev, dict) else []):
+        if not isinstance(cl, dict):
+            continue
+        for ki, check in enumerate(cl.get("checks") or []):
+            if not isinstance(check, dict) or not check.get("answer"):
+                continue
+            did = str(check.get("decisionId") or "")
+            if not did or did not in known:
+                issues.append(ValidationIssue(
+                    severity="error", artefact=rel,
+                    path=f"redTeamChecklists[{ci}].checks[{ki}]",
+                    message=(
+                        "carries a red-team answer with no decision id"
+                        if not did else
+                        f"carries red-team decision id {did}, which has no "
+                        f"record in {DECISIONS_FILE}")
+                    + ". The answer claims a model origin that nothing on "
+                      "record backs",
+                ))
+    return issues
 
 
 def _check_phase_fanout(output_dir: Path) -> list[ValidationIssue]:
@@ -1109,17 +1290,16 @@ def validate_audit_output(output_dir: Path) -> dict:
         + _check_scaffold_poc_paths(output_dir)
         + _check_phase_fanout(output_dir)
         + _check_tool_defects(output_dir)
+        + _check_jev_decisions(output_dir)
+        + _check_jev_p6(output_dir)
         + _check_claim_contradictions(output_dir)
+        + _check_validated_admission(output_dir)
+        + _check_pending_shards(output_dir)
     )
-    for pack_check in (
-        _check_solana, _check_move, _check_cairo, _check_ink, _check_cosmwasm,
-        _check_soroban, _check_cardano, _check_rust_wasm, _check_stylus,
-        _check_sway, _check_ton,
-    ):
-        pack_issues, p_present, p_expected = pack_check(output_dir)
-        issues += pack_issues
-        present += p_present
-        expected += p_expected
+    pack_issues, p_present, p_expected = _check_packs(output_dir)
+    issues += pack_issues
+    present += p_present
+    expected += p_expected
     issues = _reattribute_unresolvable(issues, output_dir)
     errors = sum(1 for i in issues if i.severity == "error")
     warnings = sum(1 for i in issues if i.severity == "warning")

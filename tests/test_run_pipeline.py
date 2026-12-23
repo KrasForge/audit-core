@@ -134,3 +134,42 @@ class TestPhase0Completeness:
         assert (p0 / "effort-estimate.json").exists()
         assert (p0 / "deployment-set.json").exists()
         assert summary["failed"] == 0, summary["steps"]
+
+
+class TestRequiredProducersAreSwept:
+    def test_every_required_input_is_produced_earlier_in_the_sweep(self):
+        # `triage-output` requires `correlation.json` (from `correlate`) and
+        # `known-exploit-matches.json` (from `known-exploits`), but neither
+        # producer was in PIPELINE. Every `audit-core run` therefore stamped
+        # `triage.json` and `phase3-synthesis.json` incomplete and `validate`
+        # reported two errors on any target. Hold each swept step's required
+        # inputs to producers that run before it.
+        import argparse
+
+        from audit_core.cli import build_parser
+        from audit_core.phase_inputs import PHASE_INPUTS
+
+        sub = next(
+            a for a in build_parser()._actions
+            if isinstance(a, argparse._SubParsersAction)
+        )
+        handler = {
+            name: sp.get_default("func").__name__
+            for name, sp in sub.choices.items()
+            if sp.get_default("func") is not None
+        }
+        specs_by_handler: dict[str, list] = {}
+        for spec in PHASE_INPUTS.values():
+            specs_by_handler.setdefault(spec.cli_handler, []).append(spec)
+
+        missing = []
+        swept: set[str] = set()
+        for _, cmd in PIPELINE:
+            for spec in specs_by_handler.get(handler.get(cmd, ""), []):
+                for art in spec.required_artifacts():
+                    if art.group or not art.produced_by:
+                        continue
+                    if art.produced_by not in swept:
+                        missing.append((cmd, art.filename, art.produced_by))
+            swept.add(cmd)
+        assert missing == []

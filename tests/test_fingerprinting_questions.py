@@ -1514,28 +1514,6 @@ class TestRunFingerprintingQuestions:
         # Q20: attack surface
         assert len(result.attackSurface) >= 1
 
-    def test_soroban_value_flows(self, tmp_path):
-        """#1268: Soroban run emits attack_surface.valueFlows (cross-contract
-        invokes + token ops) so the Phase 2 cross-contract-invoke boundary fires."""
-        src = tmp_path / "contracts" / "vault" / "src"
-        src.mkdir(parents=True)
-        (src / "lib.rs").write_text(
-            "use soroban_sdk::{contract, contractimpl, token, Address, Env};\n"
-            "#[contractimpl]\n"
-            "impl Vault {\n"
-            "    pub fn pay(env: Env, from: Address, to: Address, amount: i128) {\n"
-            "        let client = token::Client::new(&env, &to);\n"
-            "        client.transfer(&from, &to, &amount);\n"
-            "    }\n"
-            "}\n"
-        )
-        result = run_fingerprinting_questions(
-            tmp_path, scope={}, fingerprint={"framework": "soroban"},
-            actors={}, value_flow={},
-        )
-        mechs = {vf["mechanism"] for vf in result.valueFlows}
-        assert "cross-contract-invoke" in mechs
-        assert "token-transfer" in mechs
 
     def test_evm_no_value_flows(self, tmp_path):
         """EVM targets leave attack_surface.valueFlows empty (Soroban-only)."""

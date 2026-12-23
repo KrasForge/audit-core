@@ -15,6 +15,9 @@
 // Derived:
 //   taint(V)        // V may carry attacker-influenced data
 //   flags(V, Label) // a tainted value reaches a sink
+//
+// inputs: assign/2, param_of/3, passes_to/3, returns_to/2, sink/2, source/1
+// outputs: flags
 
 taint(V) :- source(V).
 // Local data flow: V derives from a tainted U.

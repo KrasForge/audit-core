@@ -65,10 +65,12 @@ from __future__ import annotations
 
 import json
 import os
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from audit_core.engagement_mode import MODES, auto_na, get_mode
 from audit_core.phase_inputs import PHASE_DIRS, audit_root
 from audit_core.phase_surface import SATISFIED_BY, TOOLS
 
@@ -276,6 +278,23 @@ def _classify_rows(rows: list[dict], default: str) -> str:
     return ERRORED
 
 
+def _coverage_gate_status(output_dir: Path, default: str) -> str:
+    """:data:`ERRORED` when the handler revert-rate gate failed. (AUDIT-211)
+
+    A campaign whose calls all reverted exits 0 and reports no violation, so
+    without this phase 5 closes on it. Errored keeps the phase open until the
+    campaign is fixed or the gap is waived with a reason.
+    """
+    path = Path(output_dir) / "p5_dynamic_analysis" / "test-results.json"
+    try:
+        body = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return default
+    gate = body.get("handlerCoverage") if isinstance(body, dict) else None
+    failed = isinstance(gate, dict) and gate.get("status") == "fail"
+    return ERRORED if failed else default
+
+
 def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
     """The ledger status for a completed *tool*, read from what it wrote.
 
@@ -294,6 +313,8 @@ def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
     the MCP one sees a digest rather than the artefact. (#3311)
     """
     key = canonical_tool(tool)
+    if key == "test_results":
+        return _coverage_gate_status(output_dir, default)
     scoped = RUN_SCOPED.get(key or "")
     owned = run_owned(key or "")
     relative = (
@@ -330,13 +351,15 @@ def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
     return default
 
 #: What THIS tool call's artifact writes said about whether it decided anything:
-#: ``[(artifact file name, reason)]``. Process-local and drained per call.
+#: ``[(artifact file name, reason)]``. Of one call: a tool that waits for a
+#: thread lets another start, and that one must not clear this one's evidence.
 #:
 #: Both entrypoints funnel every artifact through one write helper, which is the
 #: only place that sees what a tool actually produced: the CLI recorder never
 #: sees a return value at all, and under ``AUDIT_CORE_MCP_TERSE`` the MCP one
 #: sees a digest. Reading it here is what lets the two agree.
-_DECISIONS: list[tuple[str, str]] = []
+_DECISIONS: ContextVar[list[tuple[str, str]] | None] = ContextVar(
+    "audit_core_decisions", default=None)
 
 
 def reset_decisions() -> None:
@@ -346,7 +369,7 @@ def reset_decisions() -> None:
     without this the previous tool's undecidedness would be attributed to the
     next one.
     """
-    _DECISIONS.clear()
+    _DECISIONS.set([])
 
 
 def note_artifact_decision(name: str, data: object) -> None:
@@ -365,7 +388,11 @@ def note_artifact_decision(name: str, data: object) -> None:
         reason = str(data.get("undecidedReason") or "").strip() or (
             "the producer recorded decided: false")
     if reason:
-        _DECISIONS.append((str(name), reason))
+        decisions = _DECISIONS.get()
+        if decisions is None:
+            decisions = []
+            _DECISIONS.set(decisions)
+        decisions.append((str(name), reason))
 
 
 def undecided_reason(result: object = None) -> str:
@@ -375,7 +402,7 @@ def undecided_reason(result: object = None) -> str:
     reports its skip in the return but writes a shared artefact (the p3 scan
     fleet folds ~70 producers into one file) is caught by that half.
     """
-    reasons = [f"{name}: {why}" for name, why in _DECISIONS]
+    reasons = [f"{name}: {why}" for name, why in _DECISIONS.get() or []]
     if isinstance(result, dict):
         own = str(result.get("skippedReason") or "").strip()
         if own and not any(own in r for r in reasons):
@@ -529,6 +556,7 @@ def record_run(
     status: str = "ran",
     reason: str = "",
     undecided: str = "",
+    seconds: float | None = None,
 ) -> None:
     """Record that *tool* is accounted for. No-op for an ungated core utility.
 
@@ -555,6 +583,8 @@ def record_run(
             "phase": TOOL_PHASE[key], "status": status, "at": _now()}
         if via:
             entry["via"] = via
+        if seconds is not None:
+            entry["seconds"] = round(seconds, 3)
         # Only on a non-clean status: a reason beside "ran" is noise. (#3617)
         if reason and status != "ran":
             entry["reason"] = str(reason)
@@ -570,6 +600,25 @@ def record_run(
             entry["decided"] = False
             entry["undecidedReason"] = str(undecided)
         data["runs"][key] = entry
+        _save(output_dir, data)
+
+
+def record_pass_seconds(output_dir: Path, seconds: dict[str, float]) -> None:
+    """Record what each detector inside an aggregate cost. (AUDIT-208)
+
+    In the ledger and not in ``static-analysis.json``: that artefact is the same
+    bytes for the same target, and a runtime never is.
+    """
+    from audit_core.filelock import artifact_lock
+
+    if not gate_enabled() or not seconds:
+        return
+    with artifact_lock(ledger_path(output_dir)):
+        data = load_ledger(output_dir)
+        held = data.get("passSeconds")
+        data["passSeconds"] = {
+            **(held if isinstance(held, dict) else {}),
+            **{k: round(v, 3) for k, v in sorted(seconds.items())}}
         _save(output_dir, data)
 
 
@@ -736,7 +785,8 @@ def record_waiver(
     with artifact_lock(path):
         data = load_ledger(output_dir)
         if ALL in tools:
-            targets = sorted(_phase_closure(data, phase).open_tools)
+            targets = sorted(_phase_closure(
+                data, phase, automatic_na(output_dir, data)).open_tools)
         else:
             targets = []
             for raw in tools:
@@ -755,6 +805,56 @@ def record_waiver(
         "phase": phase, "waived": targets, "reason": reason.strip(),
         "kind": kind,
     }
+
+
+def set_engagement_mode(
+    output_dir: Path, mode: str, *, base: str = "", head: str = "", via: str = "",
+) -> dict:
+    """Record what kind of engagement this is. (AUDIT-206)"""
+    from audit_core.filelock import artifact_lock
+
+    if mode not in MODES:
+        raise ValueError(f"unknown mode: {mode} (expected one of {', '.join(MODES)})")
+    if mode == "pr-diff" and not base:
+        raise ValueError("pr-diff mode needs the base revision the diff is against")
+    entry = {"name": mode, "at": _now(),
+             **{k: v for k, v in (("base", base), ("head", head), ("via", via)) if v}}
+    path = ledger_path(output_dir)
+    with artifact_lock(path):
+        data = load_ledger(output_dir)
+        data["mode"] = entry
+        _save(output_dir, data)
+    chosen = MODES[mode]
+    return {**entry, "reason": chosen.reason,
+            "waived": sorted(t for t, p in TOOL_PHASE.items() if chosen.waives(t, p))}
+
+
+def engagement_mode(output_dir: Path) -> dict:
+    """The recorded mode entry, or the default."""
+    entry = load_ledger(output_dir).get("mode")
+    return entry if isinstance(entry, dict) else {"name": get_mode(None).name}
+
+
+def automatic_na(output_dir: Path, data: dict) -> dict[str, str]:
+    """``{tool: reason}`` the mode, a demotion or an artifact settles as N/A."""
+    entry = data.get("mode")
+    mode = get_mode(entry.get("name") if isinstance(entry, dict) else None)
+    # Lazy, as in :func:`run_owned`.
+    from audit_core.phases.p3_automated_triage.scan_all import DEMOTED
+
+    out = {t.replace("-", "_"): f"demoted from the default sweep ({why})"
+           for t, why in DEMOTED.items()}
+    out.update({t: r for t, r in auto_na(audit_root(Path(output_dir))).items()
+                if t in TOOL_PHASE})
+    out.update({t: f"{mode.name} mode: {mode.reason}"
+                for t, p in TOOL_PHASE.items() if mode.waives(t, p)})
+    return out
+
+
+#: The reconciliation states. ``WAIVED`` is an operator's own decision, kept
+#: apart from the two N/A sources nobody had to decide.
+RAN, AUTO_NA, SKIPPED_MISSING_BINARY, WAIVED, OPEN = (
+    "RAN", "AUTO_NA", "SKIPPED_MISSING_BINARY", "WAIVED", "OPEN")
 
 
 @dataclass(frozen=True)
@@ -780,6 +880,10 @@ class PhaseClosure:
     #: :func:`_specialist_closure`. Never affects :meth:`closed`. (#3697)
     specialists: dict = field(default_factory=dict)
     started: bool = False
+    #: Tools nobody ran and nobody has to: ``{tool: reason}``. (AUDIT-206)
+    auto_na: dict[str, str] = field(default_factory=dict)
+    #: ``{tool: state}`` over the whole expected surface.
+    states: dict[str, str] = field(default_factory=dict)
 
     def closed(self) -> bool:
         return not self.open_tools
@@ -810,10 +914,17 @@ class PhaseClosure:
             "specialistsClosed": bool(self.specialists.get("closed", True)),
             "started": self.started,
             "closed": self.closed(),
+            "autoNa": dict(self.auto_na),
+            "states": {
+                state: sorted(t for t, s in self.states.items() if s == state)
+                for state in (RAN, AUTO_NA, SKIPPED_MISSING_BINARY, WAIVED, OPEN)
+            },
         }
 
 
-def _phase_closure(data: dict, phase: str) -> PhaseClosure:
+def _phase_closure(
+    data: dict, phase: str, na: dict[str, str] | None = None,
+) -> PhaseClosure:
     expected = expected_tools(phase)
     runs = data.get("runs", {})
     waivers = data.get("waivers", {})
@@ -827,7 +938,23 @@ def _phase_closure(data: dict, phase: str) -> PhaseClosure:
         # detector). Without this the surface CLAUDE.md tells you to run with a
         # single command could never close its own phase.
         satisfied.update(SATISFIED_BY.get(tool, ()))
-    satisfied.update(t for t in waivers if isinstance(waivers.get(t), dict))
+    ran = expected & satisfied
+    waived = {t for t in waivers if isinstance(waivers.get(t), dict)}
+    satisfied.update(waived)
+    # A run or a recorded decision outranks an inference about the same tool.
+    inferred = {t: r for t, r in sorted((na or {}).items())
+                if t in expected and t not in satisfied}
+    # ``started`` below asks whether anyone did anything here, so it reads the
+    # set from before the inferences join it.
+    touched = bool(expected & satisfied)
+    satisfied.update(inferred)
+
+    def state(tool: str) -> str:
+        if tool in ran:
+            row = runs.get(tool)
+            skipped = isinstance(row, dict) and row.get("status") == SKIPPED
+            return SKIPPED_MISSING_BINARY if skipped else RAN
+        return (WAIVED if tool in waived else AUTO_NA if tool in inferred else OPEN)
 
     accounted = expected & satisfied
     return PhaseClosure(
@@ -854,14 +981,17 @@ def _phase_closure(data: dict, phase: str) -> PhaseClosure:
             and waivers[t].get("kind") == WAIVER_ORDERING_OVERRIDE
         )),
         specialists=_specialist_closure(data, phase),
-        started=bool(accounted),
+        started=touched,
+        auto_na=inferred,
+        states={t: state(t) for t in sorted(expected)},
     )
 
 
 def closure(output_dir: Path) -> list[PhaseClosure]:
     """Per-phase closure for the whole pipeline, in order."""
     data = load_ledger(output_dir)
-    return [_phase_closure(data, p) for p in PHASES]
+    na = automatic_na(output_dir, data)
+    return [_phase_closure(data, p, na) for p in PHASES]
 
 
 def open_before(output_dir: Path, phase: str) -> list[PhaseClosure]:
@@ -871,8 +1001,9 @@ def open_before(output_dir: Path, phase: str) -> list[PhaseClosure]:
     limit = PHASES.index(phase)
     data = load_ledger(output_dir)
     out = []
+    na = automatic_na(output_dir, data)
     for earlier in PHASES[:limit]:
-        rep = _phase_closure(data, earlier)
+        rep = _phase_closure(data, earlier, na)
         if not rep.closed():
             out.append(rep)
     return out

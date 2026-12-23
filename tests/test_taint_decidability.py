@@ -259,6 +259,6 @@ class TestBothEntrypointsExposeTheSpec:
                 "taint_scan", {"repo": ".", "sinks": [123]}))
         finally:
             loop.close()
-        data = json.loads(res[0].text)
+        data = json.loads(res.content[0].text)
         assert "error" in data
         assert "flowCount" not in data

@@ -36,6 +36,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.logic import Datalog
 from audit_core.logic.rules import load as load_ruleset
 from audit_core.models import NegativeSpaceFinding, ValueFlowCompleteness
@@ -370,6 +371,45 @@ def _intentional_sink_nodes(
     return out
 
 
+_RESCUE_SIG_RE = re.compile(
+    r"\bfunction\s+(?:rescue|sweep|recover|withdraw|skim|claim|collect)\w*\s*\([^)]*\)[^{;]*",
+    re.IGNORECASE)
+
+
+def _sink_state(
+    name: str, expected_policies: dict | None, sources: list[tuple[str, str]],
+) -> dict:
+    """What row 1.15's question about one sink node is asked over. Pure.
+
+    The policy clauses the keyword pass bound to *name*, the bodies of the
+    functions that touch it, and every rescue/sweep/withdraw signature in
+    scope, so "intended to be non-recoverable" is judged against the code
+    that could recover it. Capped, never truncated mid-body. (#3875)
+    """
+    low = name.lower()
+    statements: list[str] = []
+    for p in (expected_policies or {}).get("policies") or []:
+        if not isinstance(p, dict):
+            continue
+        stmt = str(p.get("statement", "") or "")
+        for clause in _CLAUSE_SPLIT_RE.split(stmt.lower()):
+            if any(w in clause for w in _INTENTIONAL_SINK_WORDS) and low in {
+                    t.lower() for t in re.findall(r"[A-Za-z_]\w{3,}", clause)}:
+                statements.append(stmt)
+                break
+    functions: dict[str, str] = {}
+    used = 0
+    rescue: list[str] = []
+    for path, text in sources:
+        rescue.extend(m.group(0).strip() for m in _RESCUE_SIG_RE.finditer(text))
+        for fn_name, body, _ln, _start in _func_bodies(text):
+            if re.search(rf"\b{re.escape(name)}\b", body) and used + len(body) <= 40_000:
+                functions[f"{path}:{fn_name}"] = body
+                used += len(body)
+    return {"node": name, "policies": statements, "functions": functions,
+            "rescueSignatures": sorted(set(rescue))[:40]}
+
+
 def _index_chain_end(text: str, pos: int) -> int:
     """Offset just past the balanced ``[..][..]`` index chain at *pos*, else -1.
 
@@ -443,7 +483,7 @@ def _emit(result: ValueFlowCompleteness, output_dir: Path | None) -> dict:
     if output_dir is not None:
         out = output_dir / "value-flow-completeness.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+        write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
 
 
@@ -524,6 +564,20 @@ def run_value_flow_completeness(
     known_nodes = {n.lower() for _, _, names in candidates for n in names}
 
     suppress = _intentional_sink_nodes(expected_policies, known_nodes)
+    # A keyword-marked sink is suppressed only when the typed model agrees above
+    # a high bar: a wrong "intentional" hides a real stuck-value finding
+    # (#1979), so the threshold is asymmetric. Off without the key. (#3875)
+    sink_jev: dict[str, dict] = {}
+    from audit_core import jev
+
+    if suppress and jev.enabled():
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        names = {n.lower(): n for _, _, ns in candidates for n in ns}
+        suppress, sink_jev = jev_p1.confirm_intentional_sinks(
+            {low: _sink_state(names.get(low, low), expected_policies, sources)
+             for low in sorted(suppress)},
+            output_dir=output_dir)
 
     findings: list[NegativeSpaceFinding] = []
     suppressed: list[NegativeSpaceFinding] = []
@@ -548,8 +602,7 @@ def run_value_flow_completeness(
     # mechanism gap?" decision moves into logic/rules/negative_space.dl — the same
     # refactor-behind-the-tests migration the p3 detectors use. The rule is the
     # single source of truth for sink-no-drain / lock-never-cleared /
-    # write-only-mapping, so value_flow_completeness and the negative_space_rules
-    # pilot can no longer drift.
+    # write-only-mapping.
     engine = Datalog().add_rules(load_ruleset("negative_space"))
 
     # ── template 1 facts: sink-no-drain (cross-contract inflow/outflow accounting)
@@ -567,8 +620,8 @@ def run_value_flow_completeness(
     parsed = [(path, text, _func_bodies(text)) for path, text in sources]
 
     sink_records: list[tuple[str, str, str, int, list[str]]] = []
-    for path, text, names in candidates:
-        for name in names:
+    for path, text, cand_names in candidates:
+        for name in cand_names:
             key = f"{path}::{name}"
             if key in seen_keys:
                 continue
@@ -686,6 +739,8 @@ def run_value_flow_completeness(
                 f"recoverability."
             ),
         )
+        if name.lower() in sink_jev:
+            nsf.jev = sink_jev[name.lower()]
         if supp:
             nsf.intentSuppressed = True
             nsf.rationale = (

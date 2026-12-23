@@ -42,6 +42,7 @@ class CorrelationDecision:
     detector: str = ""
     file: str = ""
     why: list[str] = field(default_factory=list)
+    line: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +60,14 @@ def _finding_field(f: dict, *names: str) -> str:
         if isinstance(v, list) and v and isinstance(v[0], str):
             return v[0]
     return ""
+
+
+def _finding_line(f: dict) -> int:
+    """The finding's ``line`` as an int, 0 when absent or unparseable."""
+    try:
+        return int(str(f.get("line", 0) or 0).strip())
+    except (TypeError, ValueError):
+        return 0
 
 
 def _finding_files(f: dict) -> list[str]:
@@ -161,6 +170,7 @@ def correlate(
     *,
     review_lane_files: set[str] | None = None,
     risk_cluster_files: set[str] | None = None,
+    tp_states: dict[int, str] | None = None,
 ) -> CorrelationResult:
     """Correlate findings against the threat model, declaratively.
 
@@ -169,6 +179,11 @@ def correlate(
     ``Vault`` contract or ``Vault.withdraw`` entry point), mirroring the
     imperative path's stem-based matching but done as a fact-normalisation step
     so the join logic stays clean.
+
+    *tp_states* maps a finding's index to its recorded true-positive answer
+    (``yes`` / ``no`` / ``unknown``, row 3.8). A ``no`` becomes a
+    ``tp_rejected`` fact, which the ruleset requires to be absent before an
+    in-threat-scope promotion. Without it nothing changes. (#3822)
     """
     if threat_model is not None and review_lane_files is None and risk_cluster_files is None:
         review_lane_files, risk_cluster_files = threat_scope_files(threat_model)
@@ -193,8 +208,17 @@ def correlate(
         # Use the normalised stem as the join key; keep the first full file for
         # reporting.
         file_key = _join_key(files[0]) if files else ""
-        meta[fid] = {"detector": detector, "file": files[0] if files else ""}
+        # The line travels with the decision: the triage join is keyed on
+        # (detector, file, line), and a decision without one matched only a
+        # row at line 0. (#3900)
+        meta[fid] = {
+            "detector": detector,
+            "file": files[0] if files else "",
+            "line": _finding_line(f),
+        }
         engine.add_fact("finding", (fid, file_key, detector))
+        if tp_states and tp_states.get(i) == "no":
+            engine.add_fact("tp_rejected", (fid,))
 
     model = engine.run(provenance=True)
 
@@ -207,7 +231,8 @@ def correlate(
             m = meta.get(fid_s, {})
             out.append(CorrelationDecision(
                 id=fid_s, decision=label,
-                detector=m.get("detector", ""), file=m.get("file", ""), why=why))
+                detector=m.get("detector", ""), file=m.get("file", ""), why=why,
+                line=m.get("line", 0)))
         return out
 
     return CorrelationResult(
@@ -235,9 +260,40 @@ def _flatten_findings(static_analysis: dict | None) -> list[dict]:
     return flat
 
 
+def _typed_tp_states(findings: list[dict], triage: dict | None) -> dict[int, dict]:
+    """``finding index -> recorded true-positive answer`` from triage.json. (#3822)
+
+    The answer is row 3.8's, recorded on the triage row; this asks nothing.
+    Joined on ``(detector, file, line)``, the key ``apply_correlation`` uses.
+    """
+    from audit_core import jev
+    from audit_core.jev_questions import true_positive_record
+
+    if not triage or not jev.enabled():
+        return {}
+    index: dict[tuple[str, str, int], dict] = {}
+    for bucket in ("confirmedLeads", "suspicious", "dismissed"):
+        for row in triage.get(bucket) or []:
+            if isinstance(row, dict):
+                rec = true_positive_record(row)
+                if rec is not None:
+                    index.setdefault((str(row.get("detector") or ""), str(row.get("file") or ""),
+                                      _finding_line(row)), rec)
+    out: dict[int, dict] = {}
+    for i, f in enumerate(findings):
+        files = _finding_files(f)
+        key = (_finding_field(f, "detector", "check", "rule"), files[0] if files else "",
+               _finding_line(f))
+        if key in index:
+            out[i] = index[key]
+    return out
+
+
 def run_correlation(
     static_analysis: dict | None,
     threat_model: dict | None = None,
+    *,
+    triage: dict | None = None,
 ) -> Correlation:
     """Phase 3 — correlate static-analysis findings against the threat model.
 
@@ -250,11 +306,29 @@ def run_correlation(
     findings = _flatten_findings(static_analysis)
     res = correlate(findings, threat_model or None)
 
+    # The true-positive answer (row 3.8), when triage recorded one, is a
+    # per-finding fact the ruleset joins with the file-level condition. The
+    # file-level verdict is kept beside each entry as heuristicValue. (#3822)
+    records = _typed_tp_states(findings, triage)
+    jev_of: dict[str, dict] = {}
+    if records:
+        from audit_core.jev_questions import recorded_noul_state
+
+        heuristic = {d.id: d.decision for d in
+                     (*res.promoted, *res.needsReview, *res.blocked)}
+        states = {i: recorded_noul_state(r) for i, r in records.items()}
+        res = correlate(findings, threat_model or None, tp_states=states)
+        for i, rec in records.items():
+            fid = _finding_field(findings[i], "id", "findingId", "check") or f"F{i}"
+            jev_of[fid] = {"truePositive": {**rec, "state": states[i],
+                                            "heuristicValue": heuristic.get(fid, "")}}
+
     def _entries(decs: list[CorrelationDecision]) -> list[CorrelationEntry]:
         return [
             CorrelationEntry(
                 id=d.id, decision=d.decision, detector=d.detector,
-                file=d.file, why=list(d.why),
+                file=d.file, line=d.line, why=list(d.why),
+                jev=jev_of.get(d.id, {}),
             )
             for d in decs
         ]

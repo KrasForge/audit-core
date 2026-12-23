@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from collections.abc import Callable
 from datetime import UTC
 from pathlib import Path
 from typing import Any
 
+from audit_core.artifact_io import write_text
+from audit_core.artifact_redaction import learn_target
 from audit_core.config import CONFIG_NAME, load_config
 from audit_core.config import output_dir as _config_output_dir
 from audit_core.output_location import (
@@ -19,6 +22,10 @@ from audit_core.output_location import (
 )
 from audit_core.phase_closure import SPECIALIST_STATES as _SPECIALIST_STATES
 from audit_core.phase_inputs import INCOMPLETE_KEY, load_phase_artifacts
+from audit_core.prerequisites import (
+    MissingPrerequisiteArtifactError,
+    require_apply_input,
+)
 from audit_core.render import render as _render_md
 from audit_core.tool_defects import RERUN_STATES as _TOOL_DEFECT_RERUNS
 from audit_core.tool_defects import VERDICTS as _TOOL_DEFECT_VERDICTS
@@ -303,13 +310,13 @@ def _emit(
     # because three separate modules made that mistake independently. (#3521)
     data = stamp_scope_violations(data, scope_beside(path))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2))
+    write_text(path, json.dumps(data, indent=2))
     if not quiet:
         print(json.dumps(data, indent=2))
     if markdown:
         md = _render_md(path.name, data)
         if md:
-            path.with_suffix(".md").write_text(md + "\n")
+            write_text(path.with_suffix(".md"), md + "\n")
 
 
 def _today_iso() -> str:
@@ -498,7 +505,9 @@ def _canonical_command(args: argparse.Namespace) -> str:
     return str(getattr(args, "command", "") or "")
 
 
-def _record_phase_run(args: argparse.Namespace, output_dir: Path | None) -> None:
+def _record_phase_run(
+    args: argparse.Namespace, output_dir: Path | None, seconds: float | None = None,
+) -> None:
     """Record the completed command in the phase ledger.
 
     Called only after the handler returns normally: a command that exits
@@ -542,13 +551,34 @@ def _record_phase_run(args: argparse.Namespace, output_dir: Path | None) -> None
         status = "degraded"
     try:
         record_run(output_dir, key, via="cli", status=status,
-                   undecided=undecided)
+                   undecided=undecided, seconds=seconds)
     except OSError:
         pass
 
 
+#: Kept literal so building the parser imports nothing; a test pins it to MODES.
+_ENGAGEMENT_MODES = ("formal", "bounty", "pr-diff")
+
+
+def _cmd_engagement_mode(args: argparse.Namespace) -> None:
+    from audit_core.phase_closure import engagement_mode, set_engagement_mode
+
+    output_dir = _gate_output_dir(args)
+    if output_dir is None:
+        sys.exit("error: cannot resolve the audit output directory")
+    if not args.mode:
+        print(json.dumps(engagement_mode(output_dir), indent=2))
+        return
+    try:
+        result = set_engagement_mode(
+            output_dir, args.mode, base=args.base, head=args.head, via="cli")
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_phase_status(args: argparse.Namespace) -> None:
-    from audit_core.phase_closure import closure, gate_enabled
+    from audit_core.phase_closure import closure, engagement_mode, gate_enabled
 
     output_dir = _gate_output_dir(args)
     if output_dir is None:
@@ -560,6 +590,7 @@ def _cmd_phase_status(args: argparse.Namespace) -> None:
             sys.exit(f"error: unknown phase: {args.phase}")
     print(json.dumps({
         "gateEnabled": gate_enabled(),
+        "mode": engagement_mode(output_dir)["name"],
         "ledger": str(output_dir / "phase-ledger.json"),
         "phases": reports,
     }, indent=2))
@@ -846,10 +877,11 @@ def _cmd_run(args: argparse.Namespace) -> None:
         repo, output_dir,
         frm=args.from_phase, to=args.to_phase, only=args.only_phase,
         skip_tools=args.skip_tools, keep_going=args.keep_going,
+        mode=args.mode, base=args.base,
     )
     finished_at = datetime.now(UTC).replace(microsecond=0).isoformat()
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "run-summary.json").write_text(json.dumps(summary, indent=2))
+    write_text(output_dir / "run-summary.json", json.dumps(summary, indent=2))
     # Reproducible-run manifest: version, target commit, tool availability,
     # per-phase artefact presence (#1299).
     config = load_config(repo, getattr(args, "config_path", None))
@@ -925,14 +957,14 @@ def _write_etherscan_source(data: dict, src_dir: Path) -> list[str]:
                 continue
             dest = src_dir / path_key
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(content, encoding="utf-8")
+            write_text(dest, content, encoding="utf-8")
             written.append(str(Path("src") / path_key))
     else:
         safe_name = contract_name.replace("/", "_").strip() or "Contract"
         if not safe_name.endswith(".sol"):
             safe_name += ".sol"
         dest = src_dir / safe_name
-        dest.write_text(source_code, encoding="utf-8")
+        write_text(dest, source_code, encoding="utf-8")
         written.append(str(Path("src") / safe_name))
 
     return written
@@ -1004,7 +1036,7 @@ def _cmd_init_address(args: argparse.Namespace) -> None:
                     content = f.get("content", "")
                     if name.endswith(".sol") and content:
                         dest = src_dir / name
-                        dest.write_text(content, encoding="utf-8")
+                        write_text(dest, content, encoding="utf-8")
                         sources_written.append(str(Path("src") / name))
                 if sources_written:
                     source_from = "sourcify"
@@ -1041,7 +1073,7 @@ def _cmd_init_address(args: argparse.Namespace) -> None:
     audit_out = default_output_dir(output_dir)
     scope_path = audit_out / "p0_scoping" / "scope.json"
     scope_path.parent.mkdir(parents=True, exist_ok=True)
-    scope_path.write_text(json.dumps(scope, indent=2))
+    write_text(scope_path, json.dumps(scope, indent=2))
 
     print(json.dumps(scope, indent=2))
 
@@ -1431,10 +1463,10 @@ def _cmd_skeleton(args: argparse.Namespace) -> None:
     data = run_skeleton(repo, scope=scope or None)
     sk_path = output_dir / "p1_fingerprinting" / "skeleton.json"
     sk_path.parent.mkdir(parents=True, exist_ok=True)
-    sk_path.write_text(json.dumps(data, indent=2))
+    write_text(sk_path, json.dumps(data, indent=2))
     md = _render_md("skeleton.json", data)
     if md:
-        sk_path.with_suffix(".md").write_text(md + "\n")
+        write_text(sk_path.with_suffix(".md"), md + "\n")
     # Print a compact summary (not the full skeleton) + where to read it.
     print(json.dumps(
         {"totals": data["totals"], "skeleton": str(sk_path.with_suffix(".md"))},
@@ -1691,7 +1723,8 @@ def _cmd_fork_delta(args: argparse.Namespace) -> None:
     ) or {}
     artefact = run_fork_delta(
         sources, boost, engagement_date=_engagement_date(scope),
-        docs=gather_provenance_docs(repo))
+        docs=gather_provenance_docs(repo),
+        output_dir=output_dir / "p1_fingerprinting")
 
     out_path = output_dir / "p1_fingerprinting" / "fork-delta.json"
     _emit(out_path, artefact, markdown=getattr(args, "markdown", False))
@@ -1733,7 +1766,13 @@ def _load_findings(path: Path) -> list[dict]:
 def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
     from audit_core.gitdiff import UnresolvableRef, changed_files
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.reaudit_delta import run_reaudit_delta
+    from audit_core.reaudit_delta import (
+        behaviour_delta,
+        reaudit_jev_inputs,
+        run_reaudit_delta,
+        scope_in_scope,
+    )
+    from audit_core.reaudit_trigger import attach_trigger
 
     repo = args.repo.resolve()
     if not repo.is_dir():
@@ -1751,18 +1790,17 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
     current_findings = _load_findings(current_src)
 
     changed: list[str] = []
+    all_changed: list[str] = []
     sources: dict[str, str] | None = None
     since = getattr(args, "since", None)
     if since:
         # A bad ref is an error, not "nothing changed": the delta would
         # otherwise report a clean re-audit over an empty diff. (#2904)
         try:
-            changed = [
-                p for p in changed_files(repo, since, getattr(args, "until", None))
-                if p.endswith(".sol")
-            ]
+            all_changed = changed_files(repo, since, getattr(args, "until", None))
         except UnresolvableRef as exc:
             sys.exit(f"error: --since {exc}")
+        changed = [p for p in all_changed if p.endswith(".sol")]
         sources = dict(gather_sources(repo))
 
     artefact = run_reaudit_delta(
@@ -1771,7 +1809,14 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
         baseline_ref=since or str(getattr(args, "baseline", "") or ""),
         changed_files=changed,
         sources=sources,
+        # Without the engagement's scope no change is provably a no-op. (#3909)
+        in_scope=scope_in_scope(
+            _read_json_or_none(output_dir / "p0_scoping" / "scope.json")),
+        **reaudit_jev_inputs(repo, output_dir, since, getattr(args, "until", None), changed),
     )
+    artefact.update(behaviour_delta(
+        repo, since, Path(args.baseline).resolve(), output_dir, sources))
+    attach_trigger(artefact, repo, since, getattr(args, "until", None), all_changed)
 
     out_path = output_dir / "p10_monitoring" / "reaudit-delta.json"
     _emit(out_path, artefact, markdown=getattr(args, "markdown", False))
@@ -1780,6 +1825,7 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
 def _cmd_dependency_scan(args: argparse.Namespace) -> None:
     from dataclasses import asdict
 
+    from audit_core.models import _strip_empty_jev
     from audit_core.phases.p1_fingerprinting.dependency_scan import (
         run_dependency_scan,
     )
@@ -1831,7 +1877,7 @@ def _cmd_dependency_scan(args: argparse.Namespace) -> None:
             fp_data = json.loads(fp_path.read_text())
         except (json.JSONDecodeError, OSError):
             pass
-    fp_data["dependencies"] = [asdict(d) for d in deps]
+    fp_data["dependencies"] = [_strip_empty_jev(asdict(d)) for d in deps]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
@@ -1839,6 +1885,7 @@ def _cmd_dependency_scan(args: argparse.Namespace) -> None:
 def _cmd_test_scan(args: argparse.Namespace) -> None:
     from dataclasses import asdict
 
+    from audit_core.models import _strip_empty_jev
     from audit_core.phases.p1_fingerprinting.test_scan import run_test_scan
 
     repo = args.repo.resolve()
@@ -1888,7 +1935,7 @@ def _cmd_test_scan(args: argparse.Namespace) -> None:
             fp_data = json.loads(fp_path.read_text())
         except (json.JSONDecodeError, OSError):
             pass
-    fp_data["testScan"] = asdict(ts)
+    fp_data["testScan"] = _strip_empty_jev(asdict(ts))
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
@@ -3052,6 +3099,8 @@ def _cmd_review_allocation(args: argparse.Namespace) -> None:
         triage=triage or None,
         expected_policies=expected_policies or None,
         fingerprint=fingerprint or None,
+        repo=repo,
+        jev_output_dir=output_dir,
     )
     _emit(tm_dir / "review-allocation.json",
           _stamped("review_allocation", output_dir, result.to_dict()),
@@ -3181,7 +3230,10 @@ def _cmd_threat_tooling(args: argparse.Namespace) -> None:
 
 def _cmd_checklist(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.phases.p2_threat_modeling.findings_corpus import build_checklist
+    from audit_core.phases.p2_threat_modeling.findings_corpus import (
+        build_checklist,
+        jev_rank_checklist,
+    )
 
     repo: Path = args.repo.resolve()
     if not repo.is_dir():
@@ -3196,6 +3248,7 @@ def _cmd_checklist(args: argparse.Namespace) -> None:
         "fingerprint.json",
     )
     data = build_checklist(fingerprint, gather_sources(repo))
+    data = jev_rank_checklist(data, fingerprint, repo, output_dir)
     out_path = output_dir / "p2_threat_modeling" / "checklist.json"
     _emit(out_path, data, markdown=getattr(args, "markdown", False))
 
@@ -3810,7 +3863,7 @@ def _cmd_assumption_liveness(args: argparse.Namespace) -> None:
                                  tm_dir / "expected-policies.json") if p.is_file()
             ],
         )
-    result = analyze_assumption_liveness(inp, output_dir=tm_dir)
+    result = analyze_assumption_liveness(inp, output_dir=tm_dir, repo=repo)
     _check_strict(args, result.validationErrors)
 
     out_path = tm_dir / "assumption-liveness.json"
@@ -4170,11 +4223,11 @@ def _cmd_triage_output(args: argparse.Namespace) -> None:
     # `triage.json` is written FIRST and the synthesis is best-effort after it:
     # the queue is the artifact p4 cannot proceed without, and a synthesis that
     # raises on an odd upstream must not take it down. (#3482)
-    _run_phase3_synthesis(output_dir, result.to_dict(), stamp)
+    _run_phase3_synthesis(output_dir, result.to_dict(), stamp, repo=repo)
 
 
 def _run_phase3_synthesis(
-    output_dir: Path, triage: dict, stamp: dict,
+    output_dir: Path, triage: dict, stamp: dict, *, repo: Path | None = None,
 ) -> None:
     """Write ``phase3-synthesis.json`` beside ``triage.json``. (#3482)
 
@@ -4207,6 +4260,7 @@ def _run_phase3_synthesis(
         _read_json_or_none(p1 / "value-flow.json") or {},
         graph_analysis=_read_json_or_none(p1 / "graph-analysis.json"),
         output_dir=p3,
+        repo=repo,
     )
     if INCOMPLETE_KEY in stamp:
         synthesis[INCOMPLETE_KEY] = stamp[INCOMPLETE_KEY]
@@ -4245,6 +4299,7 @@ def _cmd_fp_classification(args: argparse.Namespace) -> None:
         triage, fingerprint, actors,
         threat_model=threat_model,
         output_dir=triage_dir,
+        repo=repo,
     )
 
     triage_path = triage_dir / "triage.json"
@@ -4343,7 +4398,7 @@ def _cmd_triage_workflow(args: argparse.Namespace) -> None:
     )
     result = run_triage_workflow(
         static_analysis, threat_model, fingerprint, attack_surface,
-        output_dir=triage_dir, scope=scope,
+        output_dir=triage_dir, scope=scope, repo=repo,
     )
 
     triage_path = triage_dir / "triage.json"
@@ -4369,7 +4424,12 @@ def _cmd_correlate(args: argparse.Namespace) -> None:
         args.threat_model, output_dir / "p2_threat_modeling" / "threat-model.json",
         None, "threat-model.json",
     )
-    result = run_correlation(static_analysis or None, threat_model or None)
+    # The triage rows carry the true-positive answer (row 3.8) the ruleset
+    # reads as a per-finding fact; absent, or with the model off, nothing
+    # changes. (#3822)
+    triage_rows = _load_json(None, triage_dir / "triage.json", None, "triage.json")
+    result = run_correlation(static_analysis or None, threat_model or None,
+                             triage=triage_rows or None)
     _emit(triage_dir / "correlation.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
@@ -4698,7 +4758,20 @@ def _cmd_process_defect_scan(args: argparse.Namespace) -> None:
     )
 
 
+def _cmd_attribution(args: argparse.Namespace) -> None:
+    from audit_core.attribution import run_attribution
+
+    roots = [p.expanduser().resolve() for p in args.runs]
+    for root in roots:
+        if not root.is_dir():
+            sys.exit(f"error: {root} is not a directory")
+    out = args.output_dir.resolve() if args.output_dir else roots[0]
+    _emit(out / "attribution.json", run_attribution(roots),
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_scan_all(args: argparse.Namespace) -> None:
+    from audit_core.phase_closure import record_pass_seconds
     from audit_core.phases.p3_automated_triage._sa_merge import scope_beside
     from audit_core.phases.p3_automated_triage.scan_all import (
         fold_into_static_analysis,
@@ -4717,8 +4790,10 @@ def _cmd_scan_all(args: argparse.Namespace) -> None:
     # detectors used to be handed the whole `contracts/` tree, so they scanned
     # the contracts scope.json excludes and `_emit`'s post-filter -- the last
     # line of defence -- could not see them either. (#3723)
+    seconds: dict[str, float] = {}
     _emit(sa_path, fold_into_static_analysis(
-        existing, scan_repo(repo, scope_beside(sa_path)), repo))
+        existing, scan_repo(repo, scope_beside(sa_path), seconds=seconds), repo))
+    record_pass_seconds(output_dir, seconds)
 
 
 def _cmd_detector_benchmark(args: argparse.Namespace) -> None:
@@ -4732,7 +4807,7 @@ def _cmd_detector_benchmark(args: argparse.Namespace) -> None:
     if args.output_dir:
         out = args.output_dir.resolve() / "detector-benchmark.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2))
+        write_text(out, json.dumps(result.to_dict(), indent=2))
         print(f"\nwrote {out}")
 
 
@@ -5076,6 +5151,7 @@ def _cmd_derive_invariants(args: argparse.Namespace) -> None:
         writes_by_function=writes,
         sample_provenance=supply.to_dict(),
         changed_surface=changed,
+        output_dir=p5_dir,
     )
     _emit(p5_dir / "invariant-derivation.json",
           _stamped("derive_invariants", output_dir, result.to_dict()),
@@ -5273,9 +5349,88 @@ def _cmd_bugbench(args: argparse.Namespace) -> None:
         wanted = {t.strip() for t in args.targets.split(",") if t.strip()}
         runs = {k: v for k, v in runs.items() if k in wanted}
     out_dir = args.output_dir.resolve() if args.output_dir else runs_root
-    result = run_bugbench(gt, runs)
+    thresholds = tuple(
+        float(t) for t in (args.thresholds or "0.3,0.5,0.7").split(",") if t.strip()
+    )
+    result = run_bugbench(gt, runs, probability_field=args.probability_field or None,
+                          thresholds=thresholds)
     _emit(out_dir / "bugbench.json", result,
           markdown=getattr(args, "markdown", False))
+
+
+def _cmd_runner_doctor(args: argparse.Namespace) -> None:
+    from audit_core.runner_doctor import format_report, run_runner_doctor
+
+    result = run_runner_doctor(offline=not args.online)
+    print(json.dumps(result, indent=2) if getattr(args, "json", False) else format_report(result))
+    if not result["ok"]:
+        sys.exit(1)
+
+
+def _cmd_reviewer_cards(args: argparse.Namespace) -> None:
+    from audit_core.reviewer_cards import ARTIFACT, run_reviewer_cards
+
+    repo = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    out = args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
+    try:
+        result = run_reviewer_cards(out, engagement=args.engagement or repo.name)
+    except (OSError, ValueError) as exc:
+        sys.exit(f"error: {exc}")
+    _emit(out / ARTIFACT, result, markdown=False)
+
+
+def _cmd_token_usage(args: argparse.Namespace) -> None:
+    from audit_core.token_usage import ARTIFACT, run_token_usage
+
+    missing = [str(p) for p in args.transcripts if not p.exists()]
+    if missing:
+        sys.exit(f"error: no such transcript: {', '.join(missing)}")
+    prices = None
+    if args.prices:
+        prices = _read_json_or_none(args.prices)
+        if not isinstance(prices, dict):
+            sys.exit(f"error: {args.prices} is not a JSON object of prices per model")
+    result = run_token_usage([p.resolve() for p in args.transcripts],
+                             since=args.since, until=args.until, prices=prices)
+    _emit(args.output_dir.resolve() / ARTIFACT, result, markdown=False)
+
+
+def _cmd_release_benchmark(args: argparse.Namespace) -> None:
+    from audit_core.artifact_io import atomic_write_text
+    from audit_core.release_benchmark import (
+        format_result,
+        load_history,
+        record,
+        run_release_benchmark,
+    )
+
+    for folder in (args.ground_truth, args.runs):
+        if not folder.is_dir():
+            sys.exit(f"error: {folder} is not a directory")
+    try:
+        history = load_history(args.history) if args.history else []
+    except (OSError, ValueError) as exc:
+        sys.exit(f"error: {exc}")
+    result = run_release_benchmark(
+        args.ground_truth.resolve(),
+        {p.name: p for p in sorted(args.runs.resolve().iterdir()) if p.is_dir()},
+        release=args.release, surface=args.surface, history=history)
+    out_dir = (args.output_dir or args.runs).resolve()
+    _emit(out_dir / "release-benchmark.json", result, markdown=False)
+    if args.summary:
+        with args.summary.open("a", encoding="utf-8") as f:
+            f.write(format_result(result))
+    if result.get("skippedReason"):
+        sys.exit(f"error: {result['skippedReason']}")
+    if args.record:
+        if not args.history:
+            sys.exit("error: --record needs --history")
+        atomic_write_text(args.history, json.dumps(record(history, result), indent=1) + "\n")
+    if args.check and result["comparison"]["status"] in ("regressed", "not-comparable"):
+        sys.exit(f"error: benchmark {result['comparison']['status']} against "
+                 f"{result['comparison']['against']}")
 
 
 def _cmd_metamorphic(args: argparse.Namespace) -> None:
@@ -5746,6 +5901,7 @@ def _cmd_invariant_kill_rate(args: argparse.Namespace) -> None:
             else DEFAULT_MAX_MUTANTS
         ),
         skip_tools=args.skip_tools,
+        output_dir=p5_dir,
     )
     _emit(p5_dir / "invariant-kill-rate.json",
           _stamped("invariant_kill_rate", output_dir, result.to_dict(),
@@ -5910,12 +6066,17 @@ def _cmd_test_results(args: argparse.Namespace) -> None:
     # own summaries onto this same file, and this tool is the natural last call
     # in the phase, so writing its dict wholesale dropped whatever they had
     # already computed. (#3425)
+    from audit_core.dyn_dedupe import same_observation_hints
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
         preserve_sibling_summaries,
     )
 
+    # Merge hints go on the document as written, so the indexes they name are
+    # the indexes a reader sees. A no-op without TYPESAFE_API_KEY. (#3767)
     _emit(tr_path,
-          preserve_sibling_summaries(_read_json_or_none(tr_path), result.to_dict()),
+          same_observation_hints(
+              preserve_sibling_summaries(_read_json_or_none(tr_path), result.to_dict()),
+              output_dir=p5_dir),
           markdown=getattr(args, "markdown", False))
 
 
@@ -6041,6 +6202,10 @@ def _cmd_exploit_validation(args: argparse.Namespace) -> None:
         output_dir=p6_dir,
         skip_tools=args.skip_tools,
         review_candidates=review_candidates,
+        actors=_load_json(None, output_dir / "p1_fingerprinting" / "actors.json",
+                          None, "actors.json"),
+        economics=_load_json(None, p6_dir / "economic-modeling.json",
+                             None, "economic-modeling.json"),
     )
 
     ev_path = p6_dir / "exploit-validation.json"
@@ -6123,6 +6288,7 @@ def _cmd_exploit_chains(args: argparse.Namespace) -> None:
         # atom is a word out of auditor prose. (#3693)
         repo=repo,
         scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"),
+        skip_tools=getattr(args, "skip_tools", False),
     )
 
     out_path = p6_dir / "exploit-chains.json"
@@ -6150,7 +6316,14 @@ def _cmd_optimal_exploit_chains(args: argparse.Namespace) -> None:
     result = run_optimal_exploit_chains(
         validated or None, candidates=candidates or None, max_steps=args.max_steps,
         # Typed atoms come from the target's own identifiers (#3694, #3697).
-        repo=repo, scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"))
+        repo=repo, scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"),
+        # The output dir used to be left out here, so this lane could neither
+        # reuse p3's slither capture nor resolve a PoC that lives under it --
+        # every hop it tried to execute was blocked on "no readable PoC" while
+        # the heuristic lane, given the same tree, could read them. (#3694,
+        # #3696)
+        output_dir=output_dir,
+        skip_tools=getattr(args, "skip_tools", False))
     _emit(p6_dir / "optimal-exploit-chains.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
@@ -6178,7 +6351,8 @@ def _cmd_exploit_frontier(args: argparse.Namespace) -> None:
         "validated-findings.json",
     )
     result = run_exploit_frontier(
-        chains or None, ledger or None, validated or None)
+        chains or None, ledger or None, validated or None,
+        audit_dir=output_dir)
     # p7: #3546 moved the tool to where ranking belongs and its output
     # directory stayed in p6. Its INPUTS stay p6 by design -- p7 ranks what p6
     # measured. (#3548)
@@ -6311,7 +6485,7 @@ def _cmd_known_exploits(args: argparse.Namespace) -> None:
     result = run_known_exploit_matching(
         triage or {}, attack_surface or {}, composability=composability or None,
         value_flow=value_flow or None, graph_analysis_data=graph_analysis or None,
-        output_dir=p3_dir,
+        output_dir=p3_dir, repo=repo,
     )
     _emit(p3_dir / "known-exploit-matches.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
@@ -6355,6 +6529,7 @@ def _cmd_economic_modeling(args: argparse.Namespace) -> None:
         threat_model or {},
         scope or {},
         output_dir=p6_dir,
+        attacker_capital=args.attacker_capital,
     )
 
     out_path = p6_dir / "economic-modeling.json"
@@ -6439,7 +6614,7 @@ def _cmd_author_fields_prepare(args: argparse.Namespace) -> None:
         None, "test-results.json",
     )
     result = prepare_author_field_tasks(
-        validated or {}, test_results or None, output_dir=p6_dir,
+        validated or {}, test_results or None, output_dir=p6_dir, repo=repo,
     )
     _emit(p6_dir / "author-field-tasks.json", result,
           markdown=getattr(args, "markdown", False))
@@ -6456,10 +6631,8 @@ def _cmd_author_fields_apply(args: argparse.Namespace) -> None:
     )
     p6_dir = output_dir / "p6_exploit_development"
 
-    validated = _load_json(
-        args.validated_findings, p6_dir / "validated-findings.json",
-        None, "validated-findings.json",
-    )
+    validated = require_apply_input(
+        "apply_author_field_proposals", output_dir, args.validated_findings)
     proposals = _load_required_json(args.proposals, "author-field proposals")
     result = apply_author_field_proposals(
         validated or {}, proposals or [],
@@ -6497,6 +6670,10 @@ def _cmd_finding_proposals_prepare(args: argparse.Namespace) -> None:
     result = prepare_finding_proposal_tasks(
         review_prep or {}, review_workspace or {},
         max_tasks=args.max_tasks, output_dir=p4_dir, scope=scope,
+        # Read only by the typed pre-score, which is off without a key. (#3916)
+        repo=repo,
+        threat_model=_read_json_or_none(
+            output_dir / "p2_threat_modeling" / "threat-model.json"),
     )
     _emit(p4_dir / "finding-proposal-tasks.json", result,
           markdown=getattr(args, "markdown", False))
@@ -6518,8 +6695,10 @@ def _cmd_finding_proposals_apply(args: argparse.Namespace) -> None:
     # artefact. Fail loudly on a missing/unreadable file and hand the decoded
     # payload to the phase's own normaliser, which accepts the list, the
     # {"proposals": [...]} wrapper and a single bare proposal. (#2369)
+    require_apply_input("apply_finding_proposals", output_dir)
     proposals = _load_required_json(args.proposals, "finding proposals")
-    result = apply_finding_proposals(proposals, output_dir=p4_dir)
+    # *repo* feeds only the typed "same bug?" dedup, off without a key. (#3918)
+    result = apply_finding_proposals(proposals, output_dir=p4_dir, repo=repo)
     _emit(p4_dir / "finding-proposals-applied.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -6543,7 +6722,7 @@ def _cmd_invariant_expressions_prepare(args: argparse.Namespace) -> None:
     target = args.target_type or str(fingerprint.get("primaryContract") or "")
     result = prepare_invariant_expression_tasks(
         invariants or {}, public_members=list(public_members(repo, target)),
-        output_dir=p2_dir,
+        output_dir=p2_dir, repo=repo,
     )
     _emit(p2_dir / "invariant-expression-tasks.json", result,
           markdown=getattr(args, "markdown", False))
@@ -6559,9 +6738,9 @@ def _cmd_invariant_expressions_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p2_dir = output_dir / "p2_threat_modeling"
+    invariants = require_apply_input(
+        "apply_invariant_expressions", output_dir, args.invariants)
     _gate_phase("invariant_expressions_apply", output_dir, args)
-    invariants = _load_json(args.invariants, p2_dir / "invariants.json", None,
-                            "invariants.json")
     proposals = _load_required_json(args.proposals, "invariant expressions")
     result = apply_invariant_expressions(
         invariants or {}, proposals or [],
@@ -6592,6 +6771,8 @@ def _cmd_untested_invariant_expressions_prepare(args: argparse.Namespace) -> Non
     result = prepare_untested_invariant_expression_tasks(
         untested or {}, public_members=list(public_members(repo, target)),
         output_dir=p4_dir,
+        # Read only by the typed 2.30 triage, off without a key. (#3919)
+        repo=repo,
     )
     _emit(p4_dir / TASKS_FILE, result,
           markdown=getattr(args, "markdown", False))
@@ -6608,11 +6789,47 @@ def _cmd_untested_invariant_expressions_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p4_dir = output_dir / "p4_manual_review"
+    require_apply_input("apply_untested_invariant_expressions", output_dir)
     proposals = _load_required_json(args.proposals, "invariant expressions")
     result = apply_untested_invariant_expressions(
         p4_dir, proposals or [],
         replace=bool(getattr(args, "replace", False)))
     _emit(p4_dir / APPLY_FILE, result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_invariant_repairs_prepare(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.invariant_repairs import (
+        TASKS_FILE,
+        prepare_invariant_repairs,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import public_members
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    suite = _load_json(None, p5_dir / "invariant-suite.json", None, "invariant-suite.json")
+    result = prepare_invariant_repairs(
+        p5_dir, public_members=public_members(repo, str(suite.get("targetType") or "")))
+    _emit(p5_dir / TASKS_FILE, result, markdown=getattr(args, "markdown", False))
+
+
+def _cmd_invariant_repairs_apply(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.invariant_repairs import (
+        APPLY_FILE,
+        apply_invariant_repairs,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
+    )
+    require_apply_input("apply_invariant_repairs", output_dir)
+    proposals = _load_required_json(args.proposals, "invariant repairs")
+    result = apply_invariant_repairs(output_dir, proposals or [])
+    _emit(output_dir / "p5_dynamic_analysis" / APPLY_FILE, result,
           markdown=getattr(args, "markdown", False))
 
 
@@ -6642,7 +6859,7 @@ def _cmd_severity_decisions_prepare(args: argparse.Namespace) -> None:
         or scope.get("platform") or "").strip().lower()
     result = prepare_severity_decision_tasks(
         sp or {}, sc or {}, triaged_findings=tf or None, platform=platform,
-        output_dir=p7_dir)
+        output_dir=p7_dir, repo=repo)
     _emit(p7_dir / "severity-decision-tasks.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -6657,9 +6874,9 @@ def _cmd_severity_decisions_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p7_dir = output_dir / "p7_severity_triage"
+    triaged = require_apply_input(
+        "apply_severity_decisions", output_dir, args.triaged_findings)
     _gate_phase("severity_decisions_apply", output_dir, args)
-    triaged = _load_json(args.triaged_findings, p7_dir / "triaged-findings.json",
-                         None, "triaged-findings.json")
     proposals = _load_required_json(args.proposals, "severity proposals")
     try:
         result = apply_severity_decisions(
@@ -6702,7 +6919,8 @@ def _cmd_refutations_prepare(args: argparse.Namespace) -> None:
                     p4_dir / "lane-convergence.json", None,
                     "lane-convergence.json")
     result = prepare_refutation_tasks(vf or {}, tf or {}, tr or {},
-                                      lane_convergence=lc, output_dir=p6_dir)
+                                      lane_convergence=lc, output_dir=p6_dir,
+                                      repo=repo)
     _emit(p6_dir / "refutation-tasks.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -6717,6 +6935,7 @@ def _cmd_refutations_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p6_dir = output_dir / "p6_exploit_development"
+    require_apply_input("apply_refutations", output_dir)
     proposals = _load_required_json(args.proposals, "refutation proposals")
     result = apply_refutation_verdicts(proposals or [], output_dir=p6_dir)
     _emit(p6_dir / "refutations.json", result,
@@ -6780,7 +6999,7 @@ def _cmd_report_writeups_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p8_dir = output_dir / "p8_reporting"
-    report = _load_json(args.report, p8_dir / "report.json", None, "report.json")
+    report = require_apply_input("apply_report_writeups", output_dir, args.report)
     proposals = _load_required_json(args.proposals, "report writeups")
     result = apply_report_writeups(
         report or {}, proposals or [], output_dir=p8_dir, repo=repo,
@@ -6840,6 +7059,7 @@ def _cmd_rootcause_verdicts_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p9_dir = output_dir / "p9_remediation"
+    require_apply_input("apply_rootcause_verdicts", output_dir)
     proposals = _load_required_json(args.proposals, "rootcause verdicts")
     result = apply_rootcause_verdicts(proposals or [], output_dir=p9_dir)
     _emit(p9_dir / "rootcause-verdicts.json", result,
@@ -6847,8 +7067,8 @@ def _cmd_rootcause_verdicts_apply(args: argparse.Namespace) -> None:
 
 
 def _cmd_pack_bridge(args: argparse.Namespace) -> None:
-    """Findings bridge — normalise a pack's findings.json into validated-findings.json."""
-    from audit_core.pack_bridge import bridge_findings
+    """Route a pack's findings.json into p4 findings and p6 candidates."""
+    from audit_core.pack_bridge import route_findings
 
     pack: str = args.pack
     program: Path = args.program.resolve()
@@ -6864,19 +7084,45 @@ def _cmd_pack_bridge(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
 
-    payload = bridge_findings(findings_json, pack=pack)
-
-    # p7 severity-prep reads validated-findings.json from the p6 output dir.
-    p6_dir = output_dir / "p6_exploit_development"
-    vf_path = p6_dir / "validated-findings.json"
-    vf_path.parent.mkdir(parents=True, exist_ok=True)
-    vf_path.write_text(json.dumps(payload, indent=2))
-
-    counts = payload.get("counts", {})
-    summary = ", ".join(f"{k}={counts.get(k, 0)}" for k in ("critical", "high", "medium", "low", "info"))
-    print(f"pack-bridge: {pack}, {payload['findingCount']} finding(s) [{summary}]")
+    payload = route_findings(
+        findings_json, pack=pack, output_dir=output_dir, program=program)
+    counts = payload["counts"]
+    summary = ", ".join(f"{k}={v}" for k, v in counts.items())
+    print(f"pack-bridge: {pack}, {payload['candidateCount']} candidate(s), "
+          f"{payload['findingCount']} validated [{summary}]")
     print(f"  read:  {findings_path}")
-    print(f"  wrote: {vf_path}")
+    print(f"  wrote: {output_dir / 'p4_manual_review' / 'findings.json'}")
+    print(f"  wrote: {output_dir / 'p6_exploit_development'}/"
+          f"{{exploit-candidates,validated-findings}}.json")
+
+
+def _cmd_pack_verify(args: argparse.Namespace) -> None:
+    """Execute one finding's PoC through its pack runner and record a receipt."""
+    from audit_core.pack_bridge import finding_by_id, route_findings
+    from audit_core.pack_receipt import run_poc
+
+    program: Path = args.program.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else default_output_dir(program)
+    )
+    findings_json = _load_json(
+        None, output_dir / args.pack / "findings.json", None,
+        f"{args.pack}/findings.json")
+    raw = finding_by_id(findings_json, args.pack, args.finding)
+    if raw is None:
+        sys.exit(f"pack-verify: no finding '{args.finding}' in {args.pack}/findings.json")
+    try:
+        result = run_poc(
+            args.pack, program, raw, finding_id=args.finding, test=args.test,
+            poc=args.poc, output_dir=output_dir, kind=args.runner,
+            timeout=args.timeout)
+    except ImportError as exc:
+        sys.exit(f"pack-verify: {exc}")
+    route_findings(
+        findings_json, pack=args.pack, output_dir=output_dir, program=program)
+    if not result["ok"]:
+        sys.exit(f"pack-verify: NOT PROVEN: {result['reason']}")
+    print(f"pack-verify: {args.finding} proven, receipt {result['receipt']}")
 
 
 def _cmd_severity_prep(args: argparse.Namespace) -> None:
@@ -7491,7 +7737,7 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
                 continue
             # full → report.html; other views → report.<view>.html
             suffix = ".html" if v == "full" else f".{v}.html"
-            rw_path.with_suffix(suffix).write_text(html)
+            write_text(rw_path.with_suffix(suffix), html)
 
 
 def _cmd_surface_sweep(args: argparse.Namespace) -> None:
@@ -7570,7 +7816,9 @@ def _cmd_review_prep(args: argparse.Namespace) -> None:
 
 
 def _cmd_async_composition(args: argparse.Namespace) -> None:
+    from audit_core.jev import enabled as jev_enabled
     from audit_core.phases.p4_manual_review.async_composition_review import (
+        ask_boundary_questions,
         run_async_composition_review,
     )
 
@@ -7588,7 +7836,15 @@ def _cmd_async_composition(args: argparse.Namespace) -> None:
     tm = _load_json(
         args.threat_model, p2 / "threat-model.json", None, "threat-model.json",
     )
-    result = run_async_composition_review(atk or None, threat_model=tm or None)
+    # With the typed model on, each boundary is classified from its handler
+    # code; off, this returns {} without reading a file. (#3904)
+    answers = ask_boundary_questions(
+        atk or None, repo=repo,
+        message_catalog=_load_json(
+            None, p2 / "message-catalog.json", None, "message-catalog.json"),
+        output_dir=p4) if jev_enabled() else {}
+    result = run_async_composition_review(
+        atk or None, threat_model=tm or None, jev_answers=answers)
 
     out_path = p4 / "async-composition.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -7612,7 +7868,7 @@ def _cmd_lifecycle_review(args: argparse.Namespace) -> None:
     sm = _read_json_or_none(
         output_dir / "p2_threat_modeling" / "state-machine-analysis.json",
     )
-    result = run_lifecycle_review(atk or None, sm)
+    result = run_lifecycle_review(atk or None, sm, repo=repo, output_dir=p4)
     out_path = p4 / "lifecycle-review.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, result, markdown=getattr(args, "markdown", False))
@@ -7638,6 +7894,7 @@ def _cmd_business_logic_review(args: argparse.Namespace) -> None:
     tm = _load_json(None, p2 / "threat-model.json", None, "threat-model.json")
     result = run_business_logic_review(
         inv or None, recon=recon or None, threat_model=tm or None, repo=repo,
+        output_dir=p4,
     )
     out_path = p4 / "business-logic-review.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -7845,7 +8102,7 @@ def _emit_persisted(path: Path, fallback: dict, *, markdown: bool = False) -> No
     if markdown:
         md = _render_md(path.name, data)
         if md:
-            path.with_suffix(".md").write_text(md + "\n")
+            write_text(path.with_suffix(".md"), md + "\n")
 
 
 def _shard_lane(p4: Path, args: argparse.Namespace) -> str:
@@ -7974,6 +8231,9 @@ def _cmd_promote_candidate(args: argparse.Namespace) -> None:
         attackPath=args.attack_path,
         readyForPoc=args.ready_for_poc,
         pocPath=getattr(args, "poc_path", None),
+        trustedAdmin=args.trusted_admin,
+        nonExploit=args.non_exploit,
+        bugCondition=args.bug_condition,
     )
     _emit_recorded(p4 / "exploit-candidates.json", result.to_dict(), lane=lane_shard,
                    markdown=getattr(args, "markdown", False))
@@ -8019,7 +8279,8 @@ def _cmd_autofix_patch(args: argparse.Namespace) -> None:
         args.report, output_dir / "p8_reporting" / "report.json", None, "report.json",
     )
     result = run_autofix_patch(
-        report or None, gather_sources(repo), skip_tools=args.skip_tools)
+        report or None, gather_sources(repo), skip_tools=args.skip_tools,
+        decisions_dir=output_dir / "p9_remediation")
     _emit(output_dir / "p9_remediation" / "autofix-patch.json",
           _stamped("autofix_patch", output_dir, result.to_dict()),
           markdown=getattr(args, "markdown", False))
@@ -8394,6 +8655,7 @@ def _cmd_exploit_monitor(args: argparse.Namespace) -> None:
         chains or None, validated or None,
         existing=existing or None,
         severity=getattr(args, "severity", "critical"),
+        repo=repo, jev_output_dir=p10_dir,
     )
     _emit(p10_dir / "monitor-patterns.json",
           _stamped("exploit_monitor", output_dir, result.to_dict()),
@@ -8449,7 +8711,8 @@ def _cmd_monitor_placement(args: argparse.Namespace) -> None:
     monitoring = _read_json_or_none(p10_dir / "monitoring.json")
     patterns = _read_json_or_none(p10_dir / "monitor-patterns.json")
     result = run_monitor_placement(
-        value_flow or None, monitoring, patterns, budget=args.budget)
+        value_flow or None, monitoring, patterns, budget=args.budget,
+        repo=repo, jev_output_dir=p10_dir)
     _emit(p10_dir / "monitor-placement.json",
           _stamped("monitor_placement", output_dir, result.to_dict()),
           markdown=getattr(args, "markdown", False))
@@ -8457,6 +8720,7 @@ def _cmd_monitor_placement(args: argparse.Namespace) -> None:
 
 def _cmd_monitor_finalize(args: argparse.Namespace) -> None:
     from audit_core.phases.p10_monitoring.manual_monitoring import (
+        monitor_finalize_jev_inputs,
         run_manual_monitoring,
     )
 
@@ -8493,6 +8757,7 @@ def _cmd_monitor_finalize(args: argparse.Namespace) -> None:
         re_audit_scope=getattr(args, "re_audit_scope", None) or "",
         last_diff_reviewed=getattr(args, "last_diff_reviewed", None) or "",
         output_dir=p10_dir,
+        **monitor_finalize_jev_inputs(output_dir, getattr(args, "submissions", None)),
     )
 
     out_path = p10_dir / "monitoring.json"
@@ -8613,7 +8878,9 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.callback_auth_scan', 'callback-auth-scan'),
     ('checkpoint-scan', (), 'Phase 3.1.46a: governance checkpoint binary-search off-by-one + delegation-not-moved-on-transfer. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.checkpoint_scan', 'checkpoint-scan'),
-    ('code-hygiene-scan', (), 'Phase 3.1: code-hygiene class 34: evaluation-order (34.3) + magic-number (34.6) patterns. Writes static-analysis.json',
+    ('circom-scan', (), 'Phase 3.1.75: Circom ZK-circuit constraint shapes, no toolchain needed: a <-- assignment no constraint binds, assert() over a signal standing in for a constraint, an entry-template input reaching a LessThan-family comparator with no range check (or a non-strict Num2Bits(>=254)), a division whose divisor is never constrained non-zero, and a public signal no constraint mentions. Reads the target\'s own *.circom (vendored circomlib excluded). Writes static-analysis.json',
+     'audit_core.phases.p3_automated_triage.circom_scan', 'circom-scan'),
+    ('code-hygiene-scan', (),'Phase 3.1: code-hygiene class 34: evaluation-order (34.3) + magic-number (34.6) patterns. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.code_hygiene_scan', 'code-hygiene-scan'),
     ('codeless-call-scan', (), 'Phase 3.1.57: call to a codeless address ("phantom function"): a low-level call/staticcall that encodes a function invocation and checks its success bool but never verifies the target has code, so a call to an EOA / not-yet-deployed / post-selfdestruct address returns success=true with empty returndata and the require passes against a silent no-op. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.codeless_call_scan', 'codeless-call-scan'),
@@ -8850,6 +9117,22 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--json", action="store_true", help="Emit JSON instead of a report"
     )
     p_doctor.set_defaults(func=_cmd_doctor)
+
+    p_mode = sub.add_parser(
+        "engagement-mode",
+        help="Record the kind of engagement: formal, bounty or pr-diff. The last "
+             "two waive client ceremony and phase 10. With no --mode, show it",
+    )
+    p_mode.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mode.add_argument("--mode", default="", choices=["", *_ENGAGEMENT_MODES])
+    p_mode.add_argument(
+        "--base", default="", help="Base revision, required for pr-diff")
+    p_mode.add_argument("--head", default="", help="Head revision (pr-diff)")
+    p_mode.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_mode.set_defaults(func=_cmd_engagement_mode)
 
     p_pstatus = sub.add_parser(
         "phase-status",
@@ -9090,6 +9373,13 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_run.add_argument(
         "--keep-going", action="store_true",
         help="Continue past a failed phase instead of aborting",
+    )
+    p_run.add_argument(
+        "--mode", default="", choices=["", *_ENGAGEMENT_MODES],
+        help="Record the engagement mode first (see engagement-mode)",
+    )
+    p_run.add_argument(
+        "--base", default="", help="Base revision, required with --mode pr-diff",
     )
     p_run.set_defaults(func=_cmd_run)
 
@@ -10750,11 +11040,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_corr.set_defaults(func=_cmd_correlate)
 
-    # ── 3 taint-scan (inter-procedural taint over Slither IR, #1988/#2018) ──
+    # ── 3 taint-scan (inter-procedural taint, #1988/#2018) ──
     p_taint = sub.add_parser(
         "taint-scan",
-        help="Phase 3: inter-procedural taint (source to sink) over Slither "
-             "data-dependency IR. Writes taint.json",
+        help="Phase 3: inter-procedural taint (source to sink) over data "
+             "dependencies. Writes taint.json",
     )
     p_taint.add_argument("repo", type=Path, help="Path to the target repository")
     p_taint.add_argument(
@@ -11212,6 +11502,32 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_is.set_defaults(func=_cmd_invariant_suite)
 
+    # ── 5B invariant repairs (prepare/apply handshake, AUDIT-211) ──────────
+    p_irp = sub.add_parser(
+        "invariant-repairs-prepare",
+        help="Phase 5B: one task per invariant solc rejected that still has a "
+             "repair left (two at most). Writes invariant-repair-tasks.json "
+             "(no LLM call)")
+    p_irp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_irp.add_argument("--markdown", dest="markdown_local", action="store_true")
+    p_irp.add_argument("--output-dir", type=Path, default=None,
+                       help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
+    p_irp.set_defaults(func=_cmd_invariant_repairs_prepare)
+
+    p_ira = sub.add_parser(
+        "invariant-repairs-apply",
+        help="Phase 5B: write corrected invariant expressions back to the "
+             "Phase 2 or Phase 4 record they came from. Run invariant-suite "
+             "afterwards to compile them")
+    p_ira.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ira.add_argument("--proposals", type=Path, required=True,
+                       help="JSON file of corrections (list of {invariantId, "
+                            "expression, notes})")
+    p_ira.add_argument("--markdown", dest="markdown_local", action="store_true")
+    p_ira.add_argument("--output-dir", type=Path, default=None,
+                       help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
+    p_ira.set_defaults(func=_cmd_invariant_repairs_apply)
+
     # ── 5.11 reference-differential (independent-impl cross-check, #3371) ──
     p_rd = sub.add_parser(
         "reference-differential",
@@ -11291,8 +11607,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mm.add_argument(
         "--relation", type=str, default=None,
         help="Comma-separated subset of the relation families to derive "
-             "(split-equivalence, order-independence, replay-idempotence). "
-             "Default: all three.",
+             "(split-equivalence, order-independence, replay-idempotence, accrual-order). "
+             "Default: all.",
     )
     p_mm.add_argument(
         "--enable", action="store_true",
@@ -11336,12 +11652,109 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
              "runs present). Targets with no run are reported as NOT SCORED, "
              "never as 0%% recall.",
     )
+    p_bb.add_argument(
+        "--probability-field", type=str, default="",
+        help="Dotted path of a per-finding probability (e.g. jev.probability). "
+             "When set, also score the findings a filter at each threshold "
+             "would keep (summary.thresholdSweep). Findings without the field "
+             "are reported unscored, never dropped.",
+    )
+    p_bb.add_argument(
+        "--thresholds", type=str, default="0.3,0.5,0.7",
+        help="Comma-separated thresholds for --probability-field (default 0.3,0.5,0.7)",
+    )
     p_bb.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_bb.add_argument(
         "--output-dir", type=Path, default=None,
         help="Where to write bugbench.json (default: the runs directory)",
     )
     p_bb.set_defaults(func=_cmd_bugbench)
+
+    # ── runner-doctor (AUDIT-212) ────────────────────────────────────
+    p_rd2 = sub.add_parser(
+        "runner-doctor",
+        help="Check that this machine can audit offline and contains a hostile "
+             "target: runs each shipped tool on a small project. Exits 1 if not",
+    )
+    p_rd2.add_argument("--online", action="store_true",
+                       help="Leave out the check that nothing is reachable")
+    p_rd2.add_argument("--json", action="store_true", help="Print the checks as JSON")
+    p_rd2.set_defaults(func=_cmd_runner_doctor)
+
+    # ── reviewer-cards (AUDIT-212) ───────────────────────────────────
+    p_rc = sub.add_parser(
+        "reviewer-cards",
+        help="Findings that need a person's sign-off, as cards for Modulo's Reviewer "
+             "Inbox. Writes reviewer-cards.json",
+    )
+    p_rc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rc.add_argument("--engagement", default="",
+                      help="Name shown on the cards (default: the repository's folder name)")
+    p_rc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_rc.set_defaults(func=_cmd_reviewer_cards)
+
+    # ── token-usage, release-benchmark (AUDIT-212) ───────────────────
+    p_tu = sub.add_parser(
+        "token-usage",
+        help="Sum the tokens an audit spent, from Claude Code transcripts. "
+             "Writes token-usage.json",
+    )
+    p_tu.add_argument("output_dir", type=Path, help="The audit's output directory")
+    p_tu.add_argument(
+        "transcripts", type=Path, nargs="+",
+        help="Session .jsonl files (their subagents are included) or folders",
+    )
+    p_tu.add_argument("--since", default="", help="Count from this ISO-8601 UTC time on")
+    p_tu.add_argument("--until", default="", help="Count up to this ISO-8601 UTC time")
+    p_tu.add_argument(
+        "--prices", type=Path, default=None,
+        help='JSON of {model: {input, cacheWrite, cacheRead, output}} in USD per '
+             "million tokens. Without a price for every model used, the cost is unknown",
+    )
+    p_tu.set_defaults(func=_cmd_token_usage)
+
+    p_rb = sub.add_parser(
+        "release-benchmark",
+        help="Recall, precision and tokens per verified finding of a release, "
+             "compared with the release before. Writes release-benchmark.json",
+    )
+    p_rb.add_argument("ground_truth", type=Path, help="Directory of <target>.json label files")
+    p_rb.add_argument("runs", type=Path, help="Directory of one audit output tree per target")
+    p_rb.add_argument("--release", required=True, help="Name of the release being measured")
+    p_rb.add_argument(
+        "--surface", default="report", choices=["report", "scan"],
+        help="report: Phase 7 findings of an audit. scan: detector output",
+    )
+    p_rb.add_argument("--history", type=Path, default=None, help="File of earlier releases")
+    p_rb.add_argument("--record", action="store_true", help="Add this release to --history")
+    p_rb.add_argument(
+        "--check", action="store_true",
+        help="Exit 1 when a metric regressed or nothing can be compared")
+    p_rb.add_argument("--summary", type=Path, default=None,
+                      help="Append a Markdown summary to this file")
+    p_rb.add_argument("--output-dir", type=Path, default=None,
+                      help="Where to write release-benchmark.json (default: the runs directory)")
+    p_rb.set_defaults(func=_cmd_release_benchmark)
+
+    # ── attribution (AUDIT-208) ──────────────────────────────────────
+    p_at = sub.add_parser(
+        "attribution",
+        help="Trace the findings of completed audits back to the tools and lanes "
+             "that pointed at them, against a chance baseline. Writes attribution.json",
+    )
+    p_at.add_argument(
+        "runs", type=Path, nargs="+",
+        help="Audit output directories, or folders to search for them",
+    )
+    p_at.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
+    p_at.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Where to write attribution.json (default: the first directory given)",
+    )
+    p_at.set_defaults(func=_cmd_attribution)
 
     # ── 5 two-instance-harness (cross-chain world model, #1977) ───────
     p_2ih = sub.add_parser(
@@ -11754,6 +12167,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
+    p_xc.add_argument(
+        "--skip-tools", action="store_true", dest="skip_tools",
+        help="Do not run slither or forge: no write-set refinement, and every "
+             "transition is recorded as not attempted",
+    )
     p_xc.set_defaults(func=_cmd_exploit_chains)
 
     # ── 6.7 optimal-exploit-chains (clingo ASP, #2011) ───────────────────
@@ -11775,6 +12193,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_oxc.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_oxc.add_argument(
+        "--skip-tools", action="store_true", dest="skip_tools",
+        help="Do not run slither or forge: no write-set refinement, and every "
+             "transition is recorded as not attempted",
     )
     p_oxc.set_defaults(func=_cmd_optimal_exploit_chains)
 
@@ -11891,12 +12314,12 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_pl.set_defaults(func=_cmd_profitability_ledger)
 
-    # ── 6.3 economic-optimum (clingo knapsack, #2012) ────────────────────
+    # ── 6.3 economic-optimum (Logos knapsack, #2012) ────────────────────
     p_eo = sub.add_parser(
         "economic-optimum",
         aliases=["eo"],
         help="Phase 6.3: optimal attack portfolio under a capital budget via "
-             "clingo. Writes economic-optimum.json",
+             "Logos. Writes economic-optimum.json",
     )
     p_eo.add_argument("repo", type=Path, help="Path to the target repository")
     p_eo.add_argument(
@@ -11974,6 +12397,12 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="exploit-prep.json (defaults to the p6 output)",
     )
     p_em.add_argument("--value-flow", type=Path, default=None, dest="value_flow")
+    p_em.add_argument(
+        "--attacker-capital", type=str, default=None, dest="attacker_capital",
+        help="What the attacker is assumed to hold, as raw units or Solidity "
+             "literals: '10 ether, 0x<token>=5000e6'. A PoC that deals itself more "
+             "is rejected. Kept across re-runs until set again",
+    )
     p_em.add_argument("--fingerprint", type=Path, default=None)
     p_em.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_em.add_argument("--scope", type=Path, default=None)
@@ -12345,6 +12774,21 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <program>/{DEFAULT_OUTPUT_DIR})",
     )
     p_pb.set_defaults(func=_cmd_pack_bridge)
+
+    p_pv = sub.add_parser(
+        "pack-verify",
+        help="Run one pack finding's PoC through <pack>-dynamic / <pack>-prove and "
+             "record the execution receipt that admits it to validated-findings.json",
+    )
+    p_pv.add_argument("pack", help="Pack name (e.g. solana)")
+    p_pv.add_argument("--program", type=Path, required=True, help="Target program root")
+    p_pv.add_argument("--finding", required=True, help="Bridged finding id")
+    p_pv.add_argument("--poc", type=Path, required=True, help="PoC source file, inside the program tree")
+    p_pv.add_argument("--test", required=True, help="Exact name of the PoC test")
+    p_pv.add_argument("--runner", choices=("dynamic", "prove"), default="dynamic")
+    p_pv.add_argument("--timeout", type=int, default=900)
+    p_pv.add_argument("--output-dir", type=Path, default=None)
+    p_pv.set_defaults(func=_cmd_pack_verify)
 
     # ── 7A severity-prep ─────────────────────────────────────────────
     p_sp = sub.add_parser(
@@ -12902,6 +13346,24 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
              "poc.verified",
     )
     p_pc.add_argument(
+        "--trusted-admin", action="store_true", default=None, dest="trusted_admin",
+        help="Declare that the finding is about what a trusted role can do, so "
+             "its PoC may prank one",
+    )
+    p_pc.add_argument(
+        "--non-exploit", type=json.loads, default=None, dest="non_exploit",
+        help='JSON carve-out for a finding with no exploit to run: '
+             '{"category": "informational|qa_gas|trusted_admin_design", '
+             '"reason": "...", "demonstration": "..."}',
+    )
+    p_pc.add_argument(
+        "--bug-condition", type=json.loads, default=None, dest="bug_condition",
+        help='JSON that exploit-prep uses to search for a triggering input: '
+             '{"contract": "Vault", "function": "withdraw", '
+             '"condition": "target.debt() > target.assets()"}; optional: '
+             '"deploy", "setup", "imports"',
+    )
+    p_pc.add_argument(
         "--markdown", dest="markdown_local", action="store_true",
         help="Also write a Markdown sibling",
     )
@@ -13206,6 +13668,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Commit/diff ref confirming the last reviewed change",
     )
     p_mfi.add_argument(
+        "--submissions", type=Path, default=None,
+        help="Bounty submissions (JSON list, or {\"submissions\": [...]}) to rank "
+             "against the report's findings for duplicates; needs TYPESAFE_API_KEY",
+    )
+    p_mfi.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
@@ -13374,41 +13841,10 @@ def _register_language_packs(sub: argparse._SubParsersAction) -> None:
     Split out of :func:`build_parser` so the core-subcommand count can be
     introspected on its own (``build_parser(include_packs=False)``); no EVM
     phase handler is touched."""
-    from audit_core.solana.cli import register as _register_solana
-    _register_solana(sub)
+    from audit_core.pack_api import installed_packs, pack_module
 
-    from audit_core.soroban.cli import register as _register_soroban
-    _register_soroban(sub)
-
-    from audit_core.move_lang.cli import register as _register_move
-    _register_move(sub)
-
-    from audit_core.cairo.cli import register as _register_cairo
-    _register_cairo(sub)
-
-    from audit_core.ink.cli import register as _register_ink
-    _register_ink(sub)
-
-    from audit_core.cosmwasm.cli import register as _register_cosmwasm
-    _register_cosmwasm(sub)
-
-    from audit_core.rust_wasm.cli import register as _register_rust_wasm
-    _register_rust_wasm(sub)
-
-    from audit_core.stylus.cli import register as _register_stylus
-    _register_stylus(sub)
-
-    from audit_core.circom.cli import register as _register_circom
-    _register_circom(sub)
-
-    from audit_core.sway.cli import register as _register_sway
-    _register_sway(sub)
-
-    from audit_core.ton.cli import register as _register_ton
-    _register_ton(sub)
-
-    from audit_core.cardano.cli import register as _register_cardano
-    _register_cardano(sub)
+    for name in installed_packs():
+        pack_module(name, "cli").register(sub)
 
 
 def _subparser_action(parser: argparse.ArgumentParser) -> argparse._SubParsersAction:
@@ -13458,12 +13894,24 @@ def main() -> None:
     # open. (#3301)
     from audit_core.phase_closure import reset_decisions
 
+    # Before the first artefact is written, so the target's own keys are known
+    # to the writer that has to mask them. (AUDIT-202)
+    for name in ("repo", "program", "contract", "package", "circuit"):
+        target = getattr(args, name, None)
+        if isinstance(target, Path) and target.is_dir():
+            learn_target(target)
+
     gate_output = _gate_phase_order(args)
     # One command per process here, but the reset keeps the recorder honest when
     # `main()` is driven in-process (tests, `run_pipeline`). (#3697)
     reset_decisions()
-    args.func(args)
-    _record_phase_run(args, gate_output)
+    started = time.monotonic()
+    try:
+        args.func(args)
+    except MissingPrerequisiteArtifactError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(2)
+    _record_phase_run(args, gate_output, time.monotonic() - started)
 
 
 if __name__ == "__main__":

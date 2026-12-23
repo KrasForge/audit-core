@@ -16,4 +16,6 @@ This is the per-PR guardrail, not a full engagement: instead of auditing the who
 
 2. Read `review-diff.json`. Lead with the **`onChangedLine`** findings, highest-severity first — those are what the PR introduced. Then review the `dependent` findings as second-order risk (the change may have broken a caller's assumption).
 
+`reaudit_delta` prints this command with its arguments when a deployed target changed in a small way.
+
 The same flow ships as a GitHub Action (`.github/workflows/pr-review.yml` + `scripts/pr_review_comment.py`) that posts the changed-line findings as deduped, severity-gated inline review comments on the PR.

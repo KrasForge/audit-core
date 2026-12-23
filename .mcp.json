@@ -6,7 +6,7 @@
       "command": "bash",
       "args": [
         "-c",
-        "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; python3 -c 'import mcp.server.fastmcp' 2>/dev/null || python3 -m pip install -e . -q 2>/dev/null || python3 -m pip install -q --ignore-installed 'mcp>=1.0.0,<2'; exec python3 -m audit_core.mcp_server --output-dir audit-output"
+        "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; python3 -c 'import mcp.server.mcpserver' 2>/dev/null || python3 -m pip install -e . -q 2>/dev/null || python3 -m pip install -q --ignore-installed 'mcp>=2.4,<3'; exec python3 -m audit_core.mcp_server --output-dir audit-output"
       ],
       "env": { "PYTHONPATH": "src", "AUDIT_CORE_MCP_TERSE": "1" }
     },

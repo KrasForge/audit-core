@@ -81,6 +81,9 @@ MATCH_SYMBOL = "symbol"
 MATCH_WEAK = "weak"
 AUTOMATIC = (MATCH_LOCUS, MATCH_SYMBOL)
 
+#: Lines a finding may be off a labelled range and still name the place.
+LOCUS_SLACK = 5
+
 #: `Contract.function` or a bare `functionName(` inside a bug description.
 _QUALIFIED_RE = re.compile(r"\b([A-Z]\w+)\.(\w+)\b")
 _CALL_RE = re.compile(r"\b(\w{4,})\s*\(")
@@ -106,6 +109,8 @@ class LabelledBug:
     severity: str
     description: str
     reference: str = ""
+    #: ``(file name, first line, last line)`` where the corpus says so. (AUDIT-212)
+    loci: tuple[tuple[str, int, int], ...] = ()
 
     @property
     def generic_reachable(self) -> bool:
@@ -143,8 +148,18 @@ def load_ground_truth(path: Path) -> list[LabelledBug]:
             severity=str(row.get("bugId") or "")[:1],
             description=str(row.get("description") or ""),
             reference=str(row.get("reference") or ""),
+            loci=_loci(row.get("loci")),
         ))
     return out
+
+
+def _loci(rows: object) -> tuple[tuple[str, int, int], ...]:
+    out = []
+    for r in rows if isinstance(rows, list) else []:
+        if (isinstance(r, dict) and r.get("file")
+                and isinstance(r.get("start"), int) and isinstance(r.get("end"), int)):
+            out.append((str(r["file"]).rsplit("/", 1)[-1], r["start"], r["end"]))
+    return tuple(out)
 
 
 def load_corpus(root: Path) -> dict[str, list[LabelledBug]]:
@@ -208,10 +223,28 @@ def match_strength(bug: LabelledBug, finding: dict) -> tuple[str, str]:
     """How strongly ``finding`` matches ``bug``: ``(strength, evidence)``.
 
     ``("", "")`` when they do not match at all. ``locus`` needs the bug's
-    contract *and* function to appear in the finding; ``symbol`` needs a shared
-    distinctive identifier; ``weak`` is mechanism-class overlap only and is never
+    line in the finding, or its contract *and* function by name where one side has
+    no line; ``symbol`` needs a shared distinctive identifier; ``weak`` is a name
+    shared from another place, or mechanism-class overlap only, and is never
     scored automatically.
     """
+    name = str(finding.get("file") or "").replace("\\", "/").rsplit("/", 1)[-1]
+    lines = [n for n in (finding.get("line"), *(finding.get("otherLines") or []))
+             if isinstance(n, int) and n > 0]
+    if name and lines and bug.loci:
+        for file, start, end in bug.loci:
+            for line in lines:
+                if file == name and start - LOCUS_SLACK <= line <= end + LOCUS_SLACK:
+                    return MATCH_LOCUS, f"{file}:{line} is where the bug is ({start}-{end})"
+        # Both places are known and they differ. A shared name then says that the
+        # finding is about the same contract, which is a question for a reader.
+        strength, evidence = _match_by_name(bug, finding)
+        return (MATCH_WEAK, f"{evidence}, but elsewhere") if strength else ("", "")
+    return _match_by_name(bug, finding)
+
+
+def _match_by_name(bug: LabelledBug, finding: dict) -> tuple[str, str]:
+    """The match when a line cannot decide it."""
     contract, function = bug_locus(bug.description)
     syms = _finding_symbols(finding)
 
@@ -528,11 +561,69 @@ def collect_kill_rates(runs: dict[str, Path], corpus: dict) -> dict:
     }
 
 
+def _field_value(row: dict, dotted: str) -> float | None:
+    """The number at *dotted* (``jev.probability``) in *row*, or ``None``."""
+    cur: object = row
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    if isinstance(cur, bool) or not isinstance(cur, (int, float)):
+        return None
+    return float(cur)
+
+
+def threshold_sweep(
+    corpus: dict, findings_by_target: dict[str, list[dict]],
+    probability_field: str, thresholds: tuple[float, ...],
+) -> list[dict]:
+    """Score the findings a probability filter would keep, once per τ. Pure. (#3879)
+
+    Nothing gets a weight downstream until its threshold has been measured
+    here: the p3 true-positive probability first. A finding with no value at
+    *probability_field* is ``unscored``, never ``dropped``, and it stays in the
+    scored set, because a filter that has no answer for a finding cannot be
+    credited with removing it (empty is not clean). So
+    ``findingsKept + findingsDropped + unscored`` is every finding.
+    """
+    rows: list[dict] = []
+    for tau in thresholds:
+        scores: list[dict] = []
+        kept = dropped = unscored = 0
+        for target, findings in findings_by_target.items():
+            keep: list[dict] = []
+            for f in findings:
+                v = _field_value(f, probability_field)
+                if v is None:
+                    unscored += 1
+                    keep.append(f)
+                elif v >= tau:
+                    kept += 1
+                    keep.append(f)
+                else:
+                    dropped += 1
+            scores.append(score_target(corpus[target], keep))
+        agg = aggregate(scores)
+        rows.append({
+            "threshold": tau,
+            "lClassHit": agg["lClassHit"],
+            "lClassTotal": agg["lClassTotal"],
+            "lClassRecall": agg["lClassRecallLowerPct"],
+            "findingsKept": kept,
+            "findingsDropped": dropped,
+            "unscored": unscored,
+            "falsePositives": agg["unmatchedFindings"],
+        })
+    return rows
+
+
 def run_bugbench(
     ground_truth_dir: Path,
     runs: dict[str, Path],
     *,
     output_dir: Path | None = None,
+    probability_field: str | None = None,
+    thresholds: tuple[float, ...] = (0.3, 0.5, 0.7),
 ) -> dict:
     """Score a set of completed runs against the corpus ground truth.
 
@@ -547,18 +638,25 @@ def run_bugbench(
     corpus = load_corpus(Path(ground_truth_dir))
     scores: list[dict] = []
     not_run: list[str] = []
+    collected: dict[str, list[dict]] = {}
     for target, bugs in corpus.items():
         out = runs.get(target)
         if out is None:
             not_run.append(target)
             continue
-        scores.append(score_target(bugs, collect_findings(Path(out))))
+        collected[target] = collect_findings(Path(out))
+        scores.append(score_target(bugs, collected[target]))
 
     summary: dict = {
         **aggregate(scores),
         "corpusTargets": len(corpus),
         "notScoredCount": len(not_run),
     }
+    if probability_field:
+        summary["thresholdSweep"] = threshold_sweep(
+            corpus, collected, probability_field, tuple(thresholds),
+        )
+        summary["thresholdSweepField"] = probability_field
     kill_rates = collect_kill_rates(runs, corpus)
     if kill_rates:
         summary["invariantKillRate"] = kill_rates

@@ -14,6 +14,9 @@ from collections.abc import Iterable, Sequence
 from functools import lru_cache
 from pathlib import Path
 
+from audit_core import confinement
+from audit_core.artifact_io import write_text
+
 try:  # POSIX only; on Windows the resource guard degrades to a no-op. (#2887)
     import resource
 except ImportError:  # pragma: no cover - Windows
@@ -57,11 +60,13 @@ _ENV_KEEP = frozenset({
     "PATH", "PATHEXT", "HOME", "PWD", "SHELL", "TERM", "TZ",
     "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP",
     "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE",
+    # Where Logos keeps its solvers.
+    "LOGOS_ROOT", "LOGOS_TOOLCHAIN",
     # TLS trust stores so dependency downloads can verify certificates
     "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
     "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
     # toolchain install roots / caches (locations, not secrets)
-    "FOUNDRY_DIR", "FOUNDRY_PROFILE", "FOUNDRY_FFI",
+    "FOUNDRY_DIR", "FOUNDRY_PROFILE",
     "RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN",
     "NVM_DIR", "NVM_BIN", "FNM_DIR", "VOLTA_HOME", "NODE_PATH", "NODE_OPTIONS",
     "NPM_CONFIG_PREFIX", "NPM_CONFIG_CACHE",
@@ -142,6 +147,9 @@ def child_env(
             if k in _ENV_KEEP or k.startswith(_ENV_KEEP_PREFIX) or k in declared
         }
     base.update(env or {})
+    # Last, so neither the host nor a caller can turn it back on. Necessary but
+    # not sufficient: see confinement.foundry_config_without_ffi. (AUDIT-203)
+    base["FOUNDRY_FFI"] = "false"
     return base
 
 
@@ -183,117 +191,134 @@ _IO_URING_MEMLOCK_FLOOR = 64 * 1024 * 1024
 
 # ── sandbox policy (#2875) ──────────────────────────────────────────────────
 
-#: ``off`` (default) / ``auto`` (wrap when a backend is installed) / ``require``
-#: (refuse to run a sandbox-requesting tool unsandboxed).
+#: Unset / ``targets`` (default): confine every tool that executes the target's
+#: code and refuse to run it bare. ``require``: confine everything. ``auto``:
+#: confine everything where a backend exists. ``off``: confine only calls that
+#: ask for it.
 SANDBOX_VAR = "AUDIT_CORE_SANDBOX"
-#: Return code for a run refused because ``AUDIT_CORE_SANDBOX=require`` and no
-#: backend is available — distinct from 124 (timeout) and 127 (no such binary).
+#: Operator consent for target code with no isolation (see ``untrusted``).
+UNTRUSTED_VAR = "AUDIT_CORE_ALLOW_UNTRUSTED_BUILD"
+#: Return code for a run refused because it could not be confined — distinct
+#: from 124 (timeout) and 127 (no such binary).
 SANDBOX_REFUSED_RC = 126
-#: macOS degraded equivalent: the only boundary ``sandbox-exec`` buys us here.
-_MACOS_NO_NET_PROFILE = "(version 1)(allow default)(deny network*)"
+#: macOS equivalent: no egress, no reading the home's credential stores.
+_MACOS_PROFILE = (
+    '(version 1)(allow default){net}'
+    '(deny file-read* (subpath "{home}/.ssh") (subpath "{home}/.aws")'
+    ' (subpath "{home}/.gnupg") (subpath "{home}/.config")'
+    ' (subpath "{home}/.foundry/keystores") (subpath "{home}/Library/Keychains")'
+    ' (literal "{home}/.netrc") (literal "{home}/.npmrc")'
+    ' (literal "{home}/.cargo/credentials.toml"))'
+)
 
 
 def sandbox_policy() -> str:
-    """The operator's sandbox policy: ``off`` (default), ``auto`` or ``require``."""
+    """The operator's policy: ``targets`` (default), ``require``, ``auto``, ``off``."""
     value = os.environ.get(SANDBOX_VAR, "").strip().lower()
-    return value if value in ("off", "auto", "require") else "off"
+    return value if value in ("off", "auto", "require") else "targets"
+
+
+@lru_cache(maxsize=1)
+def _bwrap_usable() -> bool:
+    """Whether bwrap can really create a namespace here.
+
+    Installed is not enough: several distributions and most containers forbid
+    unprivileged user namespaces, and every wrapped tool would then fail in a
+    way that reads as the target's build being broken.
+    """
+    try:
+        return subprocess.call(
+            ["bwrap", "--ro-bind", "/", "/", "--unshare-pid", "--unshare-net", "true"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
+        ) == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def sandbox_backend() -> str:
     """The isolation backend available on this host, or ``""``.
 
-    ``bwrap`` (bubblewrap) on Linux, ``sandbox-exec`` on macOS. Nothing is
-    emulated: when neither is installed the run happens unsandboxed and says so,
-    because "unsandboxed ≠ isolated" the same way "empty ≠ clean".
+    ``bwrap`` on Linux, ``sandbox-exec`` on macOS, or ``docker`` when the
+    operator named a toolchain image in ``AUDIT_CORE_SANDBOX_IMAGE``. Nothing is
+    emulated: "unsandboxed ≠ isolated" the same way "empty ≠ clean".
     """
-    for binary in ("bwrap", "sandbox-exec"):
-        if shutil.which(binary):
-            return binary
+    if shutil.which("bwrap") and _bwrap_usable():
+        return "bwrap"
+    if shutil.which("sandbox-exec"):
+        return "sandbox-exec"
+    if os.environ.get(confinement.DOCKER_IMAGE_VAR) and shutil.which("docker"):
+        return "docker"
     return ""
 
 
 def sandboxed_argv(
-    cmd: list[str], cwd: Path, *, network: bool = True
+    cmd: list[str], cwd: Path, *, network: bool | None = None
 ) -> tuple[list[str], str]:
     """Public wrapper of :func:`_sandboxed_argv` for callers that spawn locally.
 
-    A few phase helpers spawn ``subprocess.run`` directly rather than through
-    :func:`run` — hardhat coverage does, to replace (not merge) the child
-    environment. They still execute the untrusted target's code and so still
-    need the isolation boundary; without this they had no way to reach it and
-    silently ran bare. Returns ``(argv, backend)`` with *backend* ``"none"``
-    when this host cannot isolate. (#3332)
+    Hardhat coverage spawns its own process, to replace rather than merge the
+    child environment, and still needs the boundary. (#3332)
     """
     return _sandboxed_argv(cmd, cwd, sandbox=True, network=network)
 
 
 def _sandboxed_argv(
-    cmd: list[str], cwd: Path, *, sandbox: bool | None, network: bool
+    cmd: list[str], cwd: Path, *, sandbox: bool | None, network: bool | None,
+    env: dict[str, str] | None = None, passthrough: Sequence[str] = (),
+    read_only: Sequence[Path] = (), overlays: dict[Path, Path] | None = None,
+    memory_mb: int | None = None,
 ) -> tuple[list[str], str]:
     """Wrap *cmd* in the sandbox backend; return ``(argv, status)``. (#2875)
 
-    *status* is the backend that actually applied (``bwrap`` / ``sandbox-exec``),
-    ``none`` when the command ran with the auditor's full ambient authority, or
-    ``refused`` when policy demands a sandbox that this host cannot provide.
-    Requesting one is opt-in per call (or per run via ``AUDIT_CORE_SANDBOX``)
-    because a filesystem boundary that is wrong for a tool breaks it silently —
-    what each tool needs bound and whether it needs the network is per-tool
-    policy that belongs beside its binary name in the caller.
+    *status* is the backend that applied, ``none`` when the command ran with the
+    auditor's ambient authority, or ``refused: <why>``. *sandbox* ``None``
+    leaves it to policy, which confines anything that runs target code; the
+    old default confined nothing unless a call site remembered to ask.
     """
     policy = sandbox_policy()
-    want = (policy != "off") if sandbox is None else bool(sandbox)
-    if not want or not cmd:
+    if not cmd:
+        return [], "none"
+    if sandbox is None:
+        want = policy in ("auto", "require") or (
+            policy == "targets" and confinement.executes_target(cmd))
+    else:
+        want = bool(sandbox)
+    if not want:
         return list(cmd), "none"
+    if network is None:
+        network = confinement.needs_network(cmd, passthrough)
+
     backend = sandbox_backend()
     if not backend:
-        return list(cmd), ("refused" if policy == "require" else "none")
-    if backend == "bwrap":
-        return _bwrap_argv(cmd, cwd, network=network), "bwrap"
-    if not network:  # sandbox-exec only buys network isolation here
-        return ["sandbox-exec", "-p", _MACOS_NO_NET_PROFILE, *cmd], "sandbox-exec"
-    return list(cmd), "none"
-
-
-def _bwrap_argv(cmd: list[str], cwd: Path, *, network: bool) -> list[str]:
-    """A bubblewrap profile that isolates without breaking ordinary builds.
-
-    The system tree is read-only; the target repo, ``$HOME`` (toolchain caches
-    like ``~/.foundry``, ``~/.cargo``, ``~/.svm`` live there) and ``$TMPDIR``
-    stay writable. ``--unshare-net`` is applied only for tools that declared
-    they have no reason to dial out, so a hostile build cannot exfiltrate.
-
-    Every path is resolved to an absolute one first. bwrap interprets a relative
-    bind destination against the *new* root, so a caller passing ``Path(".")``
-    for *cwd* — legal everywhere else in this module, since ``subprocess`` takes
-    it verbatim — produced ``--bind . .``, which mounted the target repo over
-    ``/``. The whole system tree then disappeared and every tool died with
-    ``execvp <tool>: No such file or directory``: an isolation profile that
-    silently made the sandbox look broken, which is the surest way to get
-    operators to turn it off. (#3333)
-    """
-    root = Path(cwd).resolve()
-    argv = [
-        "bwrap", "--die-with-parent", "--new-session",
-        "--unshare-pid", "--unshare-ipc", "--unshare-uts",
-        "--ro-bind", "/", "/",
-        "--dev", "/dev", "--proc", "/proc",
-        "--bind", "/tmp", "/tmp",
-    ]
-    seen: set[str] = {"/tmp"}
-    for raw in (os.environ.get("HOME", ""), os.environ.get("TMPDIR", ""), str(root)):
-        if not raw:
-            continue
-        path = str(Path(raw).resolve())
-        # A duplicate --bind of the same source is not merely redundant: the
-        # second mount stacks on the first, and $TMPDIR is very often /tmp.
-        if path in seen or not Path(path).is_dir():
-            continue
-        seen.add(path)
-        argv += ["--bind", path, path]
-    if not network:
-        argv.append("--unshare-net")
-    argv += ["--chdir", str(root)]
-    return argv + list(cmd)
+        if policy == "require":
+            return list(cmd), f"refused: {SANDBOX_VAR}=require, no backend"
+        if policy == "targets" and confinement.executes_target(cmd) \
+                and not _flag(UNTRUSTED_VAR):
+            return list(cmd), (
+                "refused: it executes the target's code and this host has no "
+                "working sandbox. Install bubblewrap, name a toolchain image in "
+                f"{confinement.DOCKER_IMAGE_VAR}, or accept the risk with "
+                f"{UNTRUSTED_VAR}=1")
+        return list(cmd), "none"
+    git = confinement.protected_git(cmd, cwd)
+    read_only = [*read_only, *git]
+    if backend == "sandbox-exec":
+        profile = _MACOS_PROFILE.format(
+            net="" if network else "(deny network*)", home=os.environ.get("HOME", "/"))
+        # The last matching rule wins, so these go after the profile's allows.
+        profile += "".join(
+            f"(deny file-write* (subpath {json.dumps(str(p))}))"
+            for p in git)
+        return ["sandbox-exec", "-p", profile, *cmd], backend
+    why = confinement.unsafe_root(cwd)
+    if why:
+        return list(cmd), f"refused: {why}"
+    if backend == "docker":
+        return confinement.docker_argv(
+            cmd, cwd, network=network, env=env or {}, read_only=read_only, overlays=overlays,
+            memory_mb=memory_mb, image=os.environ[confinement.DOCKER_IMAGE_VAR]), backend
+    return confinement.bwrap_argv(
+        cmd, cwd, network=network, read_only=read_only, overlays=overlays), backend
 
 
 # ── kill boundary: the process group, not just the direct child (#2884) ─────
@@ -350,6 +375,66 @@ MAX_FILE_VAR = "AUDIT_CORE_MAX_FILE_MB"
 _CHILD_OOM_SCORE_ADJ = 500
 
 
+#: Share of physical RAM one tool may use when nobody set a ceiling. The rest is
+#: for this process, and for the user's own work beside it.
+_DEFAULT_MEMORY_SHARE = 0.75
+#: Memory properties of the scope: no escape into swap, which would trade a kill
+#: for a machine that stops responding, and the whole tool dies together. With
+#: only the largest process killed, a forge without its solc reports a build error.
+_SCOPE_PROPERTIES = ("MemorySwapMax=0", "OOMPolicy=kill")
+
+
+def _scope_argv(memory_mb: int, env: dict[str, str]) -> list[str]:
+    """The prefix that runs a command in a cgroup of its own.
+
+    ``systemd-run`` execs the command, so the exit code, the process group and
+    the timeout are those of the command. It needs the user's bus, which must not
+    reach the command: a target could start processes outside its limits with it.
+    """
+    argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+            "-p", f"MemoryMax={memory_mb}M"]
+    for prop in _SCOPE_PROPERTIES:
+        argv += ["-p", prop]
+    argv.append("--")
+    if "XDG_RUNTIME_DIR" not in env:
+        argv += ["env", "-u", "XDG_RUNTIME_DIR"]
+    return argv
+
+
+@lru_cache(maxsize=1)
+def _memory_scope_usable() -> bool:
+    """Whether a command can be given a memory cgroup here.
+
+    Most containers and CI runners have no user service manager, and before
+    systemd 253 a scope takes no ``OOMPolicy``.
+    """
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime or not shutil.which("systemd-run"):
+        return False
+    try:
+        return subprocess.call(
+            [*_scope_argv(64, {}), "true"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
+            env={"PATH": os.environ.get("PATH", ""), "XDG_RUNTIME_DIR": runtime},
+        ) == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _default_memory_mb() -> int | None:
+    """The ceiling when nobody set one, or ``None`` where it cannot be real memory.
+
+    ``AUDIT_CORE_MEM_LIMIT_MB=0`` turns it off.
+    """
+    if os.environ.get(MEM_LIMIT_VAR, "").strip() == "0" or not _memory_scope_usable():
+        return None
+    try:
+        total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError):  # pragma: no cover - no such value on this host
+        return None
+    return int(total * _DEFAULT_MEMORY_SHARE) // (1024 * 1024) or None
+
+
 def _limits(
     memory_mb: int | None, max_procs: int | None, max_file_mb: int | None
 ) -> tuple[int | None, int | None, int | None]:
@@ -369,11 +454,12 @@ def _resource_guard(memory_mb: int | None, max_procs: int | None,
     (long campaigns) are unbounded in memory by design, and the only bound
     ``run()`` used to place on a child was wall-clock: on a large target the
     kernel's OOM killer picked a victim, which could be the pipeline itself.
-    Ceilings are opt-in rather than defaulted because ``RLIMIT_AS`` caps
-    *virtual* address space — node/V8 and the JVM-based tools reserve far more
-    than they ever fault in, so a default ceiling would turn working tools into
-    spurious failures — and because ``preexec_fn`` forks Python code, which is
-    unsafe to do on every call from the threaded MCP server. Each limit is
+    The default memory ceiling is a cgroup (:func:`_scope_argv`) and never this
+    one: ``RLIMIT_AS`` caps *virtual* address space — node/V8 and the JVM-based
+    tools reserve far more than they ever fault in, so it would turn working
+    tools into spurious failures — and ``preexec_fn`` forks Python code, which is
+    unsafe to do on every call from the threaded MCP server. Here it is what an
+    explicit ceiling falls back to on a host without cgroups. Each limit is
     applied best-effort: a platform without one degrades, it never raises out of
     the child.
     """
@@ -446,7 +532,7 @@ def run(
     *,
     env_passthrough: Sequence[str] = (),
     sandbox: bool | None = None,
-    network: bool = True,
+    network: bool | None = None,
     memory_mb: int | None = None,
     max_procs: int | None = None,
     max_file_mb: int | None = None,
@@ -481,17 +567,44 @@ def run(
       (#2884);
     * *memory_mb* / *max_procs* / *max_file_mb* (or the ``AUDIT_CORE_*``
       operator equivalents) cap an unbounded tool, and a kill under them is
-      reported as a reason rather than an opaque signal (#2887);
-    * *sandbox* / *network* request isolation of the untrusted target's build,
-      and the backend that actually applied is stamped on the result — ``none``
-      included, because unsandboxed ≠ isolated (#2875).
+      reported as a reason rather than an opaque signal (#2887). Where the host
+      can limit real memory, a tool may use three quarters of the RAM unless
+      told otherwise;
+    * a command that executes the target's code is confined without being
+      asked, has no network unless it is a fetch or a declared fork run, and
+      never gets FFI; *sandbox* / *network* override the first two. The backend
+      that applied is stamped on the result, ``none`` included, because
+      unsandboxed ≠ isolated (#2875, AUDIT-203).
     """
     merged_env = child_env(env, passthrough=env_passthrough)
+    cmd = confinement.without_ffi_flag(cmd)
+    config = (confinement.foundry_config_without_ffi(cwd)
+              if confinement.executes_target(cmd) else None)
+    if config is not None:
+        merged_env["FOUNDRY_CONFIG"] = str(config)
+    if network is None:
+        network = confinement.needs_network(cmd, env_passthrough)
+    mem, procs, fsize = _limits(memory_mb, max_procs, max_file_mb)
+    mem = mem or _default_memory_mb()
+    overlays, ffi_refusal = confinement.other_ffi_switches(cmd, cwd)
     argv, sandbox_status = _sandboxed_argv(
-        cmd, cwd, sandbox=sandbox, network=network
+        cmd, cwd, sandbox=sandbox, network=network, env=merged_env,
+        passthrough=env_passthrough, read_only=[config] if config else [],
+        overlays=overlays, memory_mb=mem,
     )
-    if sandbox_status == "refused":
-        reason = f"refused to run unsandboxed ({SANDBOX_VAR}=require, no backend)"
+    if overlays and sandbox_status not in ("bwrap", "docker"):
+        ffi_refusal = (f"{next(iter(overlays)).name} turns FFI on, and only bubblewrap or "
+                       "Docker can hide that from the tool")
+    if ffi_refusal and not sandbox_status.startswith("refused"):
+        return _stamp(
+            subprocess.CompletedProcess(cmd, returncode=SANDBOX_REFUSED_RC, stdout="",
+                                        stderr=f"[runner] `{_name(cmd)}` refused: {ffi_refusal}"),
+            sandbox=sandbox_status, skip_reason=f"refused: {ffi_refusal}")
+    if sandbox_status != "none" and not network:
+        # npx otherwise retries the registry until the timeout kills it.
+        merged_env.setdefault("npm_config_offline", "true")
+    if sandbox_status.startswith("refused"):
+        reason = f"refused to run unsandboxed ({sandbox_status.removeprefix('refused: ')})"
         return _stamp(
             subprocess.CompletedProcess(
                 cmd, returncode=SANDBOX_REFUSED_RC, stdout="",
@@ -510,27 +623,32 @@ def run(
     else:
         wait = timeout
 
-    mem, procs, fsize = _limits(memory_mb, max_procs, max_file_mb)
+    # A container is not a child of the client, so Docker sets its limit itself.
+    scoped = bool(mem and cmd and sandbox_status != "docker" and _memory_scope_usable())
+    if scoped and mem:
+        argv = [*_scope_argv(mem, merged_env), *argv]
+        merged_env.setdefault("XDG_RUNTIME_DIR", os.environ["XDG_RUNTIME_DIR"])
     spawn: dict = {}
     if os.name == "posix":
         # setsid gives the tool's descendants a process group of their own — the
         # boundary the timeout wrapper kills, and one a hostile tool cannot use
         # to signal the auditor's own group. (#2884)
         spawn["start_new_session"] = True
-        if mem or procs or fsize:
-            spawn["preexec_fn"] = _resource_guard(mem, procs, fsize)
+        if (mem and not scoped) or procs or fsize:
+            spawn["preexec_fn"] = _resource_guard(None if scoped else mem, procs, fsize)
 
     try:
-        proc = subprocess.run(
-            argv,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=wait,
-            env=merged_env,
-            **spawn,
-        )
+        with confinement.git_guard(cmd, cwd, confined=sandbox_status != "none"):
+            proc = subprocess.run(
+                argv,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=wait,
+                env=merged_env,
+                **spawn,
+            )
     except subprocess.TimeoutExpired as exc:
         def _text(v: object) -> str:
             if v is None:
@@ -659,7 +777,7 @@ def save_raw(output_dir: Path | None, name: str, content: str | None) -> None:
         return
     raw_dir = output_dir / RAW_DIR_NAME
     raw_dir.mkdir(parents=True, exist_ok=True)
-    (raw_dir / f"{name}.txt").write_text(content, encoding="utf-8", errors="replace")
+    write_text(raw_dir / f"{name}.txt", content, encoding="utf-8", errors="replace")
 
 
 def which(name: str) -> bool:

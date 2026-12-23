@@ -345,3 +345,19 @@ contract C {
 }
 """
     assert [i.rationale for i in _issues(src)]
+
+
+def test_one_zero_address_finding_per_contract_keeps_every_parameter():
+    # The contract needs one decision. Which arguments it is about must survive.
+    from audit_core.phases.p3_automated_triage.validation_scan import scan_findings
+
+    src = (
+        "contract C {\n"
+        "  constructor(address a_, address b_) { a = a_; b = b_; }\n"
+        "  function setC(address c_) external { c = c_; }\n"
+        "}\n")
+    (f,) = [x for x in scan_findings([("C.sol", src)])
+            if x.detector == "missing-zero-address-check"]
+    assert (f.line, f.otherLines) == (2, [3])
+    assert "(a_)" in f.description
+    assert f.description.endswith("Same in this contract: line 2 (b_), line 3 (c_)")

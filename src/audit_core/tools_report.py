@@ -331,7 +331,10 @@ PHASE_LABELS: dict[str, str] = {
     "p4": "Phase 4 manual review",
     "p5": "Phase 5 dynamic analysis",
     "p6": "Phase 6 exploit development",
+    "p7": "Phase 7 severity",
+    "p8": "Phase 8 reporting",
     "p9": "Phase 9 remediation",
+    "p10": "Phase 10 monitoring",
 }
 
 
@@ -546,27 +549,11 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("solc SMTChecker", "solc", "Formal verification", ("p3", "p5"),
              install="pipx install solc-select && solc-select install <the version the target's pragma pins>",
              role="solc's built-in SMT-based model checker"),
-    # The design-level model checkers. `modelcheck.driver` picks the first of the
-    # three that answers `which`, so any one of them satisfies the phase; they are
-    # listed separately because the install paths are unrelated. Registered with
-    # #3362, which is when the track first became callable at all — until then
-    # nothing in the pipeline could invoke them, so `/doctor` had no reason to
-    # ask and the auditor had no way to learn the p2 checker step was dark.
-    ToolSpec("Quint", "quint", "Formal verification", ("p2",),
-             install="npm install -g @informalsystems/quint",
-             role="Design-level temporal model checker (`design-model-check`)"),
-    ToolSpec("Apalache", "apalache-mc", "Formal verification", ("p2",),
-             install="download from github.com/apalache-mc/apalache/releases",
-             liveness=("version",),
-             role="Symbolic TLA+ model checker (`design-model-check`)"),
-    # The install hint deliberately carries no backticks: the generated phase
-    # checklist wraps the whole hint in a code span, so a nested backtick closes
-    # it early and the rest of the line renders as prose.
-    ToolSpec("TLC", "tlc", "Formal verification", ("p2",),
-             install="download tla2tools.jar from github.com/tlaplus/tlaplus/releases "
-                     "and wrap it in a tlc launcher script on PATH",
-             liveness=(),
-             role="Explicit-state TLA+ model checker (`design-model-check`)"),
+    ToolSpec("Logos", "logos", "Formal verification", ("p0", "p2", "p7"),
+             install="uv tool install git+https://github.com/KrasForge/Logos",
+             role="Solver for `design-model-check`, `mitigation-cutset`, "
+                  "`economic-optimum`, `exploit-frontier` and the Soufflé arm of "
+                  "`rule-equivalence`"),
     # ── ZK ───────────────────────────────────────────────────────────────
     # Both binaries are Phase 1.9 (`zk_provenance`), which gates on
     # `all(which(t) for t in ("circom", "snarkjs"))` and shells out to circom for
@@ -737,6 +724,16 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("cosmwasm-check", "cosmwasm-check", "Toolchain", ("p1",),
              install="cargo install cosmwasm-check",
              role="Validate CosmWasm Wasm artifacts"),
+    # The typed-decision model is a library and a hosted API, not a binary:
+    # availability is an import probe of the SDK, and every call is also gated
+    # on TYPESAFE_API_KEY (audit_core.jev), because it sends target source to a
+    # third party. It answers judgement points in every phase. (#3865)
+    ToolSpec("Jev", "typesafe", "Decision model",
+             ("p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10"),
+             install="pip install audit-core[jev]", module="typesafe_sdk",
+             liveness=(),
+             role=("Typed-decision model (Noul / Choice / Score) over function "
+                   "state; off until TYPESAFE_API_KEY is set")),
 ]
 
 
@@ -767,12 +764,11 @@ CATEGORY_NOTES: dict[str, str] = {
         "on a target that ships no `*.circom`."
     ),
     "Formal verification": (
-        "The three model checkers are alternatives, not a set: `modelcheck.driver` "
-        "picks the first that answers `which`, so installing any one of them "
-        "lights up the Phase-2 checker step. With none installed "
-        "`design-model-check` still writes the model, the temporal properties and "
-        "the AG(EF exit) reachability verdicts, and records why the checker did "
-        "not run."
+        "Logos solves what is not about smart contracts, and is part of the same "
+        "system: install it with audit-core. Without it "
+        "`design-model-check` still writes the model, the properties and the "
+        "AG(EF exit) verdicts, `rule-equivalence` still checks the goldens, and "
+        "the cut set, the frontier and the portfolio are skipped with a reason."
     ),
     "Threat modeling": (
         "Generic threat-modeling tools (Threagile, Threatspec, STRIDE-GPT) and the "

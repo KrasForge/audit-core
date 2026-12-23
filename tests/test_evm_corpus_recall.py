@@ -318,7 +318,7 @@ def _fired_pairs(src: str) -> set[tuple[str, str]]:
     """The ``(tool, detector)`` pairs raised by the whole pass set on one source."""
     return {
         (tool, f.detector)
-        for tool, findings in run_findings([("Case.sol", src)])
+        for tool, findings in run_findings([("Case.sol", src)], include_demoted=True)
         for f in findings
     }
 

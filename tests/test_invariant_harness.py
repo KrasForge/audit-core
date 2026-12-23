@@ -164,12 +164,12 @@ def test_interface_and_struct_params_yield_compilable_defaults():
     h = generate_handler("Vault", "src/Vault.sol", eps)
 
     # interface param -> cast default, never the uncompilable bare `0`.
-    assert "try target.setOracle(IOracle(address(0))) {} catch {}" in h
+    assert "try target.setOracle(IOracle(address(0))) {} catch { ghost_reverted[msg.sig]++; }" in h
     assert "setOracle(0)" not in h
 
     # struct param -> zero-initialised memory local, never a bare `0`.
     assert "Rebalance memory _p0;" in h
-    assert "try target.rebalance(_p0) {} catch {}" in h
+    assert "try target.rebalance(_p0) {} catch { ghost_reverted[msg.sig]++; }" in h
     assert "rebalance(0)" not in h
 
     # primitives: fuzzed uint + address now drawn from the actor set (not pinned
@@ -178,7 +178,7 @@ def test_interface_and_struct_params_yield_compilable_defaults():
     # on success. (#1142)
     assert (
         "try target.deposit(p0, actors[p1Seed % actors.length]) "
-        "{ ghost_sumDeposits += p0; } catch {}" in h
+        "{ ghost_sumDeposits += p0; } catch { ghost_reverted[msg.sig]++; }" in h
     )
 
 
@@ -271,14 +271,14 @@ def test_address_and_bool_params_are_fuzzed_not_pinned():
     # never pinned to the pranked caller.
     assert "uint256 p0Seed" in h
     assert (
-        "try target.transfer(actors[p0Seed % actors.length], p1) {} catch {}" in h
+        "try target.transfer(actors[p0Seed % actors.length], p1) {} catch { ghost_reverted[msg.sig]++; }" in h
     )
     assert "transfer(actor," not in h
 
     # bool param -> a fuzzed handler input, never pinned to `true`.
     assert "bool p1" in h
     assert (
-        "try target.setApproval(actors[p0Seed % actors.length], p1) {} catch {}"
+        "try target.setApproval(actors[p0Seed % actors.length], p1) {} catch { ghost_reverted[msg.sig]++; }"
         in h
     )
     assert "setApproval(actor, true)" not in h
@@ -314,26 +314,26 @@ def test_handler_emits_and_updates_ghost_accumulators():
     # block so a reverted call does not count toward the total.
     assert (
         "try target.deposit(p0, actors[p1Seed % actors.length]) "
-        "{ ghost_sumDeposits += p0; } catch {}" in h
+        "{ ghost_sumDeposits += p0; } catch { ghost_reverted[msg.sig]++; }" in h
     )
 
     # withdraw (outflow) accumulates into the withdrawals ghost.
     assert (
         "try target.withdraw(p0, actors[p1Seed % actors.length], "
-        "actors[p2Seed % actors.length]) { ghost_sumWithdrawals += p0; } catch {}"
+        "actors[p2Seed % actors.length]) { ghost_sumWithdrawals += p0; } catch { ghost_reverted[msg.sig]++; }"
         in h
     )
 
     # "unstake" contains "stake" (an inflow keyword) but is an outflow: it must
     # bump withdrawals, never deposits.
-    assert "try target.unstake(p0) { ghost_sumWithdrawals += p0; } catch {}" in h
+    assert "try target.unstake(p0) { ghost_sumWithdrawals += p0; } catch { ghost_reverted[msg.sig]++; }" in h
 
     # a value-flow name with no fuzzed uint amount has nothing to accumulate:
     # the success block stays empty, no spurious ghost update.
-    assert "try target.depositAll() {} catch {}" in h
+    assert "try target.depositAll() {} catch { ghost_reverted[msg.sig]++; }" in h
 
     # a non-value-flow handler that does take a uint is not treated as a flow.
-    assert "try target.setFee(p0) {} catch {}" in h
+    assert "try target.setFee(p0) {} catch { ghost_reverted[msg.sig]++; }" in h
 
 
 # -- the ghosts are actually asserted against (#2338) ------------------------
@@ -391,15 +391,17 @@ contract Vault {
     h = generate_handler("Vault", "src/Vault.sol", extract_entry_points(src),
                          source_text=src)
     assert (
-        "uint256 _ghostAssets;\n"
+        "ghost_called[msg.sig]++;\n"
+        "        uint256 _ghostAssets;\n"
         "        try target.convertToAssets(p0) returns (uint256 _a) "
-        "{ _ghostAssets = _a; } catch { return; }\n"
+        "{ _ghostAssets = _a; } catch "
+        "{ ghost_reverted[msg.sig]++; return; }\n"
         "        vm.prank(actor);\n"
         "        try target.redeem(p0) { ghost_sumWithdrawals += _ghostAssets; } "
-        "catch {}" in h
+        "catch { ghost_reverted[msg.sig]++; }" in h
     )
     # the asset-denominated side is accumulated directly, no conversion.
-    assert "try target.deposit(p0) { ghost_sumDeposits += p0; } catch {}" in h
+    assert "try target.deposit(p0) { ghost_sumDeposits += p0; } catch { ghost_reverted[msg.sig]++; }" in h
     # both flows are credited in assets, so the conservation bound is emitted.
     assert [i.id for i in ghost_invariants(
         extract_entry_points(src), src, "Vault")] == ["ghost_value_conservation"]
@@ -547,8 +549,8 @@ def test_enum_and_udvt_params_get_valid_defaults():
     assert by_name["cast"].enum_params == (0,)
     assert by_name["setPrice"].udvt_params == (0,)
     h = generate_handler("Gov", "src/Gov.sol", eps)
-    assert "try target.cast(Vote(0)) {} catch {}" in h
-    assert "try target.setPrice(Price.wrap(0)) {} catch {}" in h
+    assert "try target.cast(Vote(0)) {} catch { ghost_reverted[msg.sig]++; }" in h
+    assert "try target.setPrice(Price.wrap(0)) {} catch { ghost_reverted[msg.sig]++; }" in h
     assert "Vote(address(0))" not in h and "Price(address(0))" not in h
     # the context-aware defaults, and the unchanged no-context contract cast.
     assert _default_value("Vote", enums={"Vote"}) == "Vote(0)"

@@ -112,6 +112,13 @@ _DEFAULT_INVARIANT = {
         "a value read across the gap reflects settled state, not pending / "
         "in-flight state"
     ),
+    # Only a typed-model answer produces this hazard: no template rule names
+    # it, so a keyless run never reaches this entry. (#3904)
+    "replay": (
+        "an inbound message or signed action is accepted at most once: a "
+        "nonce, guid or digest is recorded before its effect and checked on "
+        "every delivery"
+    ),
 }
 
 
@@ -244,10 +251,213 @@ def _phase_fallback(pattern: str, lifecycle_states: list[str]) -> str:
     return "unknown"
 
 
+# ── typed-model classification (#3904) ──────────────────────────────────
+#
+# The six template rows above key on Phase 1's group LABEL, so every bridge
+# target got the same hazard, phase and severity whatever its handlers did: a
+# bridge whose receiver dedups by guid and one that accepts any replay read
+# identically (#2441). With the model on, each boundary is classified from its
+# own handler code: a Choice for the hazard, a Choice for the lifecycle phase
+# and a Score for the review severity. The template value rides beside each
+# answer as ``heuristicValue``; a low-confidence answer keeps it.
+
+#: The hazard vocabulary the model chooses over: the four template hazards,
+#: plus ``replay``, which the template could not express.
+HAZARD_LABELS: dict[str, str] = {
+    "reentrancy": "a callback or handler can re-enter while state is half-applied",
+    "double-claim": "a request, epoch or vested amount can be claimed more than once",
+    "ordering": "the outcome depends on the order or timing actions are delivered in",
+    "stale-read": "a value read across the gap is pending or unsettled",
+    "replay": "the same message or signed action can be accepted more than once",
+}
+
+#: The lifecycle phases ``AsyncReviewItem.lifecyclePhase`` already uses. The
+#: issue spelled them send / relay / receive / settle; the artifact's own
+#: vocabulary is kept so a downstream reader sees one set of values.
+PHASE_LABELS: dict[str, str] = {
+    "request": "the action is initiated or a message is sent",
+    "pending": "the action is queued or in flight, not yet settled",
+    "callback": "an inbound message or callback is received and handled",
+    "claim": "a settled amount is claimed or paid out",
+    "settle": "the action is finalised, ordered or expired",
+}
+
+SEVERITY_LEVELS: tuple[str, ...] = ("low", "medium", "high")
+
+#: Of the state budget, how much the boundary files' source may take together.
+_FILE_BUDGET = 60_000
+
+
+def _boundary_key(i: int) -> str:
+    return f"b{i}"
+
+
+def boundary_questions(i: int) -> dict:
+    """The three questions about boundary *i*. Every boundary shares one request."""
+    from audit_core.jev import Choice, Score
+
+    k = _boundary_key(i)
+    return {
+        f"{k}_hazard": Choice.of(
+            f"For async boundary {k} in the state, which composition hazard does "
+            f"its handler code actually leave open? Judge from the code, not "
+            f"from the boundary's label.",
+            {**HAZARD_LABELS, "unknown": "the code does not settle it"}),
+        f"{k}_phase": Choice.of(
+            f"For async boundary {k}, at which lifecycle phase does that hazard "
+            f"bite?", {**PHASE_LABELS, "unknown": "the code does not settle it"}),
+        f"{k}_severity": Score(
+            f"How severe is the hazard at async boundary {k}, given the guards "
+            f"its handler code has?", SEVERITY_LEVELS),
+    }
+
+
+def _handler_bodies(repo: object, edges: list[dict], files: list[str]) -> list[dict]:
+    """The send and receive handlers of the message-catalog edges in *files*."""
+    from audit_core.jev_state import function_state
+
+    out: list[dict] = []
+    for e in edges:
+        for side, f_key, l_key in (("send", "srcFile", "srcLine"),
+                                   ("receive", "dstFile", "dstLine")):
+            rel = str(e.get(f_key) or "")
+            try:
+                line = int(e.get(l_key) or 0)
+            except (TypeError, ValueError):
+                line = 0
+            if not rel or line <= 0 or not any(
+                    rel.endswith(f) or f.endswith(rel) for f in files):
+                continue
+            st = function_state(cast("Any", repo), rel, line)
+            if "function" in st:
+                out.append({"side": side, "edge": str(e.get("id") or ""),
+                            "file": rel, "name": st.get("name", ""),
+                            "function": st["function"]})
+    return out
+
+
+class _Scoped:
+    """One boundary's view of the shared request's answers."""
+
+    __slots__ = ("_k", "_r")
+
+    def __init__(self, result: Any, key: str) -> None:
+        self._r = result
+        self._k = key
+
+    def get(self, name: str) -> Any:
+        return self._r.get(f"{self._k}_{name}")
+
+
+def ask_boundary_questions(
+    attack_surface: dict | None,
+    *,
+    repo: object,
+    message_catalog: dict | None = None,
+    output_dir: object = None,
+) -> dict:
+    """``{pattern: answers}`` for every async boundary, from ONE request.
+
+    The shell half of #3904. State: every boundary's template classification,
+    its message-catalog edges (2.26) and their send / receive handler bodies,
+    and the boundary files' source. Returns ``{}`` with the model off or no
+    repo, so the keyless path never reads a file.
+    """
+    from audit_core import jev
+    from audit_core.jev_questions import source_view
+
+    if not jev.enabled() or repo is None or not isinstance(attack_surface, dict):
+        return {}
+    boundaries = [
+        b for b in _as_list(attack_surface.get("asyncBoundaries"))
+        if isinstance(b, dict) and str(b.get("pattern", "")).strip()
+    ]
+    if not boundaries:
+        return {}
+    edges = [e for e in _as_list((message_catalog or {}).get("edges")) if isinstance(e, dict)]
+    all_files = sorted({f for b in boundaries for f in _as_list(b.get("files"))
+                        if isinstance(f, str)})
+    budget = max(4_000, _FILE_BUDGET // max(1, len(all_files)))
+    views: dict[str, dict] = {}
+    for rel in all_files:
+        v = source_view(cast("Any", repo), rel, budget=budget)
+        if "skippedReason" not in v:
+            views[rel] = v
+    rows: list[dict] = []
+    questions: dict = {}
+    consumers: dict[str, str] = {}
+    for i, b in enumerate(boundaries):
+        pattern = str(b["pattern"]).strip()
+        files = [f for f in _as_list(b.get("files")) if isinstance(f, str)]
+        hazard, phase, severity = _classify(pattern)
+        rows.append({
+            "boundary": _boundary_key(i), "pattern": pattern, "files": files,
+            "templateClassification": {"hazard": hazard, "phase": phase,
+                                       "severity": severity},
+            "messageEdges": [
+                {k: e.get(k) for k in ("id", "srcContract", "srcFunction",
+                                       "dstContract", "dstHandler", "payloadShape")}
+                for e in edges
+                if any(str(e.get(fk) or "").endswith(f) for f in files
+                       for fk in ("srcFile", "dstFile"))
+            ][:12],
+            "handlers": _handler_bodies(repo, edges, files)[:8],
+        })
+        for name, q in boundary_questions(i).items():
+            questions[name] = q
+            field_name = name.split("_", 1)[1]
+            consumers[name] = (
+                f"p4_manual_review/async-composition.json#items[{pattern}]."
+                f"{'lifecyclePhase' if field_name == 'phase' else field_name}")
+    state = {"boundaries": rows, "sources": views}
+    r = jev.ask(state, questions, output_dir=cast("Any", output_dir),
+                consumer=consumers, phase="p4")
+    if not r:
+        return {}
+    return {row["pattern"]: _Scoped(r, row["boundary"]) for row in rows}
+
+
+def apply_boundary_answers(
+    hazard: str, phase: str, severity: str, answer: object,
+) -> tuple[str, str, str, dict]:
+    """``(hazard, phase, severity, record)`` with one boundary's answers. Pure.
+
+    A confident Choice replaces the template label; an unsure one keeps it.
+    The Score's most likely level replaces the template severity, which only
+    orders this lane. Every answer is recorded with the template value as
+    ``heuristicValue``. With no answer, the inputs come back unchanged.
+    """
+    from audit_core import jev
+
+    get = getattr(answer, "get", None)
+    if get is None:
+        return hazard, phase, severity, {}
+    record: dict = {}
+    a = get("hazard")
+    if a is not None:
+        record["hazard"] = a.record(heuristicValue=hazard)
+        label = jev.choice_label(a)
+        if label in HAZARD_LABELS:
+            hazard = label
+    b = get("phase")
+    if b is not None:
+        record["lifecyclePhase"] = b.record(heuristicValue=phase)
+        label = jev.choice_label(b)
+        if label in PHASE_LABELS:
+            phase = label
+    c = get("severity")
+    if c is not None:
+        record["severity"] = c.record(heuristicValue=severity)
+        if 0 <= c.level < len(SEVERITY_LEVELS):
+            severity = SEVERITY_LEVELS[c.level]
+    return hazard, phase, severity, record
+
+
 def run_async_composition_review(
     attack_surface: dict | None,
     *,
     threat_model: dict | None = None,
+    jev_answers: dict | None = None,
 ) -> dict:
     """Build the async-composition review lane from upstream artefacts.
 
@@ -255,6 +465,9 @@ def run_async_composition_review(
     lifecycle + invariants); ``threat-model.json`` contributes its flow
     postconditions as further invariant candidates — p1's own invariants still
     win where both match. (#2480) Returns an ``AsyncCompositionReview`` payload.
+
+    *jev_answers* is :func:`ask_boundary_questions`' output, keyed by boundary
+    pattern. Empty (the model off) leaves today's classification. (#3904)
     """
     if not isinstance(attack_surface, dict):
         attack_surface = {}
@@ -283,6 +496,8 @@ def run_async_composition_review(
         # the explicit 'unknown' marker.
         if phase == "unknown":
             phase = _phase_fallback(pattern, lifecycle_states)
+        hazard, phase, severity, jev_record = apply_boundary_answers(
+            hazard, phase, severity, (jev_answers or {}).get(pattern))
         label = _label_rule(pattern)
         invariant = _pick_invariant(
             hazard, pattern, upstream_invariants, label[3] if label else "",
@@ -299,6 +514,7 @@ def run_async_composition_review(
                 f"invariant holds: {invariant}"
             ),
             severity=severity,
+            jev=jev_record,
         ))
 
     items.sort(key=lambda x: (-severity_rank(x.severity), x.site))

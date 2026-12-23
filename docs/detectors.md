@@ -1,6 +1,6 @@
 # Detectors
 
-Phase 3 ships **73 source-level detectors**. A detector is a `*_scan.py` module
+Phase 3 ships **74 source-level detectors**. A detector is a `*_scan.py` module
 that reads the target's source with regex and light structural parsing, needs
 **no compiler**, and emits `StaticAnalysisFinding`s that fold into
 `p3_automated_triage/static-analysis.json`. Each one is exposed as a CLI
@@ -41,9 +41,9 @@ opt-in**, which keeps the aggregate high-signal:
   one.
 - **`spec-conformance-scan`**. Advisory NatSpec-vs-code review seeds for intent
   divergence, explicitly not folded into the aggregate.
-- **`taint-scan`**. Needs Slither's data-dependency IR, which is an external
-  binary, so it writes its own `taint.json` and degrades with a `skippedReason`
-  when that binary is absent.
+- **`taint-scan`**. Runs Slither when it is installed and lists flows to review, not
+  findings, so it writes its own `taint.json`. Without Slither it reads the
+  dependencies from the source alone.
 
 Under MCP phase gating (`set_phase("p3")`) the curated scanners bucket into
 `p3-scan:{core, erc, aa, crypto}` sub-groups that you opt into for targeted
@@ -85,8 +85,11 @@ token appears nowhere in the same file.
 **`arithmetic_scan`**: silent value loss Slither misses.
 `unsafe-downcast` (M/M).
 Flags a narrowing integer cast (`uintN`/`intN`, N < 256) of a non-literal value,
-which truncates the high bits without reverting. Literal-argument casts and the
-`SafeCast.toUintN(...)` form are not flagged. *(The registry's shape enumerator
+which truncates the high bits without reverting. One finding per contract, with the
+other lines in `otherLines`. Literal-argument casts and the `SafeCast.toUintN(...)`
+form are not flagged, and neither is an operand that fits by its own text: a block
+number or timestamp, one byte, `x % 2**N`, `x >> K`, `min(x, type(uintN).max)`, or a
+value the function has already checked against `type(uintN).max`. *(The registry's shape enumerator
 omits this shape; the module emits it. See below.)*
 
 **`rounding_scan`**: the rounding-direction analyzer (locates every rounding site
@@ -529,6 +532,25 @@ prover commitment/round message not absorbed before its challenge is squeezed; w
 cannot be reconstructed (opaque transcript object/library), emits a lower-confidence
 `review-checklist` (absorbed-vs-expected) rather than a silent pass.
 
+**`circom_scan`**: tag `zk-circuit`. Under-constrained Circom circuits, read from the
+circuit itself rather than the verifier, with no toolchain installed.
+`circom-unconstrained-assignment` (H/M), `circom-assert-not-constraint` (H/M),
+`circom-missing-range-check` (H/M), `circom-unconstrained-division` (H/M),
+`circom-public-signal-unconstrained` (H/M).
+Reads the target's own `*.circom` (vendored / test / mock circuits excluded, the
+`zk_provenance` filter), never Solidity. Flags a `<--` target that no `===` / `<==` in its
+template mentions; an `assert()` over a *signal* (it binds the witness generator, not the
+proof; an assert over a template parameter is an instantiation guard and stays quiet); an
+entry-template input wired into a `LessThan`-family comparator with no `Num2Bits` /
+range bound, or a literal `Num2Bits(>=254)` with no `AliasCheck`; a constrained quotient
+whose divisor no constraint proves non-zero (an `in != 0 ? 1/in : 0` branch, an inverse
+`d * dinv === 1`, or an `IsZero` on the divisor all count); and a `component main` public
+signal no constraint mentions. The shapes are the Circom pack's checks (`circom-detect`
+runs the same five). The circomlib primitives (`Num2Bits`, `Num2Bits_strict`, `IsZero`,
+`IsEqual`, `LessThan` and siblings) produce no finding. A target with no circuit records a
+`skipped` run, not a clean one. `circomspect_analysis` is the dataflow-precise companion
+where its binary is installed.
+
 ## Governance
 
 **`governance_scan`**: tag `governance`. Two cheap high-impact governance bugs.
@@ -640,7 +662,7 @@ reported `unknown` in the p1 slot map rather than raised as a finding.
 
 ## Compiler & pragma
 
-**`pragma_scan`**: tag `compiler-safety`. Solidity build configuration.
+**`pragma_scan`**: *standalone* (its hits never survived triage), tag `compiler-safety`. Solidity build configuration.
 `floating-pragma` (L/H), `outdated-pragma` (M/H).
 Flags a floating pragma (compiles under an unintended compiler) and a pre-0.8 pragma
 (no built-in overflow checks).
@@ -691,8 +713,8 @@ was ignored) and Latin mixed with Cyrillic/Greek letters in string literals/comm
 
 **`validation_scan`**: tag `input-validation`. Two cheap omissions.
 `missing-zero-address-check` (M/M), `unbounded-approval` (L/L).
-Flags a setter/constructor storing an address argument with no zero-address guard and an
-unbounded `type(uint256).max` approval.
+Flags a setter/constructor storing an address argument with no zero-address guard (one
+finding per contract, with the other lines in `otherLines`) and an unbounded `type(uint256).max` approval.
 
 **`code_hygiene_scan`**: *standalone*, tag `code-hygiene`. Class-34 hygiene,
 deliberately all-**LOW** (kept out of critical/high triage).
@@ -763,10 +785,10 @@ vulnerabilities).
   `audit-core pause-coverage-scan <repo>`, `audit-core spec-conformance-scan <repo>`,
   `audit-core taint-scan <repo>`, `audit-core interval-scan <repo>`,
   `audit-core conservation-scan <repo>`, `audit-core effect-scan <repo>`
-  (or the matching MCP tools). Note `taint-scan` needs sources/sinks to decide
-  anything. An empty result from it is UNDECIDED, not clean.
+  (or the matching MCP tools). Without a source/sink spec `taint-scan` takes
+  the parameters of external functions and the state that holds value.
 - **Phase gating (keep the surface small):** `set_phase("p3")` narrows the visible
-  MCP surface to the p3 triage tools and collapses the 73 individual scanners into
+  MCP surface to the p3 triage tools and collapses the 74 individual scanners into
   opt-in sub-groups **`p3-scan:{core, erc, aa, crypto}`** for targeted re-runs;
   `scan_all` stays visible. `list_tool_groups` shows the groups. Start pre-gated with
   `--phase p3` / `AUDIT_CORE_MCP_PHASES=p3`.

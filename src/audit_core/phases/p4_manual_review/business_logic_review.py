@@ -22,6 +22,7 @@ from pathlib import Path
 
 from audit_core.exploit_chaining import SEVERITY_RANK, severity_rank
 from audit_core.models import BusinessLogicReview, SpecConformanceItem
+from audit_core.source_bodies import function_body
 
 PHASE = "business-logic-review"
 
@@ -362,8 +363,6 @@ def _function_body(source: str, name: str) -> str | None:
     ``None`` when the function can't be located, so the caller falls back to the
     whole-source haystack. (#1920)
     """
-    if not name:
-        return None
     # Accept only a declaration that HAS a body. The first match used to win
     # even when it was a bodyless interface/abstract declaration
     # (`interface IVault { function deposit(uint256) external; }`), and brace
@@ -371,28 +370,9 @@ def _function_body(source: str, name: str) -> str | None:
     # body. That defeats the per-function locality guarantee (#1920) whenever an
     # interface declares the flow's function, so a completely unguarded,
     # eventless implementation was reported `enforced`/`informational`. (#2362)
-    brace = -1
-    for m in re.finditer(rf"\b(?:function|fn)\s+{re.escape(name)}\b", source):
-        candidate = source.find("{", m.end())
-        semi = source.find(";", m.end())
-        if candidate == -1:
-            continue
-        if semi != -1 and semi < candidate:
-            continue  # bodyless declaration — keep looking for the real one
-        brace = candidate
-        break
-    if brace == -1:
-        return None
-    depth = 0
-    for i in range(brace, len(source)):
-        c = source[i]
-        if c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                return source[brace + 1:i]
-    return source[brace + 1:]
+    # The extraction is shared with the other p4 readers and the Jev state
+    # helper. (#3859)
+    return function_body(source, name)
 
 
 def _item_found(spec_item: str, haystack: frozenset[str]) -> bool:
@@ -427,7 +407,57 @@ def _layer_missing(layer: object, haystack: frozenset[str]) -> bool:
     return False
 
 
-def _flow_items(flow_specs: object, source: str) -> list[SpecConformanceItem]:
+def _typed_layer_missing(
+    flow: str,
+    layers: tuple,
+    *,
+    repo: Path | None,
+    output_dir: Path | None,
+) -> tuple[list[str] | None, dict]:
+    """The layers a typed "does this body enforce it?" pass reads as missing.
+
+    ``(missing, records)``, or ``(None, {})`` when the model is off or could
+    not see the flow's function, which keeps the token-presence verdict.
+    Per item, a confident yes counts it enforced and a confident no counts it
+    missing; an unsure answer keeps the token-presence verdict for that item.
+    Token presence counted a comment naming the rule as enforcing it, and
+    missed a check in an internal function the body calls. (#3896)
+    """
+    from audit_core.phases.p4_manual_review import jev_review
+
+    plan = []
+    for label, items, haystack in layers:
+        if not items:
+            continue
+        found = {it: (_item_found(it, haystack) if _signal_tokens(it) else None)
+                 for it in items}
+        plan.append((label, items, found))
+    answers = jev_review.judge_flow_layers(repo, flow, plan, output_dir=output_dir)
+    if not answers:
+        return None, {}
+    missing: list[str] = []
+    records: dict[str, dict] = {}
+    for label, items, found in plan:
+        layer_missing = False
+        for it in items:
+            model, rec = answers.get(label, {}).get(it, (None, None))
+            if rec is not None:
+                records.setdefault(label, {})[it] = rec
+            verdict = found[it] if model is None else model
+            if verdict is False:
+                layer_missing = True
+        if layer_missing:
+            missing.append(label)
+    return missing, records
+
+
+def _flow_items(
+    flow_specs: object,
+    source: str,
+    *,
+    repo: Path | None = None,
+    output_dir: Path | None = None,
+) -> list[SpecConformanceItem]:
     """Emit one enforced/unenforced conformance item per reconstructed flow.
 
     Degrades cleanly: with no source to diff against (``source`` empty) or no
@@ -490,6 +520,11 @@ def _flow_items(flow_specs: object, source: str) -> list[SpecConformanceItem]:
                 missing.append(label)
         if populated == 0:
             continue
+        typed_missing, layer_records = _typed_layer_missing(
+            flow, layers, repo=repo, output_dir=output_dir)
+        heuristic_status = "unenforced" if missing else "enforced"
+        if typed_missing is not None:
+            missing = typed_missing
         if missing:
             items.append(SpecConformanceItem(
                 spec=flow,
@@ -518,6 +553,8 @@ def _flow_items(flow_specs: object, source: str) -> list[SpecConformanceItem]:
                 ),
                 severity="informational",
             ))
+        if layer_records:
+            items[-1].jev = {"layers": layer_records, "heuristicValue": heuristic_status}
     return items
 
 
@@ -527,6 +564,7 @@ def run_business_logic_review(
     recon: dict | None = None,
     threat_model: dict | None = None,
     repo: Path | None = None,
+    output_dir: Path | None = None,
 ) -> dict:
     """Build the business-logic / spec-conformance review lane.
 
@@ -547,6 +585,14 @@ def run_business_logic_review(
     threat_model = threat_model if isinstance(threat_model, dict) else {}
 
     inv_items = _invariant_items(invariants)
+    # Every documented invariant was `unknown` / `medium` whatever the code
+    # does. With the typed model on, a status Choice and a severity Score per
+    # invariant over the bodies of the functions it names; the constants stay
+    # as `heuristicValue`, and an invariant naming no function stays unknown.
+    # (#3899)
+    from audit_core.phases.p4_manual_review import jev_review
+
+    jev_review.judge_invariants(repo, inv_items, output_dir=output_dir)
     drift_items = (
         _drift_items(recon.get("specDrift"))
         + _threat_drift_items(threat_model.get("specDriftFindings"))
@@ -566,7 +612,8 @@ def run_business_logic_review(
     drift_items = [by_key[k] for k in order]
 
     source, source_withheld = _gather_source_status(repo)
-    flow_items = _flow_items(threat_model.get("flowSpecs"), source)
+    flow_items = _flow_items(threat_model.get("flowSpecs"), source,
+                             repo=repo, output_dir=output_dir)
     # drift + unenforced flows are the real gaps → front of the list
     items = drift_items + flow_items + inv_items
 

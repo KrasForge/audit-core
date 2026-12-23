@@ -15,6 +15,7 @@ from unittest.mock import patch
 import pytest
 
 import audit_core
+from audit_core import confinement, runner
 from audit_core.runner import (
     ENV_INHERIT_VAR,
     ENV_PASSTHROUGH_VAR,
@@ -37,6 +38,9 @@ from audit_core.runner import (
     tool_skip_reason,
     which,
 )
+
+#: Before the suite's fixture replaces it.
+REAL_SCOPE_PROBE = runner._memory_scope_usable
 
 
 @pytest.fixture(autouse=True)
@@ -340,6 +344,67 @@ def test_child_under_a_ceiling_is_the_preferred_oom_victim(tmp_path: Path):
     assert int(result.stdout.strip()) >= 500
 
 
+@pytest.fixture
+def scopes(monkeypatch):
+    """Give commands real memory cgroups, as outside the test suite."""
+    if not REAL_SCOPE_PROBE():
+        pytest.skip("no systemd user session that can limit memory")
+    monkeypatch.setattr(runner, "_memory_scope_usable", lambda: True)
+    monkeypatch.delenv(MEM_LIMIT_VAR, raising=False)
+
+
+def test_a_scope_limits_memory_in_use_and_not_address_space(tmp_path: Path, scopes):
+    reserve = "import mmap; mmap.mmap(-1, 1 << 30); print('ok')"
+    assert run([sys.executable, "-c", reserve], cwd=tmp_path, memory_mb=128).stdout == "ok\n"
+
+    use = run([sys.executable, "-c", "bytearray(1 << 30)"], cwd=tmp_path, memory_mb=128)
+    assert result_skip_reason(use) == "killed by signal 9 under the 128 MiB memory ceiling"
+
+
+def test_a_child_over_the_limit_takes_the_whole_tool_with_it(tmp_path: Path, scopes):
+    # A forge that outlives its solc reports a build error in the target.
+    script = f"{sys.executable} -c 'bytearray(1 << 30)'; echo survived; exit 1"
+    result = run(["sh", "-c", script], cwd=tmp_path, memory_mb=128)
+    assert "survived" not in result.stdout
+    assert "memory ceiling" in result_skip_reason(result)
+
+
+def test_a_scope_keeps_exit_code_output_and_timeout(tmp_path: Path, scopes):
+    result = run(["sh", "-c", "echo out; exit 3"], cwd=tmp_path)
+    assert (result.returncode, result.stdout) == (3, "out\n")
+    assert result_skip_reason(run(["sleep", "9"], cwd=tmp_path, timeout=1)) == "timed out after 1s"
+
+
+def test_the_tool_does_not_get_the_bus_that_made_its_scope(tmp_path: Path, scopes):
+    # With it, a target could start a process outside the limit and the sandbox.
+    assert "XDG_RUNTIME_DIR" not in run(["env"], cwd=tmp_path).stdout
+
+
+def test_the_default_limit_is_a_share_of_ram_and_can_be_turned_off(monkeypatch):
+    monkeypatch.setattr(runner, "_memory_scope_usable", lambda: True)
+    monkeypatch.setattr(runner.os, "sysconf", lambda name: {"SC_PHYS_PAGES": 1024,
+                                                            "SC_PAGE_SIZE": 1 << 20}[name])
+    monkeypatch.delenv(MEM_LIMIT_VAR, raising=False)
+    assert runner._default_memory_mb() == 768
+    monkeypatch.setenv(MEM_LIMIT_VAR, "0")
+    assert runner._default_memory_mb() is None
+
+
+def test_no_user_session_means_no_scope(monkeypatch):
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    REAL_SCOPE_PROBE.cache_clear()
+    try:
+        assert REAL_SCOPE_PROBE() is False
+    finally:
+        REAL_SCOPE_PROBE.cache_clear()
+
+
+def test_docker_limits_the_container_itself(tmp_path: Path):
+    argv = confinement.docker_argv(["true"], tmp_path, network=False, image="i", env=[],
+                                   memory_mb=512)
+    assert {"--memory=512m", "--memory-swap=512m"} <= set(argv)
+
+
 def test_signal_death_is_reported_as_a_reason(tmp_path: Path):
     # A child the kernel killed used to surface as an opaque rc=-9 (or a bare
     # 137 through the wrapper) with no reason attached, which reads like an
@@ -380,9 +445,9 @@ def test_relative_cwd_does_not_mount_the_repo_over_the_root(tmp_path: Path):
     # The system tree vanished and every tool died with
     # `execvp <tool>: No such file or directory`, i.e. the sandbox silently
     # looked broken, which is the surest way to get it switched off.
-    from audit_core.runner import _bwrap_argv
+    from audit_core.confinement import bwrap_argv
 
-    argv = _bwrap_argv(["npx", "hardhat", "test"], Path("."), network=True)
+    argv = bwrap_argv(["npx", "hardhat", "test"], Path("."), network=True)
     binds = [argv[i + 1] for i, a in enumerate(argv) if a == "--bind"]
     assert "." not in binds
     assert all(b.startswith("/") for b in binds), binds
@@ -393,10 +458,10 @@ def test_relative_cwd_does_not_mount_the_repo_over_the_root(tmp_path: Path):
 def test_duplicate_binds_are_collapsed(tmp_path: Path, monkeypatch):
     # $TMPDIR is very often /tmp, and a second --bind of the same source stacks
     # a mount on the first rather than being a harmless no-op. (#3333)
-    from audit_core.runner import _bwrap_argv
+    from audit_core.confinement import bwrap_argv
 
     monkeypatch.setenv("TMPDIR", "/tmp")
-    argv = _bwrap_argv(["true"], tmp_path, network=True)
+    argv = bwrap_argv(["true"], tmp_path, network=True)
     binds = [argv[i + 1] for i, a in enumerate(argv) if a == "--bind"]
     assert len(binds) == len(set(binds)), binds
 

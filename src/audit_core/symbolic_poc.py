@@ -1,276 +1,334 @@
-"""Directed symbolic PoC-input synthesis — solve for a finding's triggering input (p5→p6) (#2111).
+"""Find the input that triggers a suspected bug, with Halmos.
 
-The pipeline's contract is "every reported finding ships a runnable PoC," but the
-finding→PoC step is manual. Symbolic execution is the paradigm that *solves for the
-triggering input* — the witness-finding dual of the z3 usage in G4 / refinement
-(#2107) and invariant discharge (#2014), which prove *absence*. audit-core already
-wraps Halmos (symbolic EVM); this is a narrow, goal-directed use of it.
+A reviewer who promotes a finding can state its *bug condition*: a Solidity expression
+over ``target`` that is true once the bug has happened. Halmos makes the arguments of one
+call symbolic and looks for values after which ``!condition`` fails. Those values are the
+triggering input.
 
-The trick: Halmos makes every parameter of a ``check_*`` function symbolic, and
-returns a **counterexample** when an assertion can fail. So to *solve for* the input
-that reaches a finding's bug condition ``B``, we emit a check that drives the sink
-with symbolic params and asserts ``!B`` — Halmos's counterexample is then exactly
-the calldata that makes ``B`` hold, i.e. the triggering witness. That solved model
-seeds the p6 scaffold (``exploit_prep``), turning a suspected finding into a
-concrete, compiling PoC input.
+What Halmos reports is a claim about a model of the EVM, and a target's own failing
+``assert`` looks the same to it. So the input counts as solved only when ``forge`` runs the
+call with those values and finds the condition true.
 
-Deliberately scoped to *per-finding* PoC synthesis, not whole-program property
-checking (Halmos already does that in p5). Test generation + counterexample parsing
-are pure-Python and always run; the Halmos invocation is behind graceful degradation
-and no-ops with a reason when the binary is absent.
+The search covers one call to one function by ``attacker``, an address with no role, from
+the state that the constructor and the given setup leave. Finding nothing says nothing about longer sequences.
 """
 
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from audit_core.runner import run, save_raw, which
+from audit_core.artifact_io import write_text
+from audit_core.frontend import FunctionNode, parse_sources
+from audit_core.runner import audit_core_test_dir, audit_core_test_rel, run, save_raw, which
 
-_HALMOS = "halmos"
+SOLVED = "solved"
+NOT_FOUND = "not-found"
+UNDECIDED = "undecided"
+SKIPPED = "skipped"
+
+_KEYS = {"contract", "function", "condition", "deploy", "setup", "imports"}
+_SEARCH = "AuditCoreInputSearch"
+_REPLAY = "AuditCoreInputReplay"
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_SYMBOL_RE = re.compile(r"^\s*(p_\w+)\s*=\s*(0x[0-9a-fA-F]+)\s*$")
+_VERDICT_RE = re.compile(r"^\s*\[(PASS|FAIL|ERROR|TIMEOUT|UNKNOWN)\]\s*check_input\b", re.M)
+_ELEMENTARY_RE = re.compile(r"^(?:u?int\d*|address|bool|bytes(?:[1-9]|[12]\d|3[0-2]))$")
 
 
 @dataclass(frozen=True, slots=True)
-class FindingSink:
-    """The location + condition characterizing a finding, as Halmos input.
-
-    ``bug_condition`` is a Solidity boolean expression that is *true* in the bad
-    state (e.g. ``target.totalBorrowed() > target.totalCollateral()``); the
-    synthesized check solves for params that make it hold.
-    """
+class BugCondition:
+    """The call to search and the condition that says the bug has happened."""
 
     contract: str
     function: str
-    params: tuple[tuple[str, str], ...]  # (solidity_type, name)
-    bug_condition: str
-    setup: tuple[str, ...] = ()  # extra setUp() lines (funding, approvals, warp)
-    import_path: str = ""  # e.g. "src/Vault.sol"
+    params: tuple[tuple[str, str], ...]  # (canonical type, or a contract's name; name)
+    condition: str
+    import_path: str
+    deploy: str = ""
+    setup: tuple[str, ...] = ()
+    imports: tuple[str, ...] = ()
+    pragma: str = "^0.8.13"
 
 
 @dataclass(frozen=True, slots=True)
 class SolvedInput:
-    """The concrete input Halmos solved for (or why none was produced)."""
+    """The input that was found, or why there is none."""
 
-    status: str  # solved | proven-safe | skipped | error
-    assignments: dict[str, str] = field(default_factory=dict)
-    skipped_reason: str = ""
-
-    @property
-    def solved(self) -> bool:
-        return self.status == "solved"
+    status: str
+    reason: str = ""
+    call: str = ""
+    inputs: dict[str, str] = field(default_factory=dict)
+    replay: str = ""
 
     def to_dict(self) -> dict:
-        d: dict = {"status": self.status, "assignments": dict(self.assignments)}
-        if self.skipped_reason:
-            d["skippedReason"] = self.skipped_reason
-        return d
+        out: dict = {"status": self.status}
+        if self.reason:
+            out["reason"] = self.reason
+        if self.call:
+            out["call"] = self.call
+            out["inputs"] = dict(self.inputs)
+        return out
 
 
-@dataclass(frozen=True, slots=True)
-class SynthResult:
-    """A synthesized query test plus the solved input (when a checker ran)."""
-
-    query_test: str
-    solved: SolvedInput
-    poc: str = ""
-
-    def to_dict(self) -> dict:
-        return {"queryTest": self.query_test, "solved": self.solved.to_dict(), "poc": self.poc}
-
-
-def _ident(name: str) -> str:
-    ident = re.sub(r"\W+", "_", name).strip("_")
-    return ident or "fn"
-
-
-# ---------------------------------------------------------------------------
-# Query-test generation
-# ---------------------------------------------------------------------------
+def condition_error(raw: object) -> str:
+    """Why *raw* is not a usable ``bugCondition``, or ``""``."""
+    if not isinstance(raw, dict):
+        return "must be an object"
+    if unknown := sorted(set(raw) - _KEYS):
+        return f"unknown key(s) {', '.join(unknown)}; expected {', '.join(sorted(_KEYS))}"
+    for key in ("contract", "function", "condition"):
+        if not isinstance(raw.get(key), str) or not raw[key].strip():
+            return f"`{key}` is required"
+    if not isinstance(raw.get("deploy", ""), str):
+        return "`deploy` must be a string"
+    for key in ("setup", "imports"):
+        if not isinstance(raw.get(key, []), list) or not all(
+                isinstance(line, str) for line in raw.get(key, [])):
+            return f"`{key}` must be a list of strings"
+    return ""
 
 
-def build_query_test(sink: FindingSink) -> str:
-    """Emit a Halmos ``check_*`` that solves for the input reaching *bug_condition*.
+def _canonical(solidity_type: str) -> str:
+    words = solidity_type.split()
+    base = words[0] if words else ""
+    return {"uint": "uint256", "int": "int256"}.get(base, base)
 
-    Halmos treats the check's parameters as symbolic and returns a counterexample
-    when ``assert(!bug_condition)`` can fail — that counterexample is the triggering
-    calldata.
-    """
-    decls = ", ".join(f"{t} {n}" for t, n in sink.params)
-    args = ", ".join(n for _, n in sink.params)
-    check = f"check_reach_{_ident(sink.function)}"
-    imp = (f'import {{{sink.contract}}} from "{sink.import_path}";'
-           if sink.import_path else f"// import {{{sink.contract}}} from \"<path>\";")
-    lines = [
+
+def _contract_names(sources: list[tuple[str, str]]) -> set[str]:
+    return {name for _, text in sources
+            for name in re.findall(r"^\s*(?:abstract\s+)?(?:contract|interface)\s+(\w+)", text, re.M)}
+
+
+def resolve(raw: dict, sources: list[tuple[str, str]]) -> BugCondition | str:
+    """Bind a ``bugCondition`` to the target's source, or say why that fails."""
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        _compatible_pragma,
+        _constructor_params,
+        _deploy_target,
+    )
+
+    contract, wanted = raw["contract"].strip(), re.sub(r"\s", "", raw["function"])
+    name, _, signature = wanted.partition("(")
+    where = {node.name: (path, text, node) for path, text in sources
+             for unit in parse_sources([(path, text)]) for node in unit.contracts}
+    if contract not in where:
+        return f"no contract {contract} in the target's sources"
+    path, text, _ = where[contract]
+    # The nearest declaration wins, so an override hides the function it replaces.
+    found: dict[str, FunctionNode] = {}
+    queue, seen = [contract], set()
+    while queue:
+        if (current := queue.pop(0)) in seen or current not in where:
+            continue
+        seen.add(current)
+        node = where[current][2]
+        for fn in node.functions:
+            if fn.name == name:
+                found.setdefault(",".join(_canonical(p.type) for p in fn.params), fn)
+        queue += [base.rsplit(".", 1)[-1] for base in reversed(node.bases)]
+    if signature:
+        found = {k: fn for k, fn in found.items() if k == signature.rstrip(")")}
+    callable_ = [fn for fn in found.values() if fn.visibility in ("public", "external")]
+    if not callable_:
+        return f"{contract} declares no public or external function {raw['function']}"
+    if len(callable_) > 1:
+        return f"{contract}.{name} is overloaded; give the full signature"
+    params = tuple((_canonical(p.type), p.name or f"arg{i}")
+                   for i, p in enumerate(callable_[0].params))
+    known = _contract_names(sources)
+    if odd := [t for t, _ in params if not _ELEMENTARY_RE.match(t) and t not in known]:
+        return f"parameter type(s) {', '.join(odd)} cannot be made symbolic here"
+    deploy = raw.get("deploy", "").strip().rstrip(";")
+    lines = ([f"        target = {deploy};"] if deploy
+             else _deploy_target(contract, _constructor_params(text, contract)))
+    return BugCondition(
+        contract=contract, function=name, params=params,
+        condition=raw["condition"].strip().rstrip(";"), import_path=path,
+        deploy="\n".join(lines), setup=tuple(raw.get("setup", [])),
+        imports=tuple(raw.get("imports", [])), pragma=_compatible_pragma(text))
+
+
+def _harness(bug: BugCondition, name: str, body: list[str]) -> str:
+    return "\n".join([
         "// SPDX-License-Identifier: UNLICENSED",
-        "pragma solidity ^0.8.0;",
+        f"pragma solidity {bug.pragma};",
         "",
         'import {Test} from "forge-std/Test.sol";',
-        'import {SymTest} from "halmos-cheatcodes/SymTest.sol";',
-        imp,
+        f'import "{bug.import_path}";',
+        *bug.imports,
         "",
-        f"contract {sink.contract}InputSynth is Test, SymTest {{",
-        f"    {sink.contract} internal target;",
+        f"contract {name} is Test {{",
+        f"    {bug.contract} internal target;",
+        "    address internal constant attacker = address(0xA77AC4);",
         "",
         "    function setUp() public {",
-        f"        target = new {sink.contract}();",
-        *(f"        {line}" for line in sink.setup),
+        bug.deploy,
+        *(f"        {line}" for line in bug.setup),
         "    }",
         "",
-        f"    // Solve for the input that reaches: {sink.bug_condition}",
-        f"    function {check}({decls}) public {{",
-        f"        target.{sink.function}({args});",
-        "        // Halmos returns a counterexample = the triggering input.",
-        f"        assert(!({sink.bug_condition}));",
-        "    }",
+        *body,
         "}",
-    ]
-    return "\n".join(lines) + "\n"
+        "",
+    ])
 
 
-# ---------------------------------------------------------------------------
-# Counterexample parsing
-# ---------------------------------------------------------------------------
-
-_ASSIGN_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*=\s*(0x[0-9a-fA-F]+|\d+|true|false)\s*$")
+def _abi(solidity_type: str) -> str:
+    """The type Halmos sees: a contract argument is an address."""
+    return solidity_type if _ELEMENTARY_RE.match(solidity_type) else "address"
 
 
-def parse_halmos_counterexample(text: str) -> dict[str, str]:
-    """Parse the first ``Counterexample:`` block into ``{symbol: value}``.
+def _call(bug: BugCondition, args: Iterable[str]) -> str:
+    return f"target.{bug.function}({', '.join(args)});"
 
-    Halmos prints ``p_<name>_<type>_<id> = 0x…`` lines under a counterexample
-    header; we take the first block up to a blank / section break.
-    """
-    lines = text.splitlines()
-    start = next((i for i, ln in enumerate(lines) if "counterexample" in ln.lower()), None)
+
+def search_test(bug: BugCondition) -> str:
+    """The Halmos check. It fails exactly for inputs that reach the condition."""
+    params = ", ".join(f"{_abi(t)} {n}" for t, n in bug.params)
+    args = (n if _abi(t) == t else f"{t}(payable({n}))" for t, n in bug.params)
+    return _harness(bug, _SEARCH, [
+        f"    function check_input({params}) public {{",
+        "        vm.prank(attacker);",
+        f"        {_call(bug, args)}",
+        f"        assert(!({bug.condition}));",
+        "    }",
+    ])
+
+
+def replay_test(bug: BugCondition, inputs: dict[str, str]) -> str:
+    """The same call with the found values, for ``forge``."""
+    values = [f"        {t} {n} = {inputs[n]};" for t, n in bug.params]
+    return _harness(bug, _REPLAY, [
+        "    function test_input() public {",
+        *values,
+        "        vm.prank(attacker);",
+        f"        {_call(bug, (n for _, n in bug.params))}",
+        f'        assertTrue({bug.condition}, "the bug condition does not hold");',
+        "    }",
+        "",
+        "    // Passes when the condition holds without the call, so the call proves nothing.",
+        "    function test_without_call() public {",
+        *values,
+        f'        assertTrue({bug.condition}, "the call is needed");',
+        "    }",
+    ])
+
+
+def literal(solidity_type: str, word: int) -> str:
+    """*word*, a 256-bit value from Halmos, as a Solidity literal of the type."""
+    if solidity_type == "bool":
+        return "true" if word else "false"
+    if solidity_type == "address":
+        return f"address(uint160({word:#x}))"
+    if solidity_type.startswith("uint"):
+        return f"{word:#x}" if solidity_type == "uint256" else f"{solidity_type}({word:#x})"
+    if solidity_type.startswith("int"):
+        bits = int(solidity_type[3:] or 256)
+        word &= (1 << bits) - 1
+        value = word - (1 << bits) if word >> (bits - 1) else word
+        return f"type({solidity_type}).min" if value == -(1 << (bits - 1)) else str(value)
+    return f"{solidity_type}(bytes32(uint256({word:#x})))"  # bytesN is left-aligned
+
+
+def parse_inputs(output: str, params: tuple[tuple[str, str], ...]) -> dict[str, str] | None:
+    """The first counterexample in Halmos's *output*, or None when it has none."""
+    lines = _ANSI_RE.sub("", output).splitlines()
+    start = next((i for i, ln in enumerate(lines) if ln.startswith("Counterexample")), None)
     if start is None:
-        return {}
-    out: dict[str, str] = {}
-    for ln in lines[start + 1:]:
-        if not ln.strip():
+        return None
+    symbols: dict[str, int] = {}
+    for line in lines[start + 1:]:
+        if not (m := _SYMBOL_RE.match(line)):
             break
-        m = _ASSIGN_RE.match(ln)
-        if m:
-            out[m.group(1)] = m.group(2)
-        elif not ln[0].isspace():
-            break
+        symbols[m.group(1)] = int(m.group(2), 16)
+    out = {}
+    for solidity_type, name in params:
+        # Halmos leaves out a parameter that does not matter: `p_<name>_<type>_<id>_<n>`.
+        abi = _abi(solidity_type)
+        known = re.compile(rf"p_{re.escape(name)}_{abi}_[0-9a-f]+_\d+")
+        value = literal(abi, next((v for k, v in symbols.items() if known.fullmatch(k)), 0))
+        out[name] = value if abi == solidity_type else f"{solidity_type}(payable({value}))"
     return out
 
 
-def map_to_params(raw: dict[str, str], sink: FindingSink) -> dict[str, str]:
-    """Map Halmos's symbol names back to the finding's parameter names.
+def _replayed(repo: Path, rel: str, timeout: int) -> tuple[bool, str]:
+    proc = run(["forge", "test", "--match-path", rel, "--json"], cwd=repo, timeout=timeout)
+    results: dict = {}
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("{"):
+            try:
+                suites = json.loads(line)
+            except ValueError:
+                continue
+            for suite in suites.values():
+                if isinstance(suite, dict):
+                    results.update(suite.get("test_results") or {})
+    reached = results.get("test_input()")
+    if reached is None:
+        return False, "forge did not run the replay"
+    if reached.get("status") != "Success":
+        return False, f"the replay failed: {reached.get('reason') or 'no reason given'}"
+    if (results.get("test_without_call()") or {}).get("status") == "Success":
+        return False, "the condition already holds without the call"
+    return True, ""
 
-    Halmos mangles ``amount`` to ``p_amount_uint256_00`` (and similar); a param is
-    matched by case-insensitive substring, so the solved model reads in the sink's
-    own vocabulary.
+
+def solve(repo: Path, raw: dict, sources: list[tuple[str, str]], *,
+          output_dir: Path | None = None, label: str = "input", timeout: int = 180) -> SolvedInput:
+    """Search for an input that reaches the ``bugCondition`` *raw*, and replay it.
+
+    Both tests are removed from the target afterwards. They need the target's test
+    directory to compile, and a leftover would run with the target's own suite.
     """
-    solved: dict[str, str] = {}
-    for _, pname in sink.params:
-        needle = pname.lower()
-        for sym, val in raw.items():
-            if needle in sym.lower():
-                solved[pname] = val
-                break
-    return solved
+    from audit_core.foundry_env import emission_blocker
 
+    if problem := condition_error(raw):
+        return SolvedInput(SKIPPED, f"bugCondition: {problem}")
+    if not (repo / "foundry.toml").is_file():
+        return SolvedInput(SKIPPED, "the target is not a Foundry project")
+    for tool in ("halmos", "forge"):
+        if not which(tool):
+            return SolvedInput(SKIPPED, f"{tool} not found on PATH")
+    bug = resolve(raw, sources)
+    if isinstance(bug, str):
+        return SolvedInput(SKIPPED, bug)
+    if blocked := emission_blocker(repo, bug.pragma, "input search"):
+        return SolvedInput(SKIPPED, blocked)
 
-def _halmos_status(text: str) -> str:
-    low = text.lower()
-    if "counterexample" in low or "[fail]" in low:
-        return "solved"
-    if "[pass]" in low or "no counterexample" in low or "0 failed" in low:
-        return "proven-safe"
-    return "error"
-
-
-# ---------------------------------------------------------------------------
-# PoC seeding (the p6 hand-off)
-# ---------------------------------------------------------------------------
-
-
-def seed_poc(sink: FindingSink, solved: SolvedInput) -> str:
-    """Render a concrete Foundry PoC seeded with the solved input for p6.
-
-    Uses the solved assignment for each param in order; a param Halmos didn't pin
-    keeps a symbolic-default placeholder comment so the scaffold still compiles.
-    """
-    call_args = []
-    for t, n in sink.params:
-        val = solved.assignments.get(n)
-        call_args.append(val if val is not None else _default_literal(t))
-    args = ", ".join(call_args)
-    lines = [
-        "// SPDX-License-Identifier: UNLICENSED",
-        "pragma solidity ^0.8.0;",
-        "",
-        'import {Test} from "forge-std/Test.sol";',
-        (f'import {{{sink.contract}}} from "{sink.import_path}";'
-         if sink.import_path else f"// import {{{sink.contract}}} from \"<path>\";"),
-        "",
-        f"contract {sink.contract}PoC is Test {{",
-        f"    {sink.contract} internal target;",
-        "",
-        "    function setUp() public {",
-        f"        target = new {sink.contract}();",
-        *(f"        {line}" for line in sink.setup),
-        "    }",
-        "",
-        "    // Solved by Halmos to reach the finding's bug condition:",
-        *(f"    //   {n} = {solved.assignments[n]}" for _, n in sink.params if n in solved.assignments),
-        "    function test_PoC() public {",
-        f"        target.{sink.function}({args});",
-        f'        assertTrue({sink.bug_condition}, "bug condition reproduced");',
-        "    }",
-        "}",
-    ]
-    return "\n".join(lines) + "\n"
-
-
-def _default_literal(t: str) -> str:
-    if t.startswith("uint") or t.startswith("int"):
-        return "0"
-    if t == "address":
-        return "address(0)"
-    if t == "bool":
-        return "false"
-    if t == "bytes32":
-        return "bytes32(0)"
-    return "0 /* TODO */"
-
-
-# ---------------------------------------------------------------------------
-# Orchestration
-# ---------------------------------------------------------------------------
-
-
-def synthesize(
-    sink: FindingSink,
-    *,
-    workdir: str | Path | None = None,
-    skip_tools: bool = False,
-    timeout: int = 300,
-) -> SynthResult:
-    """Build the query test, run Halmos if present, and seed the p6 PoC.
-
-    Degrades gracefully: with ``--skip-tools`` or Halmos absent, returns the query
-    test and a ``skipped`` :class:`SolvedInput` (the test is still useful to run by
-    hand); the finding stays a candidate, per the "couldn't build the PoC is
-    *unproven*" contract.
-    """
-    test = build_query_test(sink)
-    if skip_tools:
-        return SynthResult(test, SolvedInput("skipped", skipped_reason="skipped (--skip-tools)"))
-    if not which(_HALMOS):
-        return SynthResult(test, SolvedInput("skipped", skipped_reason="halmos not on PATH"))
-
-    # pragma: no cover — requires a Foundry project + halmos installed.
-    out = Path(workdir) if workdir else Path.cwd()  # pragma: no cover
-    save_raw(out, "PoCInputSynth.t.sol", test)  # pragma: no cover
-    proc = run([_HALMOS, "--function", f"check_reach_{_ident(sink.function)}"],  # pragma: no cover
-               cwd=out, timeout=timeout)
-    text = (proc.stdout or "") + "\n" + (proc.stderr or "")  # pragma: no cover
-    status = _halmos_status(text)  # pragma: no cover
-    raw = parse_halmos_counterexample(text)  # pragma: no cover
-    solved = SolvedInput(status, map_to_params(raw, sink))  # pragma: no cover
-    poc = seed_poc(sink, solved) if solved.solved else ""  # pragma: no cover
-    return SynthResult(test, solved, poc)  # pragma: no cover
+    folder = audit_core_test_dir(repo)
+    created = [d for d in (folder, *folder.parents) if repo in d.parents and not d.exists()]
+    folder.mkdir(parents=True, exist_ok=True)
+    search, replay = folder / f"{_SEARCH}.t.sol", folder / f"{_REPLAY}.t.sol"
+    try:
+        write_text(search, search_test(bug))
+        proc = run(["halmos", "--contract", _SEARCH, "--function", "check_input"],
+                   cwd=repo, timeout=timeout)
+        output = _ANSI_RE.sub("", f"{proc.stdout or ''}\n{proc.stderr or ''}")
+        save_raw(output_dir, f"halmos-{label}", output)
+        search.unlink()
+        verdict = _VERDICT_RE.search(output)
+        if verdict is None:
+            return SolvedInput(UNDECIDED, "Halmos gave no verdict; the harness may not compile")
+        if verdict.group(1) == "PASS":
+            return SolvedInput(NOT_FOUND, "no input reaches the condition in one call from this "
+                                          "setup, within Halmos's bounds")
+        inputs = parse_inputs(output, bug.params) if verdict.group(1) == "FAIL" else None
+        if inputs is None:
+            return SolvedInput(UNDECIDED, "every call reverts from this setup"
+                               if "all paths have been reverted" in output
+                               else f"Halmos ended with {verdict.group(1)}")
+        text = replay_test(bug, inputs)
+        write_text(replay, text)
+        ok, why = _replayed(repo, audit_core_test_rel(repo, replay.name), timeout)
+        call = _call(bug, inputs.values())
+        return (SolvedInput(SOLVED, "", call, inputs, text) if ok
+                else SolvedInput(UNDECIDED, why, call, inputs))
+    finally:
+        search.unlink(missing_ok=True)
+        replay.unlink(missing_ok=True)
+        for path in created:
+            if not any(path.iterdir()):
+                path.rmdir()

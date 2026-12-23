@@ -47,6 +47,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from audit_core import runner
+from audit_core.artifact_io import write_text
 from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.models import (
     DynamicAnalysisResults,
@@ -613,10 +614,10 @@ def applied_mutant(repo: Path, mut: Mutant) -> Iterator[bool]:
         return
     try:
         lines[idx] = lines[idx].replace(mut.original, mut.mutated, 1)
-        path.write_text("".join(lines))
+        write_text(path, "".join(lines))
         yield True
     finally:
-        path.write_text(original)
+        write_text(path, original)
 
 
 def _run_foundry_campaign(
@@ -699,6 +700,54 @@ def _run_foundry_campaign(
     if stopped_early:
         note += f". {stopped_early}"
     return verdicts, note, baseline_tests
+
+
+_EQUIVALENT_QUESTION = (
+    "This mutant survived the test suite. Is it semantically equivalent to the "
+    "original: does the change leave every observable behaviour of the "
+    "function (return values, state writes, events, reverts) the same for "
+    "every input? A renamed local or a rewrite of the same arithmetic is "
+    "equivalent; a changed bound or a dropped check is not.")
+
+
+def flag_equivalent_mutants(
+    survivors: list[MutationSurvivor],
+    mutants: list[Mutant],
+    *,
+    repo: Path,
+    output_dir: Path | None,
+) -> None:
+    """An "equivalent mutant?" probability beside each survivor. In place. (#3794)
+
+    A surviving mutant is reported as a coverage gap whether or not it changes
+    anything a test could observe. One Noul per survivor, over the diff and
+    the enclosing function, lands under the row's ``jev`` key. The row stays a
+    survivor and the counts and the score are untouched: whether a mutant is
+    equivalent is the auditor's call, and the probability says which gaps to
+    read first. *survivors* and *mutants* are parallel. Off: no-op.
+    """
+    from audit_core import jev
+    from audit_core.jev import Noul
+    from audit_core.jev_state import function_state
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    if not jev.enabled() or not survivors:
+        return
+    q = {"equivalent": Noul(_EQUIVALENT_QUESTION, true="equivalent to the original",
+                            false="changes observable behaviour")}
+    requests = []
+    for s, m in zip(survivors, mutants, strict=True):
+        diff = {"operator": m.operator, "original": m.original, "mutated": m.mutated,
+                "line": m.line, "snippet": m.snippet}
+        state = function_state(repo, m.file, m.line, context={"mutation": diff})
+        if "skippedReason" in state:
+            state = {"file": m.file, "mutation": diff}
+        requests.append((state, q, f"p5_dynamic_analysis/mutation-results.json#survivors[{s.id}]"))
+    for s, res in zip(survivors, jev_p5.ask_rows(requests, output_dir=output_dir),
+                      strict=True):
+        a = res.get("equivalent") if res else None
+        if a is not None:
+            s.jev = {**s.jev, "equivalent": a.record(state=jev.noul_state(a))}
 
 
 def run_mutation_testing(
@@ -792,6 +841,9 @@ def run_mutation_testing(
         )
         for m in mutants if m.status == "survived"
     ]
+    flag_equivalent_mutants(
+        survivors, [m for m in mutants if m.status == "survived"],
+        repo=repo, output_dir=output_dir)
 
     # The score used to divide by the *verdicted* mutants only, so a partial or
     # crashed engine run (one verdict against a 40-mutant plan) reported perfect

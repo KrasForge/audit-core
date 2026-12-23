@@ -15,6 +15,12 @@
 // candidate_harness(Contract, Skeleton, Engine)
 //
 // Adding a bug family = adding rules here, not editing Python control flow.
+//
+// inputs: has_fee_on_transfer_asset/1, has_getter/2, has_virtual_shares/1, is_amm/1
+// inputs: is_cross_chain/1, is_erc20/1, is_erc4626/1, is_lending/1, is_psm/1, is_restaking/1
+// inputs: is_router/1, is_tokenised_basket/1, is_upgradeable/1, is_vault_strategy/1
+// inputs: is_vetoken/1, is_yield_tokenization/1, uses_oracle/2
+// outputs: candidate_harness, candidate_invariant
 
 // ── protocol-type lattice ───────────────────────────────────────────────────
 is_vault(C) :- is_erc4626(C).

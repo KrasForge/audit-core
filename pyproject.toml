@@ -9,12 +9,10 @@ description = "Web3 security automation framework"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-# Capped below 2.0: `mcp` 2.0.0 removed `mcp.server.fastmcp`, which
-# `mcp_server.py` imports at module scope, so an unbounded `>=1.0.0` started
-# resolving to a version the server cannot import the moment 2.0 shipped —
-# taking every test that touches the MCP surface with it. Migrating to the 2.0
-# API is real work; this restores a buildable tree meanwhile.
-dependencies = ["mcp>=1.0.0,<2"]
+# Capped: 2.0.0 renamed what `mcp_server.py` imports at module scope, and without a
+# cap the server stopped starting on the day it shipped. The server also uses the
+# SDK's tool registry (`_tool_manager`), which is private, so try a new major first.
+dependencies = ["mcp>=2.4,<3"]
 keywords = [
   "security",
   "smart-contracts",
@@ -60,6 +58,13 @@ sim = ["nashpy>=0.0.35", "radcad>=0.8.0"]
 # invariants. Import-guarded — the adapters no-op with a skippedReason when
 # absent, so the base install stays dependency-light. (docs/adr-001)
 solvers = ["clingo>=5.6", "z3-solver>=4.12"]
+# Typed-decision model (TypeSafe Jev, #3710). Import-guarded in
+# `audit_core.jev`: without the SDK, and without TYPESAFE_API_KEY, every call
+# returns no answer with a skippedReason and the run is byte-identical to one
+# without it. The model receives target source, so it is opt-in twice: the
+# package and the key. The PyPI distribution is `typesafe-sdk`; it imports as
+# `typesafe_sdk`.
+jev = ["typesafe-sdk>=0.7"]
 
 [project.scripts]
 audit-core = "audit_core.cli:main"
@@ -72,14 +77,6 @@ artifacts = [
   "src/audit_core/logic/rules/**/*.dl",
   "src/audit_core/logic/asp/**/*.lp",
   "src/audit_core/json/forkbases/sources/**/*.sol",
-  "src/audit_core/solana/templates/**/*.json",
-  "src/audit_core/soroban/templates/**/*.json",
-  "src/audit_core/move_lang/templates/**/*.json",
-  "src/audit_core/cairo/templates/**/*.json",
-  "src/audit_core/ink/templates/**/*.json",
-  "src/audit_core/cosmwasm/templates/**/*.json",
-  "src/audit_core/rust_wasm/templates/**/*.json",
-  "src/audit_core/circom/templates/**/*.json",
   "semgrep-rules/**/*.yaml",
 ]
 

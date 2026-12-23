@@ -14,8 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from audit_core.modelcheck import driver as _driver
-from audit_core.modelcheck.driver import ModelCheckResult
+from audit_core.modelcheck.driver import MachineCheck, ModelCheckResult
 from audit_core.phases.p2_threat_modeling import design_model_check as dmc
 
 STATE_MACHINE = {
@@ -164,17 +163,8 @@ class TestRun:
         assert not any(p.startswith("/") for p in result.specs.values())
 
     def test_no_checker_degrades_with_a_reason_and_still_ships(
-        self, repo: Path, tmp_path: Path, monkeypatch,
+        self, repo: Path, tmp_path: Path, no_logos,
     ):
-        # Both bindings, not just this module's. `dmc` imported
-        # `available_checker` by value, but the per-property results come from
-        # `driver.run_check`, which probes PATH again through the driver's own
-        # binding. Patching only `dmc`'s made the top-level status `skipped`
-        # while each individual result still shelled out to a real quint, so on
-        # a host that has quint installed the per-result `skippedReason` this
-        # test is about was absent and the test failed. (#2082 seam)
-        monkeypatch.setattr(dmc, "available_checker", lambda: None)
-        monkeypatch.setattr(_driver, "available_checker", lambda: None)
         result = _run(repo, tmp_path / "out")
         assert result.status == "skipped"
         assert "no model checker" in result.skippedReason
@@ -216,19 +206,8 @@ class TestRun:
     def test_an_empty_model_is_a_refusal_even_with_a_checker_installed(
         self, repo: Path, tmp_path: Path, monkeypatch,
     ):
-        """0 state vars + 0 actions is never `run`, whatever is on PATH.
-
-        The regression this pins: `status` was `run` here, meaning the summary
-        line read "the design model check ran" and `violated: 0` next to it,
-        for a pass that asked no question at all. It only looked correct
-        because the no-checker-on-PATH branch masked it, so the same repo
-        reported `skipped` in a bare CI container and `run` on any machine with
-        quint installed. Pinning it with a checker forced present is the point
-        — the previous version of this assertion passed for the wrong reason.
-        (#3408)
-        """
-        monkeypatch.setattr(dmc, "available_checker", lambda: "quint")
-        monkeypatch.setattr(_driver, "available_checker", lambda: "quint")
+        """0 state vars + 0 actions is never `run`, whatever is on PATH. (#3408)"""
+        monkeypatch.setattr(dmc, "checker_available", lambda: True)
         result = dmc.run_design_model_check(repo, output_dir=tmp_path / "out")
         assert result.status == "skipped"
         assert "the extraction produced no model" in result.skippedReason
@@ -245,10 +224,10 @@ class TestHandOffs:
     """The two edges the track existed for and nothing consumed."""
 
     _VIOLATED = ModelCheckResult(
-        tool="quint", status="violated", invariant="solvency",
+        tool="logos", status="violated", invariant="solvency",
         counterexample=({"action": "deposit"}, {"action": "withdraw"}),
     )
-    _HELD = ModelCheckResult(tool="quint", status="holds", invariant="conservation")
+    _HELD = ModelCheckResult(tool="logos", status="holds", invariant="conservation")
 
     def test_counterexample_becomes_a_poc_seed_with_a_scaffold(self):
         seeds = dmc.poc_seeds([self._VIOLATED], contract="Vault")
@@ -261,28 +240,15 @@ class TestHandOffs:
     def test_a_held_result_yields_no_poc_seed(self):
         assert dmc.poc_seeds([self._HELD]) == []
 
-    def test_reachability_corroboration_skips_with_a_reason_when_unwritten(self):
-        from audit_core.modelcheck import ctl
-
-        reports = ctl.check_state_machines(STATE_MACHINE)
-        results = dmc.corroborate_reachability(reports, None)
-        assert results
-        assert all(r.status == "skipped" and r.skipped_reason for r in results)
-
-    def test_no_flagged_state_means_no_corroboration_calls(self):
-        from audit_core.modelcheck import ctl
-
-        healthy = {"machines": [{
-            "enumMembers": ["Open", "Locked", "Closed"],
-            "entryState": "Open",
-            "transitions": [
-                {"fromState": "Open", "toState": "Locked", "function": "lock"},
-                {"fromState": "Locked", "toState": "Open", "function": "unlock"},
-                {"fromState": "Open", "toState": "Closed", "function": "close"},
-            ],
-        }]}
-        reports = ctl.check_state_machines(healthy)
-        assert dmc.corroborate_reachability(reports, "spec.qnt") == []
+    def test_a_contradiction_with_logos_degrades_the_run(
+        self, repo: Path, tmp_path: Path, monkeypatch,
+    ):
+        monkeypatch.setattr(dmc, "check_machines", lambda *_a, **_k: MachineCheck(
+            ModelCheckResult("logos", "holds", "no_deadlock"), (), ("Locked: differs",)))
+        result = _run(repo, tmp_path / "out")
+        assert result.status == "degraded"
+        assert "contradict each other" in result.skippedReason
+        assert "Locked: differs" in result.skippedReason
 
 
 class TestPhase6Edge:
@@ -632,7 +598,7 @@ class TestTheGeneratedSpecIsValidQuint:
             ordering_independent,
         )
 
-        [res] = check_properties("/nonexistent.qnt", [ordering_independent("p")])
+        [res] = check_properties([ordering_independent("p")])
         assert res.status == "skipped"
         assert "OrderingIndependent" in res.skipped_reason
 
@@ -642,7 +608,7 @@ class TestTheSummaryHasADenominatorForError:
         from audit_core.modelcheck.driver import ModelCheckResult
         from audit_core.modelcheck.model_check import _summarise
 
-        results = [ModelCheckResult(tool="quint", status="error", invariant=f"p{i}")
+        results = [ModelCheckResult(tool="logos", status="error", invariant=f"p{i}")
                    for i in range(19)]
         summary = _summarise(results)
         assert summary["checked"] == 19
@@ -655,10 +621,10 @@ class TestTheSummaryHasADenominatorForError:
         from audit_core.modelcheck.model_check import _summarise
 
         results = [
-            ModelCheckResult(tool="quint", status="holds", invariant="a"),
-            ModelCheckResult(tool="quint", status="violated", invariant="b"),
-            ModelCheckResult(tool="quint", status="skipped", invariant="c"),
-            ModelCheckResult(tool="quint", status="error", invariant="d"),
+            ModelCheckResult(tool="logos", status="holds", invariant="a"),
+            ModelCheckResult(tool="logos", status="violated", invariant="b"),
+            ModelCheckResult(tool="logos", status="skipped", invariant="c"),
+            ModelCheckResult(tool="logos", status="error", invariant="d"),
         ]
         s = _summarise(results)
         assert s["violated"] + s["holds"] + s["skipped"] + s["errors"] == s["checked"]

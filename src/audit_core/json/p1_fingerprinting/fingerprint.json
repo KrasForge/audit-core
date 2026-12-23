@@ -19,6 +19,7 @@
     "viaIR": false
   },
   "upgradeModel": "",
+  "upgradeSurface": "",
   "primaryContract": "",
   "ercsDetected": [],
   "assemblyUsed": false,

@@ -53,3 +53,44 @@ def _reset_mcp_phase_state():
     mod._active_groups_by_session.clear()
     mod._active_groups_by_session.update(saved_sessions)
     mod._apply_gating()
+
+
+@pytest.fixture(autouse=True)
+def _sandbox_only_on_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most tests fake a tool with a stub binary or a patched ``subprocess``.
+
+    Confining those would test bwrap's presence on the host instead.
+    ``test_confinement.py`` unsets this and covers the shipped default.
+    """
+    monkeypatch.setenv("AUDIT_CORE_SANDBOX", "off")
+
+
+@pytest.fixture(autouse=True)
+def _no_memory_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whether a tool gets a memory cgroup depends on the host's service manager.
+
+    ``test_runner.py`` covers it, against a real one where there is one.
+    """
+    from audit_core import runner
+
+    monkeypatch.setattr(runner, "_memory_scope_usable", lambda: False)
+
+
+@pytest.fixture
+def reference_logos(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Optimisation problems answered by the solvers Logos replaced (AUDIT-210).
+
+    ``test_logos_parity.py`` shows that the real one gives the same answers.
+    """
+    from audit_core import logos_client
+    from tests.reference_solvers import answer
+
+    monkeypatch.setattr(logos_client, "solve_opt", lambda problem: answer(problem)["result"])
+
+
+@pytest.fixture
+def no_logos(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A machine without Logos, whatever this one has."""
+    from audit_core import logos_client
+
+    monkeypatch.setattr(logos_client, "available", lambda: False)

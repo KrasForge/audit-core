@@ -22,6 +22,7 @@ import re
 from pathlib import Path
 from shutil import which
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     DynamicAnalysisResults,
     ProvenProperty,
@@ -32,7 +33,9 @@ from audit_core.phase_inputs import phase_output_dir
 from audit_core.phases.p4_manual_review.automated_review_prep import (
     _resolve_is_soroban,
 )
+from audit_core.phases.p5_dynamic_analysis import handler_coverage
 from audit_core.phases.p5_dynamic_analysis.automated_test_prep import _forge_gas
+from audit_core.phases.p5_dynamic_analysis.handler_coverage import LOG_PREFIX
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     run_invariants,
     should_autorun_campaign,
@@ -191,7 +194,11 @@ def parse_forge_test_results(raw: str) -> list[SuiteRun]:
             duration_str = _forge_duration_ms(t.get("duration"))
 
             counterexample = ""
-            ce = t.get("counterexample") or t.get("decoded_logs") or ""
+            # Logs explain a failure. On a pass they are the test's own chatter,
+            # and since the baseline runs with `-vv` every test has some.
+            logs = [ln for ln in (t.get("decoded_logs") or [])
+                    if LOG_PREFIX not in str(ln)] if result_str != "pass" else []
+            ce = t.get("counterexample") or logs or ""
             if ce:
                 counterexample = (
                     json.dumps(ce) if isinstance(ce, (dict, list)) else str(ce)
@@ -219,6 +226,37 @@ def parse_forge_test_results(raw: str) -> list[SuiteRun]:
                 findingId=str(t.get("findingId") or ""),
                 ))
     return runs
+
+
+def forge_failure_reasons(raw: str) -> dict[tuple[str, str], str]:
+    """``{(suite id, test name): reason}`` for every forge test that failed.
+
+    :func:`parse_forge_test_results` keeps the counterexample but not forge's
+    ``reason`` string, which is the one place a ``setUp() failed`` revert says
+    so. The counterexample triage (#3754) reads it; nothing else does, so it is
+    recovered here rather than added to ``SuiteRun``. Pure. Never raises.
+    """
+    try:
+        data = json.loads(raw or "")
+    except json.JSONDecodeError:
+        return {}
+    out: dict[tuple[str, str], str] = {}
+    if not isinstance(data, dict):
+        return out
+    for suite_id, suite in data.items():
+        if not isinstance(suite, dict):
+            continue
+        tr = suite.get("test_results") or {}
+        items = (
+            [{**v, "test": v.get("test") or v.get("name") or k}
+             for k, v in tr.items() if isinstance(v, dict)]
+            if isinstance(tr, dict) else
+            [t for t in tr if isinstance(t, dict)] if isinstance(tr, list) else [])
+        for t in items:
+            if t.get("status") == "Failure" and t.get("reason"):
+                out[(str(suite_id), str(t.get("test") or t.get("name") or ""))] = (
+                    str(t["reason"]))
+    return out
 
 
 def _infer_method_from_name(name: str) -> str:
@@ -808,6 +846,13 @@ def update_findings_with_violations(
             "counterexample": v.counterexample,
             "dynamicallyConfirmed": True,
         }
+        # A model proposal rides along so the agent sees the duplicate where it
+        # would act on it. Written only beside an answer: a keyless run's
+        # findings.json is unchanged. (#3773)
+        if v.proposedFindingId:
+            entry["proposedFindingId"] = v.proposedFindingId
+        if v.jev.get("proposedFindingId"):
+            entry["jev"] = {"proposedFindingId": v.jev["proposedFindingId"]}
         items.append(entry)
         by_id[new_id] = entry
         if title_key:
@@ -815,6 +860,169 @@ def update_findings_with_violations(
 
     findings["findings"] = items
     return findings
+
+
+# ── Typed-decision triage of what failed (#3750, #3754, #3773) ──────────
+#
+# Every non-stub failure used to arrive downstream as the same thing: a
+# violation, High from the harness, with nothing asking whether the TARGET
+# broke the property or the harness did. The p5 doc requires that check and no
+# code performed it. These two passes put a typed answer beside each failure,
+# and beside each orphaned violation the finding it most likely restates. Both
+# run only with the model on, and both only ADD: `result`, `severity` and
+# `dynamicallyConfirmed` are measured or joined exactly as before.
+
+_TEST_RESULTS = "p5_dynamic_analysis/test-results.json"
+
+
+def _failure_row(obj: Violation | SuiteRun, reason: str = "") -> dict:
+    row = {
+        "property": obj.property, "counterexample": obj.counterexample,
+        "tool": obj.tool, "method": obj.method,
+        "target": getattr(obj, "target", ""),
+    }
+    if reason:
+        row["reason"] = reason
+    return row
+
+
+def triage_failures(
+    violations: list[Violation],
+    runs: list[SuiteRun],
+    *,
+    repo: Path | None,
+    output_dir: Path | None,
+    reasons: dict[tuple[str, str], str] | None = None,
+) -> None:
+    """Class every violation and every ``fail`` run, in place. (#3750, #3754)
+
+    One counterexample question per failure, all in one concurrent pass. A run
+    keeps ``result="fail"`` and a violation keeps its ``severity``: the class is
+    written beside them as ``triageClass`` with its decision record, and a
+    low-confidence answer lands as ``unknown``. Off: returns at once.
+    """
+    from audit_core import jev
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    if not jev.enabled():
+        return
+    reasons = reasons or {}
+    targets: list[tuple[Violation | SuiteRun, dict, str]] = []
+    for i, v in enumerate(violations):
+        targets.append((v, _failure_row(v), f"{_TEST_RESULTS}#violations[{i}]"))
+    for i, r in enumerate(runs):
+        if r.result == "fail":
+            reason = reasons.get((r.target, r.property), "")
+            targets.append((r, _failure_row(r, reason), f"{_TEST_RESULTS}#testRuns[{i}]"))
+    if not targets:
+        return
+    qs = jev_p5.triage_questions()
+    results = jev_p5.ask_rows(
+        [(jev_p5.counterexample_state(repo, row), qs, consumer)
+         for _obj, row, consumer in targets],
+        output_dir=output_dir)
+    for (obj, _row, _c), res in zip(targets, results, strict=True):
+        a = res.get(jev_p5.TRIAGE_FIELD) if res else None
+        if a is None:
+            continue
+        obj.triageClass = jev_p5.triage_label(a)
+        obj.jev = {**obj.jev, jev_p5.TRIAGE_FIELD: a.record()}
+
+
+def _join_indexes(items: list) -> tuple[dict[str, dict], dict[str, dict]]:
+    by_id = {
+        str(it.get("id") or "").strip(): it
+        for it in items
+        if isinstance(it, dict) and str(it.get("id") or "").strip()
+    }
+    by_title = {
+        key: it
+        for it in items
+        if isinstance(it, dict)
+        and (key := (it.get("property", "") or it.get("title", "")).strip().lower())
+    }
+    return by_id, by_title
+
+
+def _joined(v: Violation, by_id: dict, by_title: dict) -> dict | None:
+    fid = (v.findingId or "").strip()
+    target = by_id.get(fid) if fid else None
+    if target is None and v.property.strip():
+        target = by_title.get(v.property.strip().lower())
+    return target
+
+
+#: A Choice carries at most 255 labels; one is ``none``.
+_MAX_JOIN_CANDIDATES = 254
+_NO_FINDING = "none"
+
+
+def propose_finding_joins(
+    findings: dict | list | None,
+    violations: list[Violation],
+    *,
+    output_dir: Path | None,
+) -> None:
+    """Propose the finding each orphaned violation restates, in place. (#3773)
+
+    A violation joins a finding by id, else by exact title; a reworded title
+    misses and becomes a fresh ``DYN-NNN``, a duplicate of the finding it
+    confirms. For each violation that misses both, one Choice over the
+    in-scope finding ids plus ``none``. A confident non-``none`` answer is
+    written as ``proposedFindingId`` with its record. It is a proposal: the
+    join itself, ``dynamicallyConfirmed`` and the ``DYN-NNN`` creation are
+    unchanged, and the agent or auditor applies it.
+    """
+    from audit_core import jev
+    from audit_core.jev import Choice
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    if not jev.enabled() or not violations:
+        return
+    if isinstance(findings, list):
+        items = findings
+    elif isinstance(findings, dict) and isinstance(findings.get("findings"), list):
+        items = findings["findings"]
+    else:
+        return
+    by_id, by_title = _join_indexes(items)
+    candidates = [
+        it for it in items
+        if isinstance(it, dict) and str(it.get("id") or "").strip()
+    ]
+    if not candidates or len(candidates) > _MAX_JOIN_CANDIDATES:
+        return
+    options = {str(it["id"]).strip(): str(it.get("title") or "")[:200] or None
+               for it in candidates}
+    options[_NO_FINDING] = "this violation restates none of the findings"
+    question = Choice.of(
+        "A dynamic test violated the property below. Which existing finding "
+        "describes the same bug, if any? Pick by root cause and code location, "
+        "not by wording.", options)
+    summaries = [
+        {k: str(it.get(k) or "")[:600] for k in
+         ("id", "title", "rootCause", "locus", "file", "function") if it.get(k)}
+        for it in candidates
+    ]
+    orphans = [(i, v) for i, v in enumerate(violations) if _joined(v, by_id, by_title) is None]
+    if not orphans:
+        return
+    results = jev_p5.ask_rows(
+        [({"violation": {**_failure_row(v), "triageClass": v.triageClass}
+           if v.triageClass else _failure_row(v),
+           "findings": summaries},
+          {"proposedFindingId": question},
+          f"{_TEST_RESULTS}#violations[{i}]")
+         for i, v in orphans],
+        output_dir=output_dir)
+    for (_i, v), res in zip(orphans, results, strict=True):
+        a = res.get("proposedFindingId") if res else None
+        if a is None:
+            continue
+        label = jev.choice_label(a)
+        v.jev = {**v.jev, "proposedFindingId": a.record()}
+        if label not in ("unknown", _NO_FINDING) and not v.proposedFindingId:
+            v.proposedFindingId = label
 
 
 def update_untested_invariants(
@@ -1072,7 +1280,9 @@ def _run_forge_baseline(repo: Path, output_dir: Path) -> bool:
         return False
     from audit_core.runner import run
 
-    proc = run(["forge", "test", "--json"], cwd=repo,
+    # `-vv` fills `decoded_logs`, where a handler reports the reverts its own
+    # try/catch hides from forge. (AUDIT-211)
+    proc = run(["forge", "test", "--json", "-vv"], cwd=repo,
                timeout=_FORGE_BASELINE_TIMEOUT)
     text = (proc.stdout or "").strip()
     if not text:
@@ -1088,7 +1298,7 @@ def _run_forge_baseline(repo: Path, output_dir: Path) -> bool:
         return False
     raw_dir = output_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
-    (raw_dir / "forge-baseline.json").write_text(text[start:], encoding="utf-8")
+    write_text(raw_dir / "forge-baseline.json", text[start:], encoding="utf-8")
     _log("captured forge baseline campaign")
     return True
 
@@ -1112,6 +1322,28 @@ _SIBLING_SUMMARY_KEYS: tuple[str, ...] = (
 )
 
 
+def demote_vacuous_passes(
+    runs: list[SuiteRun], coverage: dict, measured: handler_coverage.Coverage,
+) -> None:
+    """Turn the passes of a vacuous campaign into ``inconclusive``. (AUDIT-211)
+
+    A pass deletes its property from ``untested-invariants.json`` and credits the
+    fuzz tier in p8, and this one was reached without a call getting through. A
+    violation from the same campaign is real and stays.
+    """
+    for r in runs:
+        if (r.tool != "forge" or r.result != "pass"
+                or not handler_coverage.is_vacuous(coverage, r.target)):
+            continue
+        campaigns = measured.tests.get(r.target)
+        if campaigns and r.property not in campaigns:
+            continue  # a unit test in the same contract
+        r.result = _INCONCLUSIVE
+        r.notes = "; ".join(filter(None, [
+            r.notes, f"{handler_coverage.LOW_COVERAGE_HANDLER}: almost every call "
+                     f"of this campaign reverted, so the pass decided nothing"]))
+
+
 def preserve_sibling_summaries(existing: dict | None, result: dict) -> dict:
     """*result*, with any sibling ``*Summary`` the run already computed kept.
 
@@ -1129,7 +1361,12 @@ def preserve_sibling_summaries(existing: dict | None, result: dict) -> dict:
     # `degraded` is a BOOLEAN, so the emptiness test above cannot carry it: a
     # rebuilt `False` is not "unset". A lane that recorded it stays recorded —
     # this tool never clears a degradation another one earned. (#3597)
-    if existing.get("degraded") is True:
+    # The one exception is this tool's own coverage gate: a rerun that passes it
+    # has to be able to clear what the last run set. (AUDIT-211)
+    gate = existing.get("handlerCoverage")
+    own_only = (isinstance(gate, dict) and gate.get("causedDegraded") is True
+                and not existing.get("undecidedLanes"))
+    if existing.get("degraded") is True and not own_only:
         merged["degraded"] = True
     return merged
 
@@ -1205,6 +1442,11 @@ def run_manual_dynamic_analysis(
 
     # Deduplicate
     seen_paths: set[Path] = set()
+    from audit_core import jev
+
+    jev_on = jev.enabled()
+    forge_reasons: dict[tuple[str, str], str] = {}
+    measured = handler_coverage.Coverage()
     for d in dirs_to_scan:
         if not d.is_dir():
             continue
@@ -1218,6 +1460,14 @@ def run_manual_dynamic_analysis(
             all_runs.extend(runs)
             all_violations.extend(viols)
             all_proven.extend(proven)
+            if fmt == "forge":
+                try:
+                    raw_json = path.read_text(errors="replace")
+                except OSError:
+                    raw_json = ""
+                measured.merge_missing(handler_coverage.from_forge_json(raw_json))
+                if jev_on:
+                    forge_reasons.update(forge_failure_reasons(raw_json))
             _log(f"  {path.name}: {len(runs)} runs, {len(viols)} violations ({fmt})")
 
     # ── Baseline Foundry invariant campaign (#1308) ──────────────────
@@ -1235,6 +1485,8 @@ def run_manual_dynamic_analysis(
             camp_runs, camp_viols = _campaign_to_models(camp)
             all_runs.extend(camp_runs)
             all_violations.extend(camp_viols)
+            measured.merge_missing(handler_coverage.from_forge_text(
+                str(camp.get("handlerLog") or ""), "Invariants"))
             _log(
                 f"ran Foundry invariant campaign: {len(camp_runs)} run(s), "
                 f"{len(camp_viols)} violation(s)"
@@ -1247,8 +1499,17 @@ def run_manual_dynamic_analysis(
         f"{len(all_proven)} proven properties"
     )
 
+    # ── Handler revert-rate gate (AUDIT-211) ─────────────────────────
+    coverage = handler_coverage.grade(measured)
+    if coverage["status"] == handler_coverage.FAIL:
+        demote_vacuous_passes(all_runs, coverage, measured)
+        _log(f"COVERAGE GATE FAILED: {coverage['reason']}")
+    elif coverage["status"] == handler_coverage.PARTIAL:
+        _log(coverage["reason"])
+
     # Build result
     result = DynamicAnalysisResults(
+        handlerCoverage=coverage,
         testRuns=all_runs,
         violations=all_violations,
         provenProperties=all_proven,
@@ -1283,6 +1544,23 @@ def run_manual_dynamic_analysis(
                 "files, no campaign run). Empty results are unknown, not a "
                 "clean pass."
             )
+
+    if coverage["status"] == handler_coverage.FAIL:
+        # `degraded` is what p6 and p8 read; the phase ledger reads the gate
+        # itself. Not `decided: false`: eleven producers write this document back
+        # after folding into it, and each would be recorded as undecided.
+        # (AUDIT-211)
+        coverage["causedDegraded"] = not result.degraded
+        result.degraded = True
+        result.notes += f" COVERAGE GATE FAILED. {coverage['reason']}."
+
+    # ── Typed-decision triage (#3750, #3754, #3773) ─────────────────
+    # Both passes are no-ops without TYPESAFE_API_KEY. They run before the
+    # findings feedback so a DYN-NNN entry can carry its join proposal.
+    triage_failures(all_violations, all_runs, repo=repo, output_dir=output_dir,
+                    reasons=forge_reasons)
+    if findings is not None:
+        propose_finding_joins(findings, all_violations, output_dir=output_dir)
 
     # ── Feedback: update findings.json ──────────────────────────────
     if findings is not None and all_violations:
@@ -1328,8 +1606,7 @@ def run_manual_dynamic_analysis(
                     / "untested-invariants.json"
                 )
                 if ui_path.parent.is_dir():
-                    ui_path.write_text(
-                        json.dumps(untested_invariants, indent=2) + "\n"
+                    write_text(ui_path, json.dumps(untested_invariants, indent=2) + "\n"
                     )
                     _log("wrote updated untested-invariants.json")
 

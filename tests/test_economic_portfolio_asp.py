@@ -1,17 +1,16 @@
-"""Tests for economic attack-portfolio optimization via clingo (#2012).
-
-The knapsack behaviour is clingo-gated; the graceful-degradation path is tested
-unconditionally by forcing the module's HAS_CLINGO flag off.
-"""
+"""Economic attack-portfolio optimization (#2012), solved by Logos (AUDIT-210)."""
 
 from __future__ import annotations
 
 import pytest
 
+from audit_core import logos_client
 from audit_core.phases.p6_exploit_development import economic_portfolio_asp as epa
 from audit_core.phases.p6_exploit_development.economic_portfolio_asp import (
     run_economic_portfolio,
 )
+
+pytestmark = pytest.mark.usefixtures("reference_logos")
 
 # A: 80k cost / 200k profit (margin 120k). B: 90k / 150k (margin 60k).
 # C flash-loan: 5k / 300k (margin 295k, ~0 upfront). Budget 100k.
@@ -23,16 +22,18 @@ _LEDGER = {"entries": [
 ]}
 
 
-def test_skipped_when_clingo_absent(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(epa, "HAS_CLINGO", False)
+def test_skipped_when_logos_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    def absent(_problem: dict) -> dict:
+        raise logos_client.LogosUnavailable("logos is not on PATH")
+
+    monkeypatch.setattr(logos_client, "solve_opt", absent)
     d = run_economic_portfolio(_LEDGER, capital_budget_usd=100000).to_dict()
     assert d["status"] == "skipped"
-    assert "clingo" in d["skippedReason"]
+    assert "logos" in d["skippedReason"]
     assert d["attacksConsidered"] == 3
     assert d["selectedAttacks"] == []
 
 
-@pytest.mark.skipif(not epa.HAS_CLINGO, reason="clingo not installed")
 def test_knapsack_picks_flashloan_plus_best_capital_feasible() -> None:
     d = run_economic_portfolio(_LEDGER, capital_budget_usd=100000).to_dict()
     assert d["status"] == "run"
@@ -43,7 +44,6 @@ def test_knapsack_picks_flashloan_plus_best_capital_feasible() -> None:
     assert d["capitalUsedUsd"] == 80000.0
 
 
-@pytest.mark.skipif(not epa.HAS_CLINGO, reason="clingo not installed")
 def test_capital_constraint_binds() -> None:
     # With only 10k capital, only the flash-loan attack (0 upfront) is feasible.
     d = run_economic_portfolio(_LEDGER, capital_budget_usd=10000).to_dict()
@@ -52,7 +52,6 @@ def test_capital_constraint_binds() -> None:
     assert d["capitalUsedUsd"] == 0.0
 
 
-@pytest.mark.skipif(not epa.HAS_CLINGO, reason="clingo not installed")
 def test_negative_margin_never_selected() -> None:
     d = run_economic_portfolio({"entries": [
         {"assumption": "loss", "attackCost": 100000, "attackProfit": 10000},
@@ -61,7 +60,6 @@ def test_negative_margin_never_selected() -> None:
     assert d["selectedAttacks"] == []
 
 
-@pytest.mark.skipif(not epa.HAS_CLINGO, reason="clingo not installed")
 def test_mcp_wiring(tmp_path) -> None:
     import asyncio
     import json
@@ -120,7 +118,6 @@ def test_stated_self_funded_capital_source_is_not_flash_loanable() -> None:
          "inputs": {"capitalSource": "flash-loan"}}) is True
 
 
-@pytest.mark.skipif(not epa.HAS_CLINGO, reason="clingo not installed")
 def test_self_funded_row_consumes_capital_budget() -> None:
     """The budget binds on a self-funded row instead of being free. (#3765)"""
     ledger = {"entries": [{

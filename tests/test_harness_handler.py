@@ -49,7 +49,7 @@ def test_handler_fuzzes_address_param_over_actor_set():
     # accumulator inside the success block. (#1142)
     assert (
         "try target.deposit(p0, actors[p1Seed % actors.length]) "
-        "{ ghost_sumDeposits += p0; } catch {}" in h
+        "{ ghost_sumDeposits += p0; } catch { ghost_reverted[msg.sig]++; }" in h
     )
     # no longer pinned to the pranked caller
     assert "target.deposit(p0, actor)" not in h
@@ -85,7 +85,7 @@ def test_non_fuzzable_types_get_defaults():
     # bytes32 / string / dynamic-array params have no fuzzed representation and
     # keep their safe inline defaults; the leading bool is now a fuzzed input
     # (p0), not pinned to `true`. (#1144)
-    assert 'try target.f(p0, bytes32(0), "", new address[](0)) {} catch {}' in h
+    assert 'try target.f(p0, bytes32(0), "", new address[](0)) {} catch { ghost_reverted[msg.sig]++; }' in h
     assert "bool p0" in h
 
 

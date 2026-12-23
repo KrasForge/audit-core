@@ -75,39 +75,37 @@ PYTHONPATH=src python -m audit_core.mcp_server --output-dir audit-output
 
 **Symptom.** The CLI works but the MCP server aborts importing `mcp`.
 
-**Cause.** `mcp>=1.0.0,<2` is the one hard runtime dependency; everything else
+**Cause.** `mcp>=2.4,<3` is the one hard runtime dependency; everything else
 degrades gracefully. A bare interpreter does not have it.
 
 **Fix.**
 
 ```bash
-pip install -e .                          # pulls in mcp>=1.0.0,<2
+pip install -e .                          # pulls in mcp>=2.4,<3
 # or, if the editable install is blocked:
-pip install --ignore-installed 'mcp>=1.0.0,<2'
+pip install --ignore-installed 'mcp>=2.4,<3'
 ```
 
 (This is exactly the fallback chain the `.mcp.json` server command runs for you.)
 
-### `ModuleNotFoundError: No module named 'mcp.server.fastmcp'`
+### `ModuleNotFoundError: No module named 'mcp.server.mcpserver'`
 
 **Symptom.** The server exits on startup (the client reports
-`CONNECTION_CLOSED`) and stderr says `This is mcp 2.x, where FastMCP was renamed
-to MCPServer`.
+`CONNECTION_CLOSED`) and stderr ends in this error.
 
-**Cause.** The environment has `mcp` 2.x. That release removed
-`mcp.server.fastmcp`, which `mcp_server.py` imports. `pyproject.toml` caps `mcp`
-below 2 for this reason.
+**Cause.** The environment has `mcp` 1.x. The server uses version 2 of the SDK, and
+`mcp.server.mcpserver`, which `mcp_server.py` imports, does not exist in 1.x.
 
-**Fix.** Install a 1.x release, then reconnect:
+**Fix.** Install a 2.x release, then reconnect:
 
 ```bash
-pip install -e .                          # resolves mcp>=1.0.0,<2
+pip install -e .                          # resolves mcp>=2.4,<3
 # or, if the editable install is blocked:
-pip install --ignore-installed 'mcp>=1.0.0,<2'
+pip install --ignore-installed 'mcp>=2.4,<3'
 ```
 
 The shipped `.mcp.json` command and SessionStart hook do this for you: they
-probe `import mcp.server.fastmcp`, so a 2.x install triggers the reinstall.
+probe `import mcp.server.mcpserver`, so a 1.x install triggers the reinstall.
 
 ### Wrong Python version
 
@@ -164,15 +162,15 @@ install); or the `mcp` dependency is not installed in the server's environment.
 
    ```bash
    # the .mcp.json command, verbatim:
-   python3 -c 'import mcp.server.fastmcp' 2>/dev/null \
+   python3 -c 'import mcp.server.mcpserver' 2>/dev/null \
      || python3 -m pip install -e . -q 2>/dev/null \
-     || python3 -m pip install -q --ignore-installed 'mcp>=1.0.0,<2'
+     || python3 -m pip install -q --ignore-installed 'mcp>=2.4,<3'
    exec python3 -m audit_core.mcp_server --output-dir audit-output
    # env: PYTHONPATH=src, AUDIT_CORE_MCP_TERSE=1
    ```
 
 3. **SessionStart hook.** `.claude/settings.json` runs a **SessionStart hook**
-   that pre-warms the same import (`PYTHONPATH=src python3 -c 'import mcp.server.fastmcp,
+   that pre-warms the same import (`PYTHONPATH=src python3 -c 'import mcp.server.mcpserver,
    audit_core'`, falling back to `pip install`). If it failed (e.g. no network on
    first boot), run the bootstrap above by hand once, then reconnect.
 4. **Confirm tools loaded.** Ask the client to list tools, or call a
@@ -189,7 +187,7 @@ individual `*_scan` vanished after you moved phases.
 
 **Cause.** **This is almost always phase gating, not a bug.** The server tags
 every tool by phase and only exposes the active set. Calling `set_phase("p3")`
-narrows the 266-tool surface to 38, and folds the 73 individual scanners into
+narrows the 276-tool surface to 45, and folds the 74 individual scanners into
 `p3-scan:{core,erc,aa,crypto}` sub-groups you opt into on demand. Starting the
 server with `--phase p3` or `AUDIT_CORE_MCP_PHASES=p3` does the same up front.
 Nothing is removed. It is one `set_phase` away.
@@ -445,14 +443,16 @@ but anything you copy out manually is on you. Details:
 ## FAQ
 
 **Does audit-core call an LLM / an API?**
-No. The framework is the tooling and data layer; it makes **no** LLM API calls.
-*You* (or the driving agent) are the reasoning layer that sequences tools and
-interprets artifacts.
+Not a generative one. The framework is the tooling and data layer; it makes **no**
+generative-model calls. *You* (or the driving agent) are the reasoning layer that
+sequences tools and interprets artifacts. It does call an external API when a tool
+is keyed for one (Etherscan, a hosted analyzer, a non-generative typed-decision
+model), always opt-in and skipped with a `skippedReason` when the key is absent.
 
 **CLI or MCP: which do I use?**
-Same pipeline, two front-ends. The **CLI** (`audit-core`, 265 subcommands) is for
+Same pipeline, two front-ends. The **CLI** (`audit-core`, 275 subcommands) is for
 scripting and the automated sweep (`audit-core run`). The **MCP server**
-(`audit-core-mcp`, 266 tools) is for driving from an LLM agent like Claude Code,
+(`audit-core-mcp`, 276 tools) is for driving from an LLM agent like Claude Code,
 which sequences tools and reads artifacts. In Claude Code you drive the MCP
 surface through slash commands ([Claude Code](claude-code.md)).
 

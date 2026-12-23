@@ -9,8 +9,11 @@ width) are still reported.
 
 from __future__ import annotations
 
+import pytest
+
 from audit_core.phases.p3_automated_triage.arithmetic_scan import (
     find_unsafe_downcast,
+    scan_findings,
 )
 
 
@@ -312,3 +315,62 @@ def test_mapping_address_key_is_not_a_declaration():
         "}\n"
     )
     assert "unsafe-downcast" in _shapes(src)
+
+
+# ── the operand shows that it fits ───────────────────────────────────────────
+
+@pytest.mark.parametrize("code", [
+    "uint64 t = uint64(block.timestamp);",
+    "uint64 c = uint64(block.chainid);",
+    "uint32 t = uint32(block.timestamp % 2**32);",
+    "uint32 t = uint32((block.timestamp - start) % (2 ** 32));",
+    "uint96 hi = uint96(data >> 160);",
+    "uint8 kind = uint8(Constants.ASSET_TYPE_ERC721);",
+    "uint64 e = uint64(excess.min(type(uint64).max));",
+    "uint64 e = uint64(Math.min(a + b, type(uint64).max));",
+    "function f(bytes memory s) { uint8 c = uint8(s[i + 1]); }",
+    "function f(bytes32 h) { uint256 x; uint256 y = uint256(h); }",
+    "function f(uint256 x) { require(x <= type(uint96).max, 'big'); y = uint96(x); }",
+    "function f(uint256 x) { if (x > type(uint96).max) revert Big(); y = uint96(x); }",
+])
+def test_a_cast_that_cannot_lose_bits_is_quiet(code):
+    assert _shapes(code) == set()
+
+
+@pytest.mark.parametrize("code", [
+    "uint32 t = uint32(block.timestamp);",
+    "uint16 t = uint16(total % 2**32);",
+    # The modulo covers b alone.
+    "uint32 t = uint32(a + b % 2**32);",
+    "uint32 t = uint32(f(a) + (b) % 2**32);",
+    "uint96 hi = uint96(data >> 96);",
+    "uint64 e = uint64(excess.min(type(uint128).max));",
+    "uint64 e = uint64(min(a, type(uint64).max) + fee);",
+    # An array of numbers, not bytes.
+    "function f(uint256[] memory s) { uint8 c = uint8(s[i]); }",
+    "function f(uint256 x) { require(y <= type(uint96).max); z = uint96(x); }",
+    "function f(uint256 x) { require(x <= type(uint128).max); z = uint96(x); }",
+    # Checked in another function.
+    "function g(uint256 x) { require(x <= type(uint96).max); }"
+    " function f(uint256 x) { z = uint96(x); }",
+])
+def test_a_cast_that_only_looks_bounded_is_flagged(code):
+    assert _shapes(code) == {"unsafe-downcast"}
+
+
+def test_a_cast_over_several_lines_is_read_whole():
+    assert _shapes("uint32 t = uint32(block.timestamp\n    % 2**32);") == set()
+    assert _shapes("uint32 t = uint32(total\n    + 1);") == {"unsafe-downcast"}
+
+
+# ── one finding per contract ─────────────────────────────────────────────────
+
+def test_one_finding_per_contract_names_the_other_lines():
+    src = (
+        "contract A {\n  function f(uint256 x) external { a = uint96(x); }\n"
+        "  function g(uint256 x) external { b = uint96(x); }\n}\n"
+        "contract B {\n  function f(uint256 x) external { c = uint96(x); }\n}\n")
+    a, b = scan_findings([("A.sol", src)])
+    assert (a.line, a.otherLines) == (2, [3])
+    assert a.description.endswith("Same in this contract: line 3")
+    assert (b.line, b.otherLines) == (6, [])

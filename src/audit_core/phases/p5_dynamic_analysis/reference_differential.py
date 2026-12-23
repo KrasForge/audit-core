@@ -40,6 +40,10 @@ The tooling **selects** and **scaffolds**; the agent **authors the reference**.
 Every diverging input is emitted as a p6 PoC seed: a concrete argument tuple that
 reproduces the divergence is already most of an exploit.
 
+Math libraries need no author: what ``sqrt`` returns is not up to the target.
+:mod:`math_reference` checks those, and the result is in ``libraries`` whatever the
+status of the authored half is.
+
 Honest degradation: with no reference authored the lane reports ``scaffolded``
 and says what is missing. That is *not* "no divergence" — nothing was compared.
 """
@@ -49,15 +53,18 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     MathFragment,
+    MathLibraryCheck,
     ReferenceDifferential,
     ReferenceDivergence,
 )
 from audit_core.phases.p3_automated_triage.rounding_scan import (
+    Credits,
     Direction,
     caller_favourable,
     classify_function,
@@ -445,6 +452,8 @@ def parse_reference(data: Mapping | None) -> list[Observation]:
 
 def diff_vectors(
     onchain: Sequence[Observation], reference: Sequence[Observation],
+    *,
+    credits_by_function: Mapping[str, tuple[Credits, Mapping]] | None = None,
 ) -> list[ReferenceDivergence]:
     """Every input where the two implementations disagree. Pure.
 
@@ -453,6 +462,11 @@ def diff_vectors(
     rule, applied to the function's name. An equal pair is not reported: this
     lane reports divergence, and "they agreed on 4096 inputs" is the campaign
     summary, not a finding.
+
+    *credits_by_function* is the typed-model answer per function
+    (:func:`credits_from_bodies`): where present it replaces the name-based
+    ``credits`` and its record rides on the row. The measured values, the
+    direction and the delta are computed exactly as without it. (#3784)
     """
     by_key = {obs.key: obs for obs in reference}
     out: list[ReferenceDivergence] = []
@@ -462,6 +476,9 @@ def diff_vectors(
             continue
         direction = Direction.CEIL if obs.value > exact.value else Direction.FLOOR
         credits = classify_function(obs.function)
+        model = (credits_by_function or {}).get(obs.function)
+        if model is not None:
+            credits = model[0]
         favours = caller_favourable(credits, direction)
         out.append(ReferenceDivergence(
             function=obs.function,
@@ -480,8 +497,59 @@ def diff_vectors(
             pocSeed=(
                 f"{obs.function}({', '.join(str(a) for a in obs.args)}) returns "
                 f"{obs.value}; the exact value is {exact.value}"),
+            jev=dict(model[1]) if model is not None else {},
         ))
     out.sort(key=lambda d: (not d.favoursCaller, d.function, d.args))
+    return out
+
+
+def credits_from_bodies(
+    divergences: Sequence[ReferenceDivergence],
+    *,
+    repo: Path,
+    path: str,
+    output_dir: Path | None,
+) -> dict[str, tuple[Credits, Mapping]]:
+    """Who each diverging function credits, from its body. (#3784)
+
+    ``classify_function`` decides from the NAME, and the note this module
+    writes when it cannot says so: "the name does not settle here". One Choice
+    per diverging function, over the function body, the contract skeleton and
+    the directions the differential MEASURED. Only a confident ``caller`` or
+    ``protocol`` replaces the name-based answer; ``undetermined`` or low
+    confidence keeps it. Every answer carries the name-based one as
+    ``heuristicValue``. Off: ``{}``.
+    """
+    from audit_core import jev
+    from audit_core.jev_questions import ROUNDING_FAVOURS
+    from audit_core.jev_state import function_state
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    if not jev.enabled() or not divergences:
+        return {}
+    observed: dict[str, set[str]] = {}
+    for d in divergences:
+        observed.setdefault(d.function, set()).add(
+            f"{d.direction} (on-chain {'above' if d.delta > 0 else 'below'} the exact value)")
+    names = sorted(observed)
+    states = []
+    for fn in names:
+        st = function_state(repo, path, fn, context={
+            "measuredRounding": sorted(observed[fn])})
+        if "skippedReason" in st:
+            st = {"function_name": fn, "measuredRounding": sorted(observed[fn])}
+        states.append((st, {"credits": ROUNDING_FAVOURS},
+                       f"p5_dynamic_analysis/reference-differential.json#divergences[{fn}]"))
+    results = jev_p5.ask_rows(states, output_dir=output_dir)
+    out: dict[str, tuple[Credits, Mapping]] = {}
+    for fn, res in zip(names, results, strict=True):
+        a = res.get("credits") if res else None
+        if a is None:
+            continue
+        heuristic = classify_function(fn)
+        label = jev.choice_label(a)
+        chosen = {"caller": Credits.CALLER, "protocol": Credits.PROTOCOL}.get(label, heuristic)
+        out[fn] = (chosen, {"credits": a.record(heuristicValue=str(heuristic))})
     return out
 
 
@@ -619,7 +687,73 @@ def _no_target_result(
         notes="nothing was compared; this is 'not applicable', not 'clean'")
 
 
+def check_math_libraries(
+    repo: Path, sources: Sequence[tuple[str, str]], *, target_name: str = "",
+    execute: bool = True, skip_tools: bool = False,
+) -> tuple[list[MathLibraryCheck], str]:
+    """``(one row per library function, why nothing was compared)``. Shell."""
+    from audit_core.phases.p5_dynamic_analysis import math_reference
+    from audit_core.phases.p5_dynamic_analysis.differential_harness import run_forge_suite
+
+    suites = [
+        s for s in math_reference.select(sources)
+        if not target_name or target_name in {lib for _file, lib in s.libraries}]
+    if not suites:
+        return [], "no in-scope library has a function whose name says what it computes"
+    texts = dict(sources)
+    harness_dir = audit_core_test_dir(repo)
+    harness_dir.mkdir(parents=True, exist_ok=True)
+    for old in harness_dir.glob(f"{math_reference.SUITE_PREFIX}*.t.sol"):
+        old.unlink()
+    written: list[Path] = []
+    for n, suite in enumerate(suites):
+        pragma = _pragma_for(texts[suite.cases[0].file])
+        if needs_shim(pragma):
+            continue
+        path = harness_dir / f"{math_reference.SUITE_PREFIX}{n}.t.sol"
+        write_text(path, math_reference.generate_suite(
+            suite, pragma=pragma, imports=test_import(pragma)))
+        written.append(path)
+    if not written:
+        return [], "the libraries' pragma predates 0.8, which the generated suite needs"
+    results: dict = {}
+    reason = "suite not executed"
+    if execute:
+        campaign = run_forge_suite(
+            repo, contract=math_reference.SUITE_CONTRACT, suite_file=written[0].name,
+            tool="forge test (math libraries)", skip_tools=skip_tools, extra_args=("-vv",))
+        results = math_reference.parse_results(str(campaign.get("output") or ""))
+        reason = "" if results else str(
+            campaign.get("skippedReason") or "forge ran and logged no result")
+        if not campaign.get("ran") and not skip_tools:
+            # It may be this suite that does not build, and then nothing else does.
+            for path in written:
+                path.unlink()
+    checks = [row for s in suites for row in math_reference.check(s, results)]
+    log(PHASE, f"{len(checks)} library function(s) against exact arithmetic, "
+               f"{sum(bool(c.problems) for c in checks)} with a problem")
+    return checks, reason
+
+
 def run_reference_differential(
+    repo: Path,
+    sources: Sequence[tuple[str, str]],
+    *,
+    target_name: str = "",
+    execute: bool = True,
+    skip_tools: bool = False,
+    output_dir: Path | None = None,
+) -> ReferenceDifferential:
+    """Both halves: the target against an authored reference, and its math libraries."""
+    libraries, reason = check_math_libraries(
+        Path(repo), sources, target_name=target_name, execute=execute, skip_tools=skip_tools)
+    result = _run_authored_reference(
+        repo, sources, target_name=target_name, execute=execute, skip_tools=skip_tools,
+        output_dir=output_dir)
+    return replace(result, libraries=libraries, librarySkippedReason=reason)
+
+
+def _run_authored_reference(
     repo: Path,
     sources: Sequence[tuple[str, str]],
     *,
@@ -656,7 +790,7 @@ def run_reference_differential(
     harness_dir.mkdir(parents=True, exist_ok=True)
     # The Python reference is worth emitting whatever the target's compiler can
     # do: it is the half a human authors, and it is version-independent.
-    (harness_dir / REFERENCE_NAME).write_text(generate_reference_stub(fragment))
+    write_text(harness_dir / REFERENCE_NAME, generate_reference_stub(fragment))
     # A pre-0.8 target cannot compile forge-std, and the pre-0.8 shim carries
     # neither `console` nor `vm.toString` — the two things the vector capture is
     # built out of. Emitting the suite anyway would break `forge build` for the
@@ -667,7 +801,7 @@ def run_reference_differential(
         "be emitted without breaking the target's own build"
         if needs_shim(pragma) else "")
     if not capture_blocked:
-        (harness_dir / SUITE_NAME).write_text(generate_vector_suite(
+        write_text(harness_dir / SUITE_NAME, generate_vector_suite(
             contract, path, fragment, pragma=pragma,
             deployable=not _constructor_params(text, contract)))
     log(PHASE, f"scaffolded a reference differential over {len(fragment)} "
@@ -693,8 +827,7 @@ def run_reference_differential(
     vectors_file = vectors_dir / VECTORS_NAME
     if onchain:
         vectors_dir.mkdir(parents=True, exist_ok=True)
-        vectors_file.write_text(
-            "".join(
+        write_text(vectors_file, "".join(
                 f"{VECTOR_TAG}|{o.function}|"
                 + "|".join(str(a) for a in o.args)
                 + f"|=|{o.value}\n"
@@ -730,6 +863,13 @@ def run_reference_differential(
                 f"divergence"))
 
     divergences = diff_vectors(onchain, reference)
+    # Who each diverging function credits, from its body rather than its name.
+    # The diff is recomputed with the answers so `credits` / `favoursCaller`
+    # follow them; every measured value is the same computation. A no-op
+    # without TYPESAFE_API_KEY. (#3784)
+    by_body = credits_from_bodies(divergences, repo=repo, path=path, output_dir=output_dir)
+    if by_body:
+        divergences = diff_vectors(onchain, reference, credits_by_function=by_body)
     return ReferenceDifferential(
         status="run",
         requestedTarget=target_name,

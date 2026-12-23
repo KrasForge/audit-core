@@ -14,8 +14,8 @@ copy of the same detection.
 The one thing an auditor can add is
 ``p5_dynamic_analysis/interface-contract-overrides.json``: a declared callee
 guarantee (an oracle's price band, a token known to be well-behaved). audit-core
-makes no LLM calls, so the agent driving the audit is where a number like that
-comes from. A declared guarantee is a trust assumption like every other one and
+makes no generative-model calls, so the agent driving the audit is where a number
+like that comes from. A declared guarantee is a trust assumption like every other one and
 is labelled ``origin: declared``; it never sets ``verified``.
 """
 
@@ -25,6 +25,7 @@ import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.logic.assume_guarantee import (
     DISCHARGED,
     EXTERNAL,
@@ -285,6 +286,5 @@ def run_interface_contracts(
     )
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / "interface-contracts.json").write_text(
-            json.dumps(result.to_dict(), indent=2) + "\n")
+        write_text(output_dir / "interface-contracts.json", json.dumps(result.to_dict(), indent=2) + "\n")
     return result

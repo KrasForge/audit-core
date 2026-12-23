@@ -117,6 +117,29 @@ _DEFAULT_THRESHOLDS: dict[str, str] = {
     "failed-tx": "> 3 reverts per 100 blocks",
 }
 
+#: Preset threshold tiers per monitor type, lowest (tightest) first; each
+#: includes the static default. The typed model picks a tier by TVL and flow
+#: (10.9); the numbers are the table's, never a model output. A $200k protocol
+#: and a $2B one used to get the same $50k alert line. (#3892)
+_THRESHOLD_TIERS: dict[str, tuple[str, ...]] = {
+    "value-movement": (
+        "> 5000 USD per tx or > 25000 USD per day",
+        _DEFAULT_THRESHOLDS["value-movement"],
+        "> 500000 USD per tx or > 2500000 USD per day",
+        "> 5000000 USD per tx or > 25000000 USD per day",
+    ),
+    "oracle-deviation": (
+        "deviation > 0.5% or staleness > heartbeat",
+        _DEFAULT_THRESHOLDS["oracle-deviation"],
+        "deviation > 5% or staleness > heartbeat",
+    ),
+    "failed-tx": (
+        "> 1 revert per 100 blocks",
+        _DEFAULT_THRESHOLDS["failed-tx"],
+        "> 10 reverts per 100 blocks",
+    ),
+}
+
 _PLACEHOLDER_RE = re.compile(r">\s*X\s*%|deviation\s*>\s*X%|>\s*X\b", re.IGNORECASE)
 # Word-placeholders 10A emits, e.g. the value-movement monitor's
 # "> configured per-tx and per-day cap" (no literal "X" for _PLACEHOLDER_RE).
@@ -201,8 +224,17 @@ def run_manual_monitoring(
     re_audit_scope: str = "",
     last_diff_reviewed: str = "",
     output_dir: Path | None = None,
+    scope: dict | None = None,
+    value_flow: dict | None = None,
+    submissions: list | None = None,
 ) -> Monitoring:
-    """Phase 10C — populate human-owned monitoring fields → Monitoring."""
+    """Phase 10C — populate human-owned monitoring fields → Monitoring.
+
+    *scope* and *value_flow* feed the typed threshold-tier choice (10.9) and
+    are unused without ``TYPESAFE_API_KEY``. *submissions* are bounty
+    submissions to rank against the report's findings (10.13); without the
+    key the dedup is not run and ``bugBounty.jev.submissionDedup`` says so.
+    """
     _log("finalising monitoring plan")
 
     report = report or {}
@@ -287,7 +319,34 @@ def run_manual_monitoring(
             acknowledge="24h", validate="72h", payout="30d",
         )
 
-    # 10C.4 — threshold calibration.
+    # 10C.3 — bounty submission dedup (10.13): each supplied submission is
+    # ranked against the report's findings for the agent to confirm. It never
+    # sets a submission's status. (#3898, #1235)
+    from audit_core import jev
+
+    if submissions:
+        if jev.enabled():
+            from audit_core.phases.p10_monitoring import jev_p10
+
+            sess = jev_p10.session(output_dir)
+            rows = jev_p10.dedup_submissions(
+                repo, list(submissions),
+                [f for f in (report.get("findings") or []) if isinstance(f, dict)], sess)
+            bb.jev = {**bb.jev, "submissionDedup": rows}
+        else:
+            bb.jev = {**bb.jev, "submissionDedup": {"skippedReason": jev.skip_reason()}}
+
+    # 10C.4 — threshold calibration. With the typed model on, a placeholder
+    # threshold first gets the preset tier a Score picks from TVL and flow
+    # (10.9, #3892); whatever it leaves gets the static default as before.
+    if jev.enabled():
+        from audit_core.phases.p10_monitoring import jev_p10
+        from audit_core.phases.p10_monitoring.automated_monitoring import _resolve_tvl
+
+        jev_p10.pick_threshold_tiers(
+            mon.monitoringPlan.monitors, _THRESHOLD_TIERS, _DEFAULT_THRESHOLDS,
+            _is_placeholder_threshold, _resolve_tvl(scope or {}, report),
+            value_flow or {}, jev_p10.session(output_dir))
     calibrated = calibrate_thresholds(mon.monitoringPlan.monitors)
 
     if output_dir:
@@ -301,3 +360,37 @@ def run_manual_monitoring(
         f"{len(mon.scaffolds)} scaffolds, {calibrated} thresholds calibrated"
     )
     return mon
+
+
+def _read_json(path: Path) -> object:
+    try:
+        return json.loads(path.read_text(errors="replace"))
+    except (OSError, ValueError):
+        return None
+
+
+def monitor_finalize_jev_inputs(output_dir: Path, submissions: object = None) -> dict:
+    """The typed-decision kwargs of :func:`run_manual_monitoring` (10.9, 10.13).
+
+    One helper for the CLI and the MCP tool. Without ``TYPESAFE_API_KEY`` and
+    without a submissions file it is empty, so the call is the one it was
+    before the model existed. A submissions file is read either way: without
+    the key the dedup records that it was skipped, as #3898 asks.
+    """
+    from audit_core import jev
+
+    out: dict = {}
+    if submissions:
+        data = _read_json(Path(str(submissions)))
+        if isinstance(data, dict):
+            data = data.get("submissions")
+        if isinstance(data, list) and data:
+            out["submissions"] = data
+    if jev.enabled():
+        root = Path(str(output_dir))
+        for key, rel in (("scope", "p0_scoping/scope.json"),
+                         ("value_flow", "p1_fingerprinting/value-flow.json")):
+            data = _read_json(root / rel)
+            if isinstance(data, dict):
+                out[key] = data
+    return out

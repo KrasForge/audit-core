@@ -28,10 +28,13 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import threading
 import typing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
+
+from audit_core.artifact_redaction import scrub_artifact
 
 T = TypeVar("T")
 
@@ -220,11 +223,33 @@ def schema_report(data: dict[str, Any], model: type) -> SchemaReport:
     if not dataclasses.is_dataclass(model):
         raise TypeError(f"{model!r} is not a dataclass")
     unknown = sorted(_unknown_paths(data, model))
-    missing = sorted(_model_key_paths(model) - _data_key_paths(data))
+    # A ``jev`` field is written only beside a typed-model answer and dropped
+    # when empty (models._Artefact.to_dict), so its absence is the normal
+    # keyless shape, not a producer that forgot a key. (#3711)
+    missing = sorted(
+        k for k in _model_key_paths(model) - _data_key_paths(data)
+        if k.rsplit(".", 1)[-1] != "jev"
+    )
     return SchemaReport(model=model.__name__, unknown_keys=unknown, missing_keys=missing)
 
 
 # ── public I/O ──────────────────────────────────────────────────────────────
+
+
+def write_text(
+    path: str | Path, text: str, encoding: str = "utf-8", errors: str | None = None,
+) -> int:
+    """The one way audit-core writes a text file. Secrets are masked here.
+
+    A drop-in for ``Path.write_text``. Redaction used to be a p8 concern, so a
+    key read out of the target's ``.env`` was already on disk in every earlier
+    artefact. ``tests/test_artifact_redaction.py`` fails on a raw
+    ``.write_text`` anywhere else in the package, which is what keeps a new
+    producer from reopening that. (AUDIT-202)
+    """
+    p = Path(path)
+    return p.write_text(
+        scrub_artifact(text, p.suffix), encoding=encoding, errors=errors)
 
 
 def atomic_write_text(path: str | Path, text: str) -> None:
@@ -245,7 +270,9 @@ def atomic_write_text(path: str | Path, text: str) -> None:
     """
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}")
+    text = scrub_artifact(text, p.suffix)
+    # pid *and* thread: two threads of one process are two writers.
+    tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(text)

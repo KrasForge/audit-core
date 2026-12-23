@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
+
 
 def _snake(text: str) -> str:
     s = "".join(c if (c.isalnum() or c == "_") else "_" for c in text).strip("_")
@@ -61,6 +63,6 @@ def write_fuzz_targets(entry_functions: list[str], out_dir: Path,
     written: list[Path] = []
     for name, content in generate_fuzz_targets(entry_functions, contract).items():
         path = out_dir / name
-        path.write_text(content)
+        write_text(path, content)
         written.append(path)
     return written

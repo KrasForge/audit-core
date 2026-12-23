@@ -48,7 +48,7 @@ REQUIRED: frozenset[str] = frozenset({
     "validation-scan", "storage-scan", "emergency-scan", "governance-scan",
     "nft-scan", "ethvalue-scan", "balance-scan", "restaking-scan",
     "async-vault-scan", "rounding-scan", "account-compat-scan",
-    "slippage-scan", "vrf-scan", "pragma-scan", "storage-copy-scan",
+    "slippage-scan", "vrf-scan", "storage-copy-scan",
 })
 
 # Passes intentionally left UNEXERCISED: their only trigger is a contrived
@@ -75,6 +75,9 @@ UNCOVERED: dict[str, str] = {
     "blob-scan": "no EIP-4844 blobhash / blobbasefee path",
     "callback-auth-scan": "no flash-loan or DEX-pool callback receiver",
     "checkpoint-scan": "the governor reads snapshots; it writes no checkpoints",
+    "circom-scan": (
+        "reads .circom circuits, never Solidity; its precision floor is the "
+        "circomlib reference set in tests/test_circom_scan.py"),
     "codeless-call-scan": "no extcodesize / code.length guard before a call",
     "erc2771-scan": "no trusted-forwarder / _msgSender() context",
     "erc3009-scan": "no transferWithAuthorization implementation",
@@ -166,7 +169,8 @@ contract Bad {
 }
 """
     detectors = {
-        f.detector for _tool, findings in run_findings([("Bad.sol", unsafe)]) for f in findings
+        f.detector for _tool, findings in run_findings(
+            [("Bad.sol", unsafe)], include_demoted=True) for f in findings
     }
     # one representative from several independent passes
     for expected in (

@@ -112,7 +112,10 @@ class TestFamilies:
         assert any("address(target).balance" in a for a in solv.handler_accessors)
 
     def test_bounded_growth_binds_to_the_real_list(self):
-        _, fams = derive(_src(LEDGER, LIST, "IERC20 public token;"))
+        _, fams = derive(_src(
+            LEDGER, LIST, "IERC20 public token;",
+            "function getActiveTransactionBlocksLength(address u) external view "
+            "returns (uint256) { return activeTransactionBlocks[u].length; }"))
         g = next(f for f in fams if f.id == "fam-bounded-growth")
         assert g.bound_to == ("activeTransactionBlocks",)
         assert g.expression

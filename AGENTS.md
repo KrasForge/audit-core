@@ -9,7 +9,7 @@ This file provides guidance to agents when working with code in this repository.
 - **Key dependencies**: MCP (Model Context Protocol) for LLM agent integration
 
 ## Non-Obvious Commands
-- Main CLI: `audit-core` or `python -m audit_core.cli` (265 subcommands)
+- Main CLI: `audit-core` or `python -m audit_core.cli` (275 subcommands)
 - MCP server: `audit-core-mcp` or `python -m audit_core.mcp_server` (exposes tools to LLM agents)
 - Install in dev mode: `pip install -e .`, which the MCP server needs to find local modules
 - Test single test: `python -m pytest tests/test_scope_recon.py::test_scope_defaults -v`
@@ -23,6 +23,7 @@ This file provides guidance to agents when working with code in this repository.
 - **External tool wrapping**: many CLI tools such as Slither and Aderyn are optional, and the code degrades gracefully when a binary is missing
 
 ## Critical Gotchas
+0. **Proof, prerequisites, redaction, sandbox**: `docs/hardening.md` lists what the code enforces. Launch tools through `audit_core.runner.run` and write artifacts through `audit_core.artifact_io`; tests fail otherwise.
 1. **PYTHONPATH**: the MCP server needs `PYTHONPATH` to include the `src/` directory, or an editable install. See `docs/getting-started.md`.
 2. **Output directory**: the default is `<repo>-audit-output/`, a sibling of the target repo (not inside it, and not the current directory) — a source walk of the target must not be able to reach audit-core's own output (#3509)
 3. **Phase dependencies**: later phases depend on JSON artifacts from earlier phases, so check `audit-output/`

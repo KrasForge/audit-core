@@ -16,6 +16,7 @@ import re
 from datetime import date
 from pathlib import Path
 
+from audit_core import jev
 from audit_core.models import EffortEstimate, EffortSegment
 from audit_core.runner import log, save_raw
 
@@ -366,6 +367,17 @@ def _codebase_factors(
     return factors
 
 
+def _segment_files(repo: Path, scope: dict) -> dict[str, list[Path]]:
+    """In-scope files grouped by review segment (see :func:`_segment_key`)."""
+    by_segment: dict[str, list[Path]] = {}
+    for f in _in_scope_files(repo, scope):
+        p = f if isinstance(f, Path) else Path(f)
+        if not p.is_file():
+            continue
+        by_segment.setdefault(_segment_key(repo, p), []).append(p)
+    return by_segment
+
+
 def build_segments(
     repo: Path, scope: dict, target_profile: dict | None = None,
 ) -> list[EffortSegment]:
@@ -379,12 +391,7 @@ def build_segments(
     zk_math = bool(sel.get("zkOrMathHeavy"))
     global_factors = _codebase_factors(target_profile)
 
-    by_segment: dict[str, list[Path]] = {}
-    for f in _in_scope_files(repo, scope):
-        p = f if isinstance(f, Path) else Path(f)
-        if not p.is_file():
-            continue
-        by_segment.setdefault(_segment_key(repo, p), []).append(p)
+    by_segment = _segment_files(repo, scope)
 
     segments: list[EffortSegment] = []
     for name in sorted(by_segment):
@@ -640,6 +647,16 @@ def run_effort_estimate(
     est.overheadFraction = overhead
 
     est.segments = build_segments(repo, scope, target_profile)
+    # The keyword multipliers grade a segment by words in it; the Score grades
+    # it from its code. Only a confident level changes a segment, and the
+    # review-days formula below is unchanged: the level is an input to it.
+    # Off: unchanged. (#3768)
+    if jev.enabled() and output_dir is not None:
+        unsure = _jev_segment_tiers(est.segments, repo, scope, target_profile, output_dir)
+        if unsure:
+            est.notes = "; ".join(filter(None, [est.notes, (
+                f"the typed model could not grade {len(unsure)} segment(s) "
+                f"({', '.join(unsure[:5])}), so their keyword tier stands")]))
     prescan_nsloc = sum(s.nsloc for s in est.segments)
 
     fp_nsloc = 0
@@ -750,3 +767,120 @@ def run_effort_estimate(
         f"gate={est.coverageGate}"
     )
     return est
+
+
+# ── typed-model consumer (Jev): 0.9 ────────────────────────────────────────
+
+#: The Score's rubric, lowest first: the four tiers ``_tier_for`` emits.
+COMPLEXITY_TIERS: tuple[str, ...] = ("trivial", "standard", "complex", "very-complex")
+
+#: The intrinsic multiplier a tier stands for: one value inside each band of
+#: ``_TIER_BY_MULTIPLIER``, so ``_tier_for(_TIER_MULTIPLIER[t]) == t`` before
+#: the codebase-wide reducing factors apply. The arithmetic after it is the
+#: same formula the keyword path uses.
+_TIER_MULTIPLIER: dict[str, float] = {
+    "trivial": 0.75, "standard": 1.0, "complex": 2.0, "very-complex": 3.0,
+}
+
+SEGMENT_COMPLEXITY = jev.Score(
+    "How hard is this segment of a smart-contract codebase to audit, judged "
+    "from its code: trivial (simple glue), standard (ordinary business logic), "
+    "complex (non-trivial math, assembly, cross-chain or heavy composition), "
+    "very complex (novel cryptography or several of those at once)?",
+    COMPLEXITY_TIERS,
+)
+
+#: Above this many characters of state a segment is sent as skeletons only.
+_SEGMENT_SOURCE_BUDGET = 60_000
+
+
+def _intrinsic_tier(factors: list[str]) -> str:
+    """The keyword tier from the code signals alone, without the codebase-wide
+    reducing factors, which is what the Score grades."""
+    mult = {label: m for _, m, label in _COMPLEXITY_SIGNALS}
+    product = 1.0
+    for label in factors:
+        product *= mult.get(label, 1.0)
+    return _tier_for(min(_MULTIPLIER_CAP, max(_MULTIPLIER_FLOOR, product)))
+
+
+def apply_segment_tier(
+    seg: EffortSegment, tier: str, global_factors: list[tuple[float, str]],
+) -> None:
+    """Re-grade *seg* to the model's intrinsic *tier*. In place.
+
+    No-op when the keyword path already put the segment's code in that tier, so
+    a segment both agree on keeps today's multiplier to the last digit. (#3768)
+    """
+    if tier == _intrinsic_tier(seg.factors):
+        return
+    multiplier = _TIER_MULTIPLIER[tier]
+    for m, _label in global_factors:
+        multiplier *= m
+    multiplier = round(min(_MULTIPLIER_CAP, max(_MULTIPLIER_FLOOR, multiplier)), 4)
+    seg.multiplier = multiplier
+    seg.complexityTier = _tier_for(multiplier)
+    seg.auditorDays = round(seg.nsloc * multiplier / BASELINE_NSLOC_PER_DAY, 2)
+    seg.factors = [f"typed-model:{tier}", *(label for _, label in global_factors)]
+
+
+def _segment_state(repo: Path, name: str, files: list[Path],
+                   zk_states: dict[str, str]) -> dict:
+    from audit_core.jev_questions import source_view
+
+    contracts: dict[str, str] = {}
+    flagged: dict[str, str] = {}
+    for f in files:
+        try:
+            rel = f.resolve().relative_to(repo.resolve()).as_posix()
+        except (ValueError, OSError):
+            rel = f.as_posix()
+        view = source_view(repo, rel, skeleton_only=True)
+        if "skeleton" in view:
+            contracts[rel] = view["skeleton"]
+        code = _code_text(f) or ""
+        if any(pat.search(code) for pat, _m, _l in _COMPLEXITY_SIGNALS):
+            full = source_view(repo, rel)
+            if "source" in full:
+                flagged[rel] = full["source"]
+    state: dict = {"segment": name, "contracts": contracts}
+    if sum(len(v) for v in flagged.values()) <= _SEGMENT_SOURCE_BUDGET:
+        state["flaggedSources"] = flagged
+    rels = set(contracts)
+    zk = {k: v for k, v in zk_states.items() if k in rels}
+    if zk:
+        state["zkOrMathHeavy"] = zk
+    return state
+
+
+def _jev_segment_tiers(
+    segments: list[EffortSegment], repo: Path, scope: dict,
+    target_profile: dict | None, output_dir: Path,
+) -> list[str]:
+    """One Score per segment. Returns the segments left at the keyword tier."""
+    if not segments:
+        return []
+    by_segment = _segment_files(repo, scope)
+    zk_files = _dict(_dict(_dict(_dict(target_profile).get("jev")).get(
+        "zkOrMathHeavy")).get("files"))
+    zk_states = {k: str(_dict(v).get("state", "")) for k, v in zk_files.items()}
+    reqs = [(_segment_state(repo, seg.name, by_segment.get(seg.name, []), zk_states),
+             {"complexity": SEGMENT_COMPLEXITY},
+             f"p0_scoping/effort-estimate.json#segments[{seg.name}].jev")
+            for seg in segments]
+    global_factors = _codebase_factors(target_profile)
+    unsure: list[str] = []
+    for seg, r in zip(segments, jev.Session(output_dir, "p0").ask_many(reqs), strict=True):
+        a = r.get("complexity")
+        if a is None:
+            continue
+        heuristic = {"complexityTier": seg.complexityTier,
+                     "multiplier": seg.multiplier, "factors": list(seg.factors)}
+        if a.confidence < jev.CHOICE_MIN_CONFIDENCE or not 0 <= a.level < len(COMPLEXITY_TIERS):
+            seg.jev["complexity"] = a.record(tier="unknown", heuristicValue=heuristic)
+            unsure.append(seg.name)
+            continue
+        tier = COMPLEXITY_TIERS[a.level]
+        apply_segment_tier(seg, tier, global_factors)
+        seg.jev["complexity"] = a.record(tier=tier, heuristicValue=heuristic)
+    return unsure

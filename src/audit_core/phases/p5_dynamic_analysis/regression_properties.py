@@ -49,9 +49,7 @@ from dataclasses import dataclass, field
 from audit_core.phases.p4_manual_review.lane_convergence import mechanism_signature
 from audit_core.phases.p5_dynamic_analysis.invariant_families import (
     FamilyInvariant,
-    StructuralFacts,
-    extract_facts,
-    families_for,
+    derive,
 )
 
 PHASE = "5B.7"
@@ -134,8 +132,7 @@ def regression_properties(
     has no structural anchor in this target — a solvency property with no ledger
     to sum — is reported as unmapped rather than emitted against nothing.
     """
-    facts: StructuralFacts = extract_facts(source_text or "")
-    available: dict[str, FamilyInvariant] = {f.id: f for f in families_for(facts)}
+    available: dict[str, FamilyInvariant] = {f.id: f for f in derive(source_text or "")[1]}
 
     properties: list[RegressionProperty] = []
     unmapped: list[Unmapped] = []

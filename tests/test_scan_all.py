@@ -37,7 +37,7 @@ def test_registry_covers_expected_tools():
         "oracle-scan", "arithmetic-scan", "access-scan", "proxy-scan",
         "dos-scan", "mev-scan", "lowlevel-scan", "randomness-scan", "vault-scan",
         "governance-scan", "bridge-scan", "gas-scan", "validation-scan",
-        "nft-scan", "emergency-scan", "pragma-scan", "ethvalue-scan",
+        "nft-scan", "emergency-scan", "ethvalue-scan",
         "storage-scan", "encoding-scan", "rounding-scan", "token-scan",
         "signature-scan",
     ):
@@ -94,7 +94,10 @@ def test_scan_findings_modules_registration_is_accounted_for():
     import pathlib
 
     import audit_core.phases.p3_automated_triage as p3pkg
-    from audit_core.phases.p3_automated_triage.scan_all import _PASSES
+    from audit_core.phases.p3_automated_triage.scan_all import (
+        _DEMOTED_PASSES,
+        _PASSES,
+    )
 
     pkg_dir = pathlib.Path(p3pkg.__file__).resolve().parent
     with_scan_findings = {
@@ -103,7 +106,8 @@ def test_scan_findings_modules_registration_is_accounted_for():
         if any(ln.startswith("def scan_findings")
                for ln in f.read_text().splitlines())
     }
-    registered = {mod for _tool, mod, fn in _PASSES if fn == "scan_findings"}
+    registered = {mod for _tool, mod, fn in _PASSES + _DEMOTED_PASSES
+                  if fn == "scan_findings"}
 
     unaccounted = with_scan_findings - registered - _INTENTIONALLY_UNREGISTERED
     assert not unaccounted, (
@@ -203,7 +207,7 @@ def test_run_findings_returns_one_entry_per_pass():
 
 
 def test_multibug_fixture_trips_several_passes():
-    results = dict(run_findings([("Bad.sol", MULTI)]))
+    results = dict(run_findings([("Bad.sol", MULTI)], include_demoted=True))
     # pragma ^0.7.0 -> floating + outdated
     assert any(f.detector == "floating-pragma" for f in results["pragma-scan"])
     # block.prevrandao % -> weak randomness
@@ -291,3 +295,23 @@ def test_import_failure_of_one_pass_is_isolated(monkeypatch):
     results = dict(scan_all.run_findings([("Bad.sol", MULTI)]))
     assert results[boom_tool] == []
     assert set(results) == set(registered_tools())
+
+
+def test_a_demoted_pass_leaves_the_sweep_and_keeps_its_reason():
+    from audit_core.phases.p3_automated_triage.scan_all import _DEMOTED_PASSES, DEMOTED
+
+    names = {tool for tool, _mod, _fn in _DEMOTED_PASSES}
+    assert names == set(DEMOTED) and all(DEMOTED.values())
+    assert not names & set(registered_tools())
+    seconds: dict[str, float] = {}
+    swept = {t for t, _ in run_findings([("Bad.sol", MULTI)], seconds=seconds)}
+    assert not names & swept
+    assert set(seconds) == swept
+
+
+def test_nobody_owes_a_demoted_pass(tmp_path):
+    from audit_core import phase_closure as pc
+
+    p3 = next(c for c in pc.closure(tmp_path) if c.phase == "p3")
+    assert "pragma_scan" not in p3.open_tools
+    assert "demoted" in p3.auto_na["pragma_scan"]

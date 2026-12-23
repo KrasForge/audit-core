@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.models import (
     AssumptionLedgerRow,
     AssumptionLivenessInput,
@@ -256,6 +257,86 @@ def _infer_who_pays(stmt: str, permissionless: bool) -> str:
     if any(k in low for k in ("user", "sender")):
         return "end-user"
     return "protocol-operator (likely)"
+
+
+# ── Typed-model ledger columns (#3871) ────────────────────────────────
+
+# Each column's closed vocabulary, exactly the values the keyword ladders
+# produce, so a typed answer can only ever land on a value the scenario
+# generators already read.
+_WHAT_BREAKS: tuple[str, ...] = (
+    "Stale or manipulated price data leads to incorrect valuations",
+    "Transactions fail or become uneconomical",
+    "Pending operations never executed; messages stuck",
+    "Verification stalls; messages cannot be confirmed",
+    "Protocol behavior changes unexpectedly",
+    "Time-sensitive operations fail or produce stale results",
+    "Protocol halts or becomes unusable",
+    "Manual intervention required to restore service",
+    "User experience degraded; delays or confusion",
+    "Funds or access at risk",
+    "Uncertain operational impact",
+)
+_LEDGER_COLUMNS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "dependencyType": ("What does this assumption depend on?", (
+        "environment", "config", "external-actor", "timing", "fee", "manual")),
+    "impactClass": ("If this assumption is false, what kind of failure follows?", (
+        "exploitability", "liveness-failure", "operational-friction", "ux-degradation")),
+    "detectability": ("If this assumption fails, how visible is the failure?", (
+        "observable", "moderate", "hard-to-detect")),
+    "recoverability": ("If this assumption fails, how can the protocol recover?", (
+        "irrecoverable", "privileged-recovery", "permissionless-recovery", "uncertain")),
+    "owner": ("Who is responsible for keeping this assumption true?", (
+        "oracle-provider", "protocol-operator", "infrastructure-provider",
+        "network-participant", "end-user", "network", "unspecified")),
+    "whatBreaksIfFalse": ("What breaks if this assumption is false?", _WHAT_BREAKS),
+    "whoPaysRecoveryCost": ("Who pays to recover when this assumption fails?", (
+        "caller (gas costs)", "anyone (permissionless)", "protocol-operator",
+        "end-user", "protocol-operator (likely)")),
+}
+_NAMED_FN_RE = re.compile(r"\b([A-Za-z_]\w*)\(")
+
+
+def jev_classify_ledger(ledger: list[AssumptionLedgerRow], repo: Path | None,
+                        output_dir: Path | None) -> None:
+    """Answer the seven ledger columns per row, in place. (#3871)
+
+    One request per assumption, a Choice per column. A Choice overrides the
+    keyword ladder only when confident; the ladder value is kept beside it.
+    ``permissionlessRecovery`` follows the recoverability column it is derived
+    from. A no-op with the model off, so the scenario generators read exactly
+    the keyword columns then.
+    """
+    from audit_core import jev
+    from audit_core.jev import Choice
+    from audit_core.jev_questions import bodies
+
+    if not jev.enabled() or not ledger:
+        return
+    qs = {col: Choice.of(text, labels) for col, (text, labels) in _LEDGER_COLUMNS.items()}
+    reqs = []
+    for row in ledger:
+        state: dict = {"assumption": row.statement, "source": row.source}
+        if row.notes:
+            state["notes"] = row.notes
+        named = bodies(repo, _NAMED_FN_RE.findall(row.statement), limit=2)
+        if named:
+            state["functions"] = named
+        reqs.append((state, qs,
+                     f"p2_threat_modeling/assumption-liveness.json#ledger[{row.id}]"))
+    for row, r in zip(ledger, jev.ask_many(reqs, output_dir=output_dir, phase="p2"), strict=True):
+        if not r:
+            continue
+        for col, (_text, labels) in _LEDGER_COLUMNS.items():
+            a = r.get(col)
+            if a is None:
+                continue
+            old = getattr(row, col)
+            row.jev[col] = a.record(heuristicValue=old)
+            label = jev.choice_label(a)
+            if label in labels:
+                setattr(row, col, label)
+        row.permissionlessRecovery = row.recoverability == "permissionless-recovery"
 
 
 # ── Prior-phase artifact import ──────────────────────────────────────
@@ -990,8 +1071,13 @@ def analyze_assumption_liveness(
     inp: AssumptionLivenessInput,
     *,
     output_dir: Path | None = None,
+    repo: Path | None = None,
 ) -> AssumptionLivenessReport:
-    """Run assumption liveness analysis and return the report."""
+    """Run assumption liveness analysis and return the report.
+
+    *repo* lets the typed ledger classifier read a function an assumption
+    names; it is inert with the model off. (#3871)
+    """
     _log("Starting assumption liveness analysis")
 
     # Import from prior-phase artifacts BEFORE validating, and into a local
@@ -1035,6 +1121,7 @@ def analyze_assumption_liveness(
         if not row.notes and row.statement in impacts:
             row.notes = f"violation impact: {impacts[row.statement]}"
     _log(f"Built ledger with {len(ledger)} rows")
+    jev_classify_ledger(ledger, repo, output_dir)
 
     # Generate scenarios
     scenarios: list[LivenessScenario] = []
@@ -1055,9 +1142,9 @@ def analyze_assumption_liveness(
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
         json_path = output_dir / "assumption-liveness.json"
-        json_path.write_text(json.dumps(report.to_dict(), indent=2))
+        write_text(json_path, json.dumps(report.to_dict(), indent=2))
         md_path = output_dir / "assumption-liveness.md"
-        md_path.write_text(_render_markdown(report))
+        write_text(md_path, _render_markdown(report))
         _log(f"Wrote artifacts to {output_dir}")
 
     return report

@@ -101,6 +101,9 @@ def test_all_tools_registered() -> None:
         "record_specialist",
         "validate", "export_sarif", "review_diff", "load_config", "run_pipeline",
         "engagement_source",
+        "pack_verify",
+        "engagement_mode",
+        "attribution",
         "scope_recon", "provenance_check", "target_profile",
         "effort_estimate", "deployment_set", "sbom",
         "engagement_terms", "build_targets", "intake",
@@ -132,6 +135,8 @@ def test_all_tools_registered() -> None:
         # 4C: the invariant-expression author cycle p4 never had (#3705)
         "prepare_untested_invariant_expressions",
         "apply_untested_invariant_expressions",
+        "prepare_invariant_repairs",
+        "apply_invariant_repairs",
         "message_catalog", "cross_instance_invariants",
         "review_planning",
         "checklist",
@@ -172,7 +177,7 @@ def test_all_tools_registered() -> None:
         "token_standard_scan",
         "checkpoint_scan", "transient_scan", "blob_scan",
         "attested_settlement_scan",
-        "precompile_crypto_scan", "fiat_shamir_scan", "selfdestruct_scan",
+        "precompile_crypto_scan", "fiat_shamir_scan", "circom_scan", "selfdestruct_scan",
         "l2_scan", "accrual_scan", "callback_auth_scan",
         "array_length_scan", "pause_coverage_scan", "codeless_call_scan",
         "code_hygiene_scan", "vyper_scan",
@@ -274,6 +279,8 @@ def test_all_tools_registered() -> None:
         # phase-order gate (audit_core.phase_closure) — core, so a blocked
         # phase can always be diagnosed and closed out from inside it.
         "phase_status", "phase_waive",
+        # release benchmark, runner and reviewer inbox (AUDIT-212)
+        "token_usage", "release_benchmark", "runner_doctor", "reviewer_cards",
     ]
     for name in expected:
         assert name in tools, f"missing tool: {name}"
@@ -409,7 +416,7 @@ def _call_tool(name: str, args: dict) -> dict:
     result = asyncio.run(
         mcp.call_tool(name, args),
     )
-    text = result[0].text
+    text = result.content[0].text
     return json.loads(text)
 
 
@@ -425,7 +432,7 @@ def test_scope_recon_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert data["target"]["framework"] == "foundry"
     assert len(data["inScope"]) >= 1
     # Also wrote to disk
@@ -493,7 +500,7 @@ def test_triage_workflow_accepts_skip_tools_and_custom_rules(tmp_path: Path) -> 
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert "confirmedLeads" in data
     assert "suspicious" in data
 
@@ -506,7 +513,7 @@ def test_severity_prep_tool_runs_with_corpus(tmp_path: Path) -> None:
         mcp.call_tool("severity_prep", {"repo": str(tmp_path)}),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert "findings" in data
     assert (default_output_dir(tmp_path) / "p7_severity_triage"
             / "severity-prep.json").exists()
@@ -528,7 +535,7 @@ contract V {
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert len(data["transferSites"]) >= 1
     out_path = (default_output_dir(tmp_path) / "p4_manual_review"
                 / "review-prep.json")
@@ -544,7 +551,7 @@ def test_review_workspace_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert isinstance(data, dict)
     out_path = (default_output_dir(tmp_path) / "p4_manual_review"
                 / "review-workspace.json")
@@ -560,7 +567,7 @@ def test_remediation_check_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert "fixes" in data
     assert "deployment" in data
     assert "scannerHealth" in data
@@ -575,7 +582,7 @@ def test_provenance_check_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert "commit" in data
     assert "submodules" in data
 
@@ -604,7 +611,7 @@ def test_environment_setup_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert "compiler" in data or "framework" in data or "build" in data
 
 
@@ -618,7 +625,7 @@ def test_surface_scan_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert isinstance(data, dict)
 
 
@@ -631,7 +638,7 @@ def test_trust_boundaries_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert isinstance(data, dict)
 
 
@@ -644,7 +651,7 @@ def test_standard_static_analyzers_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert isinstance(data, dict)
 
 
@@ -656,7 +663,7 @@ def test_triage_workflow_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert isinstance(data, dict)
     # Verify full pipeline ran (3.2.1 → 3.2.2 → 3.2.3 → 3.2.4)
     assert "confirmedLeads" in data
@@ -717,7 +724,7 @@ def test_test_prep_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert isinstance(data, dict)
 
 
@@ -729,7 +736,7 @@ def test_exploit_prep_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert isinstance(data, dict)
 
 
@@ -741,7 +748,7 @@ def test_severity_prep_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert isinstance(data, dict)
 
 
@@ -753,7 +760,7 @@ def test_severity_calibration_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert isinstance(data, dict)
     assert "findings" in data
 
@@ -773,7 +780,7 @@ def test_severity_triage_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert isinstance(data, dict)
     assert data["error"] == "unmet preconditions for severity_triage"
     assert "p6_exploit_development/validated-findings.json" in data["missingUpstream"]
@@ -788,7 +795,7 @@ def test_report_prep_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert isinstance(data, dict)
 
 
@@ -800,7 +807,7 @@ def test_report_validation_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert isinstance(data, dict)
     assert "hardeningFlags" in data
     assert "disputePrep" in data
@@ -814,7 +821,7 @@ def test_report_write_tool(tmp_path: Path) -> None:
         }),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert isinstance(data, dict)
     assert "findings" in data
 
@@ -869,7 +876,7 @@ def test_list_external_servers_all() -> None:
         mcp.call_tool("list_external_servers", {}),
     )
     loop.close()
-    data = [json.loads(item.text) for item in result[0]]
+    data = [json.loads(item.text) for item in result.content]
     assert len(data) == 49
 
 
@@ -879,7 +886,7 @@ def test_list_external_servers_by_tier() -> None:
         mcp.call_tool("list_external_servers", {"tier": 1}),
     )
     loop.close()
-    data = [json.loads(item.text) for item in result[0]]
+    data = [json.loads(item.text) for item in result.content]
     assert len(data) == 3
     assert all(s["tier"] == 1 for s in data)
 
@@ -905,7 +912,7 @@ def test_check_external_server_env_unknown() -> None:
         mcp.call_tool("check_external_server_env", {"name": "nonexistent"}),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert "error" in data
 
 
@@ -915,7 +922,7 @@ def test_check_external_server_env_no_key_needed() -> None:
         mcp.call_tool("check_external_server_env", {"name": "fetch"}),
     )
     loop.close()
-    data = json.loads(result[0].text)
+    data = json.loads(result.content[0].text)
     assert data["fetch"]["ready"] is True
     assert data["fetch"]["missing"] == []
 
@@ -927,7 +934,7 @@ def test_check_external_server_env_missing_key() -> None:
             mcp.call_tool("check_external_server_env", {"name": "etherscan"}),
         )
         loop.close()
-        data = json.loads(result[0].text)
+        data = json.loads(result.content[0].text)
         assert data["etherscan"]["ready"] is False
         assert "ETHERSCAN_API_KEY" in data["etherscan"]["missing"]
 
@@ -939,7 +946,7 @@ def test_check_external_server_env_key_present() -> None:
             mcp.call_tool("check_external_server_env", {"name": "etherscan"}),
         )
         loop.close()
-        data = json.loads(result[0].text)
+        data = json.loads(result.content[0].text)
         assert data["etherscan"]["ready"] is True
         assert data["etherscan"]["missing"] == []
 
@@ -954,7 +961,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
             mcp.call_tool("list_artifacts", {}),
         )
         loop.close()
-        data = json.loads(result[0].text)
+        data = json.loads(result.content[0].text)
         assert "artifacts" in data
         # Against the live map, not a second hardcoded copy of the same number.
         assert len(data["artifacts"]) == len(_ARTIFACT_MAP)
@@ -1115,8 +1122,12 @@ def test_apply_finding_proposals_accepts_the_documented_proposal_shapes(
     ):
         repo = tmp_path / name
         repo.mkdir()
+        p4 = tmp_path / f"{name}-out" / "p4_manual_review"
+        p4.mkdir(parents=True)
+        (p4 / "finding-proposal-tasks.json").write_text("{}")
         data = _call_tool("apply_finding_proposals",
-                          {"repo": str(repo), "proposals": payload})
+                          {"repo": str(repo), "proposals": payload,
+                           "output_dir": str(p4.parent)})
         assert "error" not in data, f"{name}: {data}"
         assert data["addedCount"] == expected, f"{name}: {data}"
 

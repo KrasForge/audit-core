@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from audit_core import jev
 from audit_core.models import (
     ApprovalExposureEntry,
     EconomicParams,
@@ -3263,7 +3264,7 @@ def run_value_flow_scan(
 
     _reconcile_deadline_claims(mev_exposure, sig_semantics)
 
-    return ValueFlow(
+    vf = ValueFlow(
         valueCustody=value_custody,
         feeExtractionPoints=fee_extraction,
         accountingModel=accounting_model,
@@ -3278,6 +3279,29 @@ def run_value_flow_scan(
         permit2Usage=permit2_usage,
         signatureSemantics=sig_semantics,
     )
+    if jev.enabled():
+        _apply_jev(repo, vf, source_files, fingerprint, output_dir)
+    return vf
+
+
+def _apply_jev(
+    repo: Path, vf: ValueFlow, source_files: list[Path], fingerprint: dict,
+    output_dir: Path | None,
+) -> None:
+    """The typed-model passes over value flow. Runs only with the key.
+
+    The token-compatibility rows this pass could not decide (#3846), and the
+    custody / rounding / MEV / accounting labels (#3852). Each keeps the
+    pass's value beside the answer.
+    """
+    from audit_core.phases.p1_fingerprinting import jev_p1
+
+    ercs = list(fingerprint.get("ercsDetected") or [])
+    jev_p1.answer_token_compat_unknowns(
+        repo, vf.tokenCompatibilityMatrix, source_files, ercs, output_dir=output_dir)
+    # Custody role, rounding direction and MEV vectors per function, and the
+    # accounting model they feed. (#3852)
+    jev_p1.decide_value_flow_roles(repo, vf, source_files, ercs, output_dir=output_dir)
 
 
 #: The permit note that asserts a NEGATIVE about deadline enforcement. Kept as a

@@ -25,6 +25,7 @@ import shutil
 import time
 from pathlib import Path
 
+from audit_core.artifact_io import write_text
 from audit_core.dyn_dedupe import dedupe_dynamic_results, record_undecided
 from audit_core.phases.p5_dynamic_analysis._sol_lower import (
     strip_self_casts,
@@ -642,6 +643,71 @@ def vacuous_rule_names(spec_path: Path) -> set[str]:
     return names
 
 
+def rule_texts(spec_text: str) -> dict[str, str]:
+    """``{rule name: rule text}`` for every rule in a CVL spec. Pure."""
+    heads = list(_RULE_HEAD.finditer(spec_text))
+    return {
+        m.group(1): spec_text[m.start():(heads[i + 1].start() if i + 1 < len(heads)
+                                         else len(spec_text))].strip()
+        for i, m in enumerate(heads)
+    }
+
+
+_VACUITY_QUESTION = (
+    "The Certora prover reported this rule as passing. Is the rule vacuous for "
+    "a reason that is not an `assert true`: are its `require` preconditions "
+    "unsatisfiable together, does it constrain the state so tightly that no "
+    "real call reaches the assertion, or does the assertion follow from the "
+    "preconditions alone?")
+
+
+def annotate_vacuity(
+    proven_rows: list[dict],
+    spec_path: Path,
+    *,
+    repo: Path,
+    contract: str,
+    output_dir: Path | None,
+) -> None:
+    """Advisory "vacuous for a non-obvious reason?" per proven rule, in place. (#3759)
+
+    One Noul per rule, with the rule text and the target contract's skeleton
+    in state, written under the row's ``jev`` key. It never removes a row from
+    ``provenProperties`` and never adds a name to ``vacuousRules``: those stay
+    what the prover and the regex decided. Off: returns without reading the spec.
+    """
+    from audit_core import jev
+    from audit_core.jev import Noul
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis import jev_p5
+
+    if not jev.enabled() or not proven_rows:
+        return
+    try:
+        rules = rule_texts(spec_path.read_text(errors="replace"))
+    except OSError:
+        return
+    skeleton = jev_p5.contract_skeleton(gather_sources(Path(repo)), contract)
+    targets = [(i, r) for i, r in enumerate(proven_rows)
+               if isinstance(r, dict) and rules.get(str(r.get("property") or ""))]
+    if not targets:
+        return
+    question = {"vacuous": Noul(_VACUITY_QUESTION,
+                                true="vacuous", false="the rule constrains real behaviour")}
+    results = jev_p5.ask_rows(
+        [({"rule": rules[str(r["property"])], "contract": contract,
+           "contract_context": skeleton},
+          question,
+          f"{jev_p5.P5}/test-results.json#provenProperties(certora)[{i}]")
+         for i, r in targets],
+        output_dir=output_dir)
+    for (_i, row), res in zip(targets, results, strict=True):
+        a = res.get("vacuous") if res else None
+        if a is not None:
+            row["jev"] = {**(row.get("jev") or {}),
+                          "vacuous": a.record(state=jev.noul_state(a))}
+
+
 def count_encoded_invariants(invariants: list[Invariant]) -> int:
     """How many invariants carry an expression the prover can actually check.
 
@@ -1254,8 +1320,7 @@ def write_certora_scaffold(
     conf_rel = f"{_CONF_REL_DIR}/{contract}.conf"
     (repo / _SPEC_REL_DIR).mkdir(parents=True, exist_ok=True)
     (repo / _CONF_REL_DIR).mkdir(parents=True, exist_ok=True)
-    (repo / spec_rel).write_text(
-        generate_cvl_spec(invariants, contract, entry_points, source_text,
+    write_text(repo / spec_rel, generate_cvl_spec(invariants, contract, entry_points, source_text,
                           verdicts))
     # Resolve once here so the conf and `confNotes` below describe the SAME
     # compiler. The note used to be computed from the raw fingerprint version
@@ -1265,7 +1330,7 @@ def write_certora_scaffold(
         solc_version = solc_for_verified_file(repo / source_rel, solc_version)
     conf = generate_certora_conf(
         repo, contract, solc_version, source_rel=source_rel, spec_rel=spec_rel)
-    (repo / conf_rel).write_text(json.dumps(conf, indent=2) + "\n")
+    write_text(repo / conf_rel, json.dumps(conf, indent=2) + "\n")
     return {
         "contract": contract,
         "invariants": [inv.id for inv in invariants],
@@ -1345,7 +1410,7 @@ def run_certora(
     invs = list(invariants) if invariants is not None else invariants_from_artefacts(
         invariants_data or {})
     if seed_library:
-        invs = _augment_with_library(invs, text)
+        invs = _augment_with_library(invs, text, contract)
 
     solc_version = _solc_from_fingerprint(fingerprint)
     verdicts = p4_verdicts(manual_findings, untested_invariants)
@@ -1459,6 +1524,12 @@ def run_certora(
         )
     result["violations"] = _to_violations(parsed["violations"])
     result["provenProperties"] = _to_proven(parsed["proven"])
+    # The regex above sees `assert true`; a rule whose `require` set cannot be
+    # satisfied passes just as vacuously and it cannot see that. An advisory
+    # probability per proven rule, beside the row. The proven set and the
+    # vacuous set are unchanged. A no-op without TYPESAFE_API_KEY. (#3759)
+    annotate_vacuity(result["provenProperties"], Path(manifest["specPath"]),
+                     repo=repo, contract=contract, output_dir=output_dir)
     result["inconclusiveProperties"] = [
         {"property": u["name"], "tool": "certora", "verdict": u["verdict"]}
         for u in parsed.get("inconclusive") or []

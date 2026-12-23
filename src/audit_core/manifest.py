@@ -25,6 +25,7 @@ from importlib import resources
 from pathlib import Path
 
 from audit_core import __version__
+from audit_core.artifact_io import write_text
 from audit_core.init import PHASE_DIRS
 from audit_core.runner import run
 from audit_core.tools_report import TOOLS, ToolSpec, which
@@ -294,7 +295,7 @@ def write_manifest(output_dir: Path, manifest: RunManifest) -> Path:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / MANIFEST_NAME
-    path.write_text(json.dumps(manifest.to_dict(), indent=2) + "\n")
+    write_text(path, json.dumps(manifest.to_dict(), indent=2) + "\n")
     return path
 
 

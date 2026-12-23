@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses. This reference
-  covers the 138 top-level `_Artefact` classes. Open `models.py` for element schemas.
+  covers the 139 top-level `_Artefact` classes. Open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -131,7 +131,7 @@ Documentation-readiness intake questionnaire.
 | `documentationReadiness` | `DocumentationReadiness` | Docs-completeness score |
 
 ### `rule-equivalence.json`: `RuleEquivalence`
-Toolchain pre-flight (#2078): every packaged Datalog rule pack evaluated against its golden model, and against `souffle` when the binary is present. `status` stays `run` when `souffle` is absent, because the mandatory pure-Python arm still checked the goldens; each pack then records `comparedBackend: python-only`.
+Toolchain pre-flight (#2078): every packaged Datalog rule pack evaluated against its golden model, and against Soufflé when `logos` has it. `status` stays `run` when `souffle` is absent, because the mandatory pure-Python arm still checked the goldens; each pack then records `comparedBackend: python-only`.
 
 | Field | Type | Notes |
 |---|---|---|
@@ -139,6 +139,7 @@ Toolchain pre-flight (#2078): every packaged Datalog rule pack evaluated against
 | `souffleAvailable` | `bool` | False degrades the run to the golden arm alone |
 | `packsChecked` / `packsAgreeing` / `packsFailing` | `int` | Roll-up |
 | `packs` | `list[RulePackCheck]` | Per-pack verdict + per-output mismatch detail |
+| `ruleIssues` | `list[str]` | Mistakes in the shipped rules, such as a misspelled predicate. A rule with one derives nothing and raises no error |
 
 ### `scope-conflicts.json`: `ScopeConflicts`
 Where in-scope code references out-of-scope components, plus dependency reconciliation.
@@ -185,13 +186,14 @@ Protocol category, ERCs, compiler, upgrade model, and the fingerprint families.
 | `chains` | `list[str]` | Target chains |
 | `scope` / `compiler` | `Scope` / `Compiler` | Surface + toolchain |
 | `upgradeModel` | `str` | Proxy/immutable/etc. |
+| `upgradeSurface` | `str` | `detected` / `none-found` / `unknown`, the claim shape p0 uses |
 | `ercsDetected` | `list[str]` | Standards in use |
 | `assemblyUsed` | `bool` | Inline-assembly flag |
 | `dependencies` | `list[Dependency]` | External deps |
 | `metadataFingerprints` / `selectorFingerprints` / `abiFingerprints` / `structuralFingerprints` / `similarityFingerprints` | `list[…]` | Fingerprint families |
 | `compositionModel` | `str` | How contracts compose |
 
-*(+14 more, see `models.py`, incl. `complexityMetrics`, `storagePatterns`, `panicCount`/`unwrapCount` for packs)*
+*(+15 more, see `models.py`, incl. `complexityMetrics`, `storagePatterns`, `panicCount`/`unwrapCount` for packs, and `jev`, the typed-decision answers, absent without `TYPESAFE_API_KEY`)*
 
 ### `actors.json`: `Actors`
 Privileged roles and the authorization model.
@@ -438,7 +440,7 @@ policies are ordered first.
 |---|---|---|
 | `status` | `str` | Run status |
 | `policyCount` / `valueAffectingCount` | `int` | Totals, the second is the p4-priority subset |
-| `policies` | `list[ExpectedPolicy]` | `id`, `source` (`natspec`/`doc`/`comment-todo`), `locus`, `function`, `statement`, `category`, `valueAffecting`, `checkHint` |
+| `policies` | `list[ExpectedPolicy]` | `id`, `source` (`natspec`/`doc`/`comment-todo`), `locus`, `function`, `candidateFunctions` (a `doc` policy's name-overlap candidates, best first; `function` is the first), `statement`, `category`, `valueAffecting`, `checkHint` |
 
 ### `checklist.json`
 Protocol-specific historical-findings checklist (produced by `checklist`, with no
@@ -504,7 +506,7 @@ Declarative triage promotion (#1987/#2018): static-analysis findings correlated 
 | `findingsAnalyzed` | `int` | Findings flattened from `static-analysis.json` |
 
 ### `taint.json`: `TaintScan`
-Inter-procedural taint (#1988/#2018): source-to-sink reachability from the `taint` ruleset over Slither data-dependency IR. No-ops with a `skippedReason` when Slither is absent.
+Inter-procedural taint (#1988/#2018): source-to-sink reachability from the `taint` ruleset over data dependencies from Slither and from the source. Without Slither, or when it compiles nothing, only the source is used, and `coverageLimitation` says so.
 
 | Field | Type | Notes |
 |---|---|---|
@@ -539,6 +541,7 @@ Deduped, FP-classified survivors as a risk-ordered manual-review queue.
 |---|---|---|
 | `confirmedLeads` | `list[ConfirmedLead]` | True-positive leads |
 | `suspicious` | `list[SuspiciousItem]` | Needs manual check |
+| `confirmedLeads[].pastLift`, `suspicious[].pastLift` | `float \| null` | How often the detector's hits were near a finding in past audits, against chance (1.0). Orders the hits of one severity. `null` without `AUDIT_CORE_HISTORY` |
 | `dismissed` | `list[DismissedItem]` | FP with rationale |
 | `extraReviewTargets` | `list[ExtraReviewTarget]` | Threat-model-derived additions |
 | `degraded` | `bool` | Degradation flag |
@@ -717,6 +720,8 @@ Reference-implementation cross-check of the target's arithmetic (#3371). The ora
 | `divergences` | `list[ReferenceDivergence]` | Each diverging input with both values, the rounding direction, and whether it favours the caller |
 | `pocSeeds` | `list[str]` | The diverging inputs, as p6 PoC seeds |
 | `vectorsCaptured` / `referenceResults` | `int` | How many observations each side produced |
+| `libraries` | `list[MathLibraryCheck]` | Library functions whose name says what they compute (`sqrt`, `mulDiv`, the operations of a decimal float type), run against exact arithmetic without an authored reference. `problems` has one example per kind; `inputsRun: 0` means nothing was compared |
+| `librarySkippedReason` | `str` | Why no library function was compared |
 
 ### `temporal-invariants.json`: `TemporalInvariants`
 The design-vs-code gap (#3355). The model checker verifies temporal properties on the *abstract model*; this lowers the same properties onto the implementation so the p5 harness can run them, reusing the `modelcheck/properties.py` vocabulary rather than authoring a second temporal language. A property that holds in the model and fails on the code is the finding this exists to surface. Feeds `consolidate_invariants`.
@@ -934,7 +939,7 @@ Impact × likelihood, chain severity, condition annotation, payout bands.
 ---
 
 ### `economic-optimum.json`: `EconomicOptimum`
-The capital-feasible attack portfolio maximising net profit (#2012): a clingo knapsack over the profitability ledger, flash-loanable attacks exempt from the capital constraint. No-ops (`status: skipped`) when clingo is absent.
+The capital-feasible attack portfolio maximising net profit (#2012): a knapsack solved by `logos` over the profitability ledger, flash-loanable attacks exempt from the capital constraint. No-ops (`status: skipped`) when clingo is absent.
 
 | Field | Type | Notes |
 |---|---|---|
@@ -1065,6 +1070,14 @@ remediation write-up, so a section inside `report.md` is not submittable.
 Verify that fixes on a fix-branch resolve each finding's root cause, introduce no
 regressions, and are upgrade-safe. Treat the fix diff as fresh, unaudited code.
 
+With `TYPESAFE_API_KEY` set, the p9 records also carry `jev` objects: the
+typed-decision answers beside the heuristic they sit next to, each with its
+`decisionId` (`fixes[].jev`, `operationalReadiness.jev`, `knowledgeCaptured.jev`,
+`reviews[].jev`, `fixInducedFindings[].jev`, `statuses[].jev`,
+`mitigationPriority[].jev`, the root-cause tasks and the autofix patches).
+Without the key none of them is written. See
+[jev-integration.md §3.9](jev-integration.md#39-phase-9-remediation).
+
 ### `remediation.json`: `Remediation`
 Terminal remediation artifact: per-fix verification, deployment, readiness, sign-off.
 
@@ -1087,7 +1100,7 @@ Per-finding fix-diff adequacy review (also embedded in `Remediation.review`).
 
 | Field | Type | Notes |
 |---|---|---|
-| `reviews` | `list[FixDiffReview]` | Per-fix diff classification |
+| `reviews` | `list[FixDiffReview]` | Per-fix diff classification. `storageLayoutSafe` is 9A.7's compiler verdict wherever the compiler diffed a contract the fix touches; the "upgradeable and a new declaration" regex only speaks where it did not, so a safe append no longer blocks sign-off (#3809, #3463) |
 | `regressionRiskNotes` | `list[str]` | New-bug risk |
 | `incompleteFixes` | `list[str]` | Symptom-only fixes |
 | `degraded` | `bool` | Diff-tooling flag |
@@ -1144,8 +1157,14 @@ which writes each config as a real file under `scaffolds/`.
 | `deployability` | `list[BackendDeployability]` | Per backend: the credential env var, and the reason a deploy would no-op without it |
 | `notes` | `str` | Roll-up |
 
-*Note: `reaudit-delta.json` (`reaudit_delta`) classifies each on-chain change into a
-re-scope decision. It serialises from an element type, not a top-level `_Artefact`.*
+*Note: `reaudit-delta.json` (`reaudit_delta`) classifies each change into a re-audit
+decision: `changeDecisions` holds one `ChangeDecision` (`change`, `kind`, `action` in
+no-op / diff-aware-audit / full-reaudit / re-scope, `reAuditPhase`, `reason`) per change.
+`flows` lists the attacker-chosen values that reach state only since the baseline commit
+(`newFlows`) or only before it (`removedFlows`). `invariants` lists the properties that held in
+the baseline audit and fail now (`broken`), and those not tested again (`notRechecked`). Without
+the input for one of them, that half holds a `skippedReason`.
+It serialises from an element type, not a top-level `_Artefact`.*
 
 ---
 
@@ -1172,6 +1191,19 @@ travels through so a cross-phase consumer can join p4, p6, and p7 records.
 |---|---|---|
 | `sourcePhase` | `str` | Where the finding originated |
 | `p4Id` / `candidateId` / `assignedId` | `str` | Per-phase id spaces |
+
+### `jev-decisions.json`: `JevDecisions`
+Written at the audit-output root by `audit_core.jev` whenever the typed-decision model
+(Jev) answers a question, which happens only with `TYPESAFE_API_KEY` set. Every
+answer a consumer uses is recorded here first, and the consuming field carries the
+answer's `decisionId` under a `jev` key beside its value. `validate` reports an id
+with no record as an error. Raw responses are cached under `jev-cache/` (not an
+artifact). See [jev-integration.md](jev-integration.md).
+
+| Field | Type | Notes |
+|---|---|---|
+| `decisions` | `list[JevDecision]` | One per answer: `id`, `phase`, `question`, `name`, `primitive` (`noul` / `choice` / `score`), `options` / `levels`, `answer`, `probability`, `probabilities`, `confidence`, `modelVersion`, `stateDigest`, `consumer` |
+| `modelVersions` | `list[str]` | Every model that served an answer in the run |
 
 ---
 

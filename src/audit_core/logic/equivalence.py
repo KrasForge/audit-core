@@ -7,18 +7,20 @@ bundles a ruleset with golden facts and the expected derived tuples — and runs
 harness: evaluate the pack on **both** backends and assert they compute the same
 least model.
 
-Soufflé is usually absent (egress-blocked), so :func:`check_equivalence` compares
-the pure-Python result against the pack's golden expectation and records the
-Soufflé arm as skipped; wherever the ``souffle`` binary is present it additionally
-diffs the two backends. Either way a pack is a self-checking unit.
+The golden comparison is a set equality and always runs. The second opinion comes
+from Logos (AUDIT-210): it derives each pack with its own engine and with Soufflé
+and compares both with what this engine derived. Without Logos that arm is
+recorded as skipped.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from audit_core import logos_client
 from audit_core.logic.datalog import Const
-from audit_core.logic.souffle import solve_datalog, souffle_available
+from audit_core.logic.souffle import solve_datalog
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,21 +66,59 @@ def evaluate(pack: RulePack, *, backend: str = "python") -> dict[str, set[tuple[
     return solve_datalog(pack.rules, pack.facts, pack.outputs, backend=backend)
 
 
-def check_equivalence(pack: RulePack) -> EquivalenceResult:
-    """Run *pack* and check it against golden + (when present) the other backend."""
-    py = evaluate(pack, backend="python")
-    matches_golden = all(
-        py.get(out, set()) == pack.expected.get(out, set()) for out in pack.outputs
-    ) if pack.expected else True
+def _matches_golden(pack: RulePack, derived: dict[str, set[tuple[Const, ...]]]) -> bool:
+    return all(derived.get(out, set()) == pack.expected.get(out, set())
+               for out in pack.outputs) if pack.expected else True
 
-    if souffle_available():  # pragma: no cover - needs the binary
-        sf = evaluate(pack, backend="souffle")
-        agree = all(py.get(out, set()) == sf.get(out, set()) for out in pack.outputs)
-        return EquivalenceResult(pack.name, matches_golden, agree, "souffle")
-    return EquivalenceResult(
-        pack.name, matches_golden, True, "python-only",
-        skipped_reason="souffle binary not installed; compared against golden only",
-    )
+
+def _rows(relations: dict, outputs: list[str]) -> dict[str, list[list[Const]]]:
+    return {out: sorted((list(r) for r in relations.get(out, ())), key=repr)
+            for out in outputs}
+
+
+def logos_document(pack: RulePack, derived: dict[str, set[tuple[Const, ...]]]) -> dict:
+    """*pack* and what this engine derived from it, as a ``logos.datalog-check-v1``."""
+    return {
+        "contract": logos_client.DATALOG, "name": pack.name, "rules": pack.rules,
+        "facts": {pred: [list(r) for r in rows] for pred, rows in pack.facts.items()},
+        "outputs": pack.outputs, "expected": _rows(pack.expected, pack.outputs),
+        "observed": {"audit-core": _rows(derived, pack.outputs)},
+    }
+
+
+def _compared(pack: RulePack, golden: bool, receipt: dict) -> EquivalenceResult:
+    claims = {c["name"]: c["status"] for c in receipt["claims"]}
+    ours, souffle = claims.get("audit-core_agrees"), claims.get("souffle_agrees")
+    if ours is None:
+        return EquivalenceResult(
+            pack.name, golden, True, "python-only",
+            skipped_reason=f"Logos did not evaluate the pack: {logos_client.error_text(receipt)}")
+    agree = logos_client.REFUTED not in (ours, souffle)
+    if souffle not in logos_client.PASSING and souffle != logos_client.REFUTED:
+        return EquivalenceResult(
+            pack.name, golden, agree, "logos",
+            skipped_reason="Logos compared its own engine but had no Soufflé: "
+                           + logos_client.error_text(receipt))
+    return EquivalenceResult(pack.name, golden, agree, "logos+souffle")
+
+
+def check_packs(packs: Sequence[RulePack]) -> list[EquivalenceResult]:
+    """Check every pack against its golden, and against Logos in one run of it."""
+    derived = [evaluate(pack, backend="python") for pack in packs]
+    golden = [_matches_golden(p, d) for p, d in zip(packs, derived, strict=True)]
+    try:
+        receipts = logos_client.ask(
+            [logos_document(p, d) for p, d in zip(packs, derived, strict=True)])
+    except logos_client.LogosUnavailable as exc:
+        return [EquivalenceResult(pack.name, ok, True, "python-only",
+                                  skipped_reason=f"compared against golden only: {exc}")
+                for pack, ok in zip(packs, golden, strict=True)]
+    return [_compared(p, ok, r) for p, ok, r in zip(packs, golden, receipts, strict=True)]
+
+
+def check_equivalence(pack: RulePack) -> EquivalenceResult:
+    """:func:`check_packs` for one pack."""
+    return check_packs([pack])[0]
 
 
 # ── Packaged, golden-tested rule units ──────────────────────────────────────
@@ -117,4 +157,4 @@ PACKS: tuple[RulePack, ...] = (REACHABILITY, NEGATION_SINK)
 
 def check_all() -> list[EquivalenceResult]:
     """Run the equivalence harness over every packaged rule unit."""
-    return [check_equivalence(pack) for pack in PACKS]
+    return check_packs(PACKS)

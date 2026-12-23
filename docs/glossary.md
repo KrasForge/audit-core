@@ -115,11 +115,11 @@ report; it does not move severity. See [severity model](severity-model.md).
 
 ### Ecosystem pack
 
-A self-contained non-EVM domain layer under `src/audit_core/<pack>/` that supplies the
+A self-contained non-EVM domain layer from the `audit-packs` repository that supplies the
 language-specific front half of an audit (fingerprint, threat-model, detect,
 exploit-gen, dynamic/prove) via `<pack>-*` CLI subcommands, then bridges into
-the reused p7–p10 pipeline. There are 11 (Solana, Cairo, Move, CosmWasm, ink!,
-Soroban, Stylus, Sway, TON, Cardano, plus generic `rust_wasm`). See
+the reused p7–p10 pipeline. There are 12 (Solana, Cairo, Move, Circom,
+CosmWasm, Soroban, Stylus, TON, Sway, ink!, Cardano, plus generic `rust_wasm`). See
 [ecosystem packs](ecosystem-packs.md).
 
 ### EIP-2612
@@ -229,7 +229,7 @@ writes typed artifacts that later phases consume. See [phases](phases.md).
 ### Phase gating
 
 The MCP control that narrows the visible tool set to the phase you are in.
-`set_phase("p3")` drops the 266-tool surface to 38 and hides the 73 individual scanners into
+`set_phase("p3")` drops the 276-tool surface to 45 and hides the 74 individual scanners into
 opt-in `p3-scan:{core,erc,aa,crypto}` sub-groups. Nothing is deleted; a hidden tool is
 one `set_phase` away, and `core` is always on. See [tool-surface](tool-surface.md).
 
@@ -264,9 +264,11 @@ old. Caught by `proxy_scan` (+ p9 upgrade-safety review). See [detectors](detect
 
 ### Reasoning-layer boundary
 
-The deliberate separation whereby **the framework makes no LLM API calls**. It runs
-analyzers and writes typed artifacts, while the LLM agent (Claude Code) is the
-reasoning layer that sequences tools and interprets output. Model-owned decisions are
+The deliberate separation whereby **the framework makes no generative-model calls**.
+It runs analyzers and writes typed artifacts, while the LLM agent (Claude Code) is
+the reasoning layer that sequences tools and interprets output. A non-generative
+model (a classifier or typed-decision model) sits on the tool side of the boundary,
+as an opt-in external tool whose output ranks and pre-scores but never decides. Model-owned decisions are
 staged as `prepare → apply` pairs so the framework scaffolds the decision and records
 the answer without ever guessing it. See [architecture](architecture.md).
 
@@ -313,8 +315,8 @@ severity, `locations` = file+region) for GitHub code scanning / CI, via `export_
 ### `scan_all`
 
 The one-shot MCP tool / `scan-all` subcommand that runs the curated
-zero-false-positive detector modules together as a single sweep: 63 of the 72
-gated `*_scan` detectors. The 9 standalone passes (`vyper-scan`,
+zero-false-positive detector modules together as a single sweep: 64 of the 74
+gated `*_scan` detectors. The 10 standalone passes (`pragma-scan`, `vyper-scan`,
 `code-hygiene-scan`, `process-defect-scan`, `pause-coverage-scan`,
 `spec-conformance-scan`, `taint-scan`, `interval-scan`, `conservation-scan`,
 `effect-scan`) are kept out so the aggregate stays

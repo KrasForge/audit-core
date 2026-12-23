@@ -33,12 +33,13 @@ TOOLS: tuple[tuple[str, str, str], ...] = (
     ("adversary_hypotheses", "adversary-hypotheses", "p2"),
     ("apply_author_field_proposals", "author-fields-apply", "p6"),
     ("apply_finding_proposals", "finding-proposals-apply", "p4"),
-    ("apply_invariant_expressions", "", "p2"),
+    ("apply_invariant_expressions", "invariant-expressions-apply", "p2"),
+    ("apply_invariant_repairs", "invariant-repairs-apply", "p5"),
     ("apply_refutations", "refutations-apply", "p4"),
     ("apply_report_writeups", "report-writeups-apply", "p8"),
     ("apply_rootcause_verdicts", "rootcause-verdicts-apply", "p9"),
     ("apply_severity_decisions", "severity-decisions-apply", "p7"),
-    ("apply_untested_invariant_expressions", "", "p4"),
+    ("apply_untested_invariant_expressions", "untested-invariant-expressions-apply", "p4"),
     ("arithmetic_scan", "arithmetic-scan", "p3"),
     ("array_length_scan", "array-length-scan", "p3"),
     ("assumption_liveness_analysis", "assumption-liveness", "p2"),
@@ -62,6 +63,7 @@ TOOLS: tuple[tuple[str, str, str], ...] = (
     ("check_external_server_env", "", "p0"),
     ("checklist", "checklist", "p2"),
     ("checkpoint_scan", "checkpoint-scan", "p3"),
+    ("circom_scan", "circom-scan", "p3"),
     ("circomspect_analysis", "circomspect-analysis", "p3"),
     ("code_hygiene_scan", "code-hygiene-scan", "p3"),
     ("codeless_call_scan", "codeless-call-scan", "p3"),
@@ -173,12 +175,13 @@ TOOLS: tuple[tuple[str, str, str], ...] = (
     ("precompile_crypto_scan", "precompile-crypto-scan", "p3"),
     ("prepare_author_fields", "author-fields-prepare", "p6"),
     ("prepare_finding_proposals", "finding-proposals-prepare", "p4"),
-    ("prepare_invariant_expressions", "", "p2"),
+    ("prepare_invariant_expressions", "invariant-expressions-prepare", "p2"),
+    ("prepare_invariant_repairs", "invariant-repairs-prepare", "p5"),
     ("prepare_refutations", "refutations-prepare", "p4"),
     ("prepare_report_writeups", "report-writeups-prepare", "p8"),
     ("prepare_rootcause_verdicts", "rootcause-verdicts-prepare", "p9"),
     ("prepare_severity_decisions", "severity-decisions-prepare", "p7"),
-    ("prepare_untested_invariant_expressions", "", "p4"),
+    ("prepare_untested_invariant_expressions", "untested-invariant-expressions-prepare", "p4"),
     ("privilege_minimization", "privilege-minimization", "p2"),
     ("process_defect_scan", "process-defect-scan", "p3"),
     ("profitability_ledger", "profitability-ledger", "p6"),
@@ -301,6 +304,7 @@ SATISFIED_BY: dict[str, tuple[str, ...]] = {
         "bridge_scan",
         "callback_auth_scan",
         "checkpoint_scan",
+        "circom_scan",
         "codeless_call_scan",
         "context_hazard_scan",
         "dos_scan",
@@ -327,7 +331,6 @@ SATISFIED_BY: dict[str, tuple[str, ...]] = {
         "oracle_guard_scan",
         "oracle_scan",
         "permit_scan",
-        "pragma_scan",
         "precompile_crypto_scan",
         "proxy_scan",
         "randomness_scan",
@@ -372,4 +375,11 @@ SCAN_ALL_STANDALONE: tuple[str, ...] = (
     "spec_conformance_scan",
     "taint_scan",
     "vyper_scan",
+)
+
+#: Detectors ``audit-core attribution`` measured out of the sweep. (AUDIT-208)
+#: They run by name, and no phase waits for one: the reasons are in
+#: ``scan_all.DEMOTED``.
+SCAN_ALL_DEMOTED: tuple[str, ...] = (
+    "pragma_scan",
 )

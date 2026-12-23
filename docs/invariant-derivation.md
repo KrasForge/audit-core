@@ -150,7 +150,7 @@ than a first pass suggested.
 
 ### A4 is already the operating model, not a gap
 
-The framework makes **no LLM calls** — the agent is the reasoning layer. So the
+The framework makes **no generative-model calls** — the agent is the reasoning layer. So the
 neuro-symbolic loop is the pipeline itself: the agent proposes invariants from
 the code-property surface (skeleton + value-flow + threat model), and
 `invariant_discharge` / `halmos` / `certora` break or verify them. The
