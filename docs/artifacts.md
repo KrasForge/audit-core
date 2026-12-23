@@ -1157,6 +1157,10 @@ which writes each config as a real file under `scaffolds/`.
 *Note: `reaudit-delta.json` (`reaudit_delta`) classifies each change into a re-audit
 decision: `changeDecisions` holds one `ChangeDecision` (`change`, `kind`, `action` in
 no-op / diff-aware-audit / full-reaudit / re-scope, `reAuditPhase`, `reason`) per change.
+`flows` lists the attacker-chosen values that reach state only since the baseline commit
+(`newFlows`) or only before it (`removedFlows`). `invariants` lists the properties that held in
+the baseline audit and fail now (`broken`), and those not tested again (`notRechecked`). Without
+the input for one of them, that half holds a `skippedReason`.
 It serialises from an element type, not a top-level `_Artefact`.*
 
 ---

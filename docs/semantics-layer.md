@@ -32,8 +32,7 @@ the `unknown` residue *is* a smaller, sharper manual queue.
 | `exploit_monitor.py` | I4 | Lowers a p6 PoC / H2 counterexample sequence to a correlated CEP detection pattern. |
 | `symbolic_poc.py` | J1 | Finds the input that triggers a suspected bug. A promoted finding states its `bugCondition`, Halmos searches for the call that reaches it, and `forge` replays that call before `exploit_prep` puts it in the scaffold. |
 | `concolic.py` | J2 | Concolic coverage extension: on a plateau, solves each blocking branch (interval fragment, else halmos/hevm) into a fuzz seed. |
-| `reaudit_seam.py` | D4 | The incremental re-audit seam: diff, then invalidated facts, then invalidated derivations, then finding delta. The sound passes re-derive through it. |
-| `reaudit_equivalence.py` | D5 | The reproducibility gate: the incremental delta equals a from-scratch recompute, set-for-set. |
+| `reaudit_delta.py` | D4 | Compares two versions of the source: attacker-chosen values that newly reach state, and invariants that held and now fail. |
 
 ## How it wires into the pipeline
 
@@ -73,9 +72,7 @@ bidirectional:
   "safe".
 - **Provenance travels.** A synthesized invariant, a lowered monitor and a solved
   PoC each cite the property, finding or counterexample they came from.
-- **Incremental is proven-equivalent.** The re-audit seam (D4) re-derives sound
-  and heuristic detectors uniformly, and the D5 gate proves the incremental
-  result equals a full recompute, so incremental can be the PR default.
+- **A re-audit reads both versions in full.** It takes seconds, and nothing cached can go stale.
 
 See [ADR-006](adr-006-semantics-oriented-layer.md) for the full rationale and the
 per-child breakdown, and [the logic layer](logic-layer.md) / [ADR-004] for the

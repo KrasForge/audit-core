@@ -6089,6 +6089,15 @@ def _render_reaudit_delta(d: dict) -> str:
         ]],
     ))
 
+    broken = (d.get("invariants") or {}).get("broken") or []
+    if broken:
+        parts.append(_h2(f"Invariants the Change Broke ({len(broken)})"))
+        parts.extend(_bullet(str(name)) for name in broken)
+    flows = (d.get("flows") or {}).get("newFlows") or []
+    if flows:
+        parts.append(_h2(f"New Attacker-Chosen Values in State ({len(flows)})"))
+        parts.extend(_bullet(f"`{f.get('variable', '')}`") for f in flows)
+
     decisions = [x for x in (d.get("changeDecisions") or []) if isinstance(x, dict)]
     if decisions:
         parts.append(_h2(f"Per-Change Decisions ({len(decisions)})"))

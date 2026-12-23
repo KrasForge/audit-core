@@ -326,6 +326,36 @@ def slither_dependency_graph(repo: Path) -> tuple[list[DfgFact], str]:
     return list(merged.values()), note
 
 
+def _join(
+    dfg: list[DfgFact], in_scope: list[tuple[str, str]],
+    sources: list[tuple[Const, ...]] | None, sinks: list[tuple[Const, ...]] | None,
+) -> tuple[dict[str, list[tuple[Const, ...]]], set[str], set[str]]:
+    """The facts for the rules, and the source and sink names that match nothing."""
+    assign = assign_facts_from_dfg(dfg)
+    # The inter-procedural half. Without it `taint.dl`'s third rule has an empty
+    # premise and the pass is a LOCAL dataflow analysis wearing an
+    # inter-procedural name. (#3648)
+    calls = call_facts_from_sources(in_scope)
+    graph_vars = {str(v) for row in assign for v in row}
+    graph_vars |= {str(row[2]) for row in calls["param_of"]}
+    src_facts, src_unmatched = _expand_against_graph(sources, graph_vars)
+    sink_facts, sink_unmatched = _expand_against_graph(sinks, graph_vars)
+    facts = {"assign": assign, "source": src_facts, "sink": sink_facts, **calls}
+    return facts, src_unmatched, sink_unmatched
+
+
+def flows_in_source(in_scope: list[tuple[str, str]]) -> dict[str, list[str]]:
+    """``variable -> path`` for the default sources and sinks, with no external tool."""
+    from audit_core.logic.fact_extraction import dependency_facts
+    from audit_core.phases.p3_automated_triage.taint_default_spec import derive_default_spec
+
+    spec = derive_default_spec(in_scope)
+    facts, _, _ = _join(
+        dependency_facts(in_scope), in_scope, [(n,) for n in spec.sources],
+        [(n, DEFAULT_SINK_LABEL) for n in spec.sinks])
+    return {f.variable: f.path for f in taint_flows(facts)}
+
+
 def run_taint_analysis(
     repo: Path,
     *,
@@ -365,21 +395,8 @@ def run_taint_analysis(
             ". The graph was read from the source instead, which does not follow assembly "
             "or values that travel through another contract"
         )
-    assign = assign_facts_from_dfg([*dfg, *from_source])
-    # The inter-procedural half. Without it `taint.dl`'s third rule has an empty
-    # premise and the pass is a LOCAL dataflow analysis wearing an
-    # inter-procedural name. (#3648)
-    calls = call_facts_from_sources(in_scope)
-    graph_vars = {str(v) for row in assign for v in row}
-    graph_vars |= {str(row[2]) for row in calls["param_of"]}
-    src_facts, src_unmatched = _expand_against_graph(sources, graph_vars)
-    sink_facts, sink_unmatched = _expand_against_graph(sinks, graph_vars)
-    facts = {
-        "assign": assign,
-        "source": src_facts,
-        "sink": sink_facts,
-        **calls,
-    }
+    facts, src_unmatched, sink_unmatched = _join(
+        [*dfg, *from_source], in_scope, sources, sinks)
     flows = taint_flows(facts)
     result["ran"] = True
     result["flows"] = [
@@ -402,7 +419,7 @@ def run_taint_analysis(
     # compiler — so an empty Slither graph still measured in the hundreds and
     # the #3516 branch could not fire on the very run it was written for. A
     # state-variable sink can only ever match a dependency-graph name. (#3701)
-    dfg_vars = {str(v) for row in assign for v in row}
+    dfg_vars = {str(v) for row in facts["assign"] for v in row}
     result["graphSize"] = len(dfg_vars)
     result["graphSample"] = sorted(dfg_vars)[:8]
     result["graphSource"] = dfg_note or (
@@ -413,11 +430,11 @@ def run_taint_analysis(
     # know the ceiling. State how many cross-call edges the run actually had:
     # zero means every reported flow is same-function, whatever the title says.
     result["interproceduralFacts"] = {
-        "passesTo": len(calls["passes_to"]),
-        "paramOf": len(calls["param_of"]),
-        "returnsTo": len(calls["returns_to"]),
+        "passesTo": len(facts["passes_to"]),
+        "paramOf": len(facts["param_of"]),
+        "returnsTo": len(facts["returns_to"]),
     }
-    if not calls["passes_to"] and not calls["returns_to"]:
+    if not facts["passes_to"] and not facts["returns_to"]:
         interprocedural = (
             "no inter-procedural fact was extracted, so no flow could cross a "
             "call boundary. Every flow reported here is a same-function edge, "

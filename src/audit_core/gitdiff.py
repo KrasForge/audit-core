@@ -7,6 +7,8 @@ narrows ``scope.inScope`` to the Solidity files that actually moved.
 
 from __future__ import annotations
 
+import tarfile
+import tempfile
 from pathlib import Path
 
 from audit_core.models import ScopeArtefact
@@ -46,6 +48,20 @@ def file_hunks(
         if result.returncode == 0 and result.stdout.strip():
             out[p] = result.stdout
     return out
+
+
+def sources_at(repo: Path, ref: str) -> list[tuple[str, str]]:
+    """The in-scope ``(path, text)`` sources of *repo* as they were at *ref*."""
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    with tempfile.TemporaryDirectory(prefix="audit-core-") as tmp:
+        archive, tree = Path(tmp) / "tree.tar", Path(tmp) / "tree"
+        done = run(["git", "archive", "-o", str(archive), ref, "--", ":(glob)**/*.sol"], cwd=repo)
+        if done.returncode != 0:
+            raise UnresolvableRef(ref, (done.stderr or "").strip())
+        with tarfile.open(archive) as tar:
+            tar.extractall(tree, filter="data")
+        return gather_sources(tree)
 
 
 class UnresolvableRef(RuntimeError):

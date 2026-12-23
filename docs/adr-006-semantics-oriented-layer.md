@@ -82,6 +82,9 @@ off them rather than adding a fourth:
 | #2109 | **D4**: the re-audit seam, source diff, then invalidated facts (#2057), then invalidated derivations (#2077), then finding delta. The sound passes re-derive through the same seam (`reaudit_seam.py`). |
 | #2113 | **D5**: the incremental ≡ from-scratch equivalence gate proves the incremental delta equals a full recompute, set-for-set, over a corpus of diffs (`reaudit_equivalence.py`). |
 
+Both were removed in December 2026. `reaudit_delta` compares the two versions directly: a full
+run takes seconds, and the seam evaluated the rules on both versions anyway.
+
 ## Design contract
 
 - **Host language stays Python.** Engine cores are pure-Python and
