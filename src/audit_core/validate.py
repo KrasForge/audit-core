@@ -778,6 +778,19 @@ def _check_validated_admission(output_dir: Path) -> list[ValidationIssue]:
     return out
 
 
+def _check_pending_shards(output_dir: Path) -> list[ValidationIssue]:
+    """A lane whose records were never merged is a review that looks cleaner than
+    it was. (AUDIT-207)"""
+    from audit_core.phases.p4_manual_review.finding_shards import pending_records
+
+    pending = pending_records(output_dir / "p4_manual_review")
+    return [ValidationIssue(
+        "error", "p4_manual_review/lane-shards", "",
+        f"{pending} record(s) are in lane shards and in no artifact. Run "
+        f"`audit-core merge-lane-shards`",
+    )] if pending else []
+
+
 #: Statuses that mean "this producer reached no conclusion about the target".
 _NO_CLAIM_STATUS = frozenset({"not-applicable", "skipped"})
 
@@ -1281,6 +1294,7 @@ def validate_audit_output(output_dir: Path) -> dict:
         + _check_jev_p6(output_dir)
         + _check_claim_contradictions(output_dir)
         + _check_validated_admission(output_dir)
+        + _check_pending_shards(output_dir)
     )
     pack_issues, p_present, p_expected = _check_packs(output_dir)
     issues += pack_issues
