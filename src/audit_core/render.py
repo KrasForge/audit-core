@@ -6616,6 +6616,10 @@ def _render_rule_equivalence(d: dict) -> str:
               "; ".join(_as_list(p.get("mismatches"))) or "none"]
              for p in packs],
         ))
+    issues = _as_list(d.get("ruleIssues"))
+    if issues:
+        out.append(_h2("Mistakes in the shipped rules"))
+        out.append("\n".join(f"- {issue}" for issue in issues))
     out.append(_notes(d))
     return "\n".join(x for x in out if x)
 

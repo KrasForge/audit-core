@@ -23,6 +23,9 @@
 //   in_cycle(X)       // X lies on a cycle (X reaches itself)
 //   up(N, A)          // A == N, or A is an ancestor of N over reversed edges (reflexive)
 //   diamond(D, A)     // D has two distinct parents that share up-ancestor A
+//
+// inputs: edge/2, node/1
+// outputs: diamond, in_cycle, reachable
 
 reachable(X, Y) :- edge(X, Y).
 reachable(X, Y) :- edge(X, Z), reachable(Z, Y).

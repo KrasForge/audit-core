@@ -17,6 +17,9 @@
 //   st_has_out(S)   // S is the source of some transition
 //   st_dead_end(S)  // S has an incoming edge but no outgoing one (dead-end)
 //   st_unused(S)    // S has no transitions at all (neither incoming nor outgoing)
+//
+// inputs: st_edge/2, st_state/1
+// outputs: st_dead_end, st_unused
 
 st_has_in(S)  :- st_edge(_, S).
 st_has_out(S) :- st_edge(S, _).

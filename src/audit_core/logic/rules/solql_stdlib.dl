@@ -12,9 +12,9 @@
 //   write_after_call(F)     // F writes state AFTER an external call (CEI break)
 //   guarded(F)              // F has a declared access/reentrancy guard (modifier)
 //   unchecked_transfer(F)   // F ignores the return of a low-level send/transfer
-
-// A public/external entry is externally callable — the attack surface.
-external_callable(F) :- external(F).
+//
+// inputs: external/1, guarded/1, unchecked_transfer/1, write_after_call/1, writes_state/1
+// outputs: missing_access_control, reentrancy, unchecked_transfer_finding
 
 // Reentrancy: an external call then an unguarded state write on the same path.
 reentrancy(F) :- external(F), write_after_call(F), not guarded(F).
