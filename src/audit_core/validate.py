@@ -724,70 +724,34 @@ def _check_findings_invariants(findings_path: Path, rel: str) -> list[Validation
     return issues
 
 
-def _check_solana(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.solana.artefacts import ARTEFACTS, SOLANA_DIR, templates_root
+def _check_packs(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
+    """Validate every pack subtree in the run, through the pack seam (AUDIT-209).
 
-    return _check_pack(output_dir, SOLANA_DIR, ARTEFACTS, templates_root())
+    A subtree whose pack is not installed is a *warning*: its artefacts are
+    there and nothing on this host can check them, which is not the same as
+    having checked them.
+    """
+    from audit_core.pack_api import KNOWN_PACKS, installed_packs, pack_module
 
-
-def _check_move(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.move_lang.artefacts import ARTEFACTS, MOVE_DIR, templates_root
-
-    return _check_pack(output_dir, MOVE_DIR, ARTEFACTS, templates_root())
-
-
-def _check_cairo(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.cairo.artefacts import ARTEFACTS, CAIRO_DIR, templates_root
-
-    return _check_pack(output_dir, CAIRO_DIR, ARTEFACTS, templates_root())
-
-
-def _check_ink(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.ink.artefacts import ARTEFACTS, INK_DIR, templates_root
-
-    return _check_pack(output_dir, INK_DIR, ARTEFACTS, templates_root())
-
-
-def _check_cosmwasm(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.cosmwasm.artefacts import ARTEFACTS, COSMWASM_DIR, templates_root
-
-    return _check_pack(output_dir, COSMWASM_DIR, ARTEFACTS, templates_root())
-
-
-def _check_soroban(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.soroban.artefacts import ARTEFACTS, SOROBAN_DIR, templates_root
-
-    return _check_pack(output_dir, SOROBAN_DIR, ARTEFACTS, templates_root())
-
-
-def _check_cardano(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.cardano.artefacts import ARTEFACTS, CARDANO_DIR, templates_root
-
-    return _check_pack(output_dir, CARDANO_DIR, ARTEFACTS, templates_root())
-
-
-def _check_rust_wasm(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.rust_wasm.artefacts import ARTEFACTS, RUST_WASM_DIR, templates_root
-
-    return _check_pack(output_dir, RUST_WASM_DIR, ARTEFACTS, templates_root())
-
-
-def _check_stylus(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.stylus.artefacts import ARTEFACTS, STYLUS_DIR, templates_root
-
-    return _check_pack(output_dir, STYLUS_DIR, ARTEFACTS, templates_root())
-
-
-def _check_sway(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.sway.artefacts import ARTEFACTS, SWAY_DIR, templates_root
-
-    return _check_pack(output_dir, SWAY_DIR, ARTEFACTS, templates_root())
-
-
-def _check_ton(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
-    from audit_core.ton.artefacts import ARTEFACTS, TON_DIR, templates_root
-
-    return _check_pack(output_dir, TON_DIR, ARTEFACTS, templates_root())
+    issues: list[ValidationIssue] = []
+    present = expected = 0
+    packs = installed_packs()
+    for name in KNOWN_PACKS:
+        desc = packs.get(name)
+        if desc is None:
+            if (output_dir / name).is_dir():
+                issues.append(ValidationIssue(
+                    "warning", f"{name}/", "",
+                    f"written by the '{name}' pack, which is not installed here, "
+                    f"so these artefacts were NOT validated. Install audit-packs"))
+            continue
+        artefacts = pack_module(name, "artefacts")
+        found, p, e = _check_pack(
+            output_dir, desc.out_dir, artefacts.ARTEFACTS, artefacts.templates_root())
+        issues += found
+        present += p
+        expected += e
+    return issues, present, expected
 
 
 #: Statuses that mean "this producer reached no conclusion about the target".
@@ -1293,15 +1257,10 @@ def validate_audit_output(output_dir: Path) -> dict:
         + _check_jev_p6(output_dir)
         + _check_claim_contradictions(output_dir)
     )
-    for pack_check in (
-        _check_solana, _check_move, _check_cairo, _check_ink, _check_cosmwasm,
-        _check_soroban, _check_cardano, _check_rust_wasm, _check_stylus,
-        _check_sway, _check_ton,
-    ):
-        pack_issues, p_present, p_expected = pack_check(output_dir)
-        issues += pack_issues
-        present += p_present
-        expected += p_expected
+    pack_issues, p_present, p_expected = _check_packs(output_dir)
+    issues += pack_issues
+    present += p_present
+    expected += p_expected
     issues = _reattribute_unresolvable(issues, output_dir)
     errors = sum(1 for i in issues if i.severity == "error")
     warnings = sum(1 for i in issues if i.severity == "warning")

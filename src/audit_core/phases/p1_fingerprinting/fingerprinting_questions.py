@@ -2584,22 +2584,30 @@ def run_fingerprinting_questions(
 
     # Soroban value-movement sites (cross-contract invokes + token ops) so the
     # Phase 2 cross-contract-invoke trust boundary can fire. Empty on EVM. (#1268)
+    pack_gap = ""
     if is_soroban:
-        from audit_core.soroban import source as _sb
-        from audit_core.soroban.detectors import SourceFile
-        sb_sources: list[SourceFile] = []
-        for f in source_files:
-            try:
-                sb_sources.append(
-                    SourceFile(str(f.relative_to(repo)), f.read_text(errors="replace"))
-                )
-            except OSError:
-                continue
-        result.valueFlows = _sb.value_flow_sites(sb_sources)
-        _log(f"Soroban value flows: {len(result.valueFlows)}")
+        from audit_core.pack_api import PackUnavailable, pack_module
+        try:
+            source_file = pack_module("soroban", "detectors").SourceFile
+            _sb = pack_module("soroban", "source")
+        except PackUnavailable as exc:
+            pack_gap = f"Soroban value flows NOT MEASURED: {exc}"
+        else:
+            sb_sources = []
+            for f in source_files:
+                try:
+                    sb_sources.append(
+                        source_file(str(f.relative_to(repo)), f.read_text(errors="replace"))
+                    )
+                except OSError:
+                    continue
+            result.valueFlows = _sb.value_flow_sites(sb_sources)
+            _log(f"Soroban value flows: {len(result.valueFlows)}")
 
     # Gap detection
     gaps = detect_gaps(fingerprint, actors, value_flow)
+    if pack_gap:
+        gaps.append(pack_gap)
     result.gaps = gaps
     if gaps:
         _log(f"detected {len(gaps)} unanswered questions")

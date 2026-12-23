@@ -1,9 +1,0 @@
-{
-  "pack": "circom",
-  "tool": "snarkjs",
-  "ran": false,
-  "ok": false,
-  "skippedReason": "",
-  "steps": [],
-  "notes": ""
-}

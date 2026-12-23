@@ -27,8 +27,8 @@ absent:
   signal that no constraint in the entry template mentions.
 
 **The shapes are defined once, in the Circom pack.** This module runs the pack's
-checks (:mod:`audit_core.circom.checks`) and maps their categories onto p3 ids
-through :data:`audit_core.circom.taxonomy.SCAN_SHAPES`. Two copies of a regex
+checks (:mod:`audit_packs.circom.checks`) and maps their categories onto p3 ids
+through :data:`audit_packs.circom.taxonomy.SCAN_SHAPES`. Two copies of a regex
 over the same material would drift, and ``circom-detect`` and ``circom-scan``
 would then disagree about the same circuit — the failure #3706 names.
 
@@ -89,15 +89,20 @@ def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]
     rows = _circuit_rows(sources)
     if not rows:
         return []
-    from audit_core.circom.checks import load
-    from audit_core.circom.detectors import DetectorContext, run_all
-    from audit_core.circom.taxonomy import SCAN_SHAPES
+    from audit_core.pack_api import pack_module, pack_skip_reason
+    from audit_core.runner import log
 
-    load()
-    ctx = DetectorContext.from_sources(Path("."), rows)
+    reason = pack_skip_reason("circom")
+    if reason:
+        log("3", f"circom-scan: {len(rows)} circuit file(s) NOT SCANNED: {reason}")
+        return []
+    pack_module("circom", "checks").load()
+    detectors = pack_module("circom", "detectors")
+    shapes = pack_module("circom", "taxonomy").SCAN_SHAPES
+    ctx = detectors.DetectorContext.from_sources(Path("."), rows)
     out: list[StaticAnalysisFinding] = []
-    for f in run_all(ctx):
-        shape = SCAN_SHAPES.get(f.category)
+    for f in detectors.run_all(ctx):
+        shape = shapes.get(f.category)
         if shape is None:
             continue  # a pack check with no p3 shape is not surfaced under an invented id
         out.append(StaticAnalysisFinding(
@@ -125,8 +130,14 @@ def fold_into_static_analysis(
         StaticAnalysis().to_dict())
     runs = list(data.get("runs") or [])
     runs = [r for r in runs if not (isinstance(r, dict) and r.get("tool") == "circom-scan")]
+    # Without the pack this pass read nothing, and an empty run with no reason
+    # would be indistinguishable from circuits that are clean.
+    from audit_core.pack_api import pack_skip_reason
+
+    reason = "" if findings else pack_skip_reason("circom")
     runs.append(asdict(StaticAnalysisRun(
         tool="circom-scan", command="audit-core circom-scan",
-        pathFilters=[], findings=list(findings or []))))
+        pathFilters=[], findings=list(findings or []),
+        skippedReason=reason, status="skipped" if reason else "ok")))
     data["runs"] = runs
     return data

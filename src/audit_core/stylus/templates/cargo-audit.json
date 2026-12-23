@@ -1,7 +1,0 @@
-{
-  "tool": "cargo audit",
-  "ran": false,
-  "ok": false,
-  "skippedReason": "",
-  "findings": []
-}

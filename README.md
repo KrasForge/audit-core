@@ -99,7 +99,7 @@ Start at the **[documentation index](docs/README.md)**. Highlights:
 - [Tool surface](docs/tool-surface.md), [CLI reference](docs/cli-reference.md), [MCP reference](docs/mcp-reference.md), the command/tool surfaces
 - [Artifacts](docs/artifacts.md), the typed JSON schema every phase writes
 - [Claude Code](docs/claude-code.md), [Subagents](docs/subagents.md), the 18 commands + 40-subagent roster
-- [Ecosystem packs](docs/ecosystem-packs.md), the non-EVM targets
+- [Ecosystem packs](docs/ecosystem-packs.md), the non-EVM targets (separate `audit-packs` repository)
 - [Detectors](docs/detectors.md), the 74 source-level passes
 - [Configuration](docs/configuration.md), [Contributing](docs/contributing.md), [Troubleshooting](docs/troubleshooting.md), [Glossary](docs/glossary.md)
 - [Severity model](docs/severity-model.md), [Reporting](docs/reporting.md), [External tools](docs/external-tools.md)

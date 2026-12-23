@@ -13466,41 +13466,10 @@ def _register_language_packs(sub: argparse._SubParsersAction) -> None:
     Split out of :func:`build_parser` so the core-subcommand count can be
     introspected on its own (``build_parser(include_packs=False)``); no EVM
     phase handler is touched."""
-    from audit_core.solana.cli import register as _register_solana
-    _register_solana(sub)
+    from audit_core.pack_api import installed_packs, pack_module
 
-    from audit_core.soroban.cli import register as _register_soroban
-    _register_soroban(sub)
-
-    from audit_core.move_lang.cli import register as _register_move
-    _register_move(sub)
-
-    from audit_core.cairo.cli import register as _register_cairo
-    _register_cairo(sub)
-
-    from audit_core.ink.cli import register as _register_ink
-    _register_ink(sub)
-
-    from audit_core.cosmwasm.cli import register as _register_cosmwasm
-    _register_cosmwasm(sub)
-
-    from audit_core.rust_wasm.cli import register as _register_rust_wasm
-    _register_rust_wasm(sub)
-
-    from audit_core.stylus.cli import register as _register_stylus
-    _register_stylus(sub)
-
-    from audit_core.circom.cli import register as _register_circom
-    _register_circom(sub)
-
-    from audit_core.sway.cli import register as _register_sway
-    _register_sway(sub)
-
-    from audit_core.ton.cli import register as _register_ton
-    _register_ton(sub)
-
-    from audit_core.cardano.cli import register as _register_cardano
-    _register_cardano(sub)
+    for name in installed_packs():
+        pack_module(name, "cli").register(sub)
 
 
 def _subparser_action(parser: argparse.ArgumentParser) -> argparse._SubParsersAction:

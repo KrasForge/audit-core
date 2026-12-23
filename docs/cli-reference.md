@@ -1,7 +1,7 @@
 # CLI reference
 
-The complete `audit-core` command surface: 428 subcommands (266 core +
-162 ecosystem-pack). This is the exhaustive lookup companion to the
+The complete `audit-core` command surface: 266 subcommands (266 core), plus
+those of `audit-packs` when it is installed. This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
 and for the non-EVM packs see [ecosystem packs](ecosystem-packs.md).
@@ -70,7 +70,7 @@ parallel skins over the same phase modules. A result is identical whichever way
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is 221 tools; the extra CLI subcommands are the ecosystem-pack commands, which
+is 267 tools; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 

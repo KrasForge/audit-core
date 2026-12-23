@@ -79,14 +79,6 @@ artifacts = [
   "src/audit_core/logic/rules/**/*.dl",
   "src/audit_core/logic/asp/**/*.lp",
   "src/audit_core/json/forkbases/sources/**/*.sol",
-  "src/audit_core/solana/templates/**/*.json",
-  "src/audit_core/soroban/templates/**/*.json",
-  "src/audit_core/move_lang/templates/**/*.json",
-  "src/audit_core/cairo/templates/**/*.json",
-  "src/audit_core/ink/templates/**/*.json",
-  "src/audit_core/cosmwasm/templates/**/*.json",
-  "src/audit_core/rust_wasm/templates/**/*.json",
-  "src/audit_core/circom/templates/**/*.json",
   "semgrep-rules/**/*.yaml",
 ]
 

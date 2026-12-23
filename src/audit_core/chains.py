@@ -230,7 +230,7 @@ CHAINS: dict[str, ChainProfile] = {
     # Ink Chain (Kraken) — OP-stack L2.  chain_id 57073 is mainnet; testnet
     # Ink Sepolia is 763373 (see docs/architecture.md).  NOTE: the registry is
     # EVM-only, so the key "ink" here is the EVM L2 and is unrelated to the
-    # ink! Substrate language pack under ``src/audit_core/ink/``.
+    # ink! Substrate language pack, in the companion ``audit-packs`` repository.
     "ink": ChainProfile(
         name="ink",
         chain_id=57073,

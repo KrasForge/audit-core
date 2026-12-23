@@ -5,6 +5,10 @@ description: Use when adding a new non-EVM ecosystem / language pack (Rust/Move/
 
 # Add an ecosystem pack
 
+> **Packs live in the `audit-packs` repository, not here.** Work there: below, read `src/audit_core/<pack>/` as
+> `active/<pack>/`. Describe the pack in `audit_packs/registry.py`, add its `audit_core.packs` entry point, and run
+> `python scripts/lock.py`. A detector hit bridges to a p6 **candidate**; only a `pack-verify` receipt validates it.
+
 audit-core is an **engine + packs** design. The 11-phase pipeline is EVM/Solidity-native;
 for a non-EVM target an **ecosystem pack** supplies the language-specific front half
 (fingerprint → threat-model → detect → exploit-gen → dynamic/prove) and then bridges its

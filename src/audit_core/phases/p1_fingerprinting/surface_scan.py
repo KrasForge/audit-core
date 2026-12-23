@@ -993,7 +993,8 @@ def _strip_rust_comments(text: str) -> str:
 def _build_soroban_sources(source_files: list[Path], repo: Path) -> list:
     """Read *source_files* into ``soroban.detectors.SourceFile`` records so the
     shared Soroban Rust scanner can operate over the scope-filtered file set."""
-    from audit_core.soroban.detectors import SourceFile
+    from audit_core.pack_api import pack_module
+    source_file = pack_module("soroban", "detectors").SourceFile
     out = []
     for f in source_files:
         try:
@@ -1004,7 +1005,7 @@ def _build_soroban_sources(source_files: list[Path], repo: Path) -> list:
             rel = str(f.relative_to(repo))
         except ValueError:
             rel = str(f)
-        out.append(SourceFile(rel, text))
+        out.append(source_file(rel, text))
     return out
 
 
@@ -1245,10 +1246,15 @@ def run_surface_scan(
         # Soroban p1 signals for the Phase 2 storage-TTL / panic-unwrap-DoS
         # trust boundaries and environment-audit assumptions (#1268). Reuse the
         # shared Soroban Rust scanner over the already scope-filtered files.
-        from audit_core.soroban import source as _sb
-        sb_sources = _build_soroban_sources(source_files, repo)
-        fp.storagePatterns = _sb.storage_tier_counts(sb_sources)
-        fp.panicCount, fp.unwrapCount = _sb.panic_unwrap_counts(sb_sources)
+        from audit_core.pack_api import PackUnavailable, pack_module
+        try:
+            _sb = pack_module("soroban", "source")
+        except PackUnavailable as exc:
+            _log(f"soroban storage and panic signals NOT MEASURED: {exc}")
+        else:
+            sb_sources = _build_soroban_sources(source_files, repo)
+            fp.storagePatterns = _sb.storage_tier_counts(sb_sources)
+            fp.panicCount, fp.unwrapCount = _sb.panic_unwrap_counts(sb_sources)
         _log(
             f"soroban signals: storagePatterns={fp.storagePatterns} "
             f"panicCount={fp.panicCount} unwrapCount={fp.unwrapCount}"
