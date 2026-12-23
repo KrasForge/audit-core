@@ -85,8 +85,11 @@ token appears nowhere in the same file.
 **`arithmetic_scan`**: silent value loss Slither misses.
 `unsafe-downcast` (M/M).
 Flags a narrowing integer cast (`uintN`/`intN`, N < 256) of a non-literal value,
-which truncates the high bits without reverting. Literal-argument casts and the
-`SafeCast.toUintN(...)` form are not flagged. *(The registry's shape enumerator
+which truncates the high bits without reverting. One finding per contract, with the
+other lines in `otherLines`. Literal-argument casts and the `SafeCast.toUintN(...)`
+form are not flagged, and neither is an operand that fits by its own text: a block
+number or timestamp, one byte, `x % 2**N`, `x >> K`, `min(x, type(uintN).max)`, or a
+value the function has already checked against `type(uintN).max`. *(The registry's shape enumerator
 omits this shape; the module emits it. See below.)*
 
 **`rounding_scan`**: the rounding-direction analyzer (locates every rounding site
@@ -710,8 +713,8 @@ was ignored) and Latin mixed with Cyrillic/Greek letters in string literals/comm
 
 **`validation_scan`**: tag `input-validation`. Two cheap omissions.
 `missing-zero-address-check` (M/M), `unbounded-approval` (L/L).
-Flags a setter/constructor storing an address argument with no zero-address guard and an
-unbounded `type(uint256).max` approval.
+Flags a setter/constructor storing an address argument with no zero-address guard (one
+finding per contract, with the other lines in `otherLines`) and an unbounded `type(uint256).max` approval.
 
 **`code_hygiene_scan`**: *standalone*, tag `code-hygiene`. Class-34 hygiene,
 deliberately all-**LOW** (kept out of critical/high triage).

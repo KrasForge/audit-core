@@ -75,6 +75,11 @@ class TestLocus:
         # Without a line there is nothing to contradict the name.
         assert match_strength(bug, named)[0] == "locus"
 
+    def test_every_line_of_a_grouped_finding_counts(self):
+        bug = LabelledBug("t", "H-01", "?", "H", "x", loci=(("Vault.sol", 100, 110),))
+        grouped = {"title": "x", "file": "Vault.sol", "line": 5, "otherLines": [50, 105]}
+        assert match_strength(bug, grouped)[0] == MATCH_LOCUS
+
     def test_malformed_loci_are_ignored(self, tmp_path):
         p = _write(tmp_path / "t.json", {"bugs": [
             {"bugId": "H-1", "loci": [{"file": "A.sol"}, "x", {"file": "a/B.sol", "start": 1, "end": 2}]}]})
