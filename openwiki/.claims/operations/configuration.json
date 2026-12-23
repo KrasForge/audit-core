@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:55e6cf66b16b6e075b42c4f9b2ee84f4828ce4fb57110a55622d91a4e781c7a9",
+  "claims": [
+    {
+      "id": "claim_93a31b130b8d485fb5d0b03a3faedf20",
+      "statement": "The package has the optional extras dev, sim, solvers and jev and installs the commands audit-core and audit-core-mcp.",
+      "evidence": [
+        {
+          "resource": "repo://pyproject.toml#L44-L71",
+          "version": "repo-lines-v1:sha256:687a8b88c742f8c442f0c2beba5714f23d303f33d31cbd5036b1231af7517eeb:eyJzZWxlY3RlZExpbmVDb3VudCI6MjgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU5MjE4ZGM0Y2U5NzFjYmUzZDM4ZDc3NDMwZTYzOTkxODg4NGRkNzdkNzE4NGM3YjkzZGZkYzJlOTk4NjkxYjQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjYzNDQ5MjUxMTRhODk1ZTM4NGFkMjc5ZDBlZWUwYTJiZjJiMjM3OGJhNjhkMGJhMWQ3YjdhYzg5MzIxOGQwZDMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQzNWE4NTZjNGZiOTk3MDZiZGI2NjMxNWVhZjc0YTYwNDliYzlhZWU3ZWQwNDJmMjM5NGM3ZDBiOWQyYTU5NjgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjUxYjJjMzFhYWVjY2E1ZDJiZThhZjg4YTE0YWIwNGQ3Yzk0NjJlNDVhN2Y2NmE4YmJiNTFmNjhmYjJkYjM1NzMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_8a7a259f5e0a413997a56d35af66656a",
+      "statement": "Mode bounty waives client ceremony and phase 10, pr-diff additionally waives scope sign-off, and an unknown mode waives nothing.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/engagement_mode.py#L40-L57",
+          "version": "repo-lines-v1:sha256:c76b81dafbbe8acced6733715a79670f630e8208ca33d44b652fbf27264eecbb:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjNkYjA4YzRkZThhZjc5ZWJkZjEwYzNmYjkxYzExZTU0YWNlMzc5OWMyYmExYTU1NThiMTVhMzgyOWNmZmUzYjciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ3NzBhOTI3NzhmNTQ5M2RmYjAwZmM5MzYyMTg0MWRhMmI2MDVmODM5ZTRkYmVjMWY1OGQ4ZTMxNzRlYjIwZGYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ1OTYzNmEzZWFlZjFiMDAxZjdhNzY0NDgwNjMzNTNiMDIyZjgwNjhlNGRkZDMxNTk5MWYwY2M4MWM2MjU3ZGEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImY3OTA2NDRiY2Y0NmM1MWE2MWExZGE5MjcyOTY1ZmYzOThiZWMxMmJlODVjODAxNWU5ODNiMjJkOTYyMmQzYWUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_10809ed43f5940baa12e38b84a330768",
+      "statement": ".audit-core.toml values rank below command-line flags and above defaults, and a malformed file counts as empty.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/config.py#L1-L18",
+          "version": "repo-lines-v1:sha256:ff2fe65174d4d2392c7f375cf98dda8cd7c43260fe1913e17113aaef19b3d8a9:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU0MDQ2ZTljNDUwMmE0YzFjZjRhZjlmMDc1MWY4OTcxMTg0ZDU2NzU1NDE4OWNhNjNkZDM3NzgxZTAwMTM1NDUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEzMDNlY2RkNGE0ZDEwZjE5YzczZmQ0MmZkMTI0MzdmZDMzNTRhODI2ODE2MDVkYTUyNTVhOTdhMzkwNjhkYmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU1YjZlODcwNmI0MzA0N2YyYTZkYjY3ZjEzMjYzODU5NTYwNGU2N2YzNjk2Njg3NmNlMDE1OGYwMDUzZTZiZDEifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/config.py#L39-L62",
+          "version": "repo-lines-v1:sha256:2b6dcea81b8d149f53caa16dd29e36859f2eaaf3768da6f505cf942b467a14e8:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ4NWU5ZDA5ZDNjNmU4MjE4MGNkMTk0MzgzOWFlOWUzYTViNmMyYzkyYjZlYzNiNzQ2ZjhjNGQyNzYxYTA1YTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQwZjY4MjBiZGU1M2NjNmVmMDc0OTYyMjNlMzkwMzQ0NzFhMzQ4MDU3MWNlNGI4NjZjMDkyYTkwYTUxNjc1MTkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjIyMGQzNWJkMzdjOWU3Nzk4NmU2YmY5NDQwNTQzNzBjYjQ0ODlkM2RjZDk0OTRiNjZiMzRlYTY4MGQxNzc3ODIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_d93e3c0e5a254cb2a77fc2d5b3e3624b",
+      "statement": "The sandbox policy is read from the environment and by default covers the commands that execute target code.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/runner.py#L198-L218",
+          "version": "repo-lines-v1:sha256:796325a4a3cd9331062a77ccd46ba78615f29f92aa1edcaca0653c23e9427d8d:eyJzZWxlY3RlZExpbmVDb3VudCI6MjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImM2YmIxYzVkYjk5ODA5YTFjY2U5YWExZTI3NzQzNzJjOGE3OGUzNzExMGM5NTkzOTAyM2QwY2Q3YmUxMDU1NTkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZjZWNkZTJhYTU0YjlhMjlkMzVjMTkyMDI4OTg4NzUzODkwOWJmODUxYzg1NzNjMGJkNmQ4YzQ0MmYwNTY5ZTMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjdlMmM1ZmJiOWEzMTAyMzZjYzI1ZGE4MjY2ZWZhM2VlNTNmMzA5YTdiMzFjY2ZmODJiMzQ0NDU1NDBmNmM2Y2EiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjRiYTY0OGMxNjI3ZDg5ZjM5YTQwNTVkZDA5NTZjZjBlZTQyYjZiZGJjYjRlYjdmZWI2MTdhMmQyMzk2NzE0YzEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_63b9b0e5aa0c4cdc851925bd796ccc31",
+      "statement": "The bytecode endpoint is looked up per chain id first, then in AUDIT_CORE_RPC_URL, then in ETH_RPC_URL.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/bytecode_source.py#L97-L101",
+          "version": "repo-lines-v1:sha256:16a79218bafeaec51b69286488232acf8d2ba43e4ab768c990580eb921dd1b0d:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMmI2YjlmNDFlM2M4OWZjMTliNDA3ZjVkYjU3MjlkOWJjYjc5MGIxMzYxYTI0Y2Y5M2VmN2MyOTMwNjA4ZWE2MyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYjg2NDBjZGMyODkwYmEyODlkOTZjZTkyODIyZTZmYzZkNjI4OWFjMWM3MmZhYTIyMDY4YWRjNGU2Y2Q0ZWJlNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNWEyMjE0YjRkMWMzNmM2ODkwN2MxZDE1ZjcyZjM5YzgyNjI5YmUxMzFjYTY2MTk1NjJiMTZmNmE3NTgyZDI1NiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiODE0YjI5MTNhZTI4Y2JiZmQ4NWE3NmM5Nzg0MTkwODkyZGNhOWU5ZWM3MGFmY2ExMGU0MTk5ZDVkODZiZjUwMiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_66bc0e11e4ae4f7c98172c4424fae332",
+      "statement": "The HTTP server requires a clients file and a workspace, and without all three mutual TLS files it listens only on the local machine.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/mcp_http.py#L380-L409",
+          "version": "repo-lines-v1:sha256:06b157237f32523c83b9329ebf42d7ed486064336ceb3ea458abcc8c2159944d:eyJzZWxlY3RlZExpbmVDb3VudCI6MzAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY2YmFmZTIxYWE2ODdjZjg5MzgyMGUwMjBhMDJmYWFjYjQyMjE2MGE1MjIxYjI2MmFlM2NhOGZkMWI4MTRkNWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJmMTY1ZmIyNDNjM2U4ZjAwOTNkZDU5MmUzNTIxZDg3YjRhMmY4NGVhZGRjYmU5MTU5MjFhOWU2MmU0YWI5YTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjBkNjZhN2E0N2I2ZWFhYTUyMGNlZDhlNmQ0ZGZlZGE1ZGVkMGRmNGJiYzAwYWNkM2UyY2JmNjc0ZDQ5ZWQ0ZjIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjEzZTcwM2IzYTc0OTg5MzYxZjMxODZmMzQ2N2ViOTBhZjJjN2FkYjg2YzY5ZTY5ODM4OTA1MjJmYmRmMzZhYWMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_03aa722324fc4ec48598a83562b195af",
+      "statement": "Uploads are limited in packed and unpacked size, and clients are authenticated by the SHA-256 digest of their token from a file that others may not read.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/mcp_http.py#L58-L61",
+          "version": "repo-lines-v1:sha256:32cef0d25eb0b168a25d1c9af50acbd421afc1f7cfdb9b4d236a5d8b974e7138:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMmM2ZjVmMjRjOWVhMDk5OTgxZWMyNGM3NjBmNzAyMmIyN2U0MzJjYjZmNjdhZTA0NzBkNTIzMjcxNGVkZDI5OCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNTIzZjQ5YjJhNGJlYmQxNzEyZjI5ZWIzZmVhNzM2YmJkNTFmOGRkYTJmNGRmM2IxYjI5YzgwMzdlNWIwYmFlZCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMjdmYTllZDA1YTUyNDQ5ZjUzZjUwNmM1Mjg3MjAxZDYyZTA1MDdjNWM5OGUyYzIzZDQ0NDczOGZkYTkwOTA0MiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZmVmNDQzMDBmNjM4NTdkNWYxYTQ1ZWQzNjU3ODBlYWE4NGUwOGNlNzZiMzM0M2JiZGU1MGU0NTc2YTA3OGM2YSJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/mcp_http.py#L75-L113",
+          "version": "repo-lines-v1:sha256:adcffa57e793c7444c1b4588bd0d681d2ead4b22a34935dfd07ef2c28443f6eb:eyJzZWxlY3RlZExpbmVDb3VudCI6MzksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjgwZTMwYTZkZTIzMDJmNzRiNmY3Mjc3MGQ4ODc4ZmRkNmQxOGJmMjIzMjE2YjkwOTViZTAyNTFkZTE3OGVhNmQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFhMDBiMTMzZTQ1MWZiZDc4OGQ1NDVlMDIxOTMyOTNiOTMxNTY2MjczZWIxNGU2MDllMjU3ZGZkN2M3N2NjNjAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImFiODIyMzQzMjEyMTI3Njc2ZDAwYThmMTM4MmExZjAyYmI1NDY1ODdmM2UyMzgzZmI4ZWYwOTI0MjIxZjUwNWYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjVhNWRiZmZlZTBiMjE3NzI1ZjZkNTYxYzkxODg3ZTlhZDgzOGFiODljZTU0ODA0OWY1NjI3YmFmY2FjZTg4ZjYifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.11.0",
+    "at": "2026-12-23T21:41:46.709Z"
+  }
+}

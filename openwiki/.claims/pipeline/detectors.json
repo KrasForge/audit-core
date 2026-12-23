@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:7d913f6269131c3ac5a97ae9efb0822428ab24fbfca82af3b038dabcdeb56ac1",
+  "claims": [
+    {
+      "id": "claim_4ee0b1c6f7284f64bbf69eb9824978d9",
+      "statement": "scan_all collects the Solidity once and feeds it to every pass, and a pass that raises degrades to an empty run instead of aborting the sweep.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p3_automated_triage/scan_all.py#L189-L193",
+          "version": "repo-lines-v1:sha256:7ae98120e99dd06f835ec366b3b6ac4b7626d359da14850acebf8682df4b42d8:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMWNlZGExZmY1YzgyNDI1YzliNjQ0MTY2ZGIwNjg1ZjYxZTJhMWI5ZWU3MTYyODY3MzY5NzgwMGUxMGZlMDZmMCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDZmNTE3M2I0MDY3NzcwZjQ3YTA0Zjk0MmY3NzI0NTU2YTlmNGZlODU0ZDc2MjEzODRiNDU5N2U4NzM2MTliNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNTcxMDIzMDI5YjhhZDFhZDYyYzQwYjA2MmY2ZmIxMGNlYjM2ZWMwMmQ5ZWRhMWUyN2Y2ZmM5MmQ4YjE0OTBlNyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMGZiYjMzM2RjZDM2ZTE1ZDVlNzlhNTY2ODhjNjhmNTYyYTI5ZmM0NWQ4YTk4OTQ1N2U0ZDBmOWUxNWI3M2Y4NyJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/phases/p3_automated_triage/scan_all.py#L3-L7",
+          "version": "repo-lines-v1:sha256:c7d602537dd3ff4fd46fcd83ad7dccb152ec572ae11acd1d9f0d8eb6d87afff9:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiY2I2YmVmMjI2MjkxZmE2ZTY5NWRlOGQ2NjIyODg4OTllMGM5MGI1MTJkN2M5Yzk3MWMzNTRkMGE5MTY0ODBjNyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZmZmZmU3YjRjNzY0MWFlYWJhYjk2MDZhYzIzZjUwOWFkMjkwZGU3OWNlOGNiMTEyMzc2YWM4YjkzYjlhNzVlYSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjIsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMjZiZDM4M2UyZmI3ZmZmZDEwZjExYWUwNGI3OGI5YTc2YmMxMWMxYmZiMWVkNmJlYzBkMWJjZDc3MjExYzc1YyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWFhZjc2MzdjYjZlN2U1ZGI4NWQ2MzQyNzQ2MDE0ZGYwNDFjY2Q1NThhOTIwYjI5ZWI2YWM3MTlkN2JhZjVjMiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_d29880cb48a64aeda76c31aad8771f1d",
+      "statement": "A pass that analysed no in-scope files records that its result is undecided and not clean.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p3_automated_triage/_sa_merge.py#L37-L45",
+          "version": "repo-lines-v1:sha256:e9468522d67ca43e9ca76712b28c442fb4275f7e6b11ead6a9ef3af1cc9fad7e:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiOWU5NTY4NjdjZGE1MTBmMjAxMDA3NTdhNDRmZGZiMmQ5M2I0YWRlMzRhYjA3NWExNDdlOTgzYTJmN2FjNjkzNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZmFmYmEwNTI3YzM5NTNjNGI2ZTBlNWI1NzM5YmE4MzYxMmY4MDUzYmNkYzk0NjY3MzAxOTNjZDFkNTkwYjQwOCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMWE4ZDE1NDVmZmZjOGY3YzZkOTgxYjBlZTMzMGQ1MDQ0YWI0NDA1MTg3MDI5ZjVmZWI5NTFlN2E1ZDg2MDc5MCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYzZlNzhkODgyNGI2YjU1YzIwZGY1YmZmMTNhYWZjMmZkMmIzMzVjMjIwNzQ5NGUwYzk4NGE1ZGVjYzdmZjkwYSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_73ccfc5030d0476cb3e9328eac3db693",
+      "statement": "Standalone detectors are kept out of scan_all so the aggregate stays precise on clean code, and pragma-scan was demoted because of measured lack of yield.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p3_automated_triage/scan_all.py#L97-L121",
+          "version": "repo-lines-v1:sha256:ebac5e6be345be07dd3b8de22bde76ecc6a74cdca8c2884f42bd87389130d6a5:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjYyMzNlNWMxMWQxZDMxNzE5NDU4MTI2ZThkOTYyY2NjZTlhMWNjNjI0MDQ1ZTUyNDNmZDExNDk1MGY0Mjc2MGYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImM5ODI4MjA1NWYzYjMxODE2ZDZhYTE5OTc2YzI2NzE2MmJhMmQ4OWJkMDU0NzA5Yjc2NjVkYWVjNGE4MjFlN2QiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijc5NGQ1ZWRmMWUzNGM4NmNhZGZkMTZmNzg1ZmU0ZDkyNTMyZDM0NDg1YmUwZDUwZTNiZDVlZmFjYTRiYzE1NTEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImEyYmE1MjYzNGQxMjg4ZmM3NjIzYmUzN2FlYTU5YzhiODBmY2E2YTBmY2RmZDUyYWU1MTA0Mjc3ODFlNjY1YjkifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_5fde705be77048e09b28ca2237eff9be",
+      "statement": "Attribution compares how often a detector flagged near surviving findings with what chance predicts, and reports a detector that never fired as silent rather than useless.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/attribution.py#L7-L26",
+          "version": "repo-lines-v1:sha256:a7d6e3f79ec36ea27e2e83c34cf751d1599a49721d193b0638e34673e56f707c:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJkNWI5ZWQxNjg0NTYwYmQwNWVmMTQzMzQ3YWQ2ODg0MTFjMTc0NTQ1MjM1YTg4NWZmMDJkZDk0Y2M5ZGIyMTEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI5MzE2MDZlY2MyMGU5MzIxNjY2ZWUyNzkzYzdlNjQ0ODkzMzhkMjcyM2U1ZmI1ODU4MzIzZWJjNThmNDk4NTciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImE3YTFkY2E2YjM3ODUzZjI5NmRkYzNiYThlNGY0YTZkOTljODZlMmVmMWU1OTdlODM0MTVhZDE4ZGFiYjQ5OWEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImVlZDVmNDkzOWEyZjE0ZDg5MmM5NjczNzY0YzUwZWVkZDkyYTNkYjE2ZDdhZjc4Yzc1MDVlMDFmMTZlMWVkOGQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_8ee061adcc9e4c87b992a6f31f102fc6",
+      "statement": "The oracle pass covers stale Chainlink reads, manipulable spot prices, and pull-based and optimistic oracle misuse.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p3_automated_triage/oracle_scan.py#L3-L18",
+          "version": "repo-lines-v1:sha256:7e4188d4b1824f62bd1099664cc9d0bb82da0c901b8556741e1ff33c88abcfdd:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImM2YjBjNzBkNTY1M2ZlYjVjZjNhYzg1YzNhMGNjMWNkMDgxYjhkMDY5NzgwN2IzMDdhNDE1NTA5YjgxODVkZTAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRlNDdlZWYwNzUwNWRhMGZhNTIxOTcyNmFkN2U1NWI4MmUwNDQwNTRkNjFiMTFjNjVmNDgwZTY3ZDZmYTQxNmEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQ0MzRkYjAwOTMwMjI3NGM4NjUyYzAzY2FmZDcyMTQzZWIxMmVmNzNhNzU2NmM2NDgxMjc1ZTMzOWViYTFmMWMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImE5Y2I2ZmU5M2MwMDQwYTY3NGEyM2Q1N2NkZjA1MGI4OGU0NTFmNzhhODZhNWU0Y2IyN2VjYzRjNzNkNWFkYzAifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_13c07f41b27e45e1bfcb9ee5104ed60f",
+      "statement": "effect_scan reports an external call that precedes a later state write on the same path without a declared guard.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p3_automated_triage/effect_scan.py#L3-L12",
+          "version": "repo-lines-v1:sha256:370fb49ca0804e75b912475785d4f220140ec4196fbe7d3ead7b8c5504d755ad:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI0NTg4NGEwMDZiOThiNzQwMTcxMTYxMmVlZTIzZTc3ZWEwMGI2MjU4MDQyZTQ4OTRjYTVjNTRkYzc3MjFlYmMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEzMDNlY2RkNGE0ZDEwZjE5YzczZmQ0MmZkMTI0MzdmZDMzNTRhODI2ODE2MDVkYTUyNTVhOTdhMzkwNjhkYmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijc5MGQ5ZTYzY2ZmNDc5ODA1Yzg0YzAxZGVlZmEwNjhlOGNiYjgzZmE1YzZkNmFkOGYxMGRiZTBjNDBhZTZmN2EiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU1YjZlODcwNmI0MzA0N2YyYTZkYjY3ZjEzMjYzODU5NTYwNGU2N2YzNjk2Njg3NmNlMDE1OGYwMDUzZTZiZDEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_092900c26e534207aea7972e1e317a13",
+      "statement": "interval_scan runs an abstract-interpretation fixpoint to prove an arithmetic site free of overflow or report it.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p3_automated_triage/interval_scan.py#L3-L14",
+          "version": "repo-lines-v1:sha256:66375c693d27cbabcb4afba3167216d6d2ec7dc3c784b7a28e829c76575290bc:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJmMDUwZTFlYWM0MWEyYjBiZTRjZTNjNzg0NzQ0NTRlOGViMGQ1NzAzODA1M2E3NTM4OWYyZDY2ODIzYzZkNmEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjEzYTRiYWQ4N2FmNmI3MGJiY2I5MDQ2MmY1MDBkNWViMGZkYmRhYWFlYmQ3Zjc5NzVkYzUyMzQ1Zjc5ZTE5OWIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjFkZDcxOGIyMWRiNjE2MTM0YmJjYmJjNDMwNGZjY2M2NTU4Y2ZjMWUxMjdkNzVlMDgzYjIwZTk3ZTI0NmZkOTIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjkwZGRkZDdhZmEyNmJhZDAzZTMwMmQzNGU1ZGQ2NWIwYTIwYjEzYzEzZTI1NGVmMGEzZmU4N2M4ZmZhNTlhM2EifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_d7c91b6ba76c46dda2308cfed8e46b3e",
+      "statement": "Benchmark recall counts a finding that points at the labelled code, which does not show that it describes that bug, and precision is only a floor.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/release_benchmark.py#L11-L20",
+          "version": "repo-lines-v1:sha256:dfa37120b2044bfb3d88388cdaf0ce9a8d55cc0587a0d3ed152feb141921dff9:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhkYzQ5MGI1M2ZmMjc3MTdlZWYzYmI5ZDQ4NDFkZTg5ZDdjMDAyMGFkNWY2YTkyN2YwMGM0MzFjZWE4MDA2MjIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjgyYzJhZTAxY2FkYWZkZjFmMmZmZmZmOWVlMWM4YTFjMGQ2YWY3ZTk0OGNhNmJhYjYxODdjOGRmNzg2OGVhNzkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI2NGFjZDU4YTEzYzgwMjMxMGZlMWFlYzdjMWE5NjU1YmM4NDNiZmIwYjcxODBkNzlkNGQ2ODM4MGY5YzNhM2QiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImVhYTc2YzEzZDE4ZTc1ODYwY2VjMzMyYTI3NmU4MWRiYThlNDVkNTZlMzU4ODFlNGIyOGY0MWI3ZDkxZjhkZWEifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.11.0",
+    "at": "2026-12-23T21:41:46.709Z"
+  }
+}

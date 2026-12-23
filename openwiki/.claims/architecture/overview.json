@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:cd629aab3f8f18513cdc8904b447772f48ff3b317a0d4c82267e12a08ca6ce88",
+  "claims": [
+    {
+      "id": "claim_194c4931739041bd98585441fdf536d7",
+      "statement": "Judgment and prose enter the pipeline through prepare/apply pairs: the framework writes tasks and merges answers but never calls a language model, and apply does not overwrite an auditor's decision.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p4_manual_review/finding_proposals.py#L8-L27",
+          "version": "repo-lines-v1:sha256:692d6666ea3fafea9bc6f1517465ad19a412e377c2f85d926e58a938eed132e2:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU3MzJiNWI1MjUyNTZlOGE0NGFmYTcwNmExNTZiODY4M2NiZGY4NjQ2MmY5MjdiYWFmMjYwN2M5NTY3MjkwMDkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEzMDNlY2RkNGE0ZDEwZjE5YzczZmQ0MmZkMTI0MzdmZDMzNTRhODI2ODE2MDVkYTUyNTVhOTdhMzkwNjhkYmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjA4ZjVkZTk1ZDYwMTBlZjNlZmEyNWQ2NzM3MjBkNmFkM2NhYmUwYzY5OWYwNjI1YTc2NjQ2OGM0MGQ5ZTc3OTYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU1YjZlODcwNmI0MzA0N2YyYTZkYjY3ZjEzMjYzODU5NTYwNGU2N2YzNjk2Njg3NmNlMDE1OGYwMDUzZTZiZDEifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/phases/p7_severity_triage/severity_proposals.py#L3-L20",
+          "version": "repo-lines-v1:sha256:6e8c30772048c8ba7240e8887617357196026cbe2a0e45e5adcb145ec4314d16:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIyYTYwY2ExYjJmZmI5ZWVkOWFhZjU5NGU0ZjJlYzA4NGI1YzYzZTU1N2JjNWEwMzk3NGQxN2UwNTg2N2FkMzMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEzMDNlY2RkNGE0ZDEwZjE5YzczZmQ0MmZkMTI0MzdmZDMzNTRhODI2ODE2MDVkYTUyNTVhOTdhMzkwNjhkYmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImFkMDBjYTA4MDE1Njk4MWU3NjlkYjdhZDExMWUzN2Q0M2M4ZjJiZTRhYmU4MTk3MTNhMDMyMmU2NDc3MTFkOTciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU1YjZlODcwNmI0MzA0N2YyYTZkYjY3ZjEzMjYzODU5NTYwNGU2N2YzNjk2Njg3NmNlMDE1OGYwMDUzZTZiZDEifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/phases/p8_reporting/report_proposals.py#L3-L19",
+          "version": "repo-lines-v1:sha256:af698d9c6a49d403bfddd12193a21533acd3e512a01fef88f48e533e8ec775e2:eyJzZWxlY3RlZExpbmVDb3VudCI6MTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjEwNjg1ZGQyNjYzMTgxZTI0YmVlNDMyNGZjMTMxMDY5YWY4ZmIxYmZjMjFmNTFhODdhYzQxZjhlNTA2MTM3NWYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEzMDNlY2RkNGE0ZDEwZjE5YzczZmQ0MmZkMTI0MzdmZDMzNTRhODI2ODE2MDVkYTUyNTVhOTdhMzkwNjhkYmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImRhMmEzNjUzZDQ5ODFjYzBjMDVmMDUxYWJlOGY4ZTMxODc1YWJmMWY3NGI0OGNkMTE3NjljN2VmMmViODllOTEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU1YjZlODcwNmI0MzA0N2YyYTZkYjY3ZjEzMjYzODU5NTYwNGU2N2YzNjk2Njg3NmNlMDE1OGYwMDUzZTZiZDEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_683600505bbb44aa812c551770f90652",
+      "statement": "The CLI and the MCP server load a phase's declared upstream artifacts through the same function, so neither can silently omit an input.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phase_inputs.py#L14-L18",
+          "version": "repo-lines-v1:sha256:24b4b78e0c7654ea7857d699fbf0281f1b51a0d878a0470d167018c3fa1499ee:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYTZlYjEwYTdkMDMxOWM4Y2U2NTU5YjExMTk0YTEwZTZkNmZiZDQ3NmI1ZjgyNmYwMmMyNzUwZjFjNWYzMWRkOCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYTMwM2VjZGQ0YTRkMTBmMTljNzNmZDQyZmQxMjQzN2ZkMzM1NGE4MjY4MTYwNWRhNTI1NWE5N2EzOTA2OGRiYiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMDc0NTNkZTlhY2Y4MWY0ZWYxYzNiNDJmZTg4NjYxZmJhMWRmNWQ0ZDRiYjNkZWMxMTEyOTAzZTQ2MGJhZmI0NiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNTViNmU4NzA2YjQzMDQ3ZjJhNmRiNjdmMTMyNjM4NTk1NjA0ZTY3ZjM2OTY2ODc2Y2UwMTU4ZjAwNTNlNmJkMSJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/phase_inputs.py#L1673-L1697",
+          "version": "repo-lines-v1:sha256:fe261960e124d55ed21a048849f2562502844870e5a880a49d365fd14d2edd1d:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwNzI0MWMwMDAwN2IxOTI2OWI0MjdiNmJkNzVlYjNiZTUxOWMxNmU5MzRjYjc2MTU5NTM3NmYzZTA3YjNkNTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZhNjE5OTgwYTA4MGMyYTA5MjExODIxOGU2OWM3ZGE5NzE2OGE4ZDA5MDMxNDVhNTIzNmVkMWFmM2UwYjgzNDMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjRmYmQwMDkzMTRiYzI3MDg0MTY3MzRhMDJhZTVmZjM5YTFlNDhhMDUwYmU5MWY0M2IyZmFhOTIwMDJjNjJiZmMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjJmOTVjOTZkYjFiYWFjNzY3NjQ2YTY3ODczYWU4OWNjYzU3MDIyYTYxMGQxMGRlYmFkMWMyNzhlNWVjZGMwN2YifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_40d09433867c41e9b9ba36d4f5ce52d7",
+      "statement": "Findings that share normalized file, function and classification are merged into one that records the merged ids in mergedFrom; different classifications in one function stay separate.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/dedup.py#L11-L24",
+          "version": "repo-lines-v1:sha256:57fefa1c8407eb66032994cc0d01a8c57481b217a93aef2c2a7a4f40443b008e:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU2MmE4M2Q3NzQ5MTUyZDMyZGJhMjQ0ZWE1MjZjZDAzMWFmZmY3MzM3MjNlZDBjZTEwZTJlZWJhMWJkYTIzMTciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUzYmEwMmUyNTUwY2RjNjAyYmEzMGY2MGQ4YzVjZjU3NjdmNmNhYzliMmEwNzE4Yjg2ZTVjYzgzN2Y4ZmFiN2QiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjEzMTBlMGNiNjI1MDYzNzYxZWFlYzkxNDc2YjZjYjZiZWIwYzBkMDQ0OWViYWM2NzRjMDcxNDI4NDZiYzAxN2IiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_d62edba909df4eeaa5fc0d969ffd47ff",
+      "statement": "Each finding carries a lineage list of transitions, from which a finding dropped without a reason or a severity change without justification is flagged.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/lineage.py#L10-L25",
+          "version": "repo-lines-v1:sha256:1807286e12b8c2dd4d06a12ebf7949325145934c1be687e8c1b3cc0b717fb46e:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjIzMzAzN2Y0OTk4MzBkZjJmYzA4OGNkYmZkZGMxOGZkZDEyZjVhZjQ4YzdiNzNjZDEwYmEyMWI0YTU5ODA3MWIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjViNmNjMGQwN2QyZjg5MGI5NjQ4OTI5NWNlNTA1MjRmYzQxY2IwZDU4N2E2OTYyYjA3ZTJkZmIxYTU4YTZmZjciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjgzZTA1MWIyZWQ5NjQ3NDg3Y2YyZjlkYjlhMjAzYzJkYjgxNzFhMTVjNzI2NDdlOTViZjQ2ODFjNDE5Njc5ZWIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_92790a8e782b4d14bd86496bbe03cb3f",
+      "statement": "Phase 3 triage sorts raw static-analysis hits into confirmed leads, suspicious items and dismissed false positives and writes triage.json.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p3_automated_triage/triage_workflow.py#L1-L8",
+          "version": "repo-lines-v1:sha256:32d23f8e13661a4d9cf1cae20be39d3ec04bfb2afff2d8538180bd0a67aa8202:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYTMwM2VjZGQ0YTRkMTBmMTljNzNmZDQyZmQxMjQzN2ZkMzM1NGE4MjY4MTYwNWRhNTI1NWE5N2EzOTA2OGRiYiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYTMwM2VjZGQ0YTRkMTBmMTljNzNmZDQyZmQxMjQzN2ZkMzM1NGE4MjY4MTYwNWRhNTI1NWE5N2EzOTA2OGRiYiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjAsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNTViNmU4NzA2YjQzMDQ3ZjJhNmRiNjdmMTMyNjM4NTk1NjA0ZTY3ZjM2OTY2ODc2Y2UwMTU4ZjAwNTNlNmJkMSJ9"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.11.0",
+    "at": "2026-12-23T21:41:46.709Z"
+  }
+}

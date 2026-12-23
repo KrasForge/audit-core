@@ -313,3 +313,11 @@ guard (`audit_core.redact`) first. Never paste secrets into chat or a report.
    `audit-core doctor` is a *different* command (the cross-artefact consistency
    linter over a run's artefacts) and it says nothing about which binaries are
    installed.
+
+<!-- OPENWIKI:START -->
+
+## OpenWiki
+
+@AGENTS.md
+
+<!-- OPENWIKI:END -->

@@ -1,0 +1,136 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:e5f449b38ac18794dc90503ace80060fe534539b5a4f8c9564ef0e7a9257f5a6",
+  "claims": [
+    {
+      "id": "claim_f111370bdc3940b49c6b3b2cf19dac38",
+      "statement": "A tool's gating group is derived from the text \"Phase N\" in its description, with p3 *_scan tools split by name keyword into core, erc, aa and crypto and everything unmarked falling to core.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/mcp_phases.py#L56-L72",
+          "version": "repo-lines-v1:sha256:9130de5b9516c7dbace633225c1f9661df0f3709bc02c64fac1286204f5e9ecb:eyJzZWxlY3RlZExpbmVDb3VudCI6MTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImM1YmMwMjQ1Yjc3OGExOTUxYWNlZmUzMzE5MzdkZjJiYTMzNzc3OGQ1ZWMyZTY2ZDU1ZTgyYzA2MWY2MTBiMTYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImYzZTRkMWNjMGRiNjdjMTJkMzEwZjRkNzg0MTkxN2FhZTI0ZDlmYmIyOTkyNjVmNTU4ZWJmYTI2ZTg4N2E1MTUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQ5YzBjMDcxZjIwOTNhMzVhYjA3ZWMzMDliZTc5MmFjNzEzM2M0MGE2MzE2MmMxNmFhMjU3OGFhM2Q5YjRjMmQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImY1N2QzNzZlMDc0MzQ5NjBhNmQ4MjQ4ODhlODFjOGFkMGFkYjUwMGE3ZTQ2ZTgzOGYzYzkxYjAyNDljZGNjZjUifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/mcp_phases.py#L75-L83",
+          "version": "repo-lines-v1:sha256:532c714f015fe95e4253c214d5b4aa7cf2f9368b3501e963529c4e72f4987bb7:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNWJkNTk1NmJlMDg3YjljMDA3OWQ4YWRiOTEzMDBkNjBmM2M0NzVlYzM1NzdlMjlmMDJiODQzNzMyMWYwY2Y0ZCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZjNlNGQxY2MwZGI2N2MxMmQzMTBmNGQ3ODQxOTE3YWFlMjRkOWZiYjI5OTI2NWY1NThlYmZhMjZlODg3YTUxNSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZGM5NjdjZjQ2MWNiMWU0N2Q4ZmQxZjcxNmE3ZjMyN2M0MTIzNjFiMDBiMDlhOTIzNWQwOWE1ZGEzOTk3ZTJiOSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYzk0NDZlYzljNTJmNTg3MmEzMGIzMWYwNmFhNWExMWU1ZjhjNzZlZmZiZjIwMzg3NTlkMmE1OGIyZDliZjU2NyJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_f347273172734fb383a0db95d45704a6",
+      "statement": "set_phase rejects an unknown selector and leaves the active groups unchanged.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/mcp_server.py#L9805-L9819",
+          "version": "repo-lines-v1:sha256:508f8052ae00cb3e926fe2d14e32825834a10edb5c150b21002f861dc3757e41:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY5Njc4ZTdiMDg5YjE0YTRhNGFkNzFjOGI5ZDUzMGZhYjRlYmFiOWRlMWI2YzQwMjExZjM1MGZmZjljN2NkZmEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU2YjA0NDkxNDY5NzIyZTgzNjNhOTRlNDA0NDUzOGUwMTNhMmEyMTdlMzZiMWU1NjhiYTYwYWNiN2I0YzhmMmUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ0Mzg5NWVlYjYyOGIyOWI2NjgyMzg5ZTRiZGMyMGQ4YjJhM2ZkODlhNGEwNGExYTA0MjY4YmYxYmY2ZmVmY2IiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjRiOWQyZmI1ZjY1MWFiYzk3MmQ5ZjZmNzljMGEwZmZjYzA2MjNjNzAzNzZkYjQ1YzgwNGE2ZjRhNjVlMDlkYTEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_db65e67c2d5d44d2aa41d7406c116c13",
+      "statement": "Phase enforcement is per session, while the advertised tool list is the union of all sessions' phases.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/mcp_server.py#L9820-L9834",
+          "version": "repo-lines-v1:sha256:1430c8035709d2486963319daf2e5281ebd2635eff8117ec2e729c7cdfb80f40:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI2NDk2NTE3ZDY2OTViNDA3Yzg1OTY2YWU3YWMyNDkxN2RlNWUyMjM0MzdjYzEwNjVhNjM4ZWQwYWRjOWNlOGEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImVhZmEzMWQ1M2IyZWZmZGQwNDA0OTdkODU3MDg4ZTRiNzlmZjhjZDRkNWRmNjJhNjVlMTliZDlhZDA2Y2UyNTYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQwNTY4MGVlMDkyMDU5ZThlNTM5OTA1NzdiN2M1MDBhOGJhMmQ2NmE3ZmNmMzRkZWVmNDhjZjdiNWYzNzhlNjciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijg2NDNlZTVkMDZlZjk0YTE2YjAzMjQzMGRkYzM2MjBlMWJhNWU0ZGUzYmY1YWQzZjVlMzE5MmU2MWZlODU3M2MifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/mcp_server.py#L9858-L9861",
+          "version": "repo-lines-v1:sha256:d7128ed0b6309cc42f93511889311bbc174f228a1956b6ac533cae72c17d3419:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZTJhZWE5MTVkOTBjY2Q3Mzk0N2Q4YmRjY2Y3NWNmMDZiM2ExNTgyYjQxNDk1ZGYzZjk5ZjhiZDg5YTZlYWM2NSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiOWViNTQxOWFlNWJkN2E4YzM5YzNhNGI5YzRhYTA4M2VkYmE4ZGVjMjcxYzIyOGRmMTdiYTczZjQ4OGNlZGY3MSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYzc0ODEwZTE3YWZhMWJkMDdjNDQ2YzI2ZWIxOGNjOWIxM2ZiNjE2ODAxNmVmYzIzY2Y3ZDJmNjBkNWM0MDdjZiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWZhNDg2M2FjNjY5OGNlODNjNTI3ZTU2ZWRkOGQwM2QxYThhZjM0YjQ0YjM1YTlmZmJiZWFlNGUzOWM4OWFlZCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_35af3af0af6940d38cd764a3578c2439",
+      "statement": "The four finding recorders stay visible in every phase, because hiding one during a review loses the reviewer's results.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/mcp_phases.py#L31-L51",
+          "version": "repo-lines-v1:sha256:4b811cba48b8a560a5d1c902ac8169b2bf7cb5fdd79b5251eea36d4c168e3c12:eyJzZWxlY3RlZExpbmVDb3VudCI6MjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM5Mzc4ZWNiMTAwZWEzODMyNDQ0MDQzMWUyNjQ2MThkODhhNzU2NjQ0NGQ3OTk2ZWMzMTUzODllNzcyMmNmNjkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg1ODBiNzY1MThkYWU5NzlmYWViZDAyMzY3YTI5MjkyYTUwZDk3NjA5MjI1MWEzOGE2Y2UzMDg4MGJhNDI4MjUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjRjNTZiYTcyYzY4ODBlZjRiMjliNTA4MDQ2M2ZlMGZjMTExMjIzYzg4YjJiNjhlYTRmMDY5NGJlYmY2Yzk5NDkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjdlYTU5NDMzMjg4MDE5Y2UyMzQyMTQxYmI5MjFhNzJhY2Q4YTUyODkzZTBhODVmNzdhNGE4MTdiNWQ4ODVjYmQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_a4a171a90f4c4ad0bf1d9c988a9f3f75",
+      "statement": "prepare_refutations and apply_refutations are visible in p4 in addition to p6.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/mcp_phases.py#L121-L124",
+          "version": "repo-lines-v1:sha256:7dac198c4ed1d1c6a908fbcbe5c770010791c22497995599137c3f245a643d9b:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiN2FiYzhmMDEzN2UzZmQyMzc1NzlmMGIyMDc1MTAzODE2NjEyOWYxZDQ2NmRmNWI3NGZiMDIwZDEwMzFmYzUxNCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDEyY2EzNDVjY2Y3NWJmOWMwODA2YmNlNjk1YmU4ZGU4MDhiNzk5ODQyNTFhN2E1NGQyMDJjZjYxMDFkZDQ1MSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiN2ZkZmU4ODI4NDE5ZjkyYjk2NjcyNmY5ZWRiNzE4NDdkYjVjZTc1MmIzYzNkYjM5NjFjMTYxOGIyN2M0N2U1MCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNjdjZDkwMDk2Njg1MTY5ZmUyZjBkN2MxZjU3MjU4NmYyODNiNDBmNDgyYWM2MzM4YTAwN2ViMmZlMGExOTNmMCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_2b34062320b04344a85c984db04d7b44",
+      "statement": "Uniform detectors are registered from one table row each in the MCP server and in the CLI rather than from hand-written handlers.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/cli.py#L8916-L8920",
+          "version": "repo-lines-v1:sha256:195ea59bfb50d9710a3ee7b649b11eec8132f6e2ed27cd8ba13599d7ac88df53:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZGM3ZGQyNGYyODhkYzc2MTQ4OGY0Y2Y4Y2I2YzRhZDI1MDIxZDdmNTM1MDYyYjVlYjUzN2I3NmVlY2VhZmI0ZSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNzIzMzQxODZjODRmMDdlNGFlMzEzOGFhYzEzZjg4ZTk3NjEwMTFjNzI0YTEwN2U4OGM4MmY5NTgzZGQ5MGRiOSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZDhlYzY5YTM2NDdiZDcxYTBiMDQyYmRjOTdmNTEzZWJjNjFlOWVkMDE4Y2ExMDNmM2NkMDYzNGJlMzUzYjM0MiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYjdkNzA5ZDQxMDk3NjI0OTdlYWY2ZGU1NjY1ZjkyYmRjMTliYTg4NmRkZTcxMjE1NTY4NjA0NzRjYWJhNmIwMyJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/mcp_server.py#L3164-L3172",
+          "version": "repo-lines-v1:sha256:baaa433e91c60453b9d02fd4c8dc51dbb9e4e347922d770c9bf0dab741f822c9:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZDllMzY0YzQ3NjkxOTliNDIxNjlmMGY0MmI4MWUzYTNmODAyNzE3MTg3MDQ5OWM1MGE5N2ZiMjdhYmEwZGNiOSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMjliOGNjY2E1ZThmNjI1OWMzNjFhOTBlNzJjNzdmZTc1MTE0NGQwMzc2MzEzNzA2MmEyOWY5OWQ3MThlODFkZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZjM0NDQ2ZDI4MWYxMjdlNGZiOWVmMGRmMjU2ZWY4NjUwNmUzMTcyYThhNzU3NmZmZGJiOGE3NDZlODEwOTMxNSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiOGE2YWU3MmE2MTVjMDAxOTU3NDdiMmQxMDBkNjQ4Y2M5ZjljNzczMDg2ODMxNWU3ZGI0MzE4ODU4NTNkOGZlYSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_41affdf549f147acacb35c978ad3f590",
+      "statement": "Nine detectors are kept out of scan_all and must be run or waived on their own, and pragma_scan is demoted so that no phase waits for it.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phase_surface.py#L362-L385",
+          "version": "repo-lines-v1:sha256:016379ee05b75f392b442e397bedac4b81068cfe7b1145ead5d05b991d525e0f:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImMyM2I4NjI1YWU5M2Q2YTI3MjA2ODkzM2YzZTg0NWM2NDE0MjA1MWY0MzJkOWJjYmI5ODI2MzE2OTZiMmQ5YjIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZhZmJhMDUyN2MzOTUzYzRiNmUwZTViNTczOWJhODM2MTJmODA1M2JjZGM5NDY2NzMwMTkzY2QxZDU5MGI0MDgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjU5YmE0ODRkYjBkYTBjMTRmNWZlMDkzMmYwMGU3NGUwZjczMjA1ZTMzZTZkNDM3NTc1MTExYmUyMjg4NDJlMDQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_eecb55b87ef1491a8c3ab3e747297155",
+      "statement": "In terse mode a tool returns a digest with an audit:// URI while the full artifact is still written to disk.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/mcp_server.py#L9899-L9911",
+          "version": "repo-lines-v1:sha256:8b26fb65ac3c96b6e9710b50b2354a1178fa01895c9a6751774f66aab5993035:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQzNjYxOWQ2NzhjMmMzNjBmMDIxZjY2ZTRmZGZjN2UzMDExMzZhY2Y5YzI4MWVlYmQ2MDhmY2QyZDdhYzc4NDUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAwNTNjYzIzMjZhMDQwOWU0YTFiMWVjZDQxNDNjYzE3ZGU2YzJlYjY4MzZmZGU3ODQ2NTEyZDY3NWFiY2Y0ZGMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQ3MjIzMTA2ZmQ4NzQyYjcwZWEyMzNmOWRjMzU5ZjRiMDJiYmIwNjliNzI4M2VlZjc2MjQ5OTUxNmJkN2I5YzgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjBkODcxOGMxNzkzZmQ1OTdiMTBjOTg0MjE2Nzk1OGQ1ZWMwNDgxNDZiNDRlYjZiZDVmMWIxOTI5ZmU1OWRmODcifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_618b458be6ed4cf4a654b1b38fd8003b",
+      "statement": "Over HTTP the server requires a bearer token, limits every string argument to paths inside the workspace, accepts targets by upload, and answers /health from a separate thread.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/mcp_http.py#L170-L202",
+          "version": "repo-lines-v1:sha256:a934280d95e6d186bfad2f5cd90c53921df6043827d1d59c9897401aebf65563:eyJzZWxlY3RlZExpbmVDb3VudCI6MzMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI0NjFjYjdlMGQyYzE3Yjc3NDdlOGE0ZWJmOGYzZDhmOTIxODA4ZWMxMDZkZDc2M2YzY2Y1OWVhYWZlYjcwNTciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImYyZGE4OTgwYTdjZjM0MDY0N2E1MTU4NmNiYzdlMWVjZGI0NjYxMGNkNTMwYTA0OWIzZGI5ZWU0YzEyY2E2ZjUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImRiYTBmMDM4MDQ2NjY3NjhlMzU3YWIyOTIzZTNlYTk1YjY2MzYyYTNmMzY1ZGI4NzFmYjEyY2M4YmYwODEzYTkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImRkYTMxY2E5MzczYWE5MWI1NjdlODJjMTFjNDU2MTE0ZDRmYmE4ZGVmMTM4ZjU0YzRjNWJhYmRmY2IwYjRiZTAifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/mcp_http.py#L7-L19",
+          "version": "repo-lines-v1:sha256:2883912c94e98eaa038e5d1d530f135abbc8999f08f911ea7845c347709b895d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImUwYjAwZjk5NjE1NDQ0NTg5NzU3M2EwNTI1NjA2ZGNmYjA0NmQxNmJjN2QwY2UyMTJlYWUyZDJlOTVkMTMwYzEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI1OTNjMDBhZjcyM2I0ZjM4YTJkOTRiOWUyOWI3YTViYzU0ZWZmODAxZTA5NTIwMmRmYmUzYzdjMGE2ZmJiMjEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijk5N2I0YmFmYjRhMGNhMGUwZjY3ZmNhYjg0ZjU5ZjRmMWQ2M2M3YTcyZGZiYTE0NjlkN2E3YTdiZjk3ZjMzZWMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_b061ddc4ff7b422d8e6a25e22c25cde6",
+      "statement": "An uploaded tar that contains .git is refused, and history is accepted only as a git bundle that is cloned.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/mcp_http.py#L208-L240",
+          "version": "repo-lines-v1:sha256:6147272b0953341d3101c68f78dee68343d8a96f99059860fa888b505fa58efc:eyJzZWxlY3RlZExpbmVDb3VudCI6MzMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ0OTc4ZDMzNjUzMDAyMGM4NjBjZGIyMDhhNTdkODNiYmZiYjYyNGJlNDU1ZTUyYTg0YjQ4OThiNWZmNmZhM2MiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjEzN2Y0YjhiNmMxMDI0MDkyYzAyNjhhNGE5ZGE5ODNlZjk1NGY0NWM1N2Q0M2UwZGUwMDdkZjlhN2Y0YjQ4YWUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijk5YTViN2NiOTg1NDU5MzhkMDY0MWViNjU1ZjgyNmE4NjFmNTc0NTU5Y2E1ZjMyZTg0OGQ4MTc5ZmNjOGU4NWEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjAwNDA2ZmIxYWI2NGEwMjZlZjVkMGM0ZDYxMWI5ZTM2MDk3Mzk0NTgzMzU5NDY0M2QyZDczNDVlYzIyYzRkZmYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_e23484351fa84a1397aa9974da29594e",
+      "statement": "MCP tools run one at a time on a single worker thread so that the server keeps answering during long tools.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/mcp_worker.py#L1-L12",
+          "version": "repo-lines-v1:sha256:f4c5ea9743f477cf28593494a08c7e4c966e2100caa8952ee7c2474eb062d3fb:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI2Yjg0MDNjOWU3M2UzZWI5MzZhMjQyYWIxMDcwNThiOWJiZmUyMTM5ZTNiOGFlNGFlOTE3MDlmZDYwMzFkNzUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEzMDNlY2RkNGE0ZDEwZjE5YzczZmQ0MmZkMTI0MzdmZDMzNTRhODI2ODE2MDVkYTUyNTVhOTdhMzkwNjhkYmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU1YjZlODcwNmI0MzA0N2YyYTZkYjY3ZjEzMjYzODU5NTYwNGU2N2YzNjk2Njg3NmNlMDE1OGYwMDUzZTZiZDEifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.11.0",
+    "at": "2026-12-23T21:41:46.709Z"
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:d49d2204a351dac46969c1509f8807ab69a4676a9705fdb7d49619fb32b1954a",
+  "claims": [
+    {
+      "id": "claim_4b2589159051444886426c3d42410e15",
+      "statement": "The /audit command orchestrates phases 0 to 9 through MCP tools and records the engagement mode first.",
+      "evidence": [
+        {
+          "resource": "repo://.claude/commands/audit.md#L1-L15",
+          "version": "repo-lines-v1:sha256:3a0740ee5da8ba125115926aed1312115c5ff0783fc6143c95fb4f2933020929:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY1MmQ3MTExMDNkNTBhNDM3ODMwYzZmYmNkMDRmYjRiYWI0OWEwZjgyZjZkMjZkMWM3OTFjNmU4NDg4ZGQwOTAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ1ZGQ4ZDRmZTljNzNjMTcwYjY3ZDJmOTE5ZWQ4ODk5YmU4MjcyYTkwNjhlZTM4NTAxYTEyOWE4ZjZlZDZhOTQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjkxZWVkOWRhMzNmYjJkNTJmMDliMTNjMTZjNGE1MmFiNzY0Y2E0ODZkMDNiYjMwNjA2OWMyYzU5OWZmNDk0NWYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_054037b949b44f5f884691448927643c",
+      "statement": "Each phase has a lead and listed specialist subagents whose dispatch is recorded and reported but never blocks the phase.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phase_closure.py#L640-L662",
+          "version": "repo-lines-v1:sha256:9269374c9b349ab8bf416a8697f9ab84bfd5e5492851d076b119167f24d437a0:eyJzZWxlY3RlZExpbmVDb3VudCI6MjMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMxMzE1MmJkOTEzMjE0NjFhZTU2ZDQzYjE4ODIyZTE0NTY1NTUyZjkxZThlNTdiYzcwYjE0YmYxOTI4ZDJkMTgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJhODEyYWE2MWMyODRjMzI1ZDA1ZjQ0N2UwOTk0ZGIxZDQ0ZjU4NDU0ODhjMzA3N2Q5NTJjYzgxYTUxNDU1YWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImM2NzFkNjY3NmNmYWU1Y2Y4ZWU3ZDM3YjMzNzQ3M2Y5MGY4ZWMyMDRlMDQ4YjhjODIxYmE3ZWVmNGE2NTUzYmEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImRiMDI5MzBjODE1MjgwM2RlNzc1NzE3ZGZjODNiOGU4MWE5Nzc4NjFlN2UzZGVhZTY3ZTY4MDIxNzZjNjZhM2EifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/phase_specialists.py#L21-L35",
+          "version": "repo-lines-v1:sha256:0a7afeb7d41c8ebb9728303c0acc0731de9d7439122a68d3dda342f0d2512817:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdkY2RjNzVlNGY0MzhjYTY5ZTg1YzI1YTkzMTU5YjE4ZTJjM2Y3ZmU3YjliODdjM2Y2ZThkMWVlZTZiZTc2YjQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZkOGU4MjgyYzg2NTAzZDAwZmZkZTg4Y2YwZGQ0ODk0ZWRkYmZmNzA4M2NiZDRiY2ZhYzE5NjBjODAzZTVlNTIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjU1YjZlODcwNmI0MzA0N2YyYTZkYjY3ZjEzMjYzODU5NTYwNGU2N2YzNjk2Njg3NmNlMDE1OGYwMDUzZTZiZDEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFiYjhjY2ZiYzE4MTFmMDE4MjkyMGMwZmI3OTIxYmZjYWM0ZThkM2FjMmIzMjFmMWVjMDAwZDY2OTE2ODIzY2EifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_30154080c83549f6b7ce75652f104658",
+      "statement": "The MCP server can be started with an initial phase selection and with terse output, by flag or environment variable.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/mcp_server.py#L10386-L10440",
+          "version": "repo-lines-v1:sha256:22d342c69efa29c3c8d6c27a9d03427e8d0607cfadf7d8fac338d0e518019ba7:eyJzZWxlY3RlZExpbmVDb3VudCI6NTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjcwYmM1MTI2NWRhM2M0OTRiZGQyOTQwOGMwZTE3NzY2NWJmZWFkNmZkMjc5MzZmMDU5ZDJjNTU3YjE5YTNjZTEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJkMzc5ODNhNTUwYzY1NTU3OTIwMDE4NTRkNDdkYTY4OTljMzRhZTY5ZmU5ZDFiNzljY2Y5MGFiNGJhMGM5ZjAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjcwZGFlOTVlZWE3MDM1YzM2M2MwMGIyOWU3NmE2ZGE1ZGM5ZDBkYWE5NDQxYzkzODI1ZDdkNTc5MTVkZGU2YjAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFmZWIyODY1ZTdkYzA2NWYxZGIzODViNTZlYjFmZmM1NGZkY2FlOWQ4YmJiODQ3ZGZkZTQ0MjM5NWZmMTNkMzYifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.11.0",
+    "at": "2026-12-23T21:41:46.709Z"
+  }
+}

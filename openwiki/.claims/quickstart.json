@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:6dec6aed5c80a3e7c9e4a019305d0ea12f989e807e52c3676739900498ad3e9a",
+  "claims": [
+    {
+      "id": "claim_291a703b3d9e48059e91b3c733b457fa",
+      "statement": "audit-core run sweeps only phases 0 to 3 and leaves out engagement-source, intake, engagement-terms and scope-signoff, because those capture facts that only a person can supply.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/run_pipeline.py#L1-L20",
+          "version": "repo-lines-v1:sha256:57b28a615941225fc08371f9b180b5a5736d980f128dc4b316ca19e3b6d960a8:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI0ZTZkNmM2Njg5MTgyYjdkYmM1NDAwZDljZmYyMTM2NzZhZDU2NzgzMzU4NDZmYzcxMTc5NTc0Y2Q1OWRiYmMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY1NDljZmUxMjJjMmI4ODc0MjhkNzA0ZmI3MGY5OGU3ZDViODI5ZjRmMmQ2MTUwOWJjN2QwYjQ4M2NkMTY2NDIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_b4f0b246fd9e4312b537796396a283b2",
+      "statement": "A fresh audit writes to <repo>-audit-output beside the target repository; an in-repo audit-output that already holds a run keeps being used.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/output_location.py#L57-L72",
+          "version": "repo-lines-v1:sha256:c2411f54242465fdb3db21a597555ef759ce436e35afe67b893d395f700448dc:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM1ODBiMzMxMzE0ODc1ZGJiMTI1MjllYzI2MThlZTJkNGIxNWIxODFkY2UzNTA4YTRjNTgzNmI5YWY4NTgxMGMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMxZjM0Y2JhY2EzMGZhZThhM2ZlYmQ0YzlhZGE0NzhiZTg2ZWFiYzJjN2NhMTU3ZWUzZTYxOGY2YzA5MTEyOTIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQ1Mzk5NDRkYjU1YzFkYTliNWZiYjc2MzU4MGFiYjkyOTkzODM0MzEwZjYwNDJjOTQwNjQxYTgwZmE5NjFkNTYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjlkMTg2ZGJjNzcyMjY4OTMzNjU0Nzk1ZDMzNTNkZmNjNThjZjA1YTQ4ODM4YzRlNzViNDk0NjJlZjk1MzQzZjkifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_3799e6a4a4f742c9a446c764aad64743",
+      "statement": "No tool of phase N may run while an earlier phase still has a tool that is neither ran, skipped, degraded nor waived.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phase_closure.py#L11-L35",
+          "version": "repo-lines-v1:sha256:e4360e1ad5a6056774959a68e58ec858318755bdfa1430ff2e2979b1463ea01c:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmMjczZTUyNjYwOGVkMjA1NmM3ZTliM2U1MTI4OWRhOGJkMmNlM2RlZmY1OTRkYjRlNjRjNTNlNTg3YjNhZGIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjgyN2M2ZWE3ZGM2OGZjMmE3NjQ1MTA3MmVmYzJhYTMxMjMxOWQ0MmQ4YzEwN2IwZTQ1Zjc0MzViM2E4ZjYzMDIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjZkOGZjNWUxNzcyOTE4MzYxZDc5MDc0ZTU5ZWE4Mjk2ZTg4Y2M3Y2MyZDcxMDg2NDc2NjFjODdlNjJkNDM5NDgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjMxMzcwMGE3NTc0NGUxZGFiMTM4YjljNzk0MDY0MDdhZjZjNjlmNjQ1OTE2ZWVjN2E1MWI4M2JhZTk5YzUwNWIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_60989855805d411c9ce58cbc5f6c134a",
+      "statement": "audit-core needs Python 3.11 or later and has mcp as its only required dependency.",
+      "evidence": [
+        {
+          "resource": "repo://pyproject.toml#L11-L15",
+          "version": "repo-lines-v1:sha256:d96d94d05cd2b41baa5b57db9d88ad996c9598e0329403190c7bc52d6d72bbbb:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYmFhZTNiMWZmMWJhZjg2MWNlMTBhNTIxMmVjZjNjNmExZWFmNWM0NWQ4NGVkYjRmZjMyMDcwZTVjYWUzOTRjYyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNjI0MDRjMWFhMmY0NTIxMmRmZGIzZjE3ZTM0YzExYTA4MDk2MGNkYzAzNjgxOWI2ODVhZmZiNzNjZmQwMjhhNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMjg1MGE0NmZiODA0NGYxZjJiN2E0NmI3OWQ1ZmU5Y2QyMjIxMzdhNzc3NWYxZTU5NTFlNjRmYWYwMzg1ZWVjYiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWEwNDQwM2RhODI4M2NjYzYzMWMxZGQ3MjM5MWE1MGMzYTRjOWFlNzEwMmVmMjU4MWVkOTNhMzVmZjA3MzBmNSJ9"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.11.0",
+    "at": "2026-12-23T21:41:46.709Z"
+  }
+}

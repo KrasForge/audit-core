@@ -1,0 +1,112 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:b826fb3c8f16ef5561f6bab08f077542d0058ecf09a2680aa76b1df331ac54ab",
+  "claims": [
+    {
+      "id": "claim_d1171b6c596c4b348fe5e2a16c0a0613",
+      "statement": "The frontend parses a source unit once into a typed structural tree by brace matching and is deliberately not a full compiler.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/frontend.py#L1-L19",
+          "version": "repo-lines-v1:sha256:ee74550acfdab9a92a10f7d32a0f306baa0c569326ec02c99ab046af1a36c874:eyJzZWxlY3RlZExpbmVDb3VudCI6MTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA3Y2Q1ZjlhM2QyYTkyMTFhOTNiOTc2YjBiMTJlYTFjNDdhYThhMjE2MjYzNjI1YjcxNzhlODljZjI0NjUyMzUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEzMDNlY2RkNGE0ZDEwZjE5YzczZmQ0MmZkMTI0MzdmZDMzNTRhODI2ODE2MDVkYTUyNTVhOTdhMzkwNjhkYmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU1YjZlODcwNmI0MzA0N2YyYTZkYjY3ZjEzMjYzODU5NTYwNGU2N2YzNjk2Njg3NmNlMDE1OGYwMDUzZTZiZDEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_4c68841842ef426097926193ff0c71b5",
+      "statement": "The in-tree Datalog engine supports stratified negation and why-provenance and has no arithmetic predicates.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/logic/datalog.py#L25-L28",
+          "version": "repo-lines-v1:sha256:a7529763ebce84ea293837b739bb46fea15faf9c214f5279f2c2cdedf4924bda:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMGY0ODcwOGQ4NjQ2YzU5NmUzNzVhMzY0Y2M3MzFlOTE4Y2UzODFjNDViMmI4N2I0OWQ4NmIwODY3MzVmMDVkZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiODQxNjVjNGMyNmQzMmZmZDE3Yzc4Y2QyZDJlZjVlZGNiZDA0OTNiY2Y2ZGExODZhNTE2NmUxYzJiODc4NzMyNSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZWJkNzMzNWQzOWNhOGY4OGFlNzU4ZGEyZWJiYjljZmEwZjQzMDkzMGZjODIwZDI2NzVlNjY4MjAwNzFlMmI2MCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWFhZjc2MzdjYjZlN2U1ZGI4NWQ2MzQyNzQ2MDE0ZGYwNDFjY2Q1NThhOTIwYjI5ZWI2YWM3MTlkN2JhZjVjMiJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/logic/datalog.py#L3-L13",
+          "version": "repo-lines-v1:sha256:06adbbaa4088da51be255aec71c4a1a4fae1acce8d86b516903e2e4744613747:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjExM2FkMzFkOGY0OWMwZjg3MDMxMThlOGFjMmIwZmNjNTY0ZDU2NjM2NGRjZDdlMmRkNDZhNjE5YmJjZDU5N2IiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI5OTU3YmE2ODNkNjU4NTM2YzE4YmY4MWY0YTIyNjA5ODk3MGRkMzBjZjAwYzlhNGI0MTI3N2Q0NGQ1MDQwYjMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY3NDdhNTBmMTEzYWFiMzJmYmFjZmRkNjYwMGRmY2FjZjI0ZTYwNjE4OGE3NTA2ZjQzZGRiOThlY2YxZDE5MDQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImM2MTVjMmQ3ODQ1ZjJkZTEzOTg1YjcwZDUwMWU3N2RiZjQ2MmVmZDE2NjU2MzFhNTFjNGQyYzcyNGFlZDkyYmIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_bf85f265328d4394acdecd262f7c20e0",
+      "statement": "Soufflé is an optional accelerator for the same rules, and packaged rule units with golden facts are compared across engines through Logos.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/logic/equivalence.py#L3-L13",
+          "version": "repo-lines-v1:sha256:119ac44d4b0283a2f7ff37ba1110051beb6afeb7cdfb1ee61fdd935735c0335f:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjNlZGEzNTdkODQyM2JmZTE2ZTJjN2ExMzU5ZDgwNmQ4MDYwNWRhOWI2ZmRhOTJlYTYxNjA2NGViOTY0NDM1NjUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdlZDQyMGI5Y2I2MjQzMjhkM2NlMzU3YzM3NjU2OTg4MjM3NTQ4YWU5ZjdkOTdmZGE1ZDM1MGIwMjhmYjVkMWYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY0YzdlNTgzMDMwZjY3Y2ZkYTQ1NDZjYzEyNzk2N2U5MmI5OTk5YTc0MGIyMzk2NDY1MTg0NDcyYzI0MTg0NzAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/logic/souffle.py#L3-L15",
+          "version": "repo-lines-v1:sha256:1689255383630246cdd2d18f2d7db96511efc9751bf649c621f7c060a81b266a:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYjFjMTk0N2I0YmZiYTEzYjJlN2M5NDU0YjUwMTVjODhiZWYxOTNkZmY3YzNmMGY3NDkzODFkYTUxN2E3NjkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI1YWQ4YzI2NGEyMTYzMjk3N2ZmZTUwNTQyNTdhYjcyMzJmMGI3MTlkNmYyZWZlYTM1MDA5NDhhNWRjYWI0OGYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjAxNjRlNmJiMGFkYmEwM2M3ZmE1Y2MzODE2ZTlmMjEyOTkxY2U4YzgyZjVkN2RhZTc2ZDg0NThlNzFhNjU4ZWUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_9d7278cf70a1461aaa3ce6495b4a2219",
+      "statement": "ASP programs express search and optimisation that Datalog cannot, and return a skippedReason without clingo.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/logic/asp/__init__.py#L3-L8",
+          "version": "repo-lines-v1:sha256:334662348b265925e32d12d1881cbc20c715929cd2edea5f1b86045ce26fd015:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMWUxNTAxNjdkODdlMjZhYzYzOGE0OTliNTY3ODgxMjAzNGNmZmVkNzBiNjFmYmViYzIwZmY4YjlmZjQxOWVjYSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiOGUzYzYwYmVlZTZhN2U2NmFiNjZhZjk3NjUwMWI5YThiZmUyNTUyZTQ2YTQ5ODFiMWYzYjZkZTk4ZGM0ZGMwMSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjIsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTI5MDM3YWZmYzMzNWEwNWJjZDU5ZjllM2JlZjJjNDEwYjUzZGEwMzM2YTIwZjJjOWYxMDYwMTI3NTFkMjViYSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYmVhZjNhMDhiNGMxOTIyMmM1ZjA3NTA2NWFkYmMxODk3OTFmOWQyZDc2NTBmYTBjZTU1YTRhNWY4ZDc4ZjBiMCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_13c18f47734545e6b6b18a8ce41887ac",
+      "statement": "One SpecIR term is lowered to Foundry, Halmos, SMTChecker, Certora and Scribble, and an unsupported construct is skipped with a recorded reason.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/specir_lower.py#L3-L15",
+          "version": "repo-lines-v1:sha256:b7ccd97fa1ccb7229543366261b7f91e8597bab2ec68b26acc4f96d4b5790e8e:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJmNmU1MzFhMjE1YjIyYzdmOGZjNTVjNDQ2YmQ0YmIwOTQ5MTQxMGQ0MDY2NWEzMDQyOTBlYzQ5ODc0MjQ5ZGIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjcyZWU5MGI1MmUyNGY1Yjg1NDExZjMyNTViOWI0ZmFlZGEwNzBlNWNhNzI0YmFkMjE3ZjJlNTZjNzYxYzk1YzAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJhYjY4MjczNzI2ZWZmZmJlMmJmYjU0OTlhMWNmZTI1MGUxYzlmNmMwMTAyYjYwYTBhZWM2MGNhNWYyZmQ3NmIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_78d8d613ad7c4e418f305ebd06455660",
+      "statement": "Logos checks each reconstructed state machine and repeats the verdict of the in-tree reachability check, so that a disagreement is reported; the Quint and TLA+ texts are not executed.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/modelcheck/driver.py#L3-L12",
+          "version": "repo-lines-v1:sha256:b786db3b4e600e7e8cebcd31e27add7a7719dd0f0af98c4c1cbc971f82ad0c8c:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUwOGY1MDllMzg5ZDMxNzU5NWY1NGRkODM5ODgwNDU3ZGI0ZDEzZTA2Nzk3M2Q5NGEyMzQ4Y2YyNDk2MWZkMjkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBjMTkxNjUzNWI5NDVlNjA0YzZiMWI4MTI0ZDAyMTVlMTgxMGQwMzkyZjY1MjBjMzVlZmJlYjdjMDUxZjcwNGYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjA2YTA3OWNhYzljOTUwNWZlM2ZkNTNmMTQ1YjFhMTJmYTdmNWI5NzBmYzAzMDhhODdhNTM0ZGFjMzgwNDA4YzgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_85a1eaccce624262bbd62d092c9668f3",
+      "statement": "Logos is called as a command and its receipt is accepted only if its digests match the receipt body and the submitted document.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/logos_client.py#L3-L15",
+          "version": "repo-lines-v1:sha256:c092e891f9abfe14273ef41f15c1f546d5cd371fc020f31ec6286a4776a0b773:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjgzNDNkYjExNGJlNGU5NGQ3NGIxZjhkZTdiMjhmY2VlN2Q0OThiZjUwNTI1ODA0ZmQ2Yzk3MjcwZjY4ZDBiZmEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUwZDU4MmU1NGQ0MmMwNDE2ZGYzNDBlNmFhZmNlMjAxNGUwYThjMjEzMzkzODY3M2M1Zjg0MmEwOWJjM2QzZDciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImYxZGE4YjE1ZTA5NTgzNDBiNzI1ZjA2NTVmY2NhNjA3ZDE3MjdiYWIwMjYwYTJjYjUyNjdmOWUwYThiYmU1NmYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/logos_client.py#L70-L78",
+          "version": "repo-lines-v1:sha256:181886e79d3c74f4f9b08503c8a166c52408f6233db90b97cfa10d8ad799d71e:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNjVhMGY1ZDFhMjlkNjVkZDkxMjMzOGFhNWRmODRmNWE4ZmZlOWM1MmYxYTQ1NTRjYTAyMDAyY2U5ZDExYWY5ZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiOGNkZTc1MmRmYzgwYWY3YzAyN2E4Mjg4MGI5OGNhOGZiYzM1M2JlYTFiOTMxMGNhYzE4OGVhMGExMzU3ZGYyOSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNzg4ZTZlZjAwYWRmYTZlYjViOGUzZjA5MTc3NzQ3ZThjMmVlNTMxZTY0YzQ2MzRhYjhmYmE4MzZmM2RkMWZlMCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMGE5Yzk2YzUyOGNiNGFlOTNiM2ZmMjYxMzk2MDk4YjJjNWUzMjAxMTdjZGY5YWM3YzQ1NjY3MWM3YTdjZGMyOCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_23833120f2aa4e149b377a682a7df955",
+      "statement": "An invariant is lowered to a monitor that fires on its violation, with one monitor per conjunct.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/invariant_monitor.py#L8-L20",
+          "version": "repo-lines-v1:sha256:50e368916f178922524ff4e7f5001f10f6424d6c80b54fb13de5f37c2097fb30:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI1ZThhNWFlYTJhZWQyYmFlYjIxMWE4NGM5YjM4ZDA1ZjNjNzdkNDY2ZDBhZTU4ZjYwMzIyMDBiYjBlY2Q4YTciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMwZWQzODJhNzM1ZmMxN2YwYzM1NTJlNjJiN2RhMTYzNGY1ZWFmNGQxNTJlOTgzMDUyYWE2ZTZjYzBmZDczMGIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjMwOTY4OTZhOWEyYjNiY2ZjYjhmMTVkMWE2MjZhMmZiOWRhYjQ5ODQwNDlhMzI3YTkwNDUwOGU1NTIzYjMyYTgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_ccb7a564a5aa44f8ad93370648f7de79",
+      "statement": "The typed IR annotates each statement with its effect and value delta, on which the effect-ordering and conservation checks are built.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/logic/typed_ir.py#L3-L15",
+          "version": "repo-lines-v1:sha256:25fcad168a8f50ecf443a8c51da93db3bcb76eb24922089f1ff66cd467c93f5a:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU1NTJiYTBjMmI4YTkxYzI5NGQ1ZmEwZTNkOWFjNmI0ZjQ5Y2NjZDM2N2VlNDUyODQyODc1ZDc2MmI1OWJhMzQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImYyOWM4ODc0ZDI1M2ZhOWVlMzZmNDY4MjlhMmY5ZTY4ZTBmZmM3Y2MzN2NmMTIwOWI5OTllOGVjNDlmMTczMTgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImZlMDhhM2FiNWY1ZmY2ZTNhYmM0ZGE4YTc3ODQzMDlmOWU2NGZjZDE0NjRjOGViODczNjNmODRjYmM3MzQwMjUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImQ0YTQwMmJmOGVmMWIyYjAxYTk5YjAwZjVkZDE2ODFhOGYzYTViYWVkZWE5OWJkMWFlYzJjYWMzNzA3YzQ2OWEifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.11.0",
+    "at": "2026-12-23T21:41:46.709Z"
+  }
+}
