@@ -87,7 +87,7 @@ its severities, and its per-detector logic.
 
 ## Tools
 
-`set_phase("p3")` keeps the orchestration group visible (20 tools, or 45 counting the
+`set_phase("p3")` keeps the orchestration group visible (20 tools, or 46 counting the
 always-on `core` utilities) and hides the 74 scanners. `scan_all` deliberately lives in
 `p3` rather than `p3-scan`, so it stays visible and still runs every curated pass. Full
 schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI names in

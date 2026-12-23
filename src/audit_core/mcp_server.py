@@ -4846,6 +4846,36 @@ async def reviewer_cards(
 
 
 @mcp.tool()
+async def reviewer_decisions(
+    repo: str,
+    receipts: str,
+    output_dir: str | None = None,
+    engagement: str = "",
+) -> dict:
+    """Apply the signed decisions of Modulo's Reviewer Inbox to the triaged findings.
+
+    `receipts` is a file with the answer of Modulo's
+    `GET /api/inbox/receipts?source=audit-core`. Each receipt needs a valid
+    signature of the key in AUDIT_CORE_REVIEWER_KEY, which only the operator of
+    this server can set, and a finding that has not changed since the reviewer
+    saw its card. Writes reviewer-decisions.json.
+    """
+    import os
+
+    from audit_core.reviewer_decisions import KEY_VARIABLE, run_reviewer_decisions
+
+    r, o = _resolve(repo, output_dir)
+    trusted = os.environ.get(KEY_VARIABLE, "")
+    if not trusted:
+        return {"error": f"the operator of this server has not set {KEY_VARIABLE}"}
+    try:
+        data = json.loads(Path(receipts).read_text(encoding="utf-8"))
+        return run_reviewer_decisions(o, data, trusted=trusted, engagement=engagement or r.name)
+    except (OSError, ValueError) as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
 async def token_usage(
     output_dir: str,
     transcripts: str,

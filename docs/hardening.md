@@ -108,6 +108,19 @@ and never an empty result.
 - `release-benchmark` compares recall, precision and cost per verified finding with the last release. See
   [`benchmarks/README.md`](../benchmarks/README.md).
 - `reviewer-cards` writes one card per finding for a human's inbox, bound to the evidence by its digest.
+- `reviewer-decisions` brings the answers back. Modulo signs each decision over that digest:
+
+  ```sh
+  curl -fsS -H @token "$MODULO/api/inbox/receipts?source=audit-core&limit=200" > receipts.json
+  audit-core reviewer-decisions <repo> --receipts receipts.json --trusted-key <sha256>
+  ```
+
+  The trusted key is the SHA-256 of Modulo's public signing key (`sha256sum` of its DER file). One wrong
+  signature stops the whole file. A finding that changed after the reviewer saw it is refused and gets a new
+  card. An approval makes the proposed severity final, a rejection closes the record as not a finding, a merge
+  closes it as a duplicate, and a waiver is only recorded. Cards and decisions need the same `--engagement`.
+  The MCP tool takes the key from `AUDIT_CORE_REVIEWER_KEY` alone, so an agent cannot name its own. An agent
+  that can write the audit's files can still change them directly; the kept receipts show what was signed.
 
 ## The offline runner
 

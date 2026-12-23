@@ -305,7 +305,10 @@ class TestCvlFragmentSafety:
 
 
 class TestGenerateConf:
-    def test_conf_binds_contract_to_spec(self, tmp_path):
+    def test_conf_binds_contract_to_spec(self, tmp_path, monkeypatch):
+        # An empty home: with solc-select's 0.8.19 installed, the conf rightly
+        # names that file instead, and this test is about the name.
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
         conf = cs.generate_certora_conf(
             tmp_path, "Vault", "0.8.19", source_rel="src/Vault.sol")
         assert conf["files"] == ["src/Vault.sol"]
@@ -572,7 +575,10 @@ class TestRun:
         # re-exposed through the derived contract.
         assert cs.run_certora(repo, skip_tools=True)["contract"] == "MyToken"
 
-    def test_solc_from_fingerprint_reaches_conf(self, tmp_path):
+    def test_solc_from_fingerprint_reaches_conf(self, tmp_path, monkeypatch):
+        # An empty home: with solc-select's 0.8.19 installed, the conf rightly
+        # names that file instead, and this test is about the name.
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
         repo = _repo(tmp_path)
         res = cs.run_certora(
             repo, skip_tools=True, fingerprint={"compiler": {"versions": ["0.8.19"]}})

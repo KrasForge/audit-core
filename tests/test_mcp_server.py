@@ -281,6 +281,7 @@ def test_all_tools_registered() -> None:
         "phase_status", "phase_waive",
         # release benchmark, runner and reviewer inbox (AUDIT-212)
         "token_usage", "release_benchmark", "runner_doctor", "reviewer_cards",
+        "reviewer_decisions",
     ]
     for name in expected:
         assert name in tools, f"missing tool: {name}"
