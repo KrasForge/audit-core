@@ -24,6 +24,14 @@ Two verdicts argue for taking a tool out of the default sweep:
 * ``below-chance``: enough hits that chance predicts several findings, and far
   fewer than that. A detector that reports file headers scores low for that
   reason alone, so read the findings' titles before acting on this one.
+
+**What the next audit gets from it.** A tool mixes good detectors with bad ones, so
+:func:`learn_order` weighs each detector: how often its hits were near a finding,
+against chance. The triage step puts the hits of one severity in that order when
+:data:`HISTORY_ENV` names the ``attribution.json``. It removes nothing: the worst
+detector of 30 audits was still near a real finding now and then. And it does
+nothing unless the order proved better than severity alone on audits that were kept
+out of the weights.
 """
 
 from __future__ import annotations
@@ -46,6 +54,18 @@ MIN_HITS = 10
 #: Below-chance needs this many findings expected, and at most this lift.
 MIN_EXPECTED = 5.0
 MAX_LIFT = 0.25
+
+#: Where the triage step finds the ``attribution.json`` to order by.
+HISTORY_ENV = "AUDIT_CORE_HISTORY"
+#: Added to both sides of a weight, so that a few hits cannot move it far.
+PRIOR = 5.0
+#: The most findings chance may predict for one detector in one audit. Above it the
+#: audit counts in proportion: one target with 5,000 style hits is still one target.
+AUDIT_CAP = 10.0
+#: How many hits a reviewer is assumed to read when an order is measured.
+READ = 100
+#: Audits with findings it takes before an order is measured at all.
+MIN_AUDITS = 5
 
 _SKIP_DIRS = frozenset({
     "node_modules", "lib", "src", "contracts", "test", "out", "cache", "artifacts",
@@ -237,6 +257,126 @@ def attribute(engagements: Iterable[Engagement]) -> tuple[list[ToolYield], list[
     return ranked, traces
 
 
+def _sites(engagement: Engagement) -> list[tuple[str, int, bool, float]]:
+    """``(detector, rank, near a finding, chance of that)`` per distinct hit."""
+    lengths = _file_lengths(engagement)
+    lines: dict[str, list[int]] = {}
+    for row in engagement.survivors:
+        if row.rated and row.file and row.line:
+            lines.setdefault(row.file, []).append(row.line)
+    chance = {}
+    for file, at in lines.items():
+        at.sort()
+        length = max(lengths[file], 1)
+        chance[file] = covered_lines(at, NEAR, length) / length
+    ranks: dict[tuple[str, str, int], int] = {}
+    for tool, hits in engagement.hits.items():
+        for hit in hits:
+            key = (hit.detector or tool, hit.file, hit.line)
+            ranks[key] = max(ranks.get(key, 0), hit.rank)
+    out = []
+    for (detector, file, line), rank in ranks.items():
+        lo, hi = _within(lines.get(file, []), line, NEAR)
+        out.append((detector, rank, hi > lo, chance.get(file, 0.0)))
+    return out
+
+
+def _weight(near: float, expected: float) -> float:
+    return (near + PRIOR) / (expected + PRIOR)
+
+
+def _near_share(rows: list[tuple[tuple[float, ...], bool]]) -> float:
+    """Share of the first :data:`READ` rows near a finding, ties in random order."""
+    groups: dict[tuple[float, ...], list[int]] = {}
+    for score, hit in rows:
+        group = groups.setdefault(score, [0, 0])
+        group[0] += 1
+        group[1] += hit
+    left = total = min(READ, len(rows))
+    found = 0.0
+    for _score, (size, near) in sorted(groups.items(), reverse=True):
+        take = min(size, left)
+        found += near * take / size
+        left -= take
+    return found / total if total else 0.0
+
+
+def learn_order(engagements: Iterable[Engagement]) -> tuple[list[dict], dict]:
+    """``(weight per detector, how the order did on held-out audits)``. Pure."""
+    audits = []
+    for engagement in engagements:
+        sites = _sites(engagement)
+        if any(near for _d, _r, near, _c in sites):
+            audits.append(sites)
+    # detector -> [near, expected] in each audit
+    counts: list[dict[str, list[float]]] = []
+    for sites in audits:
+        own: dict[str, list[float]] = {}
+        for detector, _rank, hit, chance in sites:
+            count = own.setdefault(detector, [0.0, 0.0])
+            count[0] += hit
+            count[1] += chance
+        for count in own.values():
+            if count[1] > AUDIT_CAP:
+                count[0] *= AUDIT_CAP / count[1]
+                count[1] = AUDIT_CAP
+        counts.append(own)
+    total: dict[str, list[float]] = {}
+    for own in counts:
+        for detector, (near, expected) in own.items():
+            count = total.setdefault(detector, [0.0, 0.0, 0.0])
+            count[0] += near
+            count[1] += expected
+            count[2] += 1
+    weights: list[dict] = [{
+        "detector": detector, "audits": int(audits_with),
+        "near": round(near, 2), "expectedNear": round(expected, 2),
+        "weight": round(_weight(near, expected), 3),
+    } for detector, (near, expected, audits_with) in total.items()]
+    weights.sort(key=lambda w: (-w["weight"], w["detector"]))
+
+    plain, ordered, better, worse = 0.0, 0.0, 0, 0
+    for sites, own in zip(audits, counts, strict=True):
+        without = {
+            d: _weight(total[d][0] - count[0], total[d][1] - count[1])
+            for d, count in own.items()}
+        before = _near_share([((r,), near) for _d, r, near, _c in sites])
+        after = _near_share([((r, without[d]), near) for d, r, near, _c in sites])
+        plain, ordered = plain + before, ordered + after
+        better, worse = better + (after > before), worse + (after < before)
+    n = len(audits)
+    return weights, {
+        "audits": n, "firstHits": READ,
+        "bySeverity": round(plain / n, 4) if n else None,
+        "withHistory": round(ordered / n, 4) if n else None,
+        "auditsBetter": better, "auditsWorse": worse,
+        "usable": n >= MIN_AUDITS and ordered > plain and better > worse,
+    }
+
+
+def load_history(path: str | None = None) -> tuple[dict[str, float], str]:
+    """``(weight per detector, note)`` from :data:`HISTORY_ENV`. Shell.
+
+    Both are empty when no history is set. A history that cannot be used gives no
+    weights and the reason.
+    """
+    where = os.environ.get(HISTORY_ENV, "") if path is None else path
+    if not where:
+        return {}, ""
+    data = _load(Path(where).expanduser())
+    held_out = data.get("heldOut")
+    if not isinstance(held_out, dict):
+        return {}, f"{HISTORY_ENV} names no attribution.json with learned weights"
+    if not held_out.get("usable"):
+        return {}, (f"past audits were not used to order the hits: on {held_out.get('audits')} "
+                    f"held-out audit(s) that was no better than severity alone")
+    weights = {
+        str(row["detector"]): float(row["weight"]) for row in _rows(data, "detectors")
+        if row.get("detector") and isinstance(row.get("weight"), (int, float))}
+    return weights, (f"within one severity, hits are in the order of what "
+                     f"{held_out.get('audits')} past audit(s) say about their detector")
+
+
 def lane_yield(traces: Iterable[dict]) -> list[dict]:
     """Rated findings per Phase 4 lane, and those only one lane found."""
     out: dict[str, dict] = {}
@@ -383,6 +523,7 @@ def run_attribution(roots: Iterable[Path]) -> dict:
         else:
             engagements.append(eng)
     tools, traces = attribute(engagements)
+    detectors, held_out = learn_order(engagements)
     located = sum(bool(t["file"] and t["line"]) for t in traces)
     timed = sum(row.seconds is not None for row in tools)
     from audit_core.phases.p3_automated_triage.scan_all import DEMOTED
@@ -409,6 +550,8 @@ def run_attribution(roots: Iterable[Path]) -> dict:
         "tools": [asdict(row) for row in tools],
         "surface": surface_yield(engagements, tools),
         "lanes": lane_yield(traces),
+        "detectors": detectors,
+        "heldOut": held_out,
         "zeroYield": [r.tool for r in tools if r.verdict == ZERO_YIELD],
         "belowChance": [r.tool for r in tools if r.verdict == BELOW_CHANCE],
         "demoted": dict(DEMOTED),

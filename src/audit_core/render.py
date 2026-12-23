@@ -5209,6 +5209,24 @@ def _render_attribution(d: dict) -> str:
               num(t.get("expectedNear")), num(t.get("lift")), num(t.get("upgraded")),
               num(t.get("noiseRatio")), num(t.get("seconds")), t.get("verdict", "")]
              for t in fired])]
+    held_out = _as_dict(d.get("heldOut"))
+    if held_out.get("audits"):
+        first = held_out.get("firstHits")
+        parts += [_h2("Order learned from these audits"), (
+            f"Of the first {first} hits of an audit, "
+            f"{100 * (held_out.get('bySeverity') or 0):.1f}% are near a finding in order "
+            f"of severity, and {100 * (held_out.get('withHistory') or 0):.1f}% when the "
+            f"other audits order the hits of one severity. That is better on "
+            f"{held_out.get('auditsBetter')} of {held_out.get('audits')} audits and worse on "
+            f"{held_out.get('auditsWorse')}. "
+            + ("Triage uses it when `AUDIT_CORE_HISTORY` names this file."
+               if held_out.get("usable") else "Triage does not use it."))]
+        detectors = _as_list(d.get("detectors"))
+        ends = detectors if len(detectors) <= 30 else detectors[:15] + detectors[-15:]
+        parts.append(_table(
+            ["Detector", "Audits", "Findings near", "By chance", "Weight"],
+            [[x.get("detector", ""), num(x.get("audits")), num(x.get("near")),
+              num(x.get("expectedNear")), num(x.get("weight"))] for x in ends]))
     silent = [t.get("tool", "") for t in tools if not t.get("hits")]
     if silent:
         parts += [_h2(f"Ran and never fired ({len(silent)})"), ", ".join(silent)]

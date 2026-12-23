@@ -88,6 +88,9 @@ and never an empty result.
 ## Measuring the tools
 
 - `attribution` traces the findings that survived p7 back to the tools that produced them, over many runs.
+  It also weighs each detector. Set `AUDIT_CORE_HISTORY` to the `attribution.json` it wrote, and triage puts the
+  hits of one severity in that order and records each detector's weight as `pastLift`. No hit is removed.
+  `heldOut` measures the order on audits kept out of the weights, and triage ignores a history that did not help.
 - `token-usage` adds up what an audit's sessions cost, subagents included.
 - `release-benchmark` compares recall, precision and cost per verified finding with the last release. See
   [`benchmarks/README.md`](../benchmarks/README.md).

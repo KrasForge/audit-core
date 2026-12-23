@@ -10,7 +10,9 @@ from pathlib import Path
 import pytest
 
 from audit_core.attribution import (
+    AUDIT_CAP,
     BELOW_CHANCE,
+    HISTORY_ENV,
     SILENT,
     WEAK,
     YIELDS,
@@ -20,8 +22,11 @@ from audit_core.attribution import (
     Survivor,
     attribute,
     covered_lines,
+    learn_order,
     run_attribution,
 )
+from audit_core.phases.p3_automated_triage.triage_output import run_triage_output
+from audit_core.render import render
 
 
 def _finding(line: int, severity: str = "high", **kw) -> Survivor:
@@ -162,3 +167,87 @@ def test_the_script_and_the_ledger_timing(tmp_path, monkeypatch):
     ledger = pc.load_ledger(out)
     assert ledger["runs"]["scan_all"]["seconds"] == 1.235
     assert ledger["passSeconds"]["a-scan"] == 0.5
+
+
+def _history(n: int, *, sharp_line: int = 100) -> list[Engagement]:
+    """Audits where `sharp` points at the finding and `blunt` fires all over the file."""
+    return [Engagement(
+        name=f"e{i}", survivors=(_finding(100), _finding(900)),
+        hits={"t": (Hit("A.sol", sharp_line, 2, "sharp"), Hit("A.sol", 900, 2, "sharp"),
+                    *(Hit("A.sol", line, 2, "blunt") for line in range(1, 1001, 4)))})
+        for i in range(n)]
+
+
+class TestLearnedOrder:
+    def test_a_detector_near_findings_weighs_more(self):
+        weights, held_out = learn_order(_history(6))
+        by_name = {w["detector"]: w["weight"] for w in weights}
+        assert by_name["sharp"] > 1.5 and by_name["blunt"] == pytest.approx(1.0, abs=0.1)
+        assert held_out["usable"] and held_out["withHistory"] > held_out["bySeverity"]
+        assert (held_out["auditsBetter"], held_out["auditsWorse"]) == (6, 0)
+
+    def test_too_few_audits_are_not_used(self):
+        assert not learn_order(_history(4))[1]["usable"]
+
+    def test_the_audit_itself_does_not_count(self):
+        # The one audit with a second detector must not see its own result.
+        odd = Engagement("odd", (_finding(100),), {"t": (
+            Hit("A.sol", 100, 1, "only-here"), Hit("A.sol", 500, 1, "also-only-here"),
+            Hit("A.sol", 1000, 0, "ruler"))})
+        assert learn_order([odd])[1]["auditsBetter"] == 0
+
+    def test_one_loud_audit_counts_as_one(self):
+        rows = tuple(Hit("A.sol", n, 1, "loud") for n in range(95, 106)) * 1
+        loud = [Engagement("e", (_finding(100),), {"t": rows + tuple(
+            Hit(f"B{k}.sol", 1, 0, "x") for k in range(3))})]
+        (weight,) = [w for w in learn_order(loud)[0] if w["detector"] == "loud"]
+        assert weight["expectedNear"] <= AUDIT_CAP
+
+    def test_nothing_to_learn_from(self):
+        assert learn_order([]) == ([], {
+            "audits": 0, "firstHits": 100, "bySeverity": None, "withHistory": None,
+            "auditsBetter": 0, "auditsWorse": 0, "usable": False})
+
+
+class TestHistoryInTriage:
+    TRIAGE = {"notes": "n", "suspicious": [
+        {"detector": "blunt", "severity": "medium"}, {"detector": "new", "severity": "medium"},
+        {"detector": "sharp", "severity": "medium"}, {"detector": "blunt", "severity": "high"}]}
+
+    def _write(self, tmp_path, monkeypatch, audits: int) -> None:
+        weights, held_out = learn_order(_history(audits))
+        for w in weights:
+            w["weight"] = {"sharp": 2.0, "blunt": 0.4}[w["detector"]]
+        path = tmp_path / "attribution.json"
+        path.write_text(json.dumps({"detectors": weights, "heldOut": held_out}))
+        monkeypatch.setenv(HISTORY_ENV, str(path))
+
+    def test_orders_within_a_severity_and_keeps_every_hit(self, tmp_path, monkeypatch):
+        self._write(tmp_path, monkeypatch, 6)
+        out = run_triage_output(self.TRIAGE)
+        assert [(s.severity, s.detector, s.pastLift) for s in out.suspicious] == [
+            ("high", "blunt", 0.4), ("medium", "sharp", 2.0), ("medium", "new", None),
+            ("medium", "blunt", 0.4)]
+        assert "6 past audit(s)" in out.notes
+        assert run_triage_output(out.to_dict()).notes == out.notes
+
+    def test_a_history_that_does_not_help_changes_nothing(self, tmp_path, monkeypatch):
+        self._write(tmp_path, monkeypatch, 3)
+        out = run_triage_output(self.TRIAGE)
+        assert [s.detector for s in out.suspicious] == ["blunt", "new", "sharp", "blunt"]
+        assert "no better than severity alone" in out.notes
+
+    def test_without_a_history(self, monkeypatch):
+        monkeypatch.delenv(HISTORY_ENV, raising=False)
+        out = run_triage_output(self.TRIAGE)
+        assert out.notes == "n" and {s.pastLift for s in out.suspicious} == {None}
+
+    def test_a_file_that_is_not_there(self, monkeypatch):
+        monkeypatch.setenv(HISTORY_ENV, "/nonexistent/attribution.json")
+        assert "names no attribution.json" in run_triage_output(self.TRIAGE).notes
+
+
+def test_the_learned_order_is_rendered():
+    weights, held_out = learn_order(_history(6))
+    text = render("attribution.json", {"detectors": weights, "heldOut": held_out})
+    assert "better on 6 of 6 audits" in text and "| sharp |" in text
