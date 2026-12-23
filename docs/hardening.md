@@ -71,11 +71,15 @@ Medusa results do not carry them.
 | `bounty` | Waives client paperwork (`engagement_terms`, `intake`, `sbom`, `effort_estimate`, `disclosure`) and p10 |
 | `pr-diff` | As `bounty`, also `scope_signoff`. Needs `--base` |
 
+`reaudit_delta` ends with a `trigger`: `none`, `pr-diff`, `full` or `blocked`, with the `/review-diff` or `/audit`
+command to run.
+
 ## Solvers live in Logos
 
 `design_model_check`, `mitigation_cutset`, `economic_optimum`, `exploit_frontier` and the Soufflé arm of
 `rule_equivalence` ask [Logos](https://github.com/KrasForge/Logos). Both are parts of one system, so Logos is
-installed with audit-core: `scripts/install-audit-toolchains.sh` does it. audit-core finds `logos` on `PATH` or next to its own Python.
+installed with audit-core: `scripts/install-audit-toolchains.sh` does it, the runner image contains it, and
+`runner-doctor` fails without it. audit-core finds `logos` on `PATH` or next to its own Python.
 
 It is called as a command, not imported. They exchange documents and receipts, and audit-core checks that each
 receipt is unchanged and answers its question. If Logos is missing all the same, the tools write a `skippedReason`
@@ -84,3 +88,33 @@ and never an empty result.
 ## Measuring the tools
 
 - `attribution` traces the findings that survived p7 back to the tools that produced them, over many runs.
+- `token-usage` adds up what an audit's sessions cost, subagents included.
+- `release-benchmark` compares recall, precision and cost per verified finding with the last release. See
+  [`benchmarks/README.md`](../benchmarks/README.md).
+- `reviewer-cards` writes one card per finding for a human's inbox, bound to the evidence by its digest.
+
+## The offline runner
+
+`deploy/oci/` builds an image with Foundry, Slither, Halmos, Medusa, Echidna, Aderyn, Logos and 52 compilers. It
+needs no network. Aderyn is compiled from its release commit, and Logos is copied from its own image.
+
+```bash
+docker build -f deploy/oci/Dockerfile --build-arg LOGOS_IMAGE=logos:dev -t audit-core:dev .
+deploy/oci/offline.sh audit-core:dev      # runs `audit-core runner-doctor` without a network
+```
+
+`runner-doctor` does each thing it reports on: it builds, tests, analyses and proves a small hostile project, and
+tries to leave the sandbox. `/doctor` only asks which binaries start.
+
+The image runs `audit-core-mcp --http` on port 8350. A client needs a certificate from the configured CA and a
+bearer token, and every path it names must lie in the workspace.
+
+| Variable | Meaning |
+|---|---|
+| `AUDIT_CORE_HTTP_HOST`, `AUDIT_CORE_HTTP_PORT` | Address, default `127.0.0.1:8350` |
+| `AUDIT_CORE_HEALTH_PORT` | Separate port for `/health`, without TLS |
+| `AUDIT_CORE_WORKSPACE` | The only folder calls may touch |
+| `AUDIT_CORE_CLIENTS_FILE` | JSON of SHA-256 token digest to `{"client_id": …}`; must not be readable by others |
+| `AUDIT_CORE_TLS_CERT_FILE`, `AUDIT_CORE_TLS_KEY_FILE`, `AUDIT_CORE_TLS_CLIENT_CA_FILE` | Mutual TLS, reloaded when the files change |
+
+[`deploy/oikos/`](../deploy/oikos/README.md) holds the cluster manifests.

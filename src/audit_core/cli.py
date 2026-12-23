@@ -1767,6 +1767,7 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
     from audit_core.gitdiff import UnresolvableRef, changed_files
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.reaudit_delta import reaudit_jev_inputs, run_reaudit_delta, scope_in_scope
+    from audit_core.reaudit_trigger import attach_trigger
 
     repo = args.repo.resolve()
     if not repo.is_dir():
@@ -1784,18 +1785,17 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
     current_findings = _load_findings(current_src)
 
     changed: list[str] = []
+    all_changed: list[str] = []
     sources: dict[str, str] | None = None
     since = getattr(args, "since", None)
     if since:
         # A bad ref is an error, not "nothing changed": the delta would
         # otherwise report a clean re-audit over an empty diff. (#2904)
         try:
-            changed = [
-                p for p in changed_files(repo, since, getattr(args, "until", None))
-                if p.endswith(".sol")
-            ]
+            all_changed = changed_files(repo, since, getattr(args, "until", None))
         except UnresolvableRef as exc:
             sys.exit(f"error: --since {exc}")
+        changed = [p for p in all_changed if p.endswith(".sol")]
         sources = dict(gather_sources(repo))
 
     artefact = run_reaudit_delta(
@@ -1809,6 +1809,7 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
             _read_json_or_none(output_dir / "p0_scoping" / "scope.json")),
         **reaudit_jev_inputs(repo, output_dir, since, getattr(args, "until", None), changed),
     )
+    attach_trigger(artefact, repo, since, getattr(args, "until", None), all_changed)
 
     out_path = output_dir / "p10_monitoring" / "reaudit-delta.json"
     _emit(out_path, artefact, markdown=getattr(args, "markdown", False))
@@ -5348,6 +5349,81 @@ def _cmd_bugbench(args: argparse.Namespace) -> None:
                           thresholds=thresholds)
     _emit(out_dir / "bugbench.json", result,
           markdown=getattr(args, "markdown", False))
+
+
+def _cmd_runner_doctor(args: argparse.Namespace) -> None:
+    from audit_core.runner_doctor import format_report, run_runner_doctor
+
+    result = run_runner_doctor(offline=not args.online)
+    print(json.dumps(result, indent=2) if getattr(args, "json", False) else format_report(result))
+    if not result["ok"]:
+        sys.exit(1)
+
+
+def _cmd_reviewer_cards(args: argparse.Namespace) -> None:
+    from audit_core.reviewer_cards import ARTIFACT, run_reviewer_cards
+
+    repo = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    out = args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
+    try:
+        result = run_reviewer_cards(out, engagement=args.engagement or repo.name)
+    except (OSError, ValueError) as exc:
+        sys.exit(f"error: {exc}")
+    _emit(out / ARTIFACT, result, markdown=False)
+
+
+def _cmd_token_usage(args: argparse.Namespace) -> None:
+    from audit_core.token_usage import ARTIFACT, run_token_usage
+
+    missing = [str(p) for p in args.transcripts if not p.exists()]
+    if missing:
+        sys.exit(f"error: no such transcript: {', '.join(missing)}")
+    prices = None
+    if args.prices:
+        prices = _read_json_or_none(args.prices)
+        if not isinstance(prices, dict):
+            sys.exit(f"error: {args.prices} is not a JSON object of prices per model")
+    result = run_token_usage([p.resolve() for p in args.transcripts],
+                             since=args.since, until=args.until, prices=prices)
+    _emit(args.output_dir.resolve() / ARTIFACT, result, markdown=False)
+
+
+def _cmd_release_benchmark(args: argparse.Namespace) -> None:
+    from audit_core.artifact_io import atomic_write_text
+    from audit_core.release_benchmark import (
+        format_result,
+        load_history,
+        record,
+        run_release_benchmark,
+    )
+
+    for folder in (args.ground_truth, args.runs):
+        if not folder.is_dir():
+            sys.exit(f"error: {folder} is not a directory")
+    try:
+        history = load_history(args.history) if args.history else []
+    except (OSError, ValueError) as exc:
+        sys.exit(f"error: {exc}")
+    result = run_release_benchmark(
+        args.ground_truth.resolve(),
+        {p.name: p for p in sorted(args.runs.resolve().iterdir()) if p.is_dir()},
+        release=args.release, surface=args.surface, history=history)
+    out_dir = (args.output_dir or args.runs).resolve()
+    _emit(out_dir / "release-benchmark.json", result, markdown=False)
+    if args.summary:
+        with args.summary.open("a", encoding="utf-8") as f:
+            f.write(format_result(result))
+    if result.get("skippedReason"):
+        sys.exit(f"error: {result['skippedReason']}")
+    if args.record:
+        if not args.history:
+            sys.exit("error: --record needs --history")
+        atomic_write_text(args.history, json.dumps(record(history, result), indent=1) + "\n")
+    if args.check and result["comparison"]["status"] in ("regressed", "not-comparable"):
+        sys.exit(f"error: benchmark {result['comparison']['status']} against "
+                 f"{result['comparison']['against']}")
 
 
 def _cmd_metamorphic(args: argparse.Namespace) -> None:
@@ -11585,6 +11661,75 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Where to write bugbench.json (default: the runs directory)",
     )
     p_bb.set_defaults(func=_cmd_bugbench)
+
+    # ── runner-doctor (AUDIT-212) ────────────────────────────────────
+    p_rd2 = sub.add_parser(
+        "runner-doctor",
+        help="Check that this machine can audit offline and contains a hostile "
+             "target: runs each shipped tool on a small project. Exits 1 if not",
+    )
+    p_rd2.add_argument("--online", action="store_true",
+                       help="Leave out the check that nothing is reachable")
+    p_rd2.add_argument("--json", action="store_true", help="Print the checks as JSON")
+    p_rd2.set_defaults(func=_cmd_runner_doctor)
+
+    # ── reviewer-cards (AUDIT-212) ───────────────────────────────────
+    p_rc = sub.add_parser(
+        "reviewer-cards",
+        help="Findings that need a person's sign-off, as cards for Modulo's Reviewer "
+             "Inbox. Writes reviewer-cards.json",
+    )
+    p_rc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rc.add_argument("--engagement", default="",
+                      help="Name shown on the cards (default: the repository's folder name)")
+    p_rc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_rc.set_defaults(func=_cmd_reviewer_cards)
+
+    # ── token-usage, release-benchmark (AUDIT-212) ───────────────────
+    p_tu = sub.add_parser(
+        "token-usage",
+        help="Sum the tokens an audit spent, from Claude Code transcripts. "
+             "Writes token-usage.json",
+    )
+    p_tu.add_argument("output_dir", type=Path, help="The audit's output directory")
+    p_tu.add_argument(
+        "transcripts", type=Path, nargs="+",
+        help="Session .jsonl files (their subagents are included) or folders",
+    )
+    p_tu.add_argument("--since", default="", help="Count from this ISO-8601 UTC time on")
+    p_tu.add_argument("--until", default="", help="Count up to this ISO-8601 UTC time")
+    p_tu.add_argument(
+        "--prices", type=Path, default=None,
+        help='JSON of {model: {input, cacheWrite, cacheRead, output}} in USD per '
+             "million tokens. Without a price for every model used, the cost is unknown",
+    )
+    p_tu.set_defaults(func=_cmd_token_usage)
+
+    p_rb = sub.add_parser(
+        "release-benchmark",
+        help="Recall, precision and tokens per verified finding of a release, "
+             "compared with the release before. Writes release-benchmark.json",
+    )
+    p_rb.add_argument("ground_truth", type=Path, help="Directory of <target>.json label files")
+    p_rb.add_argument("runs", type=Path, help="Directory of one audit output tree per target")
+    p_rb.add_argument("--release", required=True, help="Name of the release being measured")
+    p_rb.add_argument(
+        "--surface", default="report", choices=["report", "scan"],
+        help="report: Phase 7 findings of an audit. scan: detector output",
+    )
+    p_rb.add_argument("--history", type=Path, default=None, help="File of earlier releases")
+    p_rb.add_argument("--record", action="store_true", help="Add this release to --history")
+    p_rb.add_argument(
+        "--check", action="store_true",
+        help="Exit 1 when a metric regressed or nothing can be compared")
+    p_rb.add_argument("--summary", type=Path, default=None,
+                      help="Append a Markdown summary to this file")
+    p_rb.add_argument("--output-dir", type=Path, default=None,
+                      help="Where to write release-benchmark.json (default: the runs directory)")
+    p_rb.set_defaults(func=_cmd_release_benchmark)
 
     # ── attribution (AUDIT-208) ──────────────────────────────────────
     p_at = sub.add_parser(

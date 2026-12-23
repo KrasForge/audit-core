@@ -19,8 +19,8 @@ returns a typed label or probability over state the framework supplies, is an
 external tool like any other: opt-in, keyed by an env var, and skipped with a
 `skippedReason` when the key is absent. audit-core exposes the whole pipeline three ways:
 
-- a **CLI** (`audit-core`) with 271 CLI subcommands, plus per-ecosystem pack subcommands;
-- an **MCP server** (`audit-core-mcp`) with 272 MCP tools, designed to be driven by an agent;
+- a **CLI** (`audit-core`) with 275 CLI subcommands, plus per-ecosystem pack subcommands;
+- an **MCP server** (`audit-core-mcp`) with 276 MCP tools, designed to be driven by an agent;
 - a **Claude Code integration** with 18 slash commands + 40 specialist subagents (see below).
 
 Every external tool is **optional**: a subcommand no-ops with a `skippedReason` when its
@@ -32,6 +32,7 @@ tools. Run `audit-core doctor` to see what is available.
 - **11-phase methodology** (p0–p10), each writing typed JSON artifacts that later phases consume.
 - **74 source-level detectors** (`*_scan`) folding into `static-analysis.json`, spanning oracle/pricing, arithmetic, access control, reentrancy, MEV (incl. spoofable on-chain-computed slippage bounds), randomness (block-entropy and Chainlink VRF integration misuse), upgradeability, cross-chain, L2/rollup semantics, account-abstraction, reward/interest accounting (stale sync-before-mutate accumulators), ERC-compliance, EIP-6780 SELFDESTRUCT semantics, unicode/Trojan-source, and more. `scan_all` runs 64 of them together as a zero-false-positive sweep (the informational hygiene passes, `taint-scan` and `vyper-scan` stay standalone).
 - **Composability detection**: read-only reentrancy maps, hook/callback inventory, token-compatibility matrix, approval-exposure graph, ERC-compliance behavioral diffs, and reentrancy-lock-scope analysis (cross-function/cross-contract gaps, TSTORE-bypass).
+- **Proof before publication**: a finding is validated only when its PoC passes, survives a cheatcode linter and fails with the attack removed. Target code runs in a sandbox without a network. See [what v2 guarantees](docs/hardening.md).
 - **10 non-EVM ecosystem packs** (Solana, Cairo, Move, CosmWasm, ink!, Soroban, Stylus, Sway, TON, Cardano) plus a generic `rust_wasm` pack (11 in all), each with fingerprint / threat-model / detect / exploit-gen (and dynamic/prove/fuzz where tooling exists), bridged into the reused p7–p10 pipeline.
 - **Agent-native** uses phase-based tool gating (`set_phase`) to keep the surface small, terse returns (a compact digest + an `audit://` resource URI instead of full JSON), and a signature-level source `skeleton` so an agent reads the whole control surface at ~10–20% of the raw-source tokens.
 - **Fork-delta** detects a fork's canonical upstream and ranks the modified code first ("the bug lives in the diff").
@@ -99,6 +100,7 @@ Start at the **[documentation index](docs/README.md)**. Highlights:
 - [Tool surface](docs/tool-surface.md), [CLI reference](docs/cli-reference.md), [MCP reference](docs/mcp-reference.md), the command/tool surfaces
 - [Artifacts](docs/artifacts.md), the typed JSON schema every phase writes
 - [Claude Code](docs/claude-code.md), [Subagents](docs/subagents.md), the 18 commands + 40-subagent roster
+- [What v2 guarantees](docs/hardening.md), the proof gate, the sandbox, modes and the offline runner
 - [Ecosystem packs](docs/ecosystem-packs.md), the non-EVM targets (separate `audit-packs` repository)
 - [Detectors](docs/detectors.md), the 74 source-level passes
 - [Configuration](docs/configuration.md), [Contributing](docs/contributing.md), [Troubleshooting](docs/troubleshooting.md), [Glossary](docs/glossary.md)

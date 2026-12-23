@@ -1,0 +1,41 @@
+{
+  "evmbench": {
+    "url": "https://github.com/openai/frontier-evals.git",
+    "commit": "b78dab1da774a6456b1ed9c48c9ff194ee3ff36d",
+    "sourceOrg": "https://github.com/evmbench-org",
+    "slice": [
+      "2023-07-pooltogether",
+      "2024-01-curves",
+      "2024-03-taiko",
+      "2024-04-noya",
+      "2024-06-size",
+      "2024-07-benddao",
+      "2025-04-forte",
+      "2025-04-virtuals"
+    ],
+    "sources": {
+      "2023-07-pooltogether": "86709c35c1d49007253f6eb4ee3bb60e4a62e9ca",
+      "2024-01-curves": "b4f4bf89654885871c3c4f52cf336ce8be76c7b0",
+      "2024-03-taiko": "5ef6e2f24f1ed72251ad02992376d7a1357263ae",
+      "2024-04-noya": "e90ad062f37c51e8696832e52928b0caf2a301f8",
+      "2024-06-size": "5491ba30e37768c16eec865e1fed38ea024482ab",
+      "2024-07-benddao": "1f700b8be57bd165bf7cc10c18afebb113f88875",
+      "2025-04-forte": "97a6a8bc10f31961d74942ab80918bae74268bbd",
+      "2025-04-virtuals": "2862d713957b3fe905dd2888ebf2ef6fa69313f8"
+    }
+  },
+  "web3bugs": {
+    "url": "https://github.com/ZhangZhuoSJTU/Web3Bugs.git",
+    "commit": "fd8544e84f0d6cea4b4d6a44ee62d8f7623648f4",
+    "slice": [
+      "3",
+      "5",
+      "14",
+      "17",
+      "36",
+      "16",
+      "42",
+      "52"
+    ]
+  }
+}

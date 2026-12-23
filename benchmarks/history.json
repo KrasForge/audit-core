@@ -1,0 +1,326 @@
+{
+ "schema": "audit-core.release-benchmark/v1",
+ "releases": [
+  {
+   "release": "0.1.0",
+   "surface": "scan",
+   "metrics": {
+    "targets": 16,
+    "labelled": 150,
+    "findings": 1246,
+    "recallPct": 36.0,
+    "recallUpperPct": 42.0,
+    "precisionPct": 15.0,
+    "precisionUpperPct": 20.5,
+    "verifiedFindings": null,
+    "costTargets": 0,
+    "tokens": null,
+    "tokensPerVerifiedFinding": null
+   },
+   "perTarget": {
+    "2023-07-pooltogether": {
+     "labelled": 2,
+     "hit": 2,
+     "pendingBugs": 0,
+     "findings": 51,
+     "matched": 2,
+     "pendingFindings": 0,
+     "missed": [],
+     "verified": null,
+     "tokens": null,
+     "labels": "3849f1cd2956670c"
+    },
+    "2024-01-curves": {
+     "labelled": 4,
+     "hit": 1,
+     "pendingBugs": 0,
+     "findings": 16,
+     "matched": 5,
+     "pendingFindings": 0,
+     "missed": [
+      "H-03",
+      "H-04",
+      "H-05"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "477a6297e414b39e"
+    },
+    "2024-03-taiko": {
+     "labelled": 5,
+     "hit": 4,
+     "pendingBugs": 1,
+     "findings": 175,
+     "matched": 16,
+     "pendingFindings": 1,
+     "missed": [
+      "H-05"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "4335838f3e5a90c6"
+    },
+    "2024-04-noya": {
+     "labelled": 20,
+     "hit": 12,
+     "pendingBugs": 1,
+     "findings": 135,
+     "matched": 39,
+     "pendingFindings": 37,
+     "missed": [
+      "H-08",
+      "H-09",
+      "H-11",
+      "H-12",
+      "H-18",
+      "H-19",
+      "H-22",
+      "H-23"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "7bbd950453eb159d"
+    },
+    "2024-06-size": {
+     "labelled": 4,
+     "hit": 2,
+     "pendingBugs": 0,
+     "findings": 40,
+     "matched": 8,
+     "pendingFindings": 0,
+     "missed": [
+      "H-03",
+      "H-04"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "60c12e58102caaa4"
+    },
+    "2024-07-benddao": {
+     "labelled": 7,
+     "hit": 1,
+     "pendingBugs": 1,
+     "findings": 115,
+     "matched": 6,
+     "pendingFindings": 2,
+     "missed": [
+      "H-01",
+      "H-02",
+      "H-03",
+      "H-04",
+      "H-07",
+      "H-08"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "ebb87b3f71650c79"
+    },
+    "2025-04-forte": {
+     "labelled": 5,
+     "hit": 0,
+     "pendingBugs": 0,
+     "findings": 0,
+     "matched": 0,
+     "pendingFindings": 0,
+     "missed": [
+      "H-01",
+      "H-02",
+      "H-03",
+      "H-04",
+      "H-05"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "d7ff69d599afd8f4"
+    },
+    "2025-04-virtuals": {
+     "labelled": 4,
+     "hit": 4,
+     "pendingBugs": 0,
+     "findings": 224,
+     "matched": 15,
+     "pendingFindings": 3,
+     "missed": [],
+     "verified": null,
+     "tokens": null,
+     "labels": "302fab56484684e1"
+    },
+    "web3bugs-14": {
+     "labelled": 5,
+     "hit": 4,
+     "pendingBugs": 0,
+     "findings": 39,
+     "matched": 18,
+     "pendingFindings": 0,
+     "missed": [
+      "H-04"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "3816b871bafe2fff"
+    },
+    "web3bugs-16": {
+     "labelled": 6,
+     "hit": 1,
+     "pendingBugs": 0,
+     "findings": 54,
+     "matched": 5,
+     "pendingFindings": 0,
+     "missed": [
+      "H-01",
+      "H-02",
+      "H-03",
+      "H-04",
+      "H-05"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "282c2c2dedab7bcc"
+    },
+    "web3bugs-17": {
+     "labelled": 4,
+     "hit": 0,
+     "pendingBugs": 0,
+     "findings": 42,
+     "matched": 0,
+     "pendingFindings": 0,
+     "missed": [
+      "H-01",
+      "H-02",
+      "H-03",
+      "H-04"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "2daa7d5228346696"
+    },
+    "web3bugs-3": {
+     "labelled": 10,
+     "hit": 1,
+     "pendingBugs": 1,
+     "findings": 30,
+     "matched": 1,
+     "pendingFindings": 8,
+     "missed": [
+      "H-01",
+      "H-02",
+      "H-03",
+      "H-05",
+      "H-06",
+      "H-07",
+      "H-08",
+      "H-09",
+      "H-11"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "7d642a5d6a8face9"
+    },
+    "web3bugs-36": {
+     "labelled": 3,
+     "hit": 2,
+     "pendingBugs": 0,
+     "findings": 24,
+     "matched": 1,
+     "pendingFindings": 0,
+     "missed": [
+      "H-02"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "01c10274031a4a20"
+    },
+    "web3bugs-42": {
+     "labelled": 13,
+     "hit": 7,
+     "pendingBugs": 1,
+     "findings": 164,
+     "matched": 55,
+     "pendingFindings": 5,
+     "missed": [
+      "H-01",
+      "H-04",
+      "H-05",
+      "H-07",
+      "H-08",
+      "H-09"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "2ef4a93f5feaa002"
+    },
+    "web3bugs-5": {
+     "labelled": 24,
+     "hit": 0,
+     "pendingBugs": 0,
+     "findings": 45,
+     "matched": 0,
+     "pendingFindings": 0,
+     "missed": [
+      "H-01",
+      "H-02",
+      "H-03",
+      "H-04",
+      "H-05",
+      "H-06",
+      "H-07",
+      "H-08",
+      "H-09",
+      "H-10",
+      "H-11",
+      "H-12",
+      "H-13",
+      "H-14",
+      "H-15",
+      "H-16",
+      "H-17",
+      "H-18",
+      "H-19",
+      "H-20",
+      "H-21",
+      "H-22",
+      "H-23",
+      "H-25"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "c270cc1338f08df5"
+    },
+    "web3bugs-52": {
+     "labelled": 34,
+     "hit": 13,
+     "pendingBugs": 4,
+     "findings": 92,
+     "matched": 16,
+     "pendingFindings": 13,
+     "missed": [
+      "H-01",
+      "H-03",
+      "H-08",
+      "H-10",
+      "H-12",
+      "H-17",
+      "H-18",
+      "H-19",
+      "H-20",
+      "H-21",
+      "H-22",
+      "H-23",
+      "H-24",
+      "H-25",
+      "H-27",
+      "H-28",
+      "H-30",
+      "H-31",
+      "H-32",
+      "H-33",
+      "H-34"
+     ],
+     "verified": null,
+     "tokens": null,
+     "labels": "97fa99206b32eac6"
+    }
+   }
+  }
+ ]
+}

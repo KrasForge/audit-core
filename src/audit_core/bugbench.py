@@ -81,6 +81,9 @@ MATCH_SYMBOL = "symbol"
 MATCH_WEAK = "weak"
 AUTOMATIC = (MATCH_LOCUS, MATCH_SYMBOL)
 
+#: Lines a finding may be off a labelled range and still name the place.
+LOCUS_SLACK = 5
+
 #: `Contract.function` or a bare `functionName(` inside a bug description.
 _QUALIFIED_RE = re.compile(r"\b([A-Z]\w+)\.(\w+)\b")
 _CALL_RE = re.compile(r"\b(\w{4,})\s*\(")
@@ -106,6 +109,8 @@ class LabelledBug:
     severity: str
     description: str
     reference: str = ""
+    #: ``(file name, first line, last line)`` where the corpus says so. (AUDIT-212)
+    loci: tuple[tuple[str, int, int], ...] = ()
 
     @property
     def generic_reachable(self) -> bool:
@@ -143,8 +148,18 @@ def load_ground_truth(path: Path) -> list[LabelledBug]:
             severity=str(row.get("bugId") or "")[:1],
             description=str(row.get("description") or ""),
             reference=str(row.get("reference") or ""),
+            loci=_loci(row.get("loci")),
         ))
     return out
+
+
+def _loci(rows: object) -> tuple[tuple[str, int, int], ...]:
+    out = []
+    for r in rows if isinstance(rows, list) else []:
+        if (isinstance(r, dict) and r.get("file")
+                and isinstance(r.get("start"), int) and isinstance(r.get("end"), int)):
+            out.append((str(r["file"]).rsplit("/", 1)[-1], r["start"], r["end"]))
+    return tuple(out)
 
 
 def load_corpus(root: Path) -> dict[str, list[LabelledBug]]:
@@ -212,6 +227,13 @@ def match_strength(bug: LabelledBug, finding: dict) -> tuple[str, str]:
     distinctive identifier; ``weak`` is mechanism-class overlap only and is never
     scored automatically.
     """
+    name = str(finding.get("file") or "").replace("\\", "/").rsplit("/", 1)[-1]
+    line = finding.get("line")
+    if name and isinstance(line, int) and line > 0:
+        for file, start, end in bug.loci:
+            if file == name and start - LOCUS_SLACK <= line <= end + LOCUS_SLACK:
+                return MATCH_LOCUS, f"{file}:{line} is where the bug is ({start}-{end})"
+
     contract, function = bug_locus(bug.description)
     syms = _finding_symbols(finding)
 
