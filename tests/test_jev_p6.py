@@ -702,7 +702,7 @@ def test_rank_tie_break_never_lifts_over_verified_linkage_or_severity(keyed, tmp
         assert c["jev"]["substantiation"]["decisionId"].startswith("JEV-")
 
 
-def test_frontier_detectability_keeps_its_proxy_label(keyed, tmp_path):
+def test_frontier_detectability_keeps_its_proxy_label(keyed, tmp_path, reference_logos):
     from audit_core.phases.p6_exploit_development.exploit_frontier import (
         run_exploit_frontier,
     )

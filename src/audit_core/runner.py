@@ -60,6 +60,8 @@ _ENV_KEEP = frozenset({
     "PATH", "PATHEXT", "HOME", "PWD", "SHELL", "TERM", "TZ",
     "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP",
     "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE",
+    # Where Logos keeps its solvers.
+    "LOGOS_ROOT", "LOGOS_TOOLCHAIN",
     # TLS trust stores so dependency downloads can verify certificates
     "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
     "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",

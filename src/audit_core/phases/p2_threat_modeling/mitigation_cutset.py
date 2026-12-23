@@ -11,12 +11,10 @@ Functional core / imperative shell: :func:`build_cut_set` is pure (dicts in,
 value object out) and :func:`run_mitigation_cutset` is the only function that
 touches the filesystem.
 
-**There is no optional solver here.** ``logic/mitigation`` is exact for the small
-candidate sets a real attack tree produces and greedy beyond its own limit, both
-in pure Python, so this tool never degrades on a missing binary. What it *does*
-degrade on is an absent or empty enumeration upstream: with no path to cut it
-records ``status="skipped"`` and why, so "no attack path was analysed" can never
-be read as "no fix is needed".
+**The solver is Logos** (AUDIT-210): exact for the small candidate sets a real
+attack tree produces, greedy beyond ``logic.mitigation.EXACT_LIMIT``. Without it,
+or with no path to cut, this records ``status="skipped"`` and why, so "no attack
+path was analysed" can never be read as "no fix is needed".
 """
 
 from __future__ import annotations
@@ -26,6 +24,7 @@ from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
 from audit_core.logic.mitigation import minimal_cut_set, paths_from_attack_tree
+from audit_core.logos_client import LogosUnavailable
 from audit_core.models import MitigationCutSet, MitigationFix, MitigationPathCoverage
 from audit_core.phases.p0_scoping.scope_recon import (
     UPGRADE_SURFACE_DETECTED,
@@ -77,7 +76,7 @@ def _is_target_derived_scenario(row: dict) -> bool:
 
 
 def build_cut_set(attack_scenarios: dict | None) -> MitigationCutSet:
-    """The whole ``mitigation-cutset.json`` payload. Pure.
+    """The whole ``mitigation-cutset.json`` payload.
 
     *attack_scenarios* is an ``attack-scenarios.json`` payload. An upstream run
     that was itself skipped (clingo absent) is reported as skipped here too and
@@ -111,7 +110,13 @@ def build_cut_set(attack_scenarios: dict | None) -> MitigationCutSet:
         )
 
     paths = paths_from_attack_tree(rows, leaf_key="leaves")
-    cut = minimal_cut_set(paths)
+    try:
+        cut = minimal_cut_set(paths)
+    except LogosUnavailable as exc:
+        return MitigationCutSet(
+            status="skipped", skippedReason=str(exc), pathsAnalyzed=len(paths),
+            notes="no minimal mitigation cut-set computed",
+        )
     chosen = sorted(cut.mitigations)
 
     # Pass 1: which chosen guards each path meets, and the roll-up per guard.

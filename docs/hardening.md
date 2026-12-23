@@ -62,6 +62,16 @@ either, because git runs commands named in `.git/config` and audit-core calls gi
 | `bounty` | Waives client paperwork (`engagement_terms`, `intake`, `sbom`, `effort_estimate`, `disclosure`) and p10 |
 | `pr-diff` | As `bounty`, also `scope_signoff`. Needs `--base` |
 
+## Solvers live in Logos
+
+`design_model_check`, `mitigation_cutset`, `economic_optimum`, `exploit_frontier` and the Soufflé arm of
+`rule_equivalence` ask [Logos](https://github.com/KrasForge/Logos). Both are parts of one system, so Logos is
+installed with audit-core: `scripts/install-audit-toolchains.sh` does it. audit-core finds `logos` on `PATH` or next to its own Python.
+
+It is called as a command, not imported. They exchange documents and receipts, and audit-core checks that each
+receipt is unchanged and answers its question. If Logos is missing all the same, the tools write a `skippedReason`
+and never an empty result.
+
 ## Measuring the tools
 
 - `attribution` traces the findings that survived p7 back to the tools that produced them, over many runs.

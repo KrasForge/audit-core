@@ -24,6 +24,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from audit_core.doctor import _JOINS, run_doctor
@@ -54,6 +56,8 @@ from audit_core.phases.p4_manual_review.lane_briefing import (
     privilege_leads,
 )
 from audit_core.render import render, render_html
+
+pytestmark = pytest.mark.usefixtures("reference_logos")
 
 
 def _scenarios(*rows: dict) -> dict:

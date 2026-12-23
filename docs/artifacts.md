@@ -131,7 +131,7 @@ Documentation-readiness intake questionnaire.
 | `documentationReadiness` | `DocumentationReadiness` | Docs-completeness score |
 
 ### `rule-equivalence.json`: `RuleEquivalence`
-Toolchain pre-flight (#2078): every packaged Datalog rule pack evaluated against its golden model, and against `souffle` when the binary is present. `status` stays `run` when `souffle` is absent, because the mandatory pure-Python arm still checked the goldens; each pack then records `comparedBackend: python-only`.
+Toolchain pre-flight (#2078): every packaged Datalog rule pack evaluated against its golden model, and against Soufflé when `logos` has it. `status` stays `run` when `souffle` is absent, because the mandatory pure-Python arm still checked the goldens; each pack then records `comparedBackend: python-only`.
 
 | Field | Type | Notes |
 |---|---|---|
@@ -935,7 +935,7 @@ Impact × likelihood, chain severity, condition annotation, payout bands.
 ---
 
 ### `economic-optimum.json`: `EconomicOptimum`
-The capital-feasible attack portfolio maximising net profit (#2012): a clingo knapsack over the profitability ledger, flash-loanable attacks exempt from the capital constraint. No-ops (`status: skipped`) when clingo is absent.
+The capital-feasible attack portfolio maximising net profit (#2012): a knapsack solved by `logos` over the profitability ledger, flash-loanable attacks exempt from the capital constraint. No-ops (`status: skipped`) when clingo is absent.
 
 | Field | Type | Notes |
 |---|---|---|

@@ -25,7 +25,7 @@ that steer the rest of the audit. Consumes the Phase-1 fingerprint.
    produced: the transition system, the temporal properties, and the
    fairness-independent `AG(EF exit)` reachability verdict. The reachability half
    needs no binary, so it answers on every machine; the checker half degrades with
-   a reason when quint / apalache-mc / tlc are absent. Its counterexamples seed
+   a reason when `logos` is absent. Its counterexamples seed
    Phase 6 and its held invariants seed Phase 5 (through `temporal_invariants`).
 5. **Give every invariant a machine-checkable `expression`** —
    `invariant_expressions_prepare` emits one task per invariant that carries only
