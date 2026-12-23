@@ -62,4 +62,5 @@ heuristics. And every logic-derived conclusion carries a replayable proof.
 ## Removed since
 
 The SpecIR algebra, detector specs, shape queries, the QL surface, the ASP vocabulary, proof terms, set-cover dedup and the declarative negative-space driver were built and tested, but nothing in the pipeline ever called them. They were deleted in December 2026.
+The SpecIR monitor compiler and the policy oracle followed, after a try at connecting them: no typed property reads on-chain state, and no design property reaches the code as a runnable check.
 The git history has them.
