@@ -553,8 +553,29 @@ def _record_phase_run(args: argparse.Namespace, output_dir: Path | None) -> None
         pass
 
 
+#: Kept literal so building the parser imports nothing; a test pins it to MODES.
+_ENGAGEMENT_MODES = ("formal", "bounty", "pr-diff")
+
+
+def _cmd_engagement_mode(args: argparse.Namespace) -> None:
+    from audit_core.phase_closure import engagement_mode, set_engagement_mode
+
+    output_dir = _gate_output_dir(args)
+    if output_dir is None:
+        sys.exit("error: cannot resolve the audit output directory")
+    if not args.mode:
+        print(json.dumps(engagement_mode(output_dir), indent=2))
+        return
+    try:
+        result = set_engagement_mode(
+            output_dir, args.mode, base=args.base, head=args.head, via="cli")
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_phase_status(args: argparse.Namespace) -> None:
-    from audit_core.phase_closure import closure, gate_enabled
+    from audit_core.phase_closure import closure, engagement_mode, gate_enabled
 
     output_dir = _gate_output_dir(args)
     if output_dir is None:
@@ -566,6 +587,7 @@ def _cmd_phase_status(args: argparse.Namespace) -> None:
             sys.exit(f"error: unknown phase: {args.phase}")
     print(json.dumps({
         "gateEnabled": gate_enabled(),
+        "mode": engagement_mode(output_dir)["name"],
         "ledger": str(output_dir / "phase-ledger.json"),
         "phases": reports,
     }, indent=2))
@@ -852,6 +874,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
         repo, output_dir,
         frm=args.from_phase, to=args.to_phase, only=args.only_phase,
         skip_tools=args.skip_tools, keep_going=args.keep_going,
+        mode=args.mode, base=args.base,
     )
     finished_at = datetime.now(UTC).replace(microsecond=0).isoformat()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -8958,6 +8981,22 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_doctor.set_defaults(func=_cmd_doctor)
 
+    p_mode = sub.add_parser(
+        "engagement-mode",
+        help="Record the kind of engagement: formal, bounty or pr-diff. The last "
+             "two waive client ceremony and phase 10. With no --mode, show it",
+    )
+    p_mode.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mode.add_argument("--mode", default="", choices=["", *_ENGAGEMENT_MODES])
+    p_mode.add_argument(
+        "--base", default="", help="Base revision, required for pr-diff")
+    p_mode.add_argument("--head", default="", help="Head revision (pr-diff)")
+    p_mode.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_mode.set_defaults(func=_cmd_engagement_mode)
+
     p_pstatus = sub.add_parser(
         "phase-status",
         help="Show what each phase still has open for the phase-order gate "
@@ -9197,6 +9236,13 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_run.add_argument(
         "--keep-going", action="store_true",
         help="Continue past a failed phase instead of aborting",
+    )
+    p_run.add_argument(
+        "--mode", default="", choices=["", *_ENGAGEMENT_MODES],
+        help="Record the engagement mode first (see engagement-mode)",
+    )
+    p_run.add_argument(
+        "--base", default="", help="Base revision, required with --mode pr-diff",
     )
     p_run.set_defaults(func=_cmd_run)
 

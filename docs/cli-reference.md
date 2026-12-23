@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 267 subcommands (267 core), plus
+The complete `audit-core` command surface: 268 subcommands (268 core), plus
 those of `audit-packs` when it is installed. This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -70,7 +70,7 @@ parallel skins over the same phase modules. A result is identical whichever way
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is 268 tools; the extra CLI subcommands are the ecosystem-pack commands, which
+is 269 tools; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -410,6 +410,7 @@ run hygiene. These are where a run usually starts and ends.
 | `detector-benchmark` | none | Precision / recall of every source-level detector over the labeled corpus, writes `detector-benchmark.json` (meta/QA; takes only `--output-dir`) |
 | `bugbench` | none | Score completed runs against a corpus of REAL labelled bugs: L-class recall, per-tool attribution, false-positive budget (`<ground-truth>` + `<runs>`, `--targets`). MCP: `bugbench` |
 | `pack-verify` | none | Run the PoC of a bridged pack finding and issue its receipt (`<pack>`, `--program`, `--finding`, `--poc`, `--test`, `--runner dynamic\|prove`) |
+| `engagement-mode` | none | Record the engagement mode (`--mode formal\|bounty\|pr-diff`, `--base`, `--head`), which decides what `phase-status` waives |
 | `phase-status` | none | What each phase still has open before the next may run: expected vs accounted (ran / skipped / degraded / waived) and the tools still open. MCP: `phase_status` |
 | `phase-waive` | none | Record a phase's tool as N/A for this target, with a reason (`--phase`, `--tool`, `--reason`; `--tool "*"` waives everything still open). MCP: `phase_waive` |
 | `record-specialist` | none | Record how one of a phase's specialist lanes was covered (`--phase`, `--specialist`, `--status dispatched\|lead\|not_applicable`, `--note`). A lane the lead did itself is a legitimate call; an unrecorded one is an unmeasured narrowing of the phase. MCP: `record_specialist` |
