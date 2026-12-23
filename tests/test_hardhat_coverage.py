@@ -29,6 +29,20 @@ def _sandbox_present(monkeypatch):
     overrides this within its block.
     """
     monkeypatch.setattr("audit_core.untrusted.sandbox_backend", lambda: "bwrap")
+    # The runner is faked in this file, so its bare repos need no config either.
+    monkeypatch.setattr(hc, "is_hardhat_project", lambda repo: True)
+
+
+def test_a_target_without_a_hardhat_config_is_not_run(tmp_path, monkeypatch):
+    # npx walks to the filesystem root and prompts: 50 to 100 s on a Foundry repo.
+    monkeypatch.undo()
+    monkeypatch.setattr("audit_core.untrusted.sandbox_backend", lambda: "bwrap")
+    monkeypatch.setattr(hc, "_run_hardhat_coverage",
+                        lambda *a, **k: pytest.fail("hardhat was started"))
+    result = run_hardhat_coverage(tmp_path, {}, {}, {}, {})
+    assert "not a Hardhat project" in result.degraded
+    (tmp_path / "hardhat.config.ts").write_text("")
+    assert hc.is_hardhat_project(tmp_path)
 
 
 # ── sample hardhat coverage terminal output ─────────────────────────────────

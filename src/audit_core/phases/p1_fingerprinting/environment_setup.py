@@ -14,6 +14,7 @@ import tomllib
 from pathlib import Path
 
 from audit_core.models import Environment, Optimizer
+from audit_core.phases.p1_fingerprinting import compiler_prefetch
 from audit_core.redact import redact
 from audit_core.runner import (
     FORK_ENV,
@@ -257,9 +258,42 @@ def _foundry_install(env: Environment, repo: Path, output_dir: Path | None) -> N
         )
 
 
+def _note_prefetch(env: Environment, step: str, failure: str) -> None:
+    if failure:
+        env.notes += (
+            f"{step} runs with no network and its compiler could not be fetched "
+            f"separately ({redact(failure)}). The build failure below may be the "
+            f"sandbox's, not the target's. Install the compiler, or set "
+            f"AUDIT_CORE_SANDBOX_NETWORK=1 to give the target's build the network.\n"
+        )
+    else:
+        env.notes += (f"{step}: fetched a missing compiler outside the target's "
+                      f"build, then built offline.\n")
+
+
+def _hardhat_solc_versions(repo: Path) -> list[str]:
+    """Exact versions named in the config, read as text and never evaluated."""
+    found: list[str] = []
+    for ext in ("js", "ts", "cjs", "mjs"):
+        try:
+            text = (repo / f"hardhat.config.{ext}").read_text(errors="replace")
+        except OSError:
+            continue
+        found += re.findall(
+            r"""(?:version|solidity)\s*:\s*["'](\d+\.\d+\.\d+)["']""", text)
+    return list(dict.fromkeys(found))
+
+
 def _foundry_build(env: Environment, repo: Path) -> str:
     _log("forge build")
     r = run(["forge", "build"], cwd=repo, timeout=300)
+    if r.returncode != 0 and compiler_prefetch.wanted_a_download(_combine(r)):
+        why = compiler_prefetch.prefetch_foundry(
+            compiler_prefetch.source_pragmas(_evm_source_files(repo, {})[:2000]),
+            _declared_compiler_versions(repo, {}))
+        _note_prefetch(env, "forge build", why)
+        if not why:
+            r = run(["forge", "build"], cwd=repo, timeout=300)
     env.buildSuccess = r.returncode == 0
     env.buildStatus = "ok" if env.buildSuccess else "failed"
 
@@ -458,6 +492,12 @@ def _hardhat_build(
 ) -> str:
     _log("npx hardhat compile")
     r = run(["npx", "hardhat", "compile"], cwd=repo, timeout=300, env=node_env)
+    if r.returncode != 0 and compiler_prefetch.wanted_a_download(_combine(r)):
+        why = compiler_prefetch.prefetch_hardhat(_hardhat_solc_versions(repo))
+        _note_prefetch(env, "hardhat compile", why)
+        if not why:
+            r = run(["npx", "hardhat", "compile"], cwd=repo, timeout=300,
+                    env=node_env)
     env.buildSuccess = r.returncode == 0
     env.buildStatus = "ok" if env.buildSuccess else "failed"
 

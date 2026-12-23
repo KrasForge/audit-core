@@ -44,17 +44,20 @@ def _run(**kwargs) -> StaticAnalysisRun:
 
 def test_standard_analyzers_no_longer_invoke_mythril(tmp_path):
     # The point of the split: the fast pass must not wait on the slow tool.
+    # Every other analyzer is stubbed, by discovery: naming four of them left
+    # the rest running for real (minutes, on a host that has them installed).
+    import audit_core.phases.p3_automated_triage.standard_static_analyzers as ssa
     from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
         run_standard_static_analyzers,
     )
 
+    others = [n for n in vars(ssa) if n.startswith("run_")
+              and n not in ("run_mythril", "run_standard_static_analyzers")]
+    assert "run_slither" in others and "run_semgrep" in others
     repo = _project(tmp_path)
     with patch(f"{_SSA}.which", return_value=True), \
             patch(f"{_SSA}.run_mythril") as mock_myth, \
-            patch(f"{_SSA}.run_slither", side_effect=lambda *a, **k: _run()), \
-            patch(f"{_SSA}.run_aderyn", side_effect=lambda *a, **k: _run()), \
-            patch(f"{_SSA}.run_wake", side_effect=lambda *a, **k: _run()), \
-            patch(f"{_SSA}.run_solhint", side_effect=lambda *a, **k: _run()):
+            patch.multiple(_SSA, **{n: lambda *a, **k: _run() for n in others}):
         run_standard_static_analyzers(
             repo, {}, {}, {}, {}, output_dir=tmp_path / "out",
         )

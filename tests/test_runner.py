@@ -380,9 +380,9 @@ def test_relative_cwd_does_not_mount_the_repo_over_the_root(tmp_path: Path):
     # The system tree vanished and every tool died with
     # `execvp <tool>: No such file or directory`, i.e. the sandbox silently
     # looked broken, which is the surest way to get it switched off.
-    from audit_core.runner import _bwrap_argv
+    from audit_core.confinement import bwrap_argv
 
-    argv = _bwrap_argv(["npx", "hardhat", "test"], Path("."), network=True)
+    argv = bwrap_argv(["npx", "hardhat", "test"], Path("."), network=True)
     binds = [argv[i + 1] for i, a in enumerate(argv) if a == "--bind"]
     assert "." not in binds
     assert all(b.startswith("/") for b in binds), binds
@@ -393,10 +393,10 @@ def test_relative_cwd_does_not_mount_the_repo_over_the_root(tmp_path: Path):
 def test_duplicate_binds_are_collapsed(tmp_path: Path, monkeypatch):
     # $TMPDIR is very often /tmp, and a second --bind of the same source stacks
     # a mount on the first rather than being a harmless no-op. (#3333)
-    from audit_core.runner import _bwrap_argv
+    from audit_core.confinement import bwrap_argv
 
     monkeypatch.setenv("TMPDIR", "/tmp")
-    argv = _bwrap_argv(["true"], tmp_path, network=True)
+    argv = bwrap_argv(["true"], tmp_path, network=True)
     binds = [argv[i + 1] for i, a in enumerate(argv) if a == "--bind"]
     assert len(binds) == len(set(binds)), binds
 
