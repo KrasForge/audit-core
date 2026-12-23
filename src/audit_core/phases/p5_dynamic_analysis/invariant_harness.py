@@ -629,7 +629,7 @@ def generate_handler(
     )
 
     state_changing = _driven_entry_points(entry_points)
-    facts, families = derive(source_text or "")
+    facts, families = derive(source_text or "", target_contract)
     accessors: list[str] = []
     seen_accessors: set[str] = set()
     for fam in families:
@@ -1301,13 +1301,13 @@ def generate_invariants(
     # handler only when the target names a token and the pre-0.8 shim is not in
     # play, and calling a member that does not exist is a compile error.
     from audit_core.phases.p5_dynamic_analysis.invariant_families import (
-        extract_facts,
+        derive,
     )
 
     lines += _setup_wiring(
         handlers, deal_eth,
         fund_tokens=bool(
-            extract_facts(source_text or "").token_accessor
+            derive(source_text or "", target_contract)[0].token_accessor
             and not needs_shim(_compatible_pragma(source_text))
         ),
     )
@@ -2662,7 +2662,7 @@ def invariants_from_artefacts(data: dict) -> list[Invariant]:
 
 
 def _augment_with_library(
-    invariants: list[Invariant], source_text: str,
+    invariants: list[Invariant], source_text: str, target: str = "",
 ) -> list[Invariant]:
     """Append protocol-type library invariants not already present.
 
@@ -2679,9 +2679,10 @@ def _augment_with_library(
     merged = list(invariants)
 
     def _add(inv: Invariant) -> None:
-        if inv.expression.strip() in seen_expr or inv.id in seen_ids:
+        expression = inv.expression.strip()
+        if inv.id in seen_ids or (expression and expression in seen_expr):
             return
-        seen_expr.add(inv.expression.strip())
+        seen_expr.add(expression)
         seen_ids.add(inv.id)
         merged.append(inv)
 
@@ -2694,11 +2695,15 @@ def _augment_with_library(
     # across 102 Code4rena targets, the shape-keyed library alone left 79% of
     # them with zero machine-checkable invariants; adding these takes that to
     # 19%. Authored once as SpecIR terms and lowered per backend.
-    _, families = derive(source_text)
+    #
+    # Prose here: the terms read `handler.ledgerTotal()` or `token.allowance(...)`, and
+    # Halmos, Certora and Scribble, the callers of this function, have no handler. With the
+    # expression, their whole file fails to compile.
+    _, families = derive(source_text, target)
     for fam in families:
         if fam.expression:
             _add(Invariant(
-                id=fam.id, expression=fam.expression, description=fam.description,
+                id=fam.id, expression="", description=fam.description,
             ))
     return merged
 

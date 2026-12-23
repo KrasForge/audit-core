@@ -1410,7 +1410,7 @@ def run_certora(
     invs = list(invariants) if invariants is not None else invariants_from_artefacts(
         invariants_data or {})
     if seed_library:
-        invs = _augment_with_library(invs, text)
+        invs = _augment_with_library(invs, text, contract)
 
     solc_version = _solc_from_fingerprint(fingerprint)
     verdicts = p4_verdicts(manual_findings, untested_invariants)

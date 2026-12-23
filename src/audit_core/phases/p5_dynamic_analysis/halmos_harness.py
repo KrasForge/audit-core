@@ -664,7 +664,7 @@ def run_halmos(
     invs = list(invariants) if invariants is not None else invariants_from_artefacts(
         invariants_data or {})
     if seed_library:
-        invs = _augment_with_library(invs, text)
+        invs = _augment_with_library(invs, text, contract)
 
     # Thread the target's constructor parameter types so a constructor-arg
     # contract deploys as `new C(...)` with setUp-valid defaults, not the invalid
