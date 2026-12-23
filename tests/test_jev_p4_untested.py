@@ -57,8 +57,11 @@ def _prepare(tmp_path):
 
 
 def test_keyless_tasks_are_todays_tasks(keyless, tmp_path):
-    before = prepare_untested_invariant_expression_tasks(UNTESTED, public_members=["totalShares"])
     after, out = _prepare(tmp_path)
+    # Same repo on both sides: member lists are resolved from it, key or no key.
+    before = prepare_untested_invariant_expression_tasks(
+        UNTESTED, public_members=["totalShares"], repo=write_repo(tmp_path, {"Vault.sol": VAULT}))
+    assert {t["context"]["publicMembersOf"] for t in after["tasks"]} == {"Vault"}
     assert json.dumps(after, sort_keys=True) == json.dumps(before, sort_keys=True)
     assert "jev" not in json.dumps(after)
     assert not (out.parent / jev.DECISIONS_FILE).exists()

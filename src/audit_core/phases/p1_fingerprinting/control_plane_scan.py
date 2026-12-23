@@ -1956,6 +1956,8 @@ def _run_soroban_control_plane_scan(
             "missingAuthFunctions was not computed: no in-scope Rust source "
             "file was read. Empty is UNKNOWN, not clean. "
         ) + soroban_limitation
+    if limitation:
+        soroban_limitation = f"{limitation}. {soroban_limitation}"
 
     return Actors(
         actors=actors,
