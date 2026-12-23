@@ -266,6 +266,7 @@ def _sandboxed_argv(
     cmd: list[str], cwd: Path, *, sandbox: bool | None, network: bool | None,
     env: dict[str, str] | None = None, passthrough: Sequence[str] = (),
     read_only: Sequence[Path] = (), overlays: dict[Path, Path] | None = None,
+    memory_mb: int | None = None,
 ) -> tuple[list[str], str]:
     """Wrap *cmd* in the sandbox backend; return ``(argv, status)``. (#2875)
 
@@ -315,7 +316,7 @@ def _sandboxed_argv(
     if backend == "docker":
         return confinement.docker_argv(
             cmd, cwd, network=network, env=env or {}, read_only=read_only, overlays=overlays,
-            image=os.environ[confinement.DOCKER_IMAGE_VAR]), backend
+            memory_mb=memory_mb, image=os.environ[confinement.DOCKER_IMAGE_VAR]), backend
     return confinement.bwrap_argv(
         cmd, cwd, network=network, read_only=read_only, overlays=overlays), backend
 
@@ -374,6 +375,66 @@ MAX_FILE_VAR = "AUDIT_CORE_MAX_FILE_MB"
 _CHILD_OOM_SCORE_ADJ = 500
 
 
+#: Share of physical RAM one tool may use when nobody set a ceiling. The rest is
+#: for this process, and for the user's own work beside it.
+_DEFAULT_MEMORY_SHARE = 0.75
+#: Memory properties of the scope: no escape into swap, which would trade a kill
+#: for a machine that stops responding, and the whole tool dies together. With
+#: only the largest process killed, a forge without its solc reports a build error.
+_SCOPE_PROPERTIES = ("MemorySwapMax=0", "OOMPolicy=kill")
+
+
+def _scope_argv(memory_mb: int, env: dict[str, str]) -> list[str]:
+    """The prefix that runs a command in a cgroup of its own.
+
+    ``systemd-run`` execs the command, so the exit code, the process group and
+    the timeout are those of the command. It needs the user's bus, which must not
+    reach the command: a target could start processes outside its limits with it.
+    """
+    argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+            "-p", f"MemoryMax={memory_mb}M"]
+    for prop in _SCOPE_PROPERTIES:
+        argv += ["-p", prop]
+    argv.append("--")
+    if "XDG_RUNTIME_DIR" not in env:
+        argv += ["env", "-u", "XDG_RUNTIME_DIR"]
+    return argv
+
+
+@lru_cache(maxsize=1)
+def _memory_scope_usable() -> bool:
+    """Whether a command can be given a memory cgroup here.
+
+    Most containers and CI runners have no user service manager, and before
+    systemd 253 a scope takes no ``OOMPolicy``.
+    """
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime or not shutil.which("systemd-run"):
+        return False
+    try:
+        return subprocess.call(
+            [*_scope_argv(64, {}), "true"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
+            env={"PATH": os.environ.get("PATH", ""), "XDG_RUNTIME_DIR": runtime},
+        ) == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _default_memory_mb() -> int | None:
+    """The ceiling when nobody set one, or ``None`` where it cannot be real memory.
+
+    ``AUDIT_CORE_MEM_LIMIT_MB=0`` turns it off.
+    """
+    if os.environ.get(MEM_LIMIT_VAR, "").strip() == "0" or not _memory_scope_usable():
+        return None
+    try:
+        total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError):  # pragma: no cover - no such value on this host
+        return None
+    return int(total * _DEFAULT_MEMORY_SHARE) // (1024 * 1024) or None
+
+
 def _limits(
     memory_mb: int | None, max_procs: int | None, max_file_mb: int | None
 ) -> tuple[int | None, int | None, int | None]:
@@ -393,11 +454,12 @@ def _resource_guard(memory_mb: int | None, max_procs: int | None,
     (long campaigns) are unbounded in memory by design, and the only bound
     ``run()`` used to place on a child was wall-clock: on a large target the
     kernel's OOM killer picked a victim, which could be the pipeline itself.
-    Ceilings are opt-in rather than defaulted because ``RLIMIT_AS`` caps
-    *virtual* address space — node/V8 and the JVM-based tools reserve far more
-    than they ever fault in, so a default ceiling would turn working tools into
-    spurious failures — and because ``preexec_fn`` forks Python code, which is
-    unsafe to do on every call from the threaded MCP server. Each limit is
+    The default memory ceiling is a cgroup (:func:`_scope_argv`) and never this
+    one: ``RLIMIT_AS`` caps *virtual* address space — node/V8 and the JVM-based
+    tools reserve far more than they ever fault in, so it would turn working
+    tools into spurious failures — and ``preexec_fn`` forks Python code, which is
+    unsafe to do on every call from the threaded MCP server. Here it is what an
+    explicit ceiling falls back to on a host without cgroups. Each limit is
     applied best-effort: a platform without one degrades, it never raises out of
     the child.
     """
@@ -505,7 +567,9 @@ def run(
       (#2884);
     * *memory_mb* / *max_procs* / *max_file_mb* (or the ``AUDIT_CORE_*``
       operator equivalents) cap an unbounded tool, and a kill under them is
-      reported as a reason rather than an opaque signal (#2887);
+      reported as a reason rather than an opaque signal (#2887). Where the host
+      can limit real memory, a tool may use three quarters of the RAM unless
+      told otherwise;
     * a command that executes the target's code is confined without being
       asked, has no network unless it is a fetch or a declared fork run, and
       never gets FFI; *sandbox* / *network* override the first two. The backend
@@ -520,11 +584,13 @@ def run(
         merged_env["FOUNDRY_CONFIG"] = str(config)
     if network is None:
         network = confinement.needs_network(cmd, env_passthrough)
+    mem, procs, fsize = _limits(memory_mb, max_procs, max_file_mb)
+    mem = mem or _default_memory_mb()
     overlays, ffi_refusal = confinement.other_ffi_switches(cmd, cwd)
     argv, sandbox_status = _sandboxed_argv(
         cmd, cwd, sandbox=sandbox, network=network, env=merged_env,
         passthrough=env_passthrough, read_only=[config] if config else [],
-        overlays=overlays,
+        overlays=overlays, memory_mb=mem,
     )
     if overlays and sandbox_status not in ("bwrap", "docker"):
         ffi_refusal = (f"{next(iter(overlays)).name} turns FFI on, and only bubblewrap or "
@@ -557,15 +623,19 @@ def run(
     else:
         wait = timeout
 
-    mem, procs, fsize = _limits(memory_mb, max_procs, max_file_mb)
+    # A container is not a child of the client, so Docker sets its limit itself.
+    scoped = bool(mem and cmd and sandbox_status != "docker" and _memory_scope_usable())
+    if scoped and mem:
+        argv = [*_scope_argv(mem, merged_env), *argv]
+        merged_env.setdefault("XDG_RUNTIME_DIR", os.environ["XDG_RUNTIME_DIR"])
     spawn: dict = {}
     if os.name == "posix":
         # setsid gives the tool's descendants a process group of their own — the
         # boundary the timeout wrapper kills, and one a hostile tool cannot use
         # to signal the auditor's own group. (#2884)
         spawn["start_new_session"] = True
-        if mem or procs or fsize:
-            spawn["preexec_fn"] = _resource_guard(mem, procs, fsize)
+        if (mem and not scoped) or procs or fsize:
+            spawn["preexec_fn"] = _resource_guard(None if scoped else mem, procs, fsize)
 
     try:
         with confinement.git_guard(cmd, cwd, confined=sandbox_status != "none"):

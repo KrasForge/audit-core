@@ -536,7 +536,8 @@ def bwrap_argv(cmd: Sequence[str], cwd: Path, *, network: bool,
 
 def docker_argv(cmd: Sequence[str], cwd: Path, *, network: bool, image: str,
                 env: Iterable[str], read_only: Sequence[Path] = (),
-                overlays: Mapping[Path, Path] | None = None) -> list[str]:
+                overlays: Mapping[Path, Path] | None = None,
+                memory_mb: int | None = None) -> list[str]:
     """The same boundary as an unprivileged container.
 
     The toolchain comes from *image*, so nothing under the auditor's home is
@@ -550,6 +551,9 @@ def docker_argv(cmd: Sequence[str], cwd: Path, *, network: bool, image: str,
         "--pids-limit=4096", "--tmpfs=/tmp:exec",
         f"--network={'bridge' if network else 'none'}",
     ]
+    if memory_mb:
+        # Equal values: no swap on top.
+        argv += [f"--memory={memory_mb}m", f"--memory-swap={memory_mb}m"]
     if hasattr(os, "getuid"):
         argv.append(f"--user={os.getuid()}:{os.getgid()}")
     mounts: dict[Path, bool] = {project_root(work): True}

@@ -53,6 +53,19 @@ cannot be read, or when a source comment asks for it (`@custom:halmos --ffi`).
 A build cannot write to the target's `.git`
 either, because git runs commands named in `.git/config` and audit-core calls git outside the sandbox.
 
+## One tool cannot use all the memory
+
+On Linux with a systemd user session (systemd 253 or newer), each tool runs in a cgroup and may use three quarters of
+the RAM. A tool that needs more is killed with its child processes, and the artifact says so in `skippedReason`.
+Tools that run at the same time each have their own limit. Elsewhere, for example in most containers, no limit
+applies unless you set one.
+
+| Variable | Effect |
+|---|---|
+| `AUDIT_CORE_MEM_LIMIT_MB` | The limit in MiB. `0`: no limit. Where no cgroup is available it limits address space instead, and Node or Java tools can then fail far below it |
+| `AUDIT_CORE_MAX_PROCS` | The most processes your user may have while a tool runs |
+| `AUDIT_CORE_MAX_FILE_MB` | The largest file a tool may write |
+
 ## Invariants compile, and handlers do something
 
 When an invariant does not compile, `prepare_invariant_repairs` gives the agent the `solc` error and

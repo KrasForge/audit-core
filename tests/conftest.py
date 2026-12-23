@@ -65,6 +65,17 @@ def _sandbox_only_on_request(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AUDIT_CORE_SANDBOX", "off")
 
 
+@pytest.fixture(autouse=True)
+def _no_memory_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whether a tool gets a memory cgroup depends on the host's service manager.
+
+    ``test_runner.py`` covers it, against a real one where there is one.
+    """
+    from audit_core import runner
+
+    monkeypatch.setattr(runner, "_memory_scope_usable", lambda: False)
+
+
 @pytest.fixture
 def reference_logos(monkeypatch: pytest.MonkeyPatch) -> None:
     """Optimisation problems answered by the solvers Logos replaced (AUDIT-210).
