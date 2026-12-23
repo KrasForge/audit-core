@@ -15,6 +15,8 @@ trustworthy enough to default to on PRs rather than an optimization auditors
 second-guess.
 """
 
+# Not connected yet: no command or tool reaches this module.
+
 from __future__ import annotations
 
 from collections.abc import Callable

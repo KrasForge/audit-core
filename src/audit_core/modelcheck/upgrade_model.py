@@ -10,6 +10,8 @@ guarded by the migration) and a checker that reports which invariants held
 before but not after the migration.
 """
 
+# Not connected yet: no command or tool reaches this module.
+
 from __future__ import annotations
 
 import re

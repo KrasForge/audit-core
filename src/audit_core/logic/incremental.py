@@ -13,6 +13,8 @@ sound, provenance-preserving differential over the pure-Python engine (a full
 semi-naive incremental engine is the native/Soufflé optimisation later).
 """
 
+# Not connected yet: no command or tool reaches this module.
+
 from __future__ import annotations
 
 from dataclasses import dataclass

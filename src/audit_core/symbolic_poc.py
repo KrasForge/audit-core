@@ -20,6 +20,8 @@ are pure-Python and always run; the Halmos invocation is behind graceful degrada
 and no-ops with a reason when the binary is absent.
 """
 
+# Not connected yet: no command or tool reaches this module.
+
 from __future__ import annotations
 
 import re

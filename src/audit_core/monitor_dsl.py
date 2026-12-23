@@ -14,10 +14,9 @@ property (#2108) — a property checked at runtime instead of offline.
 
 The IR is the substrate ``monitor_compile`` (#2114) lowers to Forta / Defender /
 Tenderly, and the target that invariant-lowering (#2115) and exploit-scenario
-lowering (#2116) build. It is complementary to
-:mod:`audit_core.specir_monitor`, which lowers a *single-state* invariant to a
-predicate over on-chain reads; this expresses *temporal* patterns across the
-event sequence that a per-block predicate cannot.
+lowering (#2116) build. It expresses *temporal*
+patterns across the event sequence that a per-block predicate over on-chain
+reads cannot.
 """
 
 from __future__ import annotations

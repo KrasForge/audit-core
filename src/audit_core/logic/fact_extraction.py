@@ -19,6 +19,8 @@ Variables are qualified by ``contract.function`` scope so identically-named loca
 in different functions do not collide (mirrors ``taint_datalog``).
 """
 
+# Not connected yet: no command or tool reaches this module.
+
 from __future__ import annotations
 
 import re

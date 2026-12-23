@@ -12,6 +12,8 @@ state variables generate. An invariant with an unresolvable accessor is flagged
 This retires the "member not found" build-failure class by construction.
 """
 
+# Not connected yet: no command or tool reaches this module.
+
 from __future__ import annotations
 
 from dataclasses import dataclass

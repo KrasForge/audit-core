@@ -24,6 +24,8 @@ seam, so incremental re-audit covers heuristic *and* sound detectors uniformly.
 The equivalence gate D5 (#2113) proves this delta equals a from-scratch recompute.
 """
 
+# Not connected yet: no command or tool reaches this module.
+
 from __future__ import annotations
 
 from collections.abc import Callable

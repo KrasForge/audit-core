@@ -1,12 +1,10 @@
-"""Lint the declarative surfaces — rules, SpecIR terms, detector specs (#2079)."""
+"""Lint the declarative surfaces — rules and SpecIR terms (#2079)."""
 
 from __future__ import annotations
 
-from audit_core.detector_spec import DetectorSpec
 from audit_core.logic.lint import (
     has_errors,
     lint_datalog,
-    lint_detector_spec,
     lint_specir,
 )
 from audit_core.logic.rules import load as load_ruleset
@@ -67,17 +65,3 @@ class TestLintSpecIR:
         getters = {"v": {"totalAssets"}}
         issues = lint_specir(ge(get("v", "totalAssets"), get("v", "secret")), getters=getters)
         assert any(i.code == "unresolved-accessor" for i in issues)
-
-
-class TestLintDetectorSpec:
-    def test_clean_spec(self):
-        spec = DetectorSpec(id="x", pattern=r"\btx\.origin\b", detector="d", dasp="DASP-2")
-        assert lint_detector_spec(spec) == []
-
-    def test_invalid_regex(self):
-        spec = DetectorSpec(id="x", pattern=r"([unclosed", detector="d", dasp="DASP-0")
-        assert any(i.code == "invalid-regex" for i in lint_detector_spec(spec))
-
-    def test_bad_scope(self):
-        spec = DetectorSpec(id="x", pattern="a", detector="d", dasp="DASP-0", scope="nope")
-        assert any(i.code == "bad-scope" for i in lint_detector_spec(spec))

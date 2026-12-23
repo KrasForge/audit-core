@@ -19,6 +19,8 @@ functional-core contract the detectors already follow (#2050) — so a cached
 result is always valid while the input hash matches.
 """
 
+# Not connected yet: no command or tool reaches this module.
+
 from __future__ import annotations
 
 import hashlib

@@ -17,6 +17,8 @@ monitor can't express (a quantifier over an unbounded domain) degrades with a
 recorded reason.
 """
 
+# Not connected yet: no command or tool reaches this module.
+
 from __future__ import annotations
 
 from dataclasses import dataclass

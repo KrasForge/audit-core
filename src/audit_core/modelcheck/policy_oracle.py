@@ -10,6 +10,8 @@ one — so a "wrong-policy" finding is backed by a concrete expected-vs-actual, 
 just a reviewer's hunch.
 """
 
+# Not connected yet: no command or tool reaches this module.
+
 from __future__ import annotations
 
 from dataclasses import dataclass

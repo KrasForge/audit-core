@@ -4,14 +4,14 @@ Because rules and terms are *data*, they carry the usual logic-language defects:
 an unsafe rule (unbound head variable), an undefined or unused predicate,
 unstratifiable negation, or a term referencing a non-existent accessor. Those
 fail obscurely at evaluation time — or silently produce nothing. This module
-statically checks the ``.dl`` rules (via the engine's own parser + safety pass),
-the :mod:`SpecIR` terms, and the :mod:`detector_spec` literals, so a defect is a
-lint error at author time.
+statically checks the ``.dl`` rules (via the engine's own parser + safety pass)
+and the :mod:`SpecIR` terms, so a defect is a lint error at author time.
 """
+
+# Not connected yet: no command or tool reaches this module.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 
 from audit_core.logic.datalog import DatalogError, parse_program
@@ -128,25 +128,6 @@ def _mentions_var(term: Term, name: str) -> bool:
             return _mentions_var(b, name)
         case _:
             return False
-
-
-def lint_detector_spec(spec: object) -> list[LintIssue]:
-    """Lint a :class:`~audit_core.detector_spec.DetectorSpec`: valid regex, fields set."""
-    issues: list[LintIssue] = []
-    pattern = getattr(spec, "pattern", "")
-    if not pattern:
-        issues.append(LintIssue("error", "empty-pattern", "detector spec has an empty pattern"))
-    else:
-        try:
-            re.compile(pattern)
-        except re.error as exc:
-            issues.append(LintIssue("error", "invalid-regex", f"pattern does not compile: {exc}"))
-    if not getattr(spec, "detector", ""):
-        issues.append(LintIssue("error", "empty-detector-id", "detector spec has no detector id"))
-    scope = getattr(spec, "scope", "source")
-    if scope not in ("source", "function"):
-        issues.append(LintIssue("error", "bad-scope", f"unknown scope {scope!r} (expected source|function)"))
-    return issues
 
 
 def has_errors(issues: list[LintIssue]) -> bool:
