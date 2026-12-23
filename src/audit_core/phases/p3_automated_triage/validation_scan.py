@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._grouping import one_per_contract
 from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
 
@@ -262,6 +263,11 @@ _META = {
 }
 
 
+def _parameter(finding: StaticAnalysisFinding) -> str:
+    m = re.search(r"address argument \((\w+)\)", finding.description)
+    return m.group(1) if m else ""
+
+
 def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
     out: list[StaticAnalysisFinding] = []
     for issue in find_validation_issues(sources):
@@ -269,7 +275,7 @@ def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]
         out.append(StaticAnalysisFinding(
             detector=issue.shape, severity=sev, file=issue.file, line=issue.line,
             description=f"[{_TAG}] {issue.rationale}", confidence=conf))
-    return out
+    return one_per_contract(out, sources, frozenset({"missing-zero-address-check"}), _parameter)
 
 
 def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:

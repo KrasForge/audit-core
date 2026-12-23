@@ -327,12 +327,14 @@ def read_engagement(output_dir: Path, name: str = "") -> Engagement | None:
     hits: dict[str, tuple[Hit, ...]] = {}
     for run in _rows(_load(root / "p3_automated_triage/static-analysis.json"), "runs"):
         located = tuple(
-            Hit(str(h.get("file") or ""), _int(h.get("line")),
+            Hit(str(h.get("file") or ""), line,
                 rank_of(h.get("severity")), str(h.get("detector") or ""))
             for h in _rows(run, "findings")
+            # One finding may stand for several places in a contract.
+            for line in (_int(h.get("line")), *map(_int, h.get("otherLines") or []))
             # Without a line there is no place to be near, and a project-level
             # hit's line is a formality.
-            if h.get("file") and _int(h.get("line")) and not h.get("projectLevel"))
+            if h.get("file") and line and not h.get("projectLevel"))
         # An error row's silence says nothing, so it is not a run. What a
         # partial run did find still counts.
         if located or run.get("status") == "ok":

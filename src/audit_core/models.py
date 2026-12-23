@@ -3385,6 +3385,9 @@ class StaticAnalysisFinding:
     line: int = 0
     description: str = ""
     confidence: str = ""
+    #: The other lines of a finding that stands for several places in one
+    #: contract; ``line`` is the first.
+    otherLines: list[int] = field(default_factory=list)
     #: True when the detector that produced this row has no source anchor to
     #: give, so `file` / `line` are empty because there is nothing to put in
     #: them. Slither's `solc-version` is the canonical case: it emits

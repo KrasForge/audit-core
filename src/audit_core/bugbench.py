@@ -229,11 +229,13 @@ def match_strength(bug: LabelledBug, finding: dict) -> tuple[str, str]:
     scored automatically.
     """
     name = str(finding.get("file") or "").replace("\\", "/").rsplit("/", 1)[-1]
-    line = finding.get("line")
-    if name and isinstance(line, int) and line > 0 and bug.loci:
+    lines = [n for n in (finding.get("line"), *(finding.get("otherLines") or []))
+             if isinstance(n, int) and n > 0]
+    if name and lines and bug.loci:
         for file, start, end in bug.loci:
-            if file == name and start - LOCUS_SLACK <= line <= end + LOCUS_SLACK:
-                return MATCH_LOCUS, f"{file}:{line} is where the bug is ({start}-{end})"
+            for line in lines:
+                if file == name and start - LOCUS_SLACK <= line <= end + LOCUS_SLACK:
+                    return MATCH_LOCUS, f"{file}:{line} is where the bug is ({start}-{end})"
         # Both places are known and they differ. A shared name then says that the
         # finding is about the same contract, which is a question for a reader.
         strength, evidence = _match_by_name(bug, finding)
