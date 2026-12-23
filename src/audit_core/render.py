@@ -5024,6 +5024,28 @@ def _render_reference_differential(d: dict) -> str:
         for seed in _as_list(d.get("pocSeeds")):
             parts.append(f"- {seed}")
 
+    libraries = _as_list(d.get("libraries"))
+    if libraries:
+        parts.append(_h2("Math libraries against exact arithmetic"))
+        if d.get("librarySkippedReason"):
+            parts.append(f"> ⚠️ Nothing was compared: {d['librarySkippedReason']}")
+        parts.append(_table(
+            ["Function", "Location", "Inputs", "Reverted", "Result"],
+            [[f"{x.get('library', '')}.{x.get('function', '')}",
+              f"{x.get('file', '')}:{x.get('line', 0)}",
+              str(x.get("inputsRun", 0)), str(x.get("reverted", 0)),
+              "; ".join(f"{p.get('kind', '')} ({p.get('count', 0)})"
+                        for p in _as_list(x.get("problems")))
+              or x.get("notComparable") or ("ok" if x.get("inputsRun") else "not run")]
+             for x in libraries],
+        ))
+        for x in libraries:
+            for p in _as_list(x.get("problems")):
+                parts.append(
+                    f"- `{x.get('library', '')}.{x.get('function', '')}` {p.get('note', '')}. "
+                    f"Input `{p.get('input', '')}`: got `{p.get('got', '')}`, "
+                    f"exact `{p.get('expected', '')}`")
+
     fragment = _as_list(d.get("fragment"))
     if fragment:
         parts.append(_h2("Cross-checked fragment"))

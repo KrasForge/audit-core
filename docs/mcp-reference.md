@@ -371,7 +371,7 @@ no-ops with a `skippedReason` when its binary is absent.
 | `invariant_kill_rate` | 5.10b: Mutation kill-rate of the generated invariants (the derivation layer's score) |
 | `gas_dos_test` | 5.11: Dynamic gas & DoS testing |
 | `two_instance_harness` | 5: Scaffold the two-instance adversarial cross-chain harness |
-| `reference_differential` | 5.11: Reference-implementation differential: the target's math re-implemented in exact Python and diffed; the oracle is the other implementation, so no invariant is needed |
+| `reference_differential` | 5.11: Reference-implementation differential: the target's math re-implemented in exact Python and diffed; the oracle is the other implementation, so no invariant is needed. Math libraries (integer and decimal float) are checked without a reference to write |
 | `differential_harness` | 5B.5: Weird-token differential harness: same call against baseline vs fee-on-transfer/rebasing/blocklist mocks, replaying the `scenario_seeds` sequences when they exist |
 | `metamorphic` | 5B.6: Metamorphic relations: split-equivalence (f(a+b) vs f(a);f(b)), order-independence (independent ops commute), replay-idempotence (a consumed op replayed is a no-op), accrual-order (accruing just before an op equals accruing just after it) |
 | `scenario_seeds` | 5B.8: Compile the p2 attack scenarios into ordered fuzz seed sequences; a scenario that cannot be lowered is reported, not dropped |

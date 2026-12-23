@@ -719,6 +719,8 @@ Reference-implementation cross-check of the target's arithmetic (#3371). The ora
 | `divergences` | `list[ReferenceDivergence]` | Each diverging input with both values, the rounding direction, and whether it favours the caller |
 | `pocSeeds` | `list[str]` | The diverging inputs, as p6 PoC seeds |
 | `vectorsCaptured` / `referenceResults` | `int` | How many observations each side produced |
+| `libraries` | `list[MathLibraryCheck]` | Library functions whose name says what they compute (`sqrt`, `mulDiv`, the operations of a decimal float type), run against exact arithmetic without an authored reference. `problems` has one example per kind; `inputsRun: 0` means nothing was compared |
+| `librarySkippedReason` | `str` | Why no library function was compared |
 
 ### `temporal-invariants.json`: `TemporalInvariants`
 The design-vs-code gap (#3355). The model checker verifies temporal properties on the *abstract model*; this lowers the same properties onto the implementation so the p5 harness can run them, reusing the `modelcheck/properties.py` vocabulary rather than authoring a second temporal language. A property that holds in the model and fails on the code is the finding this exists to surface. Feeds `consolidate_invariants`.
