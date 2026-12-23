@@ -239,7 +239,7 @@ record findings with evidence. See [phases › p4](phases.md).
 | `add-untested-invariant` | `aui` | Record an untested invariant, writes `untested-invariants.json` |
 | `untested-invariant-expressions-prepare` | `uiep` | Prepare expression-authoring tasks for the invariants a review lane recorded |
 | `untested-invariant-expressions-apply` | `uiea` | Apply proposed expressions onto `untested-invariants.json` |
-| `promote-candidate` | `prc` | Promote a finding to exploit candidate, writes `exploit-candidates.json` (`--poc-path` binds a PoC you wrote yourself) |
+| `promote-candidate` | `prc` | Promote a finding to exploit candidate, writes `exploit-candidates.json` (`--poc-path` binds a PoC you wrote yourself, `--bug-condition` lets `exploit-prep` search for the triggering input) |
 | `finding-proposals-prepare` | `fpp` | Prepare finding-proposal tasks from the review queue, writes `finding-proposal-tasks.json` (no LLM call) |
 | `finding-proposals-apply` | `fpa` | Apply agent-proposed findings into `findings.json` as `status=proposed` |
 | `surface-sweep` | `ssw` | Every downstream consequence per attacker-controlled/privileged entrypoint, writes `surface-sweep.json` |
