@@ -9177,6 +9177,31 @@ def tools_report(
 # and notifies the client; ``--phase`` / AUDIT_CORE_MCP_PHASES do it at startup.
 
 
+@mcp.tool(name="engagement_mode")
+def set_mode(
+    repo: str, mode: str = "", base: str = "", head: str = "",
+    output_dir: str | None = None,
+) -> dict:
+    """Record what kind of engagement this is: ``formal``, ``bounty`` or ``pr-diff``.
+
+    Call it once, before the first tool. ``bounty`` (a contest target) waives
+    engagement_terms, intake, sbom, effort_estimate, disclosure and all of p10.
+    ``pr-diff`` waives the same and scope_signoff, and needs *base*, the revision
+    the diff is against. ``formal`` waives nothing and is the default. With no
+    *mode*, returns the recorded one. The waivers show as AUTO_NA in
+    ``phase_status``, so do not record them by hand.
+    """
+    from audit_core.phase_closure import engagement_mode, set_engagement_mode
+
+    _r, o = _resolve(repo, output_dir)
+    if not mode:
+        return engagement_mode(o)
+    try:
+        return set_engagement_mode(o, mode, base=base, head=head, via="mcp")
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
 @mcp.tool()
 def phase_status(repo: str, output_dir: str | None = None, phase: str = "") -> dict:
     """What each pipeline phase still has open before the next one may run.
@@ -9191,11 +9216,19 @@ def phase_status(repo: str, output_dir: str | None = None, phase: str = "") -> d
     tools that ran, wrote an artefact and decided nothing (an empty fact base, a
     campaign whose tests aborted before comparing). They are accounted for and
     do not block, but a phase closing with a high count did less than its tool
-    tally suggests. ``specialists`` reports the same question for the phase's
+    tally suggests. ``states`` is the whole reconciliation, computed here so that
+    nobody has to write it: RAN, AUTO_NA (the engagement mode or an existing
+    artifact rules the tool out, reason in ``autoNa``), SKIPPED_MISSING_BINARY,
+    WAIVED and OPEN. Act on OPEN only. ``specialists`` reports the same question for the phase's
     fan-out: which of its specialist lanes were dispatched, which the lead ran
     itself, and which are unaccounted.
     """
-    from audit_core.phase_closure import closure, gate_enabled, ledger_path
+    from audit_core.phase_closure import (
+        closure,
+        engagement_mode,
+        gate_enabled,
+        ledger_path,
+    )
 
     _r, o = _resolve(repo, output_dir)
     reports = [r.to_dict() for r in closure(o)]
@@ -9205,6 +9238,7 @@ def phase_status(repo: str, output_dir: str | None = None, phase: str = "") -> d
             return {"error": f"unknown phase: {phase}"}
     return {
         "gateEnabled": gate_enabled(),
+        "mode": engagement_mode(o)["name"],
         "ledger": str(ledger_path(o)),
         "phases": reports,
     }

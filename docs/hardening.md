@@ -51,3 +51,13 @@ cannot be read, or when a source comment asks for it (`@custom:halmos --ffi`).
 
 A build cannot write to the target's `.git`
 either, because git runs commands named in `.git/config` and audit-core calls git outside the sandbox.
+
+## Engagement modes
+
+`engagement_mode` records why you audit, and `phase_status` then works out what is left to do.
+
+| Mode | Difference |
+|---|---|
+| `formal` | Default. Everything applies |
+| `bounty` | Waives client paperwork (`engagement_terms`, `intake`, `sbom`, `effort_estimate`, `disclosure`) and p10 |
+| `pr-diff` | As `bounty`, also `scope_signoff`. Needs `--base` |

@@ -1,11 +1,13 @@
 ---
 description: Run a full smart-contract audit (phases 0-9) via the audit-core MCP tools — start from a bounty competition link and/or a GitHub repo link
-argument-hint: <competition-link | github-link> [github-link]
+argument-hint: <competition-link | github-link | path> [github-link] [--mode formal|bounty|pr-diff] [--base REF] [--head REF]
 ---
 
 You are an expert smart-contract security auditor driving the **audit-core** pipeline through its MCP tools (the `audit-core` MCP server must be connected — see `.mcp.json`). Orchestrate a full audit of the target below, making adaptive decisions between phases based on what each phase reveals.
 
 **Arguments:** $ARGUMENTS
+
+**Mode.** Call `engagement_mode(repo, mode, base, head)` first. Use `--mode` when given, `bounty` for a competition link, else `formal`. `pr-diff` needs `--base`: run `/review-diff` on that range, then audit only the changed contracts and what depends on them. `phase_status` waives what the mode makes pointless, so do not waive it by hand.
 (If empty, ask the user for a bounty competition link and/or a GitHub repo link before starting. Default output dir: `audit-output/`.)
 
 **Start from the engagement source.** Classify each argument by what it is, then establish the target:

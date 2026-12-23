@@ -69,6 +69,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from audit_core.engagement_mode import MODES, auto_na, get_mode
 from audit_core.phase_inputs import PHASE_DIRS, audit_root
 from audit_core.phase_surface import SATISFIED_BY, TOOLS
 
@@ -736,7 +737,8 @@ def record_waiver(
     with artifact_lock(path):
         data = load_ledger(output_dir)
         if ALL in tools:
-            targets = sorted(_phase_closure(data, phase).open_tools)
+            targets = sorted(_phase_closure(
+                data, phase, automatic_na(output_dir, data)).open_tools)
         else:
             targets = []
             for raw in tools:
@@ -755,6 +757,51 @@ def record_waiver(
         "phase": phase, "waived": targets, "reason": reason.strip(),
         "kind": kind,
     }
+
+
+def set_engagement_mode(
+    output_dir: Path, mode: str, *, base: str = "", head: str = "", via: str = "",
+) -> dict:
+    """Record what kind of engagement this is. (AUDIT-206)"""
+    from audit_core.filelock import artifact_lock
+
+    if mode not in MODES:
+        raise ValueError(f"unknown mode: {mode} (expected one of {', '.join(MODES)})")
+    if mode == "pr-diff" and not base:
+        raise ValueError("pr-diff mode needs the base revision the diff is against")
+    entry = {"name": mode, "at": _now(),
+             **{k: v for k, v in (("base", base), ("head", head), ("via", via)) if v}}
+    path = ledger_path(output_dir)
+    with artifact_lock(path):
+        data = load_ledger(output_dir)
+        data["mode"] = entry
+        _save(output_dir, data)
+    chosen = MODES[mode]
+    return {**entry, "reason": chosen.reason,
+            "waived": sorted(t for t, p in TOOL_PHASE.items() if chosen.waives(t, p))}
+
+
+def engagement_mode(output_dir: Path) -> dict:
+    """The recorded mode entry, or the default."""
+    entry = load_ledger(output_dir).get("mode")
+    return entry if isinstance(entry, dict) else {"name": get_mode(None).name}
+
+
+def automatic_na(output_dir: Path, data: dict) -> dict[str, str]:
+    """``{tool: reason}`` the mode or an artifact settles as N/A."""
+    entry = data.get("mode")
+    mode = get_mode(entry.get("name") if isinstance(entry, dict) else None)
+    out = {t: r for t, r in auto_na(audit_root(Path(output_dir))).items()
+           if t in TOOL_PHASE}
+    out.update({t: f"{mode.name} mode: {mode.reason}"
+                for t, p in TOOL_PHASE.items() if mode.waives(t, p)})
+    return out
+
+
+#: The reconciliation states. ``WAIVED`` is an operator's own decision, kept
+#: apart from the two N/A sources nobody had to decide.
+RAN, AUTO_NA, SKIPPED_MISSING_BINARY, WAIVED, OPEN = (
+    "RAN", "AUTO_NA", "SKIPPED_MISSING_BINARY", "WAIVED", "OPEN")
 
 
 @dataclass(frozen=True)
@@ -780,6 +827,10 @@ class PhaseClosure:
     #: :func:`_specialist_closure`. Never affects :meth:`closed`. (#3697)
     specialists: dict = field(default_factory=dict)
     started: bool = False
+    #: Tools nobody ran and nobody has to: ``{tool: reason}``. (AUDIT-206)
+    auto_na: dict[str, str] = field(default_factory=dict)
+    #: ``{tool: state}`` over the whole expected surface.
+    states: dict[str, str] = field(default_factory=dict)
 
     def closed(self) -> bool:
         return not self.open_tools
@@ -810,10 +861,17 @@ class PhaseClosure:
             "specialistsClosed": bool(self.specialists.get("closed", True)),
             "started": self.started,
             "closed": self.closed(),
+            "autoNa": dict(self.auto_na),
+            "states": {
+                state: sorted(t for t, s in self.states.items() if s == state)
+                for state in (RAN, AUTO_NA, SKIPPED_MISSING_BINARY, WAIVED, OPEN)
+            },
         }
 
 
-def _phase_closure(data: dict, phase: str) -> PhaseClosure:
+def _phase_closure(
+    data: dict, phase: str, na: dict[str, str] | None = None,
+) -> PhaseClosure:
     expected = expected_tools(phase)
     runs = data.get("runs", {})
     waivers = data.get("waivers", {})
@@ -827,7 +885,23 @@ def _phase_closure(data: dict, phase: str) -> PhaseClosure:
         # detector). Without this the surface CLAUDE.md tells you to run with a
         # single command could never close its own phase.
         satisfied.update(SATISFIED_BY.get(tool, ()))
-    satisfied.update(t for t in waivers if isinstance(waivers.get(t), dict))
+    ran = expected & satisfied
+    waived = {t for t in waivers if isinstance(waivers.get(t), dict)}
+    satisfied.update(waived)
+    # A run or a recorded decision outranks an inference about the same tool.
+    inferred = {t: r for t, r in sorted((na or {}).items())
+                if t in expected and t not in satisfied}
+    # ``started`` below asks whether anyone did anything here, so it reads the
+    # set from before the inferences join it.
+    touched = bool(expected & satisfied)
+    satisfied.update(inferred)
+
+    def state(tool: str) -> str:
+        if tool in ran:
+            row = runs.get(tool)
+            skipped = isinstance(row, dict) and row.get("status") == SKIPPED
+            return SKIPPED_MISSING_BINARY if skipped else RAN
+        return (WAIVED if tool in waived else AUTO_NA if tool in inferred else OPEN)
 
     accounted = expected & satisfied
     return PhaseClosure(
@@ -854,14 +928,17 @@ def _phase_closure(data: dict, phase: str) -> PhaseClosure:
             and waivers[t].get("kind") == WAIVER_ORDERING_OVERRIDE
         )),
         specialists=_specialist_closure(data, phase),
-        started=bool(accounted),
+        started=touched,
+        auto_na=inferred,
+        states={t: state(t) for t in sorted(expected)},
     )
 
 
 def closure(output_dir: Path) -> list[PhaseClosure]:
     """Per-phase closure for the whole pipeline, in order."""
     data = load_ledger(output_dir)
-    return [_phase_closure(data, p) for p in PHASES]
+    na = automatic_na(output_dir, data)
+    return [_phase_closure(data, p, na) for p in PHASES]
 
 
 def open_before(output_dir: Path, phase: str) -> list[PhaseClosure]:
@@ -871,8 +948,9 @@ def open_before(output_dir: Path, phase: str) -> list[PhaseClosure]:
     limit = PHASES.index(phase)
     data = load_ledger(output_dir)
     out = []
+    na = automatic_na(output_dir, data)
     for earlier in PHASES[:limit]:
-        rep = _phase_closure(data, earlier)
+        rep = _phase_closure(data, earlier, na)
         if not rep.closed():
             out.append(rep)
     return out

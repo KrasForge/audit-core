@@ -26,6 +26,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from audit_core.engagement_mode import get_mode
 from audit_core.validate import validate_audit_output
 
 # Ordered automated sweep. (phase, subcommand). Phase 3 finishes with the
@@ -174,19 +175,41 @@ def run_pipeline(
     skip_tools: bool = False,
     keep_going: bool = False,
     validate_between: bool = True,
+    mode: str = "",
+    base: str = "",
 ) -> dict:
-    """Run the automated sweep and return a structured run summary."""
+    """Run the automated sweep and return a structured run summary.
+
+    *mode* is recorded in the ledger first, so the steps it waives are left out.
+    Without one the mode already recorded applies.
+    """
+    from audit_core.phase_closure import (
+        TOOL_PHASE,
+        canonical_tool,
+        engagement_mode,
+        set_engagement_mode,
+    )
+
     repo = Path(repo).resolve()
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    steps = select_steps(frm, to, only)
+    if mode:
+        set_engagement_mode(output_dir, mode, base=base, via="run")
+    active = get_mode(engagement_mode(output_dir).get("name"))
+
+    def waived(cmd: str) -> bool:
+        tool = canonical_tool(cmd)
+        return tool is not None and active.waives(tool, TOOL_PHASE[tool])
+
+    steps = [(p, c) for p, c in select_steps(frm, to, only) if not waived(c)]
     summary: dict = {
         "repo": str(repo),
         "outputDir": str(output_dir),
         "steps": [],
         "validations": [],
         "toolsSkipped": skip_tools,
+        "mode": active.name,
         "aborted": False,
     }
 
