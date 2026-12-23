@@ -4896,11 +4896,11 @@ async def metamorphic(
     skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 5B.6 — Metamorphic relations (split / order / replay).
+    """Phase 5B.6 — Metamorphic relations (split / order / replay / accrual).
 
     A second oracle that needs no property stated in advance: transform the input
     sequence in a way that should not change the outcome, and assert it doesn't.
-    Three relations, each with its own enforced structural precondition:
+    Four relations, each with its own enforced structural precondition:
 
     * **split-equivalence** — one op of size N must credit the same as N ops of
       size 1. Catches rounding that favours one path, per-call fee math, and
@@ -4917,8 +4917,12 @@ async def metamorphic(
       state-machine-analysis.json) must leave the ledger where one call left it.
       Catches double-claim / double-spend / a message id processed twice.
       Refused on toggles, admin-gated ops, and sites with no readable ledger.
+    * **accrual-order** — an accrual anyone may call (`accrue()`, `updatePool()`)
+      must leave every account the same whether it runs just before an op or just
+      after it. Catches an op that changes a balance or a total before the accrual
+      computed from it. Refused on an admin-gated accrual.
 
-    `relations` is an optional comma-separated subset (default: all three).
+    `relations` is an optional comma-separated subset (default: all).
 
     **`enable` defaults to False.** No relation's false-positive rate has been
     measured by execution across the corpus, and a relation that fires on correct

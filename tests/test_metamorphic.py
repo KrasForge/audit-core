@@ -24,10 +24,12 @@ from audit_core.phases.p5_dynamic_analysis.metamorphic import (
     IMPLEMENTED,
     RELATIONS,
     applicability_report,
+    derive_accrual_relations,
     derive_order_relations,
     derive_relations,
     derive_replay_relations,
     derive_split_relations,
+    find_accrual_candidates,
     find_candidates,
     find_order_candidates,
     find_replay_candidates,
@@ -585,7 +587,7 @@ class TestReplayIdempotenceRelation:
         assert "not a toggle" in rel.precondition
 
 
-class TestAllThreeFamilies:
+class TestAllFamilies:
     def test_derive_relations_covers_every_family(self) -> None:
         src = REPLAY_UNGUARDED
         relations, _ = derive_relations(src)
@@ -608,7 +610,8 @@ class TestAllThreeFamilies:
         report = applicability_report(relations, rejections)
         assert report["families"]["replay-idempotence"]["relationCount"] == 1
         assert report["families"]["order-independence"]["relationCount"] == 1
-        assert {r["relation"] for r in report["relations"]} == set(RELATIONS)
+        assert {r["relation"] for r in report["relations"]} == {
+            "split-equivalence", "order-independence", "replay-idempotence"}
 
     def test_derive_order_and_replay_helpers_agree_with_derive_relations(
         self,
@@ -617,6 +620,57 @@ class TestAllThreeFamilies:
         ids = {r.id for r in combined}
         assert {r.id for r in derive_order_relations(REPLAY_UNGUARDED)[0]} <= ids
         assert {r.id for r in derive_replay_relations(REPLAY_UNGUARDED)[0]} <= ids
+
+
+class TestAccrualOrderPrecondition:
+    def test_an_op_that_credits_shares_made_of_the_amount_selects(self) -> None:
+        (cand,), rejections = find_accrual_candidates(STALE_ACCRUAL)
+        assert (cand.accrual, cand.function) == ("accrue", "deposit")
+        assert cand.getters == ("shares", "assetsOf")
+        assert rejections == []
+
+    def test_a_token_that_mints_to_the_caller_selects(self) -> None:
+        source = STALE_ACCRUAL.replace("shares[msg.sender] += minted", "_mint(msg.sender, minted)")
+        (cand,), _ = find_accrual_candidates(source)
+        assert "balanceOf" in cand.getters
+
+    def test_an_admin_gated_accrual_is_refused(self) -> None:
+        source = STALE_ACCRUAL.replace("accrue() public", "accrue() public onlyOwner")
+        candidates, (rejection,) = find_accrual_candidates(source)
+        assert candidates == [] and rejection.relation == "accrual-order"
+
+    @pytest.mark.parametrize("old, new", [
+        ("function accrue()", "function accrue(uint256 id)"),
+        ("block.timestamp", "epoch"),
+        ("shares[msg.sender] +=", "shares[address(this)] +="),
+    ])
+    def test_what_does_not_select(self, old: str, new: str) -> None:
+        assert find_accrual_candidates(STALE_ACCRUAL.replace(old, new))[0] == []
+
+    def test_a_clock_read_in_a_helper_counts(self) -> None:
+        source = STALE_ACCRUAL.replace(
+            "block.timestamp - last", "_span()",
+        ).replace("last = block.timestamp;", "_stamp();").replace(
+            "function deposit",
+            "function _span() internal view returns (uint256) { return block.timestamp - last; }\n"
+            "    function _stamp() internal { last = block.timestamp; }\n    function deposit")
+        assert find_accrual_candidates(source)[0]
+
+    def test_each_account_is_compared_on_its_own(self) -> None:
+        (rel,), _ = derive_accrual_relations(STALE_ACCRUAL)
+        assert rel.form == "exact" and rel.expression
+        assert "early_assetsOf_actor()" in rel.pretty_term.replace("handler.", "")
+        assert "late_assetsOf_actorB" in rel.pretty_term
+
+    def test_two_accruals_of_one_op_get_a_test_each(self) -> None:
+        source = STALE_ACCRUAL.replace(
+            "function deposit", "function sync() external { accrue(); }\n    function deposit")
+        relations, _ = derive_accrual_relations(source)
+        suite = generate_metamorphic_suite(
+            target_contract="Savings", import_path="src/Savings.sol", relations=relations,
+            candidates=find_accrual_candidates(source)[0], source_text=source)
+        assert suite.count("function testMetamorphic_accrual_") == 2
+        assert suite.count("function _same(") == 1
 
 
 class TestShippingDiscipline:
@@ -769,6 +823,7 @@ class TestParsing:
         [
             ("split-equivalence", "of size N"),
             ("order-independence", "depending on the order"),
+            ("accrual-order", "before the accrual computed from it"),
             ("replay-idempotence", "not single use"),
         ],
     )
@@ -776,7 +831,7 @@ class TestParsing:
         self, relation: str, phrase: str,
     ) -> None:
         """"The relation did not hold" tells a reader nothing they can act on,
-        and the three families fail for entirely different reasons."""
+        and the families fail for entirely different reasons."""
         parsed = parse_violations(
             f"AUDITCORE-METAMORPHIC {relation} in claim",
         )
@@ -796,6 +851,37 @@ class TestHonestDegradation:
         )
         assert result["relations"] == []
         assert "precondition" in result["skippedReason"]
+
+
+# Interest is due on what was there while the time passed. `deposit` prices the new
+# shares, and adds its own amount to the total, before that interest is added.
+STALE_ACCRUAL = """\
+pragma solidity ^0.8.13;
+contract Savings {
+    mapping(address => uint256) public shares;
+    uint256 public totalShares;
+    uint256 public totalAssets;
+    uint256 internal last = block.timestamp;
+
+    function accrue() public {
+        totalAssets += totalAssets * (block.timestamp - last) / 3650 days;
+        last = block.timestamp;
+    }
+
+    function deposit(uint256 amount) external {
+        uint256 minted = totalShares == 0 ? amount : amount * totalShares / totalAssets;
+        totalAssets += amount;
+        totalShares += minted;
+        shares[msg.sender] += minted;
+    }
+
+    function assetsOf(address who) external view returns (uint256) {
+        return totalShares == 0 ? 0 : shares[who] * totalAssets / totalShares;
+    }
+}
+"""
+FRESH_ACCRUAL = STALE_ACCRUAL.replace(
+    "external {\n        uint256 minted", "external {\n        accrue();\n        uint256 minted")
 
 
 # ── end-to-end, needs Foundry ───────────────────────────────────────────
@@ -930,3 +1016,18 @@ def test_replay_idempotence_stays_silent_on_a_guarded_claim(
     assert result["campaign"]["ran"] is True, result["campaign"]["skippedReason"]
     assert result["violations"] == []
     assert result["summary"]["verdict"] == "relation holds"
+
+
+@needs_forge
+@pytest.mark.parametrize("source, violated", [
+    (STALE_ACCRUAL, {"accrual-order"}), (FRESH_ACCRUAL, set())])
+def test_accrual_order_tells_a_stale_deposit_from_a_fresh_one(
+    tmp_path: Path, source: str, violated: set[str],
+) -> None:
+    repo = _foundry_project(tmp_path, "Savings", source)
+    result = run_metamorphic_harness(
+        repo, target_contract="Savings", import_path="src/Savings.sol",
+        source_text=source, enabled=True, families=["accrual-order"],
+    )
+    assert result["campaign"]["ran"] is True, result["campaign"]["skippedReason"]
+    assert _violated(result) == violated

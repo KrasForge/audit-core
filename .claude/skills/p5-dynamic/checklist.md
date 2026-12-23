@@ -22,7 +22,7 @@ Call `set_phase("p5")` first. **Run every tool below whose precondition the targ
 - [ ] `invariant_discharge` — Phase 5 — Statically discharge the #1986-derived invariants with z3.
 - [ ] `invariant_kill_rate` — Phase 5.10b — Mutation kill-rate of the GENERATED invariants.
 - [ ] `invariant_suite` — Phase 5B — Compile the consolidated invariants into fuzz + formal harnesses.
-- [ ] `metamorphic` — Phase 5B.6 — Metamorphic relations (split / order / replay).
+- [ ] `metamorphic` — Phase 5B.6 — Metamorphic relations (split / order / replay / accrual).
 - [ ] `mutation_test` — Phase 5.10 — Mutation testing: measure test-suite adequacy.
 - [ ] `prepare_invariant_repairs` — Phase 5B — prepare repair tasks for the invariants solc rejected (prepare step).
 - [ ] `reference_differential` — Phase 5.11 — Cross-check the target's arithmetic against an exact reference.

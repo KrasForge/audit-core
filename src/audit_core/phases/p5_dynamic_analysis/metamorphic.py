@@ -4,7 +4,7 @@ Beyond the weird-token differential (#3301), a second oracle needs no property t
 be stated in advance: transform the *input sequence* in a way that should not
 change the outcome, and assert it doesn't.
 
-Three apply to essentially any value-moving protocol:
+Four apply to essentially any value-moving protocol:
 
 =========================  ==========================================  ===================================
 relation                   statement                                   catches
@@ -15,6 +15,8 @@ relation                   statement                                   catches
 **order-independence**     independent ops commute                     ordering-dependent accounting,
                                                                        stale accumulators
 **replay-idempotence**     replaying a consumed op is a no-op          missing nonce/dedup, double-claim
+**accrual-order**          accruing before an op ≡ accruing after it   an op that changes a balance or a
+                                                                       total before the accrual it feeds
 =========================  ==========================================  ===================================
 
 Each is a **ground assertion over two runs**, so ``specir_lower`` already handles
@@ -56,6 +58,14 @@ enforced structural precondition** plus explicit refusals:
   reach the first call), and on a site with **no readable per-account ledger**,
   where "replaying changed nothing" cannot be decided at all.
 
+* **accrual-order** is the distinct-function form that needs no disjointness
+  claim. An accrual that anyone may call and that takes no argument
+  (``accrue()``, ``updatePool()``) only catches the books up with the clock, so
+  it may run at any moment. Running it just before an op or just after it, at one
+  timestamp, must leave every account the same. Where it does not, the op used
+  books that were not caught up, and whoever sends the op picks the outcome.
+  Refused on an accrual that is admin gated: there the operator picks the moment.
+
 **Rounding makes order-independence directional.** Two orders of a dividing
 credit path can legitimately differ by an ulp, so bitwise equality would fire on
 correct code. Where the body divides, the relation asserts the value-extraction
@@ -64,7 +74,10 @@ records ``form: directional`` so a reader is not told a weaker check is an
 exact one. Replay-idempotence stays **exact**: consumed-or-not is a boolean state
 property, and all of its false-positive risk sits in the precondition.
 
-**Shipping status: opt-in, all three.** The acceptance bar is a false-positive
+Accrual-order is exact too: correct code accrues over the same span once in either
+run, so there is no second rounding.
+
+**Shipping status: opt-in, all of them.** The acceptance bar is a false-positive
 rate measured across the 102-target corpus, and that measurement requires
 *executing* the generated suite against each target — which the corpus cannot
 support today (the Web3Bugs targets are Hardhat projects without a Foundry
@@ -84,6 +97,10 @@ exception detectors, over all 102 targets:
   per-call fee truncates (splitting pays less fee) and stays silent on one with
   no scaling.
 
+**Accrual-order selects nothing in the 16 contests of the release benchmark**; one
+accrual is refused there as admin gated. Their accruals take a position id, or sit in
+a base contract in another file, and one source file is what this module reads.
+
 **No corpus number exists for order-independence or replay-idempotence.** Each
 ships with a controlled pair encoded in ``tests/test_metamorphic.py`` — a vault
 whose rebate is measured against a total the *other* deposit moves, against one
@@ -91,7 +108,7 @@ where two deposits commute; a claim whose consume-once marker is written and
 never checked, against one guarded by a ``require`` — and those tests need
 Foundry, so they skip wherever ``forge`` is absent. A controlled pair is *not*
 an applicability rate and *not* a false-positive rate. Saying so is the point:
-``ENABLED_BY_DEFAULT`` is empty for all three, the report names which number
+``ENABLED_BY_DEFAULT`` is empty, the report names which number
 each family has and has not, and :func:`applicability_report` refuses to let one
 be read as the other.
 """
@@ -103,6 +120,7 @@ import re
 import textwrap
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import reduce
 from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text, write_text
@@ -137,11 +155,12 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 #: Relations were shipped one at a time, each gated on its own precondition work.
-#: All three are now instantiated (#3303 split, #3358 order, #3359 replay); the
+#: All are now instantiated (#3303 split, #3358 order, #3359 replay); the
 #: gate that remains is the same for every one of them, and it is
 #: ``ENABLED_BY_DEFAULT``, not this tuple.
-RELATIONS = ("split-equivalence", "order-independence", "replay-idempotence")
-IMPLEMENTED = ("split-equivalence", "order-independence", "replay-idempotence")
+RELATIONS = (
+    "split-equivalence", "order-independence", "replay-idempotence", "accrual-order")
+IMPLEMENTED = RELATIONS
 
 #: Off by default until the corpus false-positive rate is measured by execution.
 #: "Implemented" and "trusted enough to assert unasked" are different claims, and
@@ -256,15 +275,28 @@ class ReplayCandidate:
     marker_source: str = "source"
 
 
+@dataclass(frozen=True, slots=True)
+class AccrualCandidate:
+    """An accrual anyone may call, and an op whose balances it must not depend on."""
+
+    function: str
+    signature: str
+    amount_index: int
+    accrual: str
+    param_types: tuple[str, ...] = ()
+    #: Getters of one account that both runs are compared on.
+    getters: tuple[str, ...] = ()
+
+
 #: Any candidate shape, for the suite generator's dispatch.
-Candidate = SplitCandidate | OrderCandidate | ReplayCandidate
+Candidate = SplitCandidate | OrderCandidate | ReplayCandidate | AccrualCandidate
 
 
 @dataclass(frozen=True, slots=True)
 class Rejection:
     """A function that matched the shape but is legitimately non-equivalent.
 
-    ``relation`` was added when the second and third families landed: three
+    ``relation`` was added when the second and third families landed: the
     families refuse for different reasons, and a rejection list that does not
     say which relation refused reads as one undifferentiated pile. (#3358, #3359)
     """
@@ -355,8 +387,8 @@ def _blank_comments(text: str) -> str:
 def _entry_functions(text: str) -> list[_Func]:
     """Externally callable, state-changing functions with their bodies. Pure.
 
-    Factored out when the second and third families landed: all three start from
-    the same scan, and three copies of it would drift the moment one of them
+    Factored out when the second and third families landed: they all start from
+    the same scan, and a copy for each would drift the moment one of them
     learned about a new modifier spelling. *text* must already be
     comment-blanked.
     """
@@ -1042,7 +1074,169 @@ def derive_replay_relations(
     return [replay_relation(c) for c in candidates], rejections
 
 
-# ── the three families together ──────────────────────────────────────────
+# ── accrual-order: catching the books up commutes with an op ─────────────
+
+_ACCRUAL_FN_RE = re.compile(
+    r"^(?:accrue|update|checkpoint|poke|sync|drip|distribute|compound|rebase|refresh|settle)"
+    r"(?:[A-Z]\w*)?$",
+)
+_CLOCK_RE = re.compile(r"\bblock\s*\.\s*(?:timestamp|number)\b")
+_ACCOUNT_VIEW_RE = re.compile(
+    r"\bfunction\s+(\w+)\s*\(\s*address(?:\s+\w+)?\s*\)([^{;]*)"
+    r"\breturns\s*\(\s*uint(?:256)?(?:\s+\w+)?\s*\)",
+)
+
+
+def _reads_clock(fn: _Func, bodies: Mapping[str, str]) -> bool:
+    """Whether *fn* or a function it calls in this source reads the block clock."""
+    seen: set[str] = set()
+    todo = [fn.body]
+    while todo:
+        body = todo.pop()
+        if _CLOCK_RE.search(body):
+            return True
+        for name in set(re.findall(r"\b(\w+)\s*\(", body)) - seen:
+            seen.add(name)
+            if name in bodies:
+                todo.append(bodies[name])
+    return False
+
+
+def _moves_senders_balance(fn: _Func, amount: str, ledgers: Sequence[str]) -> bool:
+    """Whether *fn* writes the caller's balance from *amount* or a value made of it.
+
+    A vault credits ``shares``, not ``amount``, so locals computed from the amount
+    count as the amount.
+    """
+    made_of = {amount}
+    for _ in range(4):
+        names = "|".join(map(re.escape, sorted(made_of)))
+        found = set(re.findall(rf"\b(\w+)\s*=(?!=)[^;]*\b(?:{names})\b", fn.body))
+        if found <= made_of:
+            break
+        made_of |= found
+    names = "|".join(map(re.escape, sorted(made_of)))
+    targets = [rf"\b{re.escape(led)}\b\s*\[\s*msg\.sender\s*\]\s*[-+]?=(?!=)"
+               for led in ledgers]
+    targets.append(r"\b_(?:mint|burn)\s*\(\s*msg\.sender\s*,")
+    return any(re.search(rf"{t}[^;]*\b(?:{names})\b", fn.body) for t in targets)
+
+
+def find_accrual_candidates(
+    source_text: str,
+) -> tuple[list[AccrualCandidate], list[Rejection]]:
+    """Every (accrual, op) pair whose order must not matter. Pure.
+
+    The accrual is externally callable, takes no argument, is named like one and
+    reads the block clock. The op changes the caller's balance from an amount
+    parameter: a public ledger the suite can read back, or a token's own.
+    """
+    text = _blank_comments(source_text)
+    functions = _entry_functions(text)
+    bodies = {
+        m.group(1): _brace_block(text, m.end() - 1) for m in _FUNC_RE.finditer(text)
+    }
+    accruals: list[_Func] = []
+    rejections: list[Rejection] = []
+    for fn in functions:
+        if fn.params or not _ACCRUAL_FN_RE.match(fn.name) or not _reads_clock(fn, bodies):
+            continue
+        gate = _ADMIN_MOD_RE.search(fn.mods)
+        if gate:
+            rejections.append(Rejection(
+                function=fn.name,
+                reason="the accrual is admin gated, so its moment is the operator's "
+                       "choice and not something a caller can pick",
+                evidence=gate.group(0),
+                relation="accrual-order",
+            ))
+            continue
+        accruals.append(fn)
+    if not accruals:
+        return [], rejections
+
+    ledgers = sorted(set(_PUBLIC_LEDGER_DECL_RE.findall(text)))
+    views = [
+        m.group(1) for m in _ACCOUNT_VIEW_RE.finditer(text)
+        if re.search(r"\b(?:public|external)\b", m.group(2)) and "view" in m.group(2)
+    ]
+    inherited = ["balanceOf"] if re.search(r"\b_(?:mint|burn)\s*\(", text) else []
+    getters = tuple(dict.fromkeys([*ledgers, *views, *inherited]))
+    candidates: list[AccrualCandidate] = []
+    for fn in functions:
+        idx = _amount_index(fn.params)
+        if idx is None or _ADMIN_MOD_RE.search(fn.mods):
+            continue
+        if not _moves_senders_balance(fn, fn.params[idx][1], ledgers):
+            continue
+        candidates.extend(
+            AccrualCandidate(
+                function=fn.name,
+                signature=_signature(fn.name, fn.params),
+                amount_index=idx,
+                accrual=accrual.name,
+                param_types=tuple(t for t, _ in fn.params),
+                getters=getters,
+            )
+            for accrual in accruals
+        )
+    return candidates, rejections
+
+
+_ACCRUAL_RUNS = ("early", "late")
+
+
+def accrual_relation(cand: AccrualCandidate) -> MetamorphicRelation:
+    """Instantiate accrual-order against one pair. Pure.
+
+    Each account is compared on its own. A sum over both would miss the usual
+    outcome, where one account gains what the other loses.
+    """
+    clauses: list[Term] = []
+    accessors: list[str] = []
+    for getter in cand.getters:
+        for who in ("actor", "actorB"):
+            names = {run: f"{run}_{getter}_{who}" for run in _ACCRUAL_RUNS}
+            clauses.append(eq(*(get("handler", names[run]) for run in _ACCRUAL_RUNS)))
+            accessors.extend(
+                f"  function {name}() public view returns (uint256) {{\n"
+                f"    return {run}.{getter}({who});\n"
+                "  }"
+                for run, name in names.items()
+            )
+    term = reduce(land, clauses)
+    return MetamorphicRelation(
+        id=f"met-accrual-{cand.accrual}-{cand.function}",
+        relation="accrual-order",
+        function=cand.function,
+        signature=cand.signature,
+        description=(
+            f"`{cand.accrual}` just before `{cand.function}` leaves every account "
+            f"the same as `{cand.accrual}` just after it, at one timestamp. A "
+            f"divergence means `{cand.function}` changed a balance or a total "
+            f"before the accrual that is computed from it."
+        ),
+        term=term,
+        precondition=(
+            f"`{cand.accrual}` takes no argument, reads the block clock and is not "
+            f"admin gated; `{cand.function}` changes the balance of `msg.sender` "
+            f"from an amount parameter"
+        ),
+        handler_accessors=tuple(accessors),
+        lowered={"foundry": lower(term, "foundry")},
+        form="exact",
+    )
+
+
+def derive_accrual_relations(
+    source_text: str,
+) -> tuple[list[MetamorphicRelation], list[Rejection]]:
+    """Every accrual-order relation this source supports, plus refusals."""
+    candidates, rejections = find_accrual_candidates(source_text)
+    return [accrual_relation(c) for c in candidates], rejections
+
+
+# ── the families together ──────────────────────────────────────────
 
 
 def _selected(families: Sequence[str] | None) -> tuple[str, ...]:
@@ -1067,6 +1261,8 @@ def find_candidates(
         out.extend(find_order_candidates(source_text)[0])
     if "replay-idempotence" in chosen:
         out.extend(find_replay_candidates(source_text, state_machine)[0])
+    if "accrual-order" in chosen:
+        out.extend(find_accrual_candidates(source_text)[0])
     return out
 
 
@@ -1090,6 +1286,10 @@ def derive_relations(
         rejections += x
     if "replay-idempotence" in chosen:
         r, x = derive_replay_relations(source_text, state_machine)
+        relations += r
+        rejections += x
+    if "accrual-order" in chosen:
+        r, x = derive_accrual_relations(source_text)
         relations += r
         rejections += x
     return relations, rejections
@@ -1119,6 +1319,11 @@ _CORPUS_EVIDENCE: dict[str, str] = {
         "has been measured for this relation. It was validated on a controlled "
         "pair only, which is a much weaker claim, so it stays opt-in"
     ),
+    "accrual-order": (
+        "measured applicability over the 16 contests of the release benchmark: none "
+        "selects a relation, and one accrual is refused as admin gated. Its firing "
+        "and its silence are validated on a controlled pair only"
+    ),
 }
 
 
@@ -1140,6 +1345,11 @@ _PRECONDITION: dict[str, str] = {
         "an externally callable function carrying a consume-once marker (a "
         "nonce, a used/processed flag, or a transition into a terminal state) "
         "plus a readable ledger"
+    ),
+    "accrual-order": (
+        "an accrual anyone may call without an argument, that reads the block "
+        "clock, next to a function changing the caller's balance from an amount "
+        "parameter"
     ),
 }
 
@@ -1165,6 +1375,8 @@ def family_candidate_counts(
     if "replay-idempotence" in chosen:
         out["replay-idempotence"] = len(
             find_replay_candidates(source_text, state_machine)[0])
+    if "accrual-order" in chosen:
+        out["accrual-order"] = len(find_accrual_candidates(source_text)[0])
     return out
 
 
@@ -1206,7 +1418,7 @@ def applicability_report(
     relation that selects cleanly can still fire on correct code.
 
     Reporting became **per family** when the second and third relations landed:
-    one of the three has a corpus number and two do not, and a single top-level
+    some have a corpus number and some do not, and a single top-level
     ``relation`` key would have let split-equivalence's measurement be read as
     theirs. (#3358, #3359)
     """
@@ -1268,9 +1480,8 @@ def applicability_report(
                 "measured by EXECUTING each relation across the 102-target "
                 "corpus, and precondition applicability is not that number",
                 *(f"{name}: {_CORPUS_EVIDENCE[name]}" for name in chosen),
-                "all three relations are implemented and none is on by "
-                "default; see families[].corpusEvidence for which one has a "
-                "measured number and which two do not",
+                "every relation is implemented and none is on by default; see "
+                "families[].corpusEvidence for which have a measured number",
             ],
         },
     }
@@ -1485,6 +1696,80 @@ def _replay_test(
         """)
 
 
+def _accrual_test(
+    rel: MetamorphicRelation, cand: AccrualCandidate, target_contract: str,
+) -> str:
+    """One accrual-order test: the accrual just before the op, and just after. Pure."""
+    def _op(run: str, who: str, amount: str) -> str:
+        args = ", ".join(
+            amount if i == cand.amount_index
+            else _arg_for(t, amount_expr=amount, actor_expr=who)
+            for i, t in enumerate(cand.param_types)
+        )
+        return (f"vm.prank({who});\n"
+                f"ok = ok && _did(address({run}), {_encode_call(cand.signature, args)});")
+
+    def _accrue(run: str) -> str:
+        return f"ok = ok && _did(address({run}), {_encode_call(f'{cand.accrual}()', '')});"
+
+    before = "\n".join(_op(run, "actor", "amountA") for run in _ACCRUAL_RUNS)
+    after = "\n".join([
+        _accrue("early"), _op("early", "actorB", "amountB"), _accrue("early"),
+        _op("late", "actorB", "amountB"), _accrue("late"),
+    ])
+    checks = "\n".join(
+        f'_same(address(early), address(late), "{getter}(address)", {who},\n'
+        f'    "{VIOLATION_TAG} accrual-order in {rel.function}");'
+        for getter in cand.getters for who in ("actor", "actorB")
+    )
+    ident = re.sub(r"[^A-Za-z0-9]", "_", f"{cand.accrual}_{rel.function}")
+    template = textwrap.dedent(f"""\
+        /// @notice {rel.description}
+        /// @dev precondition: {rel.precondition}
+        /// @dev SpecIR: {rel.pretty_term}
+        function testMetamorphic_accrual_{ident}(
+            uint256 seedA, uint256 seedB, uint256 span
+        ) public {{
+            uint256 amountA = (seedA % 1e24) + 1;
+            uint256 amountB = (seedB % 1e24) + 1;
+            {target_contract} early = new {target_contract}();
+            {target_contract} late = new {target_contract}();
+            bool ok = true;
+
+            __BEFORE__
+            // Something has to be due when the second op arrives.
+            span = (span % 365 days) + 1;
+            vm.warp(block.timestamp + span);
+            vm.roll(block.number + span);
+            __AFTER__
+
+            // A revert in either run is a different question.
+            if (!ok) return;
+            __CHECKS__
+        }}
+        """)
+    return _splice(_splice(_splice(
+        template, "__BEFORE__", before), "__AFTER__", after), "__CHECKS__", checks)
+
+
+#: Low level, so a getter another contract of the same source declares is left out
+#: of the comparison instead of breaking the build of the whole project.
+_ACCRUAL_HELPERS = """\
+function _did(address target, bytes memory data) internal returns (bool ok) {
+    (ok, ) = target.call(data);
+}
+
+function _same(
+    address early, address late, string memory getter, address who, string memory tag
+) internal {
+    (bool okEarly, bytes memory a) = early.staticcall(abi.encodeWithSignature(getter, who));
+    (bool okLate, bytes memory b) = late.staticcall(abi.encodeWithSignature(getter, who));
+    if (!okEarly || !okLate || a.length != 32 || b.length != 32) return;
+    assertEq(abi.decode(a, (uint256)), abi.decode(b, (uint256)), tag);
+}
+"""
+
+
 def generate_metamorphic_suite(
     *,
     target_contract: str,
@@ -1504,6 +1789,7 @@ def generate_metamorphic_suite(
     * order-independence — the same two ops by two distinct actors, in both
       orders, with deliberately different sizes.
     * replay-idempotence — the op once against the op replayed.
+    * accrual-order — the accrual just before the op against just after it.
 
     The assertion text is the SpecIR lowering, not hand-written Solidity: the
     relation is a ground term over the two runs' ledger accessors, so the
@@ -1519,7 +1805,12 @@ def generate_metamorphic_suite(
     # from more than one family, and a name-only index would hand the order test
     # a split candidate.
     by_key: dict[tuple[str, str], Candidate] = {}
+    accruals: dict[str, AccrualCandidate] = {}
     for c in candidates:
+        if isinstance(c, AccrualCandidate):
+            # One op can face several accruals, so the function is not enough.
+            accruals[f"met-accrual-{c.accrual}-{c.function}"] = c
+            continue
         family = (
             "split-equivalence" if isinstance(c, SplitCandidate)
             else "order-independence" if isinstance(c, OrderCandidate)
@@ -1528,7 +1819,12 @@ def generate_metamorphic_suite(
         by_key[(family, c.function)] = c
 
     tests: list[str] = []
+    if any(rel.id in accruals for rel in relations):
+        tests.append(_ACCRUAL_HELPERS)
     for rel in relations:
+        if rel.id in accruals:
+            tests.append(_accrual_test(rel, accruals[rel.id], target_contract))
+            continue
         cand = by_key.get((rel.relation, rel.function))
         if cand is None:
             continue
@@ -1536,7 +1832,7 @@ def generate_metamorphic_suite(
             tests.append(_split_test(rel, cand, target_contract))
         elif isinstance(cand, OrderCandidate):
             tests.append(_order_test(rel, cand, target_contract))
-        else:
+        elif isinstance(cand, ReplayCandidate):
             tests.append(_replay_test(rel, cand, target_contract))
 
     template = textwrap.dedent(f"""\
@@ -1546,8 +1842,8 @@ def generate_metamorphic_suite(
         //
         // The oracle is a TRANSFORMATION of the input sequence, not a property:
         // one op of size N must equal N ops of size 1; two independent ops must
-        // commute; a consumed op replayed must be a no-op. Nothing had to be
-        // stated in advance for any of these to catch a bug.
+        // commute; a consumed op replayed must be a no-op; accruing before an op
+        // must equal accruing after it. Nothing had to be stated in advance for any of these to catch a bug.
         pragma solidity {pragma};
 
         {test_import}
@@ -1571,7 +1867,7 @@ def _violation_note(relation: str, function: str) -> str:
     """What a violation of *relation* on *function* actually means. Pure.
 
     One note per family: "the relation did not hold" tells a reader nothing they
-    can act on, and the three families fail for entirely different reasons.
+    can act on, and the families fail for entirely different reasons.
     """
     if relation == "order-independence":
         return (
@@ -1585,6 +1881,13 @@ def _violation_note(relation: str, function: str) -> str:
             f"replaying a consumed {function}() moved the ledger again, so the "
             f"op is not single use: the dedup guard is missing, or it does not "
             f"cover this path"
+        )
+    if relation == "accrual-order":
+        return (
+            f"calling the accrual just before {function}() left the accounts "
+            f"different from calling it just after, at one timestamp: {function}() "
+            f"changes a balance or a total before the accrual computed from it, so "
+            f"its caller gains or loses what was due to someone else"
         )
     return (
         f"one {function}() of size N did not credit the same as "
@@ -1671,7 +1974,7 @@ def run_metamorphic_harness(
     what would be asserted and on which functions; nothing is written into the
     target's test tree and nothing is claimed about the code.
 
-    ``families`` narrows which relations are derived (default: all three).
+    ``families`` narrows which relations are derived (default: all).
     ``state_machine`` is ``state-machine-analysis.json``: replay-idempotence
     reuses its terminal-state transitions as consume-once markers rather than
     re-deriving lifecycle state with a second heuristic. Absent, the source scan
@@ -1706,7 +2009,8 @@ def run_metamorphic_harness(
             "no function satisfies a precondition of the selected relation(s): "
             "an amount parameter reaching a ledger write for split-equivalence, "
             "a msg.sender keyed credit for order-independence, a consume once "
-            "marker plus a readable ledger for replay-idempotence"
+            "marker plus a readable ledger for replay-idempotence, an accrual "
+            "anyone may call next to such a credit for accrual-order"
         )
     elif not target_contract or not import_path:
         report["skippedReason"] = "no target contract supplied"
