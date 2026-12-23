@@ -46,7 +46,7 @@ with `PUT /targets/<name>` and has its own limit.
 
 ## Managing the surface
 
-249 tools is far more than any one phase needs. Three controls keep an
+276 tools is far more than any one phase needs. Three controls keep an
 agent-driven, multi-phase run lean; they are the token-economy rationale for the
 whole surface and are documented in full in the [tool surface](tool-surface.md).
 

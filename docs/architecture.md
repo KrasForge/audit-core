@@ -56,10 +56,11 @@ ecosystem-agnostic, and only the domain layer changes:
   integrations, the vulnerability taxonomy, dynamic analysis, and the detectors.
 
 EVM/Solidity is the primary target. The 12 non-EVM packs (Solana, Cairo,
-Move, CosmWasm, ink!, Soroban, Stylus, Sway, TON and Cardano, plus a generic
-`rust_wasm` pack, so 10 named ecosystems and `rust_wasm`) are self-contained
-under `src/audit_core/<pack>/`. Each exposes `<pack>-*` subcommands and bridges
-its findings into the reused p7 to p10 pipeline through `pack_bridge`. See
+Move, Circom, CosmWasm, Soroban, Stylus, TON, Sway, ink!, Cardano and a generic
+`rust_wasm`) live in their own repository, `audit-packs`. An installed pack
+announces itself through the `audit_core.packs` entry-point group, which
+`pack_api` reads. It adds `<pack>-*` subcommands to the CLI and bridges its
+findings into the reused p7 to p10 pipeline through `pack_bridge`. See
 [ecosystem-packs.md](ecosystem-packs.md).
 
 ## Two parallel front-ends over one pipeline
@@ -83,7 +84,7 @@ Two mechanisms keep them from drifting:
   `275 CLI subcommands` / `276 MCP tools` headline counts to the live surface.
 
 ```
-        CLI  (cli.py, 248 core subcmds)        MCP  (mcp_server.py, 249 tools)
+        CLI  (cli.py, 275 core subcmds)        MCP  (mcp_server.py, 276 tools)
               │                                       │
               │  build_parser / handlers              │  @mcp.tool wrappers
               └──────────────┬────────────────────────┘
@@ -118,6 +119,7 @@ Engine core (`src/audit_core/`):
 | `provenance.py` | Degradation provenance: makes "empty ≠ clean" a first-class artifact stamp |
 | `redact.py` | Fail-closed secrets/PII redaction for all outward-facing output |
 | `sarif.py` | SARIF 2.1.0 export of findings for GitHub code scanning / CI |
+| `pack_api.py` | The versioned seam to `audit-packs`: finds installed packs and gives a reason for an absent one |
 | `pack_bridge.py` | Normalises a pack's `findings.json` into the engine's `validated-findings.json` shape |
 
 Cross-cutting finding services:

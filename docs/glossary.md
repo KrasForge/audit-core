@@ -115,11 +115,11 @@ report; it does not move severity. See [severity model](severity-model.md).
 
 ### Ecosystem pack
 
-A self-contained non-EVM domain layer under `src/audit_core/<pack>/` that supplies the
+A self-contained non-EVM domain layer from the `audit-packs` repository that supplies the
 language-specific front half of an audit (fingerprint, threat-model, detect,
 exploit-gen, dynamic/prove) via `<pack>-*` CLI subcommands, then bridges into
-the reused p7–p10 pipeline. There are 11 (Solana, Cairo, Move, CosmWasm, ink!,
-Soroban, Stylus, Sway, TON, Cardano, plus generic `rust_wasm`). See
+the reused p7–p10 pipeline. There are 12 (Solana, Cairo, Move, Circom,
+CosmWasm, Soroban, Stylus, TON, Sway, ink!, Cardano, plus generic `rust_wasm`). See
 [ecosystem packs](ecosystem-packs.md).
 
 ### EIP-2612
