@@ -10,7 +10,7 @@ per-phase playbooks [phases](phases.md), and for the `*_scan` producers
 
 ## How the server is wired
 
-`audit-core-mcp` (equivalently `python -m audit_core.mcp_server`) is a FastMCP
+`audit-core-mcp` (equivalently `python -m audit_core.mcp_server`) is an MCP
 server declared in `.mcp.json` and approved on first run. It registers one
 tool per core CLI subcommand. Every tool calls the same orchestrator function
 as the matching `audit-core <subcommand>`, so a result is identical whichever
@@ -34,6 +34,15 @@ tools that only read or select (`phase_status`, `list_artifacts`, `list_tool_gro
 `set_phase`, `set_verbosity`, `list_external_servers`, `check_external_server_env`).
 A second tool waits for the first. When the client disconnects, the server finishes
 the tool that is running before it stops, so no artifact is cut off.
+
+### Clients and protocol versions
+
+The server uses version 2 of the MCP SDK and speaks the 2026-07-28 protocol as well as
+the older ones that begin with a handshake. The phase a client selects is kept per
+client: over stdio there is one, over HTTP it belongs to the session. The 2026-07-28
+protocol has no sessions, so there it belongs to the token, and agents that share a
+token share their phase. A request body over HTTP may have 4 MiB; a target is uploaded
+with `PUT /targets/<name>` and has its own limit.
 
 ## Managing the surface
 

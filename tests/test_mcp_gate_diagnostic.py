@@ -14,7 +14,7 @@ granted the server. A lead that called ``set_phase`` changed what its parent saw
 Phase state is now keyed per session and **enforcement** is per session — a call
 is judged against the calling session's phase, and a tool that session is
 entitled to is dispatched even when another session narrowed the shared registry.
-``tools/list`` remains shared, because FastMCP serves it from one registry dict,
+``tools/list`` remains shared, because MCPServer serves it from one registry dict,
 so the *advertised* surface is still last-writer-wins and ``set_phase`` says so.
 ``TestPerSessionPhase`` pins both halves so neither is mistaken for the other.
 
@@ -32,11 +32,13 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError
 
 from audit_core import mcp_server as m
+from audit_core.mcp_phases import CLIENT_KEY
 
 
 def _call(tool: str, args: dict) -> dict:
@@ -45,7 +47,7 @@ def _call(tool: str, args: dict) -> dict:
         result = loop.run_until_complete(m.mcp.call_tool(tool, args))
     finally:
         loop.close()
-    return json.loads(result[0].text)
+    return json.loads(result.content[0].text)
 
 
 def _call_raw(tool: str, args: dict) -> None:
@@ -162,8 +164,12 @@ class _FakeSession:
 
 
 class _FakeCtx:
+    """One call of a client that came over HTTP."""
+
     def __init__(self, session: _FakeSession) -> None:
         self.session = session
+        self.request_context = SimpleNamespace(request=SimpleNamespace(
+            scope={CLIENT_KEY: "reviewer"}, headers={"mcp-session-id": session.name}))
 
 
 class TestPerSessionPhase:
@@ -173,7 +179,7 @@ class TestPerSessionPhase:
     symptom was a tool that read as non-existent. Enforcement is now per session.
 
     What is deliberately NOT fixed: `tools/list` is served from a single
-    `mcp._tool_manager._tools` dict FastMCP does not partition, so the *advertised*
+    `mcp._tool_manager._tools` dict MCPServer does not partition, so the *advertised*
     surface is still last-writer-wins. These tests pin both halves so neither is
     mistaken for the other.
     """

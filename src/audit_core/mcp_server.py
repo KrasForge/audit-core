@@ -17,20 +17,23 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import asdict
 from pathlib import Path
 
-from mcp.server.fastmcp import Context, FastMCP
-from pydantic import AnyUrl
+from mcp.server.mcpserver import Context, MCPServer
 
-from audit_core import mcp_phases
+from audit_core import __version__, mcp_phases
 from audit_core.mcp_worker import ToolThread, on_server_loop
 from audit_core.phase_inputs import INCOMPLETE_KEY, load_phase_artifacts
 
-mcp = FastMCP(
+logger = logging.getLogger("audit_core.mcp")
+
+mcp = MCPServer(
     "audit-core",
+    version=__version__,
     instructions=(
         "Smart-contract audit automation framework. "
         "Use tools to run pipeline phases and resources to read artifacts."
@@ -411,9 +414,12 @@ async def _return_persisted(path: Path, data: dict, ctx: Context | None) -> dict
     # Notify subscribed clients that this artifact changed.
     if ctx is not None:
         try:
+            uri = f"audit://{path.name}"
             session = ctx.session
-            await on_server_loop(
-                lambda: session.send_resource_updated(AnyUrl(f"audit://{path.name}")))
+            await on_server_loop(lambda: session.send_resource_updated(uri))
+            # The same for a client on protocol 2026-07-28, where the line above is
+            # dropped and a change reaches only the stream that asked for it.
+            await on_server_loop(lambda: ctx.notify_resource_updated(uri))
         except Exception:
             pass  # no active subscription — safe to ignore
     # Remember where this artifact actually landed. `read_artifact` used to
@@ -9755,7 +9761,7 @@ async def set_phase(
     previous = sorted(prev_groups) if prev_groups else None
     _active_groups_by_session[key] = requested
     # The listing becomes the UNION of every session's phase, not this caller's.
-    # `tools/list` is served from a single registry FastMCP does not partition
+    # `tools/list` is served from a single registry MCPServer does not partition
     # per session, and assigning `requested` here made it last-writer-wins: a
     # concurrent phase lead's advertised surface was replaced out from under it.
     # Enforcement stays per-session, so over-advertising costs nothing while
@@ -9770,6 +9776,7 @@ async def set_phase(
     if ctx is not None:
         try:
             await ctx.session.send_tool_list_changed()
+            await ctx.notify_tools_changed()
         except Exception:  # noqa: BLE001 — best-effort; static gating still applied
             pass
     result: dict[str, object] = {
@@ -9847,7 +9854,7 @@ def set_verbosity(mode: str) -> dict:
 # the control tools above) is registered. All gating filters from this snapshot.
 _ALL_TOOLS: dict = dict(mcp._tool_manager._tools)
 _GROUP_MAP: dict[str, str] = mcp_phases.build_group_map(_ALL_TOOLS)
-#: What ``tools/list`` currently advertises. FastMCP serves the listing from one
+#: What ``tools/list`` currently advertises. MCPServer serves the listing from one
 #: ``mcp._tool_manager._tools`` dict it does not partition per session, so this
 #: is unavoidably last-writer-wins. It is a **listing** state and nothing else:
 #: enforcement must never read it (see :func:`_groups_for_session`).
@@ -9876,7 +9883,7 @@ _default_groups: set[str] | None = None
 # non-existent.
 #
 # **What is and is not fixed.** ``tools/list`` is served from a single
-# ``mcp._tool_manager._tools`` dict that FastMCP does not partition per session,
+# ``mcp._tool_manager._tools`` dict that MCPServer does not partition per session,
 # so the *advertised* surface still reflects whichever session called
 # ``set_phase`` last. What is now per-session is **enforcement**: a call is
 # checked against the *calling session's* phase, and a tool that session is
@@ -9887,20 +9894,21 @@ _active_groups_by_session: dict[str, set[str] | None] = {}
 
 
 def _session_key(context: object | None) -> str:
-    """A stable per-connection key, or ``"default"`` outside a session.
+    """What stays the same over the calls of one client, or ``"default"``.
 
-    Identity of the session object is enough: it lives for the connection, and
-    two concurrent agents on this server hold different ones. Falling back to a
-    single default keeps the direct ``mcp.call_tool`` path (tests, in-process
-    callers) behaving exactly as before.
+    Not the session object: the SDK builds one per request. Over stdio the process
+    serves one client, so there is nothing to tell apart, as for a caller in this
+    process. Over HTTP it is the session the server opened for this client. Protocol
+    2026-07-28 has no sessions, so there the client is all there is, and two agents
+    that share a token share their phase. The client comes from the token and never
+    from a header, so no client can name another one's session.
     """
-    if context is None:
-        return "default"
     try:
-        session = context.session  # type: ignore[attr-defined]
-    except Exception:  # noqa: BLE001 — no active request context
+        request = context.request_context.request  # type: ignore[union-attr,attr-defined]
+        client = request.scope[mcp_phases.CLIENT_KEY]
+    except Exception:  # noqa: BLE001 — no HTTP request behind this call
         return "default"
-    return f"s{id(session):x}" if session is not None else "default"
+    return f"{client}/{request.headers.get('mcp-session-id', '')}"
 
 
 def _groups_for_session(key: str) -> set[str] | None:
@@ -9921,7 +9929,7 @@ def _groups_for_session(key: str) -> set[str] | None:
 def _advertised_groups() -> set[str] | None:
     """The groups the shared ``tools/list`` should advertise. (#3473)
 
-    The **union** of every session's phase, not the last writer's. FastMCP does
+    The **union** of every session's phase, not the last writer's. MCPServer does
     not partition ``tools/list`` per session, so `set_phase` used to assign the
     caller's phase to the shared registry outright: a `triage-analyst` subagent
     mid-p3 had its advertised surface replaced by the main session's p2, and the
@@ -10143,14 +10151,14 @@ def _install_gated_call_diagnostic() -> None:
     *calling* session's phase, and a tool that session is entitled to is
     dispatched from the ``_ALL_TOOLS`` snapshot even when another session has
     narrowed the shared registry — so a concurrent agent can no longer make a
-    permitted call fail. Only ``tools/list`` remains shared, because FastMCP
+    permitted call fail. Only ``tools/list`` remains shared, because MCPServer
     serves it from one registry dict. (#3301)
     """
     tm = mcp._tool_manager
     if getattr(tm, "_audit_core_gate_diagnostic", False):
         return
 
-    from mcp.server.fastmcp.exceptions import ToolError
+    from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
     original = tm.call_tool
 
@@ -10174,6 +10182,23 @@ def _install_gated_call_diagnostic() -> None:
         name: str,
         arguments: dict,
         context: Context | None,
+        convert_result: bool,
+    ):
+        try:
+            return await checked_call(
+                name, arguments, context or Context(mcp_server=mcp), convert_result)
+        except UnexpectedToolError as exc:
+            # The SDK keeps the text of any other exception from the client. Here that
+            # text is the answer: which path is no repository, which artifact is
+            # missing. A client may already read every file that a tool can name.
+            cause = exc.__cause__
+            logger.warning("tool %s failed", name, exc_info=cause)
+            raise ToolError(f"{exc}: {cause}") from cause
+
+    async def checked_call(
+        name: str,
+        arguments: dict,
+        context: Context,
         convert_result: bool,
     ):
         if name not in _ALL_TOOLS:
@@ -10256,7 +10281,7 @@ def _install_gated_call_diagnostic() -> None:
             f"{selectors}, then retry."
         )
 
-    tm.call_tool = call_tool  # type: ignore[method-assign]
+    tm.call_tool = call_tool  # type: ignore[method-assign,assignment]
     tm._audit_core_gate_diagnostic = True  # type: ignore[attr-defined]
 
 

@@ -20,6 +20,10 @@ from __future__ import annotations
 
 import re
 
+#: Where the HTTP server's token check leaves the caller's name in the request, for
+#: the state that is kept per client.
+CLIENT_KEY = "audit_core.client"
+
 # Groups always visible regardless of the active phase, so the control tools and
 # cross-phase utilities are never stranded.
 ALWAYS_ON_GROUPS = frozenset({"core"})

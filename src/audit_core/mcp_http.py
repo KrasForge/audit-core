@@ -48,6 +48,8 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from audit_core.mcp_phases import CLIENT_KEY
+
 logger = logging.getLogger("audit_core.http")
 
 PORT = 8350
@@ -129,7 +131,7 @@ class Guard:
                 scope, receive, send)
             return
         logger.info("%s %s %s", client, scope["method"], scope["path"])
-        await self.inner(scope, receive, send)
+        await self.inner({**scope, CLIENT_KEY: client}, receive, send)
 
 
 # ── which files ──────────────────────────────────────────────────────────────
@@ -304,9 +306,8 @@ def application(mcp: Any, clients: Clients, workspace: Workspace) -> Starlette:
 
     # That check stops a browser page from reaching a local server without a
     # credential. Here every request needs one.
-    mcp.settings.transport_security = TransportSecuritySettings(
-        enable_dns_rebinding_protection=False)
-    protocol = mcp.streamable_http_app()
+    protocol = mcp.streamable_http_app(transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=False))
     target = "/targets/{name}"
     inner = Starlette(routes=[
         Route(target, _put_target(workspace), methods=["PUT"]),
