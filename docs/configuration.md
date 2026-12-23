@@ -1,5 +1,7 @@
 # Configuration
 
+The variables of the sandbox and of the HTTP server are in [what v2 guarantees](hardening.md).
+
 Every configuration knob in `audit-core`: environment variables, the shipped
 MCP wiring, the Claude Code permission surface, the runtime gating/verbosity
 switches, the output location, and the `pyproject.toml` packaging. This page is
@@ -194,7 +196,7 @@ Both are covered in depth in [MCP reference](mcp-reference.md); the switches:
 ### Phase gating (keep the surface small)
 
 The server tags every tool by phase. Narrow the visible set to the phase you are
-in. p3 drops the 272-tool surface to 41, and the 74 individual scanners collapse
+in. p3 drops the 276-tool surface to 45, and the 74 individual scanners collapse
 into `p3-scan:{core,erc,aa,crypto}` sub-groups you opt into only for targeted re-runs.
 
 | Mechanism | Where | Example |
@@ -277,8 +279,8 @@ Declared under `[project.scripts]`, installed onto `PATH` by `pip install -e .`:
 
 | Script | Entry point | What it is |
 |---|---|---|
-| `audit-core` | `audit_core.cli:main` | The CLI (271 core subcommands) |
-| `audit-core-mcp` | `audit_core.mcp_server:main` | The MCP server (272 tools) |
+| `audit-core` | `audit_core.cli:main` | The CLI (275 core subcommands) |
+| `audit-core-mcp` | `audit_core.mcp_server:main` | The MCP server (276 tools) |
 
 Config for the dev tools also lives in `pyproject.toml`: `[tool.pytest.ini_options]`
 (`testpaths = ["tests"]`), `[tool.coverage.report]` (`fail_under = 85`),

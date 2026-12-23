@@ -1,0 +1,56 @@
+# Scores the detectors on labelled contest bugs and fails when recall or precision fell since the last
+# recorded release. It runs no model. What an audit by an agent finds and costs is measured the same way
+# from finished runs; benchmarks/README.md says how.
+name: Benchmark
+on:
+  pull_request:
+    paths: [src/**, benchmarks/**, .github/workflows/benchmark.yml]
+  push:
+    tags: ['*']
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scan:
+    name: detectors on EVMbench and Web3Bugs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: pip install -e .
+      - name: Cache the corpora
+        uses: actions/cache@v4
+        with:
+          path: |
+            bench/ground_truth
+            bench/src
+          key: corpora-${{ hashFiles('benchmarks/pins.json', 'benchmarks/corpus.py') }}
+        id: corpora
+      - name: Fetch the corpora
+        if: steps.corpora.outputs.cache-hit != 'true'
+        run: |
+          python benchmarks/corpus.py web3bugs bench
+          python benchmarks/corpus.py evmbench bench
+      - name: Scan
+        run: python benchmarks/scan.py bench --jobs 4
+      - name: Score, and compare with the last release
+        env:
+          RELEASE: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+        run: |
+          audit-core release-benchmark bench/ground_truth bench/runs --surface scan \
+            --release "$RELEASE" --history benchmarks/history.json --output-dir bench/result \
+            --summary "$GITHUB_STEP_SUMMARY" --check > /dev/null
+      - name: Keep the result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark
+          path: bench/result/
+          if-no-files-found: ignore

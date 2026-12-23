@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 
@@ -4770,6 +4771,107 @@ async def bugbench(
 
 
 @mcp.tool()
+async def runner_doctor(online: bool = False, ctx: Context | None = None) -> dict:
+    """Check that this server can audit offline and contains a hostile target.
+
+    Unlike `tools_report`, which asks whether binaries start, this compiles,
+    analyses and proves a small project, and tries to break out of the sandbox.
+    `online` leaves out the check that nothing is reachable, for a server that
+    is not the pod.
+    """
+    from audit_core.runner_doctor import run_runner_doctor
+
+    return await asyncio.to_thread(run_runner_doctor, offline=not online)
+
+
+@mcp.tool()
+async def reviewer_cards(
+    repo: str,
+    output_dir: str | None = None,
+    engagement: str = "",
+    ctx: Context | None = None,
+) -> dict:
+    """Findings that need a person's sign-off, as cards for Modulo's Reviewer Inbox.
+
+    One card per triaged finding rated Medium or above, or undetermined: the
+    proposed severity, whether its proof passed the gate, what is still open, and
+    a digest of the records it was made from. Call again before a decision is
+    accepted: a changed `artifact.sha256` means the reviewer saw something else.
+    Writes reviewer-cards.json.
+    """
+    from audit_core.reviewer_cards import ARTIFACT, run_reviewer_cards
+
+    r, o = _resolve(repo, output_dir)
+    try:
+        result = run_reviewer_cards(o, engagement=engagement or r.name)
+    except (OSError, ValueError) as exc:
+        return {"error": str(exc)}
+    return await _write_and_return(o / ARTIFACT, result, ctx)
+
+
+@mcp.tool()
+async def token_usage(
+    output_dir: str,
+    transcripts: str,
+    since: str = "",
+    until: str = "",
+    ctx: Context | None = None,
+) -> dict:
+    """Sum the tokens an audit spent, from Claude Code transcripts.
+
+    `transcripts` is a comma-separated list of session .jsonl files (their
+    subagents are included) or folders. `since` and `until` are ISO-8601 UTC
+    times, for a session that did more than the audit. Only counts are read, no
+    message text. Writes token-usage.json, which `release_benchmark` uses for
+    the tokens per verified finding.
+    """
+    from audit_core.token_usage import ARTIFACT, run_token_usage
+
+    paths = [Path(t.strip()).expanduser().resolve()
+             for t in transcripts.split(",") if t.strip()]
+    missing = [str(p) for p in paths if not p.exists()]
+    if missing or not paths:
+        return {"error": f"no such transcript: {', '.join(missing) or '(none given)'}"}
+    out = Path(output_dir).expanduser().resolve()
+    return await _write_and_return(
+        out / ARTIFACT, run_token_usage(paths, since=since, until=until), ctx)
+
+
+@mcp.tool()
+async def release_benchmark(
+    ground_truth: str,
+    runs: str,
+    release: str,
+    surface: str = "report",
+    history: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Recall, precision and tokens per verified finding of a release.
+
+    Scores completed runs against labelled bugs and compares with the last
+    release in `history`, on the targets both ran. `surface` is `report` (the
+    triaged findings of an audit) or `scan` (detector output, no model). Numbers
+    that were not measured are null, never 0. Recording a release is left to the
+    CLI (`release-benchmark --record`). Writes release-benchmark.json.
+    """
+    from audit_core.release_benchmark import load_history, run_release_benchmark
+
+    gt, root = (Path(p).expanduser().resolve() for p in (ground_truth, runs))
+    if not gt.is_dir() or not root.is_dir():
+        return {"error": f"not a directory: {gt if not gt.is_dir() else root}"}
+    try:
+        held = load_history(Path(history).expanduser().resolve()) if history else []
+        result = run_release_benchmark(
+            gt, {p.name: p for p in sorted(root.iterdir()) if p.is_dir()},
+            release=release, surface=surface, history=held)
+    except (OSError, ValueError) as exc:
+        return {"error": str(exc)}
+    out = Path(output_dir).expanduser().resolve() if output_dir else root
+    return await _write_and_return(out / "release-benchmark.json", result, ctx)
+
+
+@mcp.tool()
 async def metamorphic(
     repo: str,
     output_dir: str | None = None,
@@ -8027,10 +8129,13 @@ async def reaudit_delta(
     ``baseline`` is a findings/report JSON file or a directory; ``current``
     defaults to the output dir. When ``since`` is given, the changed ``.sol``
     files (and their caller closure) record what the incremental run covered.
+    ``trigger.commands`` is what to run next: nothing, a `/review-diff` and
+    `/audit --mode pr-diff` over pinned commits, or a full `/audit`.
     """
     from audit_core.gitdiff import UnresolvableRef, changed_files
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.reaudit_delta import reaudit_jev_inputs, run_reaudit_delta, scope_in_scope
+    from audit_core.reaudit_trigger import attach_trigger
 
     r, o = _resolve(repo, output_dir)
     baseline_findings = _load_findings(Path(baseline).resolve())
@@ -8038,15 +8143,15 @@ async def reaudit_delta(
     current_findings = _load_findings(current_src)
 
     changed: list[str] = []
+    all_changed: list[str] = []
     sources: dict[str, str] | None = None
     if since:
         # A bad ref is an error, not "nothing changed". (#2904)
         try:
-            changed = [
-                p for p in changed_files(r, since, until) if p.endswith(".sol")
-            ]
+            all_changed = changed_files(r, since, until)
         except UnresolvableRef as exc:
             return {"error": f"since: {exc}"}
+        changed = [p for p in all_changed if p.endswith(".sol")]
         sources = dict(gather_sources(r))
 
     artefact = run_reaudit_delta(
@@ -8059,6 +8164,7 @@ async def reaudit_delta(
         in_scope=scope_in_scope(_load_json_file(o / "p0_scoping" / "scope.json")),
         **reaudit_jev_inputs(r, o, since, until, changed),
     )
+    attach_trigger(artefact, r, since, until, all_changed)
     out_path = o / "p10_monitoring" / "reaudit-delta.json"
     return await _write_and_return(out_path, artefact, ctx)
 
@@ -10001,6 +10107,11 @@ def _record_phase_run(
         pass
 
 
+#: Set by the HTTP server: refuses arguments that name files outside its
+#: workspace. ``None`` over stdio, where the caller is the local user. (AUDIT-212)
+argument_check: Callable[[dict], None] | None = None
+
+
 def _install_gated_call_diagnostic() -> None:
     """Make a *gated-out* tool call say so instead of "Unknown tool".
 
@@ -10045,6 +10156,13 @@ def _install_gated_call_diagnostic() -> None:
             # A genuinely unknown tool must keep reading as unknown.
             return await original(
                 name, arguments, context=context, convert_result=convert_result)
+
+        # Before the phase gate, which already reads the caller's output folder.
+        if argument_check is not None:
+            try:
+                argument_check(arguments)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from None
 
         # ── phase-order gate ────────────────────────────────────────────
         # Sequencing, not visibility: `set_phase` narrows what an agent *sees*
@@ -10124,8 +10242,27 @@ _install_gated_call_diagnostic()
 # ── Entrypoint ─────────────────────────────────────────────────────────
 
 
+def _guard_calls(check: Callable[[dict], None]) -> None:
+    global argument_check
+    argument_check = check
+
+
+def _http_args(args: list[str]) -> list[str]:
+    """*args* without the options :func:`main` reads itself."""
+    rest: list[str] = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg in ("--output-dir", "--phase"):
+            skip = True
+        elif arg not in ("--http", "--terse"):
+            rest.append(arg)
+    return rest
+
+
 def main() -> None:
-    """Run the MCP server (stdio transport)."""
+    """Run the MCP server: over stdio, or with ``--http`` for other services."""
     import os
     import sys
 
@@ -10173,6 +10310,15 @@ def main() -> None:
     _default_groups = _active_groups
     _apply_gating()
 
+    if "--http" in args:
+        import logging
+
+        from audit_core.mcp_http import serve
+
+        logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                            format="%(asctime)s %(levelname)s %(name)s %(message)s")
+        serve(mcp, _http_args(args), _guard_calls)
+        return
     mcp.run()
 
 

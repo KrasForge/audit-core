@@ -35,8 +35,8 @@ the complete tool and artifact set, the subagent team and the gotchas:
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes no generative-model calls. The agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: 272 MCP tools
-and 271 core CLI subcommands, plus those of the 12 non-EVM packs in `audit-packs`, including 74
+sequences the tools and interprets the artifacts. The surface is large: 276 MCP tools
+and 275 core CLI subcommands, plus those of the 12 non-EVM packs in `audit-packs`, including 74
 source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
 
 ## Reading conventions

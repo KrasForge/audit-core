@@ -1,0 +1,21 @@
+# Builds the runner image on pull requests and checks it without a network. On main, Oikos' publish
+# workflow also pushes it by digest, signs it keyless with Cosign and attaches an SBOM made by Syft.
+# The cluster admits only images published that way (OIKOS-INV-01).
+name: Image
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: [deploy/**, src/**, semgrep-rules/**, pyproject.toml, .github/workflows/image.yml]
+permissions: {}
+jobs:
+  image:
+    # The Dockerfile takes Logos from its published image. Set the variable once that exists and the Dockerfile
+    # names its digest; before that this build can only fail.
+    if: vars.LOGOS_IMAGE_PUBLISHED == 'true'
+    permissions: {contents: read, packages: write, id-token: write}
+    uses: KrasForge/Oikos/.github/workflows/publish-image.yml@main
+    with:
+      image: audit-core
+      file: deploy/oci/Dockerfile
+      test: deploy/oci/offline.sh "$IMAGE"
