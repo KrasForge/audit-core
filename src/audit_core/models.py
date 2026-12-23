@@ -5253,7 +5253,9 @@ class PocRun:
     candidateId: str = ""
     path: str = ""
     command: str = ""
-    #: passing | failing | not-implemented | unknown. ``unknown`` when forge is
+    #: passing | rejected | failing | not-implemented | unknown. ``rejected``
+    #: ran green and failed a gate, so its green is not a demonstration
+    #: (AUDIT-204/205). ``unknown`` when forge is
     #: absent, the run was skipped, or the output carried no verdict — never
     #: collapsed into ``failing``, because "we did not run it" and "it does not
     #: reproduce" are opposite conclusions about a finding.
@@ -9339,6 +9341,10 @@ class EconomicModelingReport(_Artefact):
     tokenSinkSource: TokenSinkSourceReport = field(
         default_factory=TokenSinkSourceReport
     )
+    #: What the attacker is assumed to hold: ``{"native": "10 ether", "tokens":
+    #: {"0x…": "1e24"}}`` in raw units. A PoC may not ``deal`` itself more. Set
+    #: by the auditor and kept across re-runs. (AUDIT-204)
+    attackerCapital: dict = field(default_factory=dict)
     notes: str = ""
 
 

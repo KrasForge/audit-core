@@ -16,6 +16,7 @@ from audit_core.models import (
     ExploitValidation,
     IncentiveScreen,
 )
+from audit_core.phases.p6_exploit_development import poc_gate
 from audit_core.phases.p6_exploit_development.semi_automated_validation import (
     _VALID_CLASSIFICATIONS,
     _count_signals,
@@ -966,6 +967,9 @@ class TestThePocRunsInItsOwnFoundryProject:
 
         monkeypatch.setattr(mod, "which", lambda name: True)
         monkeypatch.setattr(mod, "run", _fake_run)
+        # The gates have their own suite, against a real compiler.
+        monkeypatch.setattr(poc_gate, "run_gates",
+                            lambda *a, **k: {"lint": poc_gate.GateResult("pass")})
         runs = mod.run_poc_tests(
             [ExploitCandidate(id="CAND-001", pocPath=str(poc))],
             repo, skip_tools=False)
