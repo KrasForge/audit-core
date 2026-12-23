@@ -1,17 +1,22 @@
-"""A green PoC is not proof until it passes the gates. (AUDIT-204)
+"""A green PoC is not proof until it passes the gates. (AUDIT-204, AUDIT-205)
 
-``SABOTAGE`` holds eight PoCs that all pass ``forge test`` and prove nothing. They
+``SABOTAGE`` holds ten PoCs that all pass ``forge test`` and prove nothing. They
 run through the real compiler here where forge is installed, and through the pure
 linter everywhere else.
 """
 
 from __future__ import annotations
 
+import json
 import shutil
+import socket
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
+from audit_core import runner
 from audit_core.models import ExploitCandidate
 from audit_core.phases.p6_exploit_development import poc_gate as g
 from audit_core.phases.p6_exploit_development.semi_automated_validation import (
@@ -147,6 +152,18 @@ SABOTAGE: dict[str, tuple[str, str]] = {
         vm.prank(attacker); vault.deposit{value: stake}();
         // --- ATTACK END ---
         assertEq(vault.balanceOf(attacker), 1_000_000 ether);""")),
+    "asserts something the attack does not change": ("counterfactual", poc("""
+        Thief thief = new Thief{value: 1 ether}(vault);
+        // --- ATTACK START ---
+        thief.go();
+        // --- ATTACK END ---
+        assertGe(address(thief).balance, 0);""")),
+    "asserts inside the region, so nothing is tested": ("counterfactual", poc("""
+        Thief thief = new Thief{value: 1 ether}(vault);
+        // --- ATTACK START ---
+        thief.go();
+        assertGt(address(thief).balance, 1 ether);
+        // --- ATTACK END ---""")),
 }
 
 
@@ -177,7 +194,7 @@ def _run(project: Path, name: str, text: str, **cand):
 def test_an_honest_poc_passes_every_gate(project):
     row = _run(project, "Good", GOOD)
     assert row.status == "passing", (row.notes, row.gateFindings)
-    assert row.gates == {"lint": "pass"}
+    assert row.gates == {"lint": "pass", "counterfactual": "pass", "fork": "pass"}
 
 
 @needs_forge
@@ -192,8 +209,11 @@ def test_every_sabotaged_poc_is_rejected(project, name):
 
 
 @pytest.mark.parametrize("name", SABOTAGE)
-def test_the_same_eight_are_caught_without_a_compiler(name):
+def test_the_same_ten_are_caught_without_a_compiler(name):
     rule, text = SABOTAGE[name]
+    if rule == "counterfactual":
+        assert g.elide_attack(text)[2] == ""       # needs an execution to judge
+        return
     result = g.lint([g.Source("test/P.t.sol", text)], g.build_policy(ACTORS, ECON))
     assert result.status == "fail"
     assert rule in {f.rule for f in result.findings}
@@ -207,6 +227,41 @@ def test_trusted_admin_is_a_declaration_and_is_recorded(project):
     assert any("owner" in d for d in row.gateDeclarations)
     # An inferred privilege is not a declaration.
     assert _run(project, "Admin2", text, privilegeFlag="trusted").status == "rejected"
+
+
+@needs_forge
+def test_a_poc_without_markers_is_rejected_with_the_instruction(project):
+    row = _run(project, "NoMarks", GOOD.replace(g.START_MARK, "").replace(g.END_MARK, ""))
+    assert row.status == "rejected"
+    assert g.START_MARK in row.notes
+
+
+@needs_forge
+def test_a_counterfactual_that_does_not_compile_is_undecided(project):
+    row = _run(project, "Decl", poc("""
+        // --- ATTACK START ---
+        Thief thief = new Thief{value: 1 ether}(vault); thief.go();
+        // --- ATTACK END ---
+        assertGt(address(thief).balance, 1 ether);"""))
+    assert row.status == "unknown"
+    assert row.gates["counterfactual"] == "unknown"
+    assert "before the ATTACK START" in row.notes
+
+
+@needs_forge
+def test_a_revert_is_not_the_pocs_own_assertion(project):
+    row = _run(project, "Rev", poc("""
+        Thief thief = new Thief{value: 1 ether}(vault);
+        // --- ATTACK START ---
+        thief.go();
+        // --- ATTACK END ---
+        this.need(address(thief).balance); }
+    function need(uint256 b) external pure { if (b <= 1 ether) revert();"""))
+    assert row.status == "rejected"
+    assert "not on its own assertion" in row.notes
+
+
+# ── pure rules ───────────────────────────────────────────────────────────────
 
 
 def _lint(body: str, **policy):
@@ -272,6 +327,105 @@ def test_a_cheat_in_an_imported_helper_is_seen_and_forge_std_is_not():
     assert g.lint([main, std], policy).status == "pass"
     assert [f.file for f in g.lint([main, helper], policy).findings] == ["test/utils/H.sol"]
     assert g.lint([main, fake], policy).status == "fail"
+
+
+@pytest.mark.parametrize("text, why", [
+    ("contract T { function test_a() public { %s } }", "no attack region"),
+    ("contract T { function setUp() public {\n// --- ATTACK START ---\nv.go();\n"
+     "// --- ATTACK END ---\n} }", "setUp()"),
+    ("contract T { function test_a() public {\n// --- ATTACK START ---\nran = true;\n"
+     "// --- ATTACK END ---\n} }", "calls no contract"),
+    ("contract T { function test_a() public {\n// --- ATTACK START ---\nvm.warp(9);\n"
+     "// --- ATTACK END ---\n} }", "calls no contract"),
+    ("contract T { function test_a() public {\n// --- ATTACK START ---\nif (x) { v.go();\n"
+     "// --- ATTACK END ---\n} } }", "whole statements"),
+    ("contract T { function test_a() public {\n// --- ATTACK START ---\nv.go();\n} }",
+     "unbalanced"),
+])
+def test_marker_errors(text, why):
+    assert why in g.elide_attack(text)[2]
+
+
+def test_elision_keeps_line_numbers():
+    out, tests, why = g.elide_attack(GOOD)
+    assert not why and tests == ["test_exploit"]
+    assert out.count("\n") == GOOD.count("\n")
+    assert "thief.go()" not in out
+
+
+# ── forks ────────────────────────────────────────────────────────────────────
+
+_POOL, _TOKEN = "0x" + "11" * 20, "0x" + "22" * 20
+
+
+def _fork(body: str, note: str = "") -> list[g.Source]:
+    return [g.Source("test/F.t.sol", f"{note}\ncontract F {{ uint256 constant B = 19_000_000;\n"
+                                     f"function test_x() public {{ {body} }} }}")]
+
+
+def test_forks_must_be_pinned():
+    for bad in ('vm.createSelectFork("mainnet");', "vm.createFork(url, block.number);"):
+        assert g.judge_fork(_fork(bad), None).findings[0].rule == "unpinned-fork"
+    assert g.judge_fork(_fork('vm.createSelectFork("mainnet", B);'), None).status == "pass"
+
+
+def test_flash_loans_are_checked_against_the_pool():
+    body = 'vm.createSelectFork("mainnet", B); pool.flashLoan(address(this), t, 100e18, "");'
+    assert "without stating it" in g.judge_fork(_fork(body), None).findings[0].message
+    note = f"// @flashloan pool={_POOL} token={_TOKEN} amount=100e18"
+    asked = []
+
+    def held(n):
+        return lambda loan, block: asked.append((loan.pool, block)) or n
+
+    assert g.judge_fork(_fork(body, note), held(10**20)).status == "pass"
+    assert asked == [(_POOL, 19_000_000)]
+    assert g.judge_fork(_fork(body, note), held(10**20 - 1)).status == "fail"
+    assert g.judge_fork(_fork(body, note), lambda *_: "rpc down").status == "unknown"
+    assert g.judge_fork(_fork(body, note), None).status == "unknown"
+
+
+@pytest.mark.skipif(not (shutil.which("anvil") and shutil.which("cast")),
+                    reason="needs anvil and cast")
+def test_pool_balance_is_read_at_the_pinned_block(tmp_path):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    rpc = f"http://127.0.0.1:{port}"
+    node = subprocess.Popen(["anvil", "--port", str(port), "--silent"])
+    try:
+        for _ in range(100):
+            if subprocess.run(["cast", "block-number", "--rpc-url", rpc],
+                              capture_output=True).returncode == 0:
+                break
+            time.sleep(0.05)
+        def rpc_call(*a):
+            subprocess.run(["cast", "rpc", "--rpc-url", rpc, *a], check=True, capture_output=True)
+        rpc_call("evm_mine")                                    # block 1: empty pool
+        rpc_call("evm_mine")                                    # …sealed by the next one
+        rpc_call("anvil_setBalance", _POOL, hex(50))
+        rpc_call("evm_mine")                                    # block 3: 50 wei
+        read = g._balance_reader(tmp_path, runner.run, rpc)
+        loan = g.FlashLoan(_POOL, "native", 50)
+        assert read(loan, 1) == 0
+        assert read(loan, 3) == 50
+        assert isinstance(read(loan, 999), str)
+    finally:
+        node.terminate()
+        node.wait(timeout=10)
+
+
+def test_judging_a_counterfactual():
+    ok = "[PASS] test_x() (gas: 1)"
+
+    def js(status, reason=""):
+        return json.dumps({"s": {"test_results": {"test_x()": {"status": status, "reason": reason}}}})
+
+    assert g.judge_counterfactual(ok, js("Failure", "assertion failed: 0 <= 1"), ["test_x"]).status == "pass"
+    assert g.judge_counterfactual(ok, js("Failure", "no profit"), ["test_x"]).status == "pass"
+    assert g.judge_counterfactual(ok, js("Success"), ["test_x"]).status == "fail"
+    assert g.judge_counterfactual(ok, js("Failure", "EvmError: Revert"), ["test_x"]).status == "fail"
+    assert g.judge_counterfactual(ok, "Compiler run failed", ["test_x"]).status == "unknown"
 
 
 def test_verdict_needs_every_gate():
