@@ -15,6 +15,7 @@ from unittest.mock import patch
 import pytest
 
 import audit_core
+from audit_core import confinement, runner
 from audit_core.runner import (
     ENV_INHERIT_VAR,
     ENV_PASSTHROUGH_VAR,
@@ -37,6 +38,9 @@ from audit_core.runner import (
     tool_skip_reason,
     which,
 )
+
+#: Before the suite's fixture replaces it.
+REAL_SCOPE_PROBE = runner._memory_scope_usable
 
 
 @pytest.fixture(autouse=True)
@@ -338,6 +342,67 @@ def test_child_under_a_ceiling_is_the_preferred_oom_victim(tmp_path: Path):
     result = run(["sh", "-c", "cat /proc/self/oom_score_adj"], cwd=tmp_path,
                  memory_mb=1024)
     assert int(result.stdout.strip()) >= 500
+
+
+@pytest.fixture
+def scopes(monkeypatch):
+    """Give commands real memory cgroups, as outside the test suite."""
+    if not REAL_SCOPE_PROBE():
+        pytest.skip("no systemd user session that can limit memory")
+    monkeypatch.setattr(runner, "_memory_scope_usable", lambda: True)
+    monkeypatch.delenv(MEM_LIMIT_VAR, raising=False)
+
+
+def test_a_scope_limits_memory_in_use_and_not_address_space(tmp_path: Path, scopes):
+    reserve = "import mmap; mmap.mmap(-1, 1 << 30); print('ok')"
+    assert run([sys.executable, "-c", reserve], cwd=tmp_path, memory_mb=128).stdout == "ok\n"
+
+    use = run([sys.executable, "-c", "bytearray(1 << 30)"], cwd=tmp_path, memory_mb=128)
+    assert result_skip_reason(use) == "killed by signal 9 under the 128 MiB memory ceiling"
+
+
+def test_a_child_over_the_limit_takes_the_whole_tool_with_it(tmp_path: Path, scopes):
+    # A forge that outlives its solc reports a build error in the target.
+    script = f"{sys.executable} -c 'bytearray(1 << 30)'; echo survived; exit 1"
+    result = run(["sh", "-c", script], cwd=tmp_path, memory_mb=128)
+    assert "survived" not in result.stdout
+    assert "memory ceiling" in result_skip_reason(result)
+
+
+def test_a_scope_keeps_exit_code_output_and_timeout(tmp_path: Path, scopes):
+    result = run(["sh", "-c", "echo out; exit 3"], cwd=tmp_path)
+    assert (result.returncode, result.stdout) == (3, "out\n")
+    assert result_skip_reason(run(["sleep", "9"], cwd=tmp_path, timeout=1)) == "timed out after 1s"
+
+
+def test_the_tool_does_not_get_the_bus_that_made_its_scope(tmp_path: Path, scopes):
+    # With it, a target could start a process outside the limit and the sandbox.
+    assert "XDG_RUNTIME_DIR" not in run(["env"], cwd=tmp_path).stdout
+
+
+def test_the_default_limit_is_a_share_of_ram_and_can_be_turned_off(monkeypatch):
+    monkeypatch.setattr(runner, "_memory_scope_usable", lambda: True)
+    monkeypatch.setattr(runner.os, "sysconf", lambda name: {"SC_PHYS_PAGES": 1024,
+                                                            "SC_PAGE_SIZE": 1 << 20}[name])
+    monkeypatch.delenv(MEM_LIMIT_VAR, raising=False)
+    assert runner._default_memory_mb() == 768
+    monkeypatch.setenv(MEM_LIMIT_VAR, "0")
+    assert runner._default_memory_mb() is None
+
+
+def test_no_user_session_means_no_scope(monkeypatch):
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    REAL_SCOPE_PROBE.cache_clear()
+    try:
+        assert REAL_SCOPE_PROBE() is False
+    finally:
+        REAL_SCOPE_PROBE.cache_clear()
+
+
+def test_docker_limits_the_container_itself(tmp_path: Path):
+    argv = confinement.docker_argv(["true"], tmp_path, network=False, image="i", env=[],
+                                   memory_mb=512)
+    assert {"--memory=512m", "--memory-swap=512m"} <= set(argv)
 
 
 def test_signal_death_is_reported_as_a_reason(tmp_path: Path):
