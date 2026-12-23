@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -3375,11 +3376,13 @@ def _register_scan_tool(name: str, module: str, doc: str) -> None:
         import importlib
         import inspect
 
+        from audit_core.phase_closure import record_pass_seconds
         from audit_core.phases.p3_automated_triage._sa_merge import (
             annotate_changed_runs,
             scope_beside,
             stamp_coverage_limitation,
         )
+
         mod = importlib.import_module(module)
         r, o = _resolve(repo, output_dir)
         sa_path = o / "p3_automated_triage" / "static-analysis.json"
@@ -3392,9 +3395,11 @@ def _register_scan_tool(name: str, module: str, doc: str) -> None:
         # the next detector to gain the parameter is threaded here and in the
         # CLI's `_make_scan_handler` without a second edit here. (#3723)
         takes_scope = "scope" in inspect.signature(mod.scan_repo).parameters
+        seconds: dict[str, float] = {}
         findings = (
-            mod.scan_repo(r, scope_beside(sa_path)) if takes_scope
+            mod.scan_repo(r, scope_beside(sa_path), seconds=seconds) if takes_scope
             else mod.scan_repo(r))
+        record_pass_seconds(o, seconds)
         data = mod.fold_into_static_analysis(existing, findings)
         # Stamp analysedTargets on this producer's rows so a zero-source pass is
         # recorded as UNDECIDED rather than rendering as a clean run. (#3341)
@@ -4624,6 +4629,33 @@ async def invariant_suite(
     return await _write_and_return(
         p5 / "invariant-suite.json",
         _stamped("invariant_suite", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def attribution(
+    runs: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Which tools and lanes earned their place, over completed audits.
+
+    Traces every rated finding of a completed audit back to the review lanes that
+    recorded it and the scanners that had flagged within 5 lines, and compares each
+    scanner with chance: `lift` near 1 means its hits say nothing about where the
+    findings are. `zeroYield` and `belowChance` are the candidates for leaving the
+    default sweep; `silent` tools never fired and are not candidates.
+
+    `runs` is one or more comma-separated audit-output directories, or folders to
+    search for them.
+    """
+    from audit_core.attribution import run_attribution
+
+    roots = [Path(p.strip()).expanduser().resolve() for p in runs.split(",") if p.strip()]
+    missing = [str(p) for p in roots if not p.is_dir()]
+    if missing or not roots:
+        raise ValueError(f"not a directory: {', '.join(missing) or '(none given)'}")
+    out = Path(output_dir).expanduser().resolve() if output_dir else roots[0]
+    return await _write_and_return(out / "attribution.json", run_attribution(roots), ctx)
 
 
 @mcp.tool()
@@ -9856,7 +9888,9 @@ def _phase_order_gate(name: str, arguments: dict):
     return check_phase_order(name, output_dir)
 
 
-def _record_phase_run(name: str, arguments: dict, result: object = None) -> None:
+def _record_phase_run(
+    name: str, arguments: dict, result: object = None, seconds: float | None = None,
+) -> None:
     """Record a completed tool call in the phase ledger.
 
     Reached only after the tool returned: a call that raises records nothing, so
@@ -9902,7 +9936,7 @@ def _record_phase_run(name: str, arguments: dict, result: object = None) -> None
                 str(u) for u in report.unmet) if report.unmet else ""
     try:
         record_run(output_dir, key, via="mcp", status=status, reason=reason,
-                   undecided=undecided_reason(result))
+                   undecided=undecided_reason(result), seconds=seconds)
     except OSError:
         pass
 
@@ -9968,6 +10002,7 @@ def _install_gated_call_diagnostic() -> None:
         from audit_core.phase_closure import reset_decisions
 
         reset_decisions()
+        started = time.monotonic()
 
         # THIS SESSION'S phase decides, and the registry only decides where to
         # dispatch from. The order used to be the other way round -- present in
@@ -10000,7 +10035,7 @@ def _install_gated_call_diagnostic() -> None:
                 result = await _ALL_TOOLS[name].run(
                     arguments, context=context, convert_result=convert_result,
                 )
-            _record_phase_run(name, arguments, result)
+            _record_phase_run(name, arguments, result, time.monotonic() - started)
             return result
         # Not permitted. A tool absent from `_ALL_TOOLS` entirely is not a
         # gating question at all -- hand it back to the original dispatcher so
@@ -10008,7 +10043,7 @@ def _install_gated_call_diagnostic() -> None:
         if name not in _ALL_TOOLS:
             result = await original(
                 name, arguments, context=context, convert_result=convert_result)
-            _record_phase_run(name, arguments, result)
+            _record_phase_run(name, arguments, result, time.monotonic() - started)
             return result
         selectors = " / ".join(f"set_phase({g!r})" for g in _groups_exposing(name))
         active = sorted(groups) if groups else "all"

@@ -61,3 +61,7 @@ either, because git runs commands named in `.git/config` and audit-core calls gi
 | `formal` | Default. Everything applies |
 | `bounty` | Waives client paperwork (`engagement_terms`, `intake`, `sbom`, `effort_estimate`, `disclosure`) and p10 |
 | `pr-diff` | As `bounty`, also `scope_signoff`. Needs `--base` |
+
+## Measuring the tools
+
+- `attribution` traces the findings that survived p7 back to the tools that produced them, over many runs.

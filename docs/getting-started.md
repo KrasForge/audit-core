@@ -1,8 +1,8 @@
 # Getting started
 
 `audit-core` is an 11-phase smart-contract security pipeline exposed three ways:
-a CLI (`audit-core`, 268 core subcommands), an MCP server
-(`audit-core-mcp`, 269 tools) for driving from an LLM agent, and a ready-made
+a CLI (`audit-core`, 269 core subcommands), an MCP server
+(`audit-core-mcp`, 270 tools) for driving from an LLM agent, and a ready-made
 Claude Code integration. The framework is the tooling and data layer. The
 reasoning layer (you, or an agent) sequences the tools and interprets the
 artifacts, and audit-core itself makes no generative-model calls.
@@ -31,8 +31,8 @@ This installs the two console scripts declared in `pyproject.toml`:
 
 | Script | Entry point | What it is |
 |---|---|---|
-| `audit-core` | `audit_core.cli:main` | The CLI (268 subcommands) |
-| `audit-core-mcp` | `audit_core.mcp_server:main` | The MCP server (269 tools) |
+| `audit-core` | `audit_core.cli:main` | The CLI (269 subcommands) |
+| `audit-core-mcp` | `audit_core.mcp_server:main` | The MCP server (270 tools) |
 
 **Optional extras:**
 

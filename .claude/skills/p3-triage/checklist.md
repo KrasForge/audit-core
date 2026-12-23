@@ -48,7 +48,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `oracle_guard_scan` — Phase 3.1.31: Oracle answer validation (chainlink min/max bounds, L2 sequencer uptime).
 - [ ] `oracle_scan` — Phase 3.1.7: Oracle safety (stale Chainlink answer, spot-price manipulation).
 - [ ] `pause_coverage_scan` **standalone — `scan_all` does not run this** — Phase 3.1.56: Pause coverage.
-- [ ] `pragma_scan` — Phase 3.1.22: Compiler / pragma safety (floating pragma, pre-0.8 pragma).
+- [ ] `pragma_scan` **demoted — not owed; run it only when the question comes up** — Phase 3.1.22: Compiler / pragma safety (floating pragma, pre-0.8 pragma).
 - [ ] `proxy_scan` — Phase 3.1.10: Proxy safety (disable-initializers, arbitrary delegatecall, storage gap).
 - [ ] `randomness_scan` — Phase 3.1.14: Randomness / time dependence (block-derived entropy, block.number clock).
 - [ ] `reentrancy` — Phase 3.1.4 — Read-only and cross-function reentrancy.

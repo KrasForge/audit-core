@@ -379,7 +379,7 @@ contract Vault {
     )
     monkeypatch.setattr(
         "audit_core.phases.p3_automated_triage.scan_all.run_findings",
-        lambda sources: [("scan", [finding])],
+        lambda sources, **_: [("scan", [finding])],
     )
     rv = run_semi_automated_remediation(tmp_path, remediation)
     assert len(rv.reviews) == 1

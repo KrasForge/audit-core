@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from collections.abc import Callable
 from datetime import UTC
 from pathlib import Path
@@ -504,7 +505,9 @@ def _canonical_command(args: argparse.Namespace) -> str:
     return str(getattr(args, "command", "") or "")
 
 
-def _record_phase_run(args: argparse.Namespace, output_dir: Path | None) -> None:
+def _record_phase_run(
+    args: argparse.Namespace, output_dir: Path | None, seconds: float | None = None,
+) -> None:
     """Record the completed command in the phase ledger.
 
     Called only after the handler returns normally: a command that exits
@@ -548,7 +551,7 @@ def _record_phase_run(args: argparse.Namespace, output_dir: Path | None) -> None
         status = "degraded"
     try:
         record_run(output_dir, key, via="cli", status=status,
-                   undecided=undecided)
+                   undecided=undecided, seconds=seconds)
     except OSError:
         pass
 
@@ -4747,7 +4750,20 @@ def _cmd_process_defect_scan(args: argparse.Namespace) -> None:
     )
 
 
+def _cmd_attribution(args: argparse.Namespace) -> None:
+    from audit_core.attribution import run_attribution
+
+    roots = [p.expanduser().resolve() for p in args.runs]
+    for root in roots:
+        if not root.is_dir():
+            sys.exit(f"error: {root} is not a directory")
+    out = args.output_dir.resolve() if args.output_dir else roots[0]
+    _emit(out / "attribution.json", run_attribution(roots),
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_scan_all(args: argparse.Namespace) -> None:
+    from audit_core.phase_closure import record_pass_seconds
     from audit_core.phases.p3_automated_triage._sa_merge import scope_beside
     from audit_core.phases.p3_automated_triage.scan_all import (
         fold_into_static_analysis,
@@ -4766,8 +4782,10 @@ def _cmd_scan_all(args: argparse.Namespace) -> None:
     # detectors used to be handed the whole `contracts/` tree, so they scanned
     # the contracts scope.json excludes and `_emit`'s post-filter -- the last
     # line of defence -- could not see them either. (#3723)
+    seconds: dict[str, float] = {}
     _emit(sa_path, fold_into_static_analysis(
-        existing, scan_repo(repo, scope_beside(sa_path)), repo))
+        existing, scan_repo(repo, scope_beside(sa_path), seconds=seconds), repo))
+    record_pass_seconds(output_dir, seconds)
 
 
 def _cmd_detector_benchmark(args: argparse.Namespace) -> None:
@@ -11507,6 +11525,23 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_bb.set_defaults(func=_cmd_bugbench)
 
+    # ── attribution (AUDIT-208) ──────────────────────────────────────
+    p_at = sub.add_parser(
+        "attribution",
+        help="Trace the findings of completed audits back to the tools and lanes "
+             "that pointed at them, against a chance baseline. Writes attribution.json",
+    )
+    p_at.add_argument(
+        "runs", type=Path, nargs="+",
+        help="Audit output directories, or folders to search for them",
+    )
+    p_at.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
+    p_at.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Where to write attribution.json (default: the first directory given)",
+    )
+    p_at.set_defaults(func=_cmd_attribution)
+
     # ── 5 two-instance-harness (cross-chain world model, #1977) ───────
     p_2ih = sub.add_parser(
         "two-instance-harness",
@@ -13649,12 +13684,13 @@ def main() -> None:
     # One command per process here, but the reset keeps the recorder honest when
     # `main()` is driven in-process (tests, `run_pipeline`). (#3697)
     reset_decisions()
+    started = time.monotonic()
     try:
         args.func(args)
     except MissingPrerequisiteArtifactError as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(2)
-    _record_phase_run(args, gate_output)
+    _record_phase_run(args, gate_output, time.monotonic() - started)
 
 
 if __name__ == "__main__":

@@ -35,8 +35,8 @@ the complete tool and artifact set, the subagent team and the gotchas:
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes no generative-model calls. The agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: 269 MCP tools
-and 268 core CLI subcommands, plus those of the 12 non-EVM packs in `audit-packs`, including 74
+sequences the tools and interprets the artifacts. The surface is large: 270 MCP tools
+and 269 core CLI subcommands, plus those of the 12 non-EVM packs in `audit-packs`, including 74
 source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
 
 ## Reading conventions
@@ -287,7 +287,7 @@ FP-classify into a risk-ordered manual-review queue.
 | `coverage_analysis` | Test-coverage gaps over the in-scope surface, writes `coverage-analysis.json` |
 | `triage_workflow` | Dedup, cluster, FP-classify, writes `triage.json` (+ `triage-summary.md`) |
 | Individual scanners | `oracle_scan`, `access_scan`, `arithmetic_scan`, `proxy_scan`, `mev_scan`, `bridge_scan`, `governance_scan`, …: opt in via `set_phase("p3-scan:<domain>")` for a targeted re-run |
-| Standalone (not in `scan_all`) | `code_hygiene_scan`, `conservation_scan`, `effect_scan`, `interval_scan`, `pause_coverage_scan`, `process_defect_scan`, `spec_conformance_scan`, `taint_scan`, `vyper_scan`: opt-in passes kept out of the curated aggregate so it stays zero-FP. A `scan_all` run does **not** account for them — each stays open in `phase_status` until it is run or waived (`phase_surface.SCAN_ALL_STANDALONE` is the derived source of truth) |
+| Standalone (not in `scan_all`) | `code_hygiene_scan`, `conservation_scan`, `effect_scan`, `interval_scan`, `pause_coverage_scan`, `pragma_scan`, `process_defect_scan`, `spec_conformance_scan`, `taint_scan`, `vyper_scan`: opt-in passes kept out of the curated aggregate so it stays zero-FP. A `scan_all` run does **not** account for them — each stays open in `phase_status` until it is run or waived (`phase_surface.SCAN_ALL_STANDALONE` is the derived source of truth) |
 | `solql_query` | SolQL-lite declarative detectors over the AST fact schema, each finding carrying the facts its rule fired on, writes `solql.json` and folds into `static-analysis.json` |
 | `negative_space` | The missing-mechanism family by negation-as-failure, writes `negative-space.json` and folds into `static-analysis.json`. Advisory, so it is a standalone pass rather than part of the curated `scan_all` sweep |
 

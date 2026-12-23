@@ -310,7 +310,9 @@ def render_checklist(spec: SkillSpec, grouped: dict) -> str:
     L.append("")
     L += _header_note(spec, grouped)
 
-    standalone = set(_standalone_passes())
+    from audit_core.phase_surface import SCAN_ALL_DEMOTED
+
+    standalone, demoted = set(_standalone_passes()), set(SCAN_ALL_DEMOTED)
     L.append(f"## MCP tools ({len(mcp_tools)})")
     L.append("")
     if mcp_tools:
@@ -319,8 +321,10 @@ def render_checklist(spec: SkillSpec, grouped: dict) -> str:
             # covered by `scan_all`. It is not, in either direction: the
             # aggregate never runs it and (since the phase surface stopped
             # deriving `SATISFIED_BY` from group membership) never closes it.
-            mark = " **standalone — `scan_all` does not run this**" if (
-                name in standalone) else ""
+            mark = (
+                " **standalone — `scan_all` does not run this**" if name in standalone
+                else " **demoted — not owed; run it only when the question comes up**"
+                if name in demoted else "")
             L.append(f"- [ ] `{name}`{mark} — {desc}" if desc
                      else f"- [ ] `{name}`{mark}")
     else:

@@ -48,7 +48,7 @@ REQUIRED: frozenset[str] = frozenset({
     "validation-scan", "storage-scan", "emergency-scan", "governance-scan",
     "nft-scan", "ethvalue-scan", "balance-scan", "restaking-scan",
     "async-vault-scan", "rounding-scan", "account-compat-scan",
-    "slippage-scan", "vrf-scan", "pragma-scan", "storage-copy-scan",
+    "slippage-scan", "vrf-scan", "storage-copy-scan",
 })
 
 # Passes intentionally left UNEXERCISED: their only trigger is a contrived
@@ -169,7 +169,8 @@ contract Bad {
 }
 """
     detectors = {
-        f.detector for _tool, findings in run_findings([("Bad.sol", unsafe)]) for f in findings
+        f.detector for _tool, findings in run_findings(
+            [("Bad.sol", unsafe)], include_demoted=True) for f in findings
     }
     # one representative from several independent passes
     for expected in (

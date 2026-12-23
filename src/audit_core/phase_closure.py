@@ -530,6 +530,7 @@ def record_run(
     status: str = "ran",
     reason: str = "",
     undecided: str = "",
+    seconds: float | None = None,
 ) -> None:
     """Record that *tool* is accounted for. No-op for an ungated core utility.
 
@@ -556,6 +557,8 @@ def record_run(
             "phase": TOOL_PHASE[key], "status": status, "at": _now()}
         if via:
             entry["via"] = via
+        if seconds is not None:
+            entry["seconds"] = round(seconds, 3)
         # Only on a non-clean status: a reason beside "ran" is noise. (#3617)
         if reason and status != "ran":
             entry["reason"] = str(reason)
@@ -571,6 +574,25 @@ def record_run(
             entry["decided"] = False
             entry["undecidedReason"] = str(undecided)
         data["runs"][key] = entry
+        _save(output_dir, data)
+
+
+def record_pass_seconds(output_dir: Path, seconds: dict[str, float]) -> None:
+    """Record what each detector inside an aggregate cost. (AUDIT-208)
+
+    In the ledger and not in ``static-analysis.json``: that artefact is the same
+    bytes for the same target, and a runtime never is.
+    """
+    from audit_core.filelock import artifact_lock
+
+    if not gate_enabled() or not seconds:
+        return
+    with artifact_lock(ledger_path(output_dir)):
+        data = load_ledger(output_dir)
+        held = data.get("passSeconds")
+        data["passSeconds"] = {
+            **(held if isinstance(held, dict) else {}),
+            **{k: round(v, 3) for k, v in sorted(seconds.items())}}
         _save(output_dir, data)
 
 
@@ -788,11 +810,16 @@ def engagement_mode(output_dir: Path) -> dict:
 
 
 def automatic_na(output_dir: Path, data: dict) -> dict[str, str]:
-    """``{tool: reason}`` the mode or an artifact settles as N/A."""
+    """``{tool: reason}`` the mode, a demotion or an artifact settles as N/A."""
     entry = data.get("mode")
     mode = get_mode(entry.get("name") if isinstance(entry, dict) else None)
-    out = {t: r for t, r in auto_na(audit_root(Path(output_dir))).items()
-           if t in TOOL_PHASE}
+    # Lazy, as in :func:`run_owned`.
+    from audit_core.phases.p3_automated_triage.scan_all import DEMOTED
+
+    out = {t.replace("-", "_"): f"demoted from the default sweep ({why})"
+           for t, why in DEMOTED.items()}
+    out.update({t: r for t, r in auto_na(audit_root(Path(output_dir))).items()
+                if t in TOOL_PHASE})
     out.update({t: f"{mode.name} mode: {mode.reason}"
                 for t, p in TOOL_PHASE.items() if mode.waives(t, p)})
     return out

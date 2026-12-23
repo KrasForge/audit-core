@@ -659,7 +659,7 @@ reported `unknown` in the p1 slot map rather than raised as a finding.
 
 ## Compiler & pragma
 
-**`pragma_scan`**: tag `compiler-safety`. Solidity build configuration.
+**`pragma_scan`**: *standalone* (its hits never survived triage), tag `compiler-safety`. Solidity build configuration.
 `floating-pragma` (L/H), `outdated-pragma` (M/H).
 Flags a floating pragma (compiles under an unintended compiler) and a pre-0.8 pragma
 (no built-in overflow checks).
@@ -775,7 +775,7 @@ vulnerabilities).
   `audit-output/p3_automated_triage/static-analysis.json` and prints the run.
 - **One detector, MCP:** `mcp__audit-core__<name>_scan` (e.g. `oracle_scan`).
 - **All curated at once:** `audit-core scan-all <repo>` / `mcp__audit-core__scan_all`,
-  the 64 curated modules (65 passes) as the zero-false-positive sweep
+  the 63 curated modules (64 passes) as the zero-false-positive sweep
   (`tests/test_evm_precision.py`). The **6 standalone** passes are *not* included;
   run them explicitly: `audit-core vyper-scan <repo>`,
   `audit-core code-hygiene-scan <repo>`, `audit-core process-defect-scan <repo>`,
