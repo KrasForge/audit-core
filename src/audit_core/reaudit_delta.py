@@ -22,6 +22,7 @@ unit-testable and free of pipeline wiring. ``run_reaudit_delta`` assembles the
 
 from __future__ import annotations
 
+import json
 import re
 from collections import defaultdict, deque
 from dataclasses import asdict
@@ -379,6 +380,87 @@ def classify_change(
     )
 
 
+# ── what the change does ────────────────────────────────────────────────────
+
+
+def flow_delta(before: list[tuple[str, str]], after: list[tuple[str, str]]) -> dict:
+    """The attacker-chosen values that reach state in one version of the source only.
+
+    Both versions are read in full. A function can write state that another file
+    declares, so a per-file cache of the unchanged files could give a wrong answer.
+    """
+    from audit_core.phases.p3_automated_triage.taint_datalog import flows_in_source
+
+    old, new = flows_in_source(before), flows_in_source(after)
+    return {
+        "newFlows": [{"variable": v, "path": new[v]} for v in sorted(new.keys() - old.keys())],
+        "removedFlows": sorted(old.keys() - new.keys()),
+        "unchangedFlows": len(old.keys() & new.keys()),
+    }
+
+
+def _held_and_broken(results: dict) -> tuple[set[str], set[str]]:
+    def names(rows: object) -> set[str]:
+        return {str(r["property"]) for r in (rows if isinstance(rows, list) else [])
+                if isinstance(r, dict) and r.get("property")}
+
+    runs = [r for r in results.get("testRuns") or [] if isinstance(r, dict)]
+    broken = names(results.get("violations")) | names(
+        [r for r in runs if r.get("result") == "fail"])
+    held = names(results.get("provenProperties")) | names(
+        [r for r in runs if r.get("result") == "pass"])
+    return held - broken, broken
+
+
+def invariant_delta(before: dict, after: dict) -> dict:
+    """The properties that held at the baseline, and what became of them.
+
+    Takes two ``test-results.json``. A property that was not tested again is listed,
+    because its absence says nothing about the new version.
+    """
+    held, _ = _held_and_broken(before)
+    still, broken = _held_and_broken(after)
+    return {
+        "broken": sorted(held & broken),
+        "notRechecked": sorted(held - broken - still),
+        "stillHold": len(held & still),
+    }
+
+
+def behaviour_delta(
+    repo: Path, since: str | None, baseline: Path, output_dir: Path,
+    sources: dict[str, str] | None,
+) -> dict:
+    """``flows`` and ``invariants`` for ``reaudit-delta.json``: what the change does.
+
+    One helper for the CLI and the MCP tool. A half that has no input gives its reason.
+    """
+    from audit_core.gitdiff import UnresolvableRef, sources_at
+
+    def results(root: Path) -> dict | None:
+        try:
+            data = json.loads(
+                (root / "p5_dynamic_analysis" / "test-results.json").read_text(errors="replace"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    flows: dict = {"skippedReason": "no --since commit to compare with"}
+    if since and sources is not None:
+        try:
+            flows = flow_delta(sources_at(repo, since), list(sources.items()))
+        except UnresolvableRef as exc:
+            flows = {"skippedReason": str(exc)}
+    before, after = results(baseline), results(output_dir)
+    if before is None or after is None:
+        invariants: dict = {"skippedReason": (
+            "needs p5_dynamic_analysis/test-results.json in the "
+            + ("baseline audit directory" if before is None else "current audit directory"))}
+    else:
+        invariants = invariant_delta(before, after)
+    return {"flows": flows, "invariants": invariants}
+
+
 # ── orchestrator ─────────────────────────────────────────────────────────────
 
 
@@ -473,9 +555,6 @@ def reaudit_jev_inputs(
     Empty without ``TYPESAFE_API_KEY``: no diff is read and the call is the
     one it was before the model existed. (#3890, #3895)
     """
-    import json
-    from pathlib import Path
-
     from audit_core import jev
 
     if not jev.enabled():

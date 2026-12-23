@@ -1766,7 +1766,12 @@ def _load_findings(path: Path) -> list[dict]:
 def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
     from audit_core.gitdiff import UnresolvableRef, changed_files
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.reaudit_delta import reaudit_jev_inputs, run_reaudit_delta, scope_in_scope
+    from audit_core.reaudit_delta import (
+        behaviour_delta,
+        reaudit_jev_inputs,
+        run_reaudit_delta,
+        scope_in_scope,
+    )
     from audit_core.reaudit_trigger import attach_trigger
 
     repo = args.repo.resolve()
@@ -1809,6 +1814,8 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
             _read_json_or_none(output_dir / "p0_scoping" / "scope.json")),
         **reaudit_jev_inputs(repo, output_dir, since, getattr(args, "until", None), changed),
     )
+    artefact.update(behaviour_delta(
+        repo, since, Path(args.baseline).resolve(), output_dir, sources))
     attach_trigger(artefact, repo, since, getattr(args, "until", None), all_changed)
 
     out_path = output_dir / "p10_monitoring" / "reaudit-delta.json"

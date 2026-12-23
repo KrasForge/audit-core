@@ -406,7 +406,7 @@ run hygiene. These are where a run usually starts and ends.
 | `manifest` | none | (Re)generate the reproducible `run-manifest.json` (`--repo` for commit/branch/submodule capture, `--json`) |
 | `fork-delta` | `fd` | "The bug lives in the diff": detect the canonical upstream, diff, rank changed hunks, writes `p1_fingerprinting/fork-delta.json`. MCP: `fork_delta` |
 | `review-diff` | none | PR-native diff review over changed Solidity + reverse-import closure, hunk-anchored findings (`<base>` required, `<head>` optional; `--no-dependents`, `--severity-min`, `--comments`, `--json`). MCP: `review_diff` |
-| `reaudit-delta` | `rd` | Diff-aware re-audit: bucket findings vs a baseline as new/changed/still-open/newly-fixed, writes `reaudit-delta.json` (`--baseline` required, `--since`/`--until`). MCP: `reaudit_delta` |
+| `reaudit-delta` | `rd` | Diff-aware re-audit: bucket findings vs a baseline as new/changed/still-open/newly-fixed, list new attacker flows and invariants that broke, writes `reaudit-delta.json` (`--baseline` required, `--since`/`--until`). MCP: `reaudit_delta` |
 | `sarif` | none | Export findings as SARIF 2.1.0, writes `<output>/findings.sarif` (`--baseline` for new-only). MCP: `export_sarif` |
 | `pack-bridge` | `pb` | Turn a non-EVM pack's `findings.json` into p4 findings and p6 candidates (`<pack>` + `--program`). MCP: `pack_bridge` |
 | `detector-benchmark` | none | Precision / recall of every source-level detector over the labeled corpus, writes `detector-benchmark.json` (meta/QA; takes only `--output-dir`) |

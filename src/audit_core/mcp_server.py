@@ -8125,13 +8125,21 @@ async def reaudit_delta(
 
     ``baseline`` is a findings/report JSON file or a directory; ``current``
     defaults to the output dir. When ``since`` is given, the changed ``.sol``
-    files (and their caller closure) record what the incremental run covered.
+    files (and their caller closure) record what the incremental run covered, and
+    ``flows`` lists attacker-chosen values that newly reach state. With an earlier
+    audit directory as ``baseline``, ``invariants`` lists the properties that held
+    then and fail now.
     ``trigger.commands`` is what to run next: nothing, a `/review-diff` and
     `/audit --mode pr-diff` over pinned commits, or a full `/audit`.
     """
     from audit_core.gitdiff import UnresolvableRef, changed_files
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.reaudit_delta import reaudit_jev_inputs, run_reaudit_delta, scope_in_scope
+    from audit_core.reaudit_delta import (
+        behaviour_delta,
+        reaudit_jev_inputs,
+        run_reaudit_delta,
+        scope_in_scope,
+    )
     from audit_core.reaudit_trigger import attach_trigger
 
     r, o = _resolve(repo, output_dir)
@@ -8161,6 +8169,7 @@ async def reaudit_delta(
         in_scope=scope_in_scope(_load_json_file(o / "p0_scoping" / "scope.json")),
         **reaudit_jev_inputs(r, o, since, until, changed),
     )
+    artefact.update(behaviour_delta(r, since, Path(baseline).resolve(), o, sources))
     attach_trigger(artefact, r, since, until, all_changed)
     out_path = o / "p10_monitoring" / "reaudit-delta.json"
     return await _write_and_return(out_path, artefact, ctx)
