@@ -23,6 +23,7 @@ CLI = {
     "apply_invariant_expressions": "invariant-expressions-apply",
     "apply_finding_proposals": "finding-proposals-apply",
     "apply_untested_invariant_expressions": "untested-invariant-expressions-apply",
+    "apply_invariant_repairs": "invariant-repairs-apply",
     "apply_author_field_proposals": "author-fields-apply",
     "apply_refutations": "refutations-apply",
     "apply_severity_decisions": "severity-decisions-apply",

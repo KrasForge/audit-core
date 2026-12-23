@@ -6715,6 +6715,41 @@ def _cmd_untested_invariant_expressions_apply(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_invariant_repairs_prepare(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.invariant_repairs import (
+        TASKS_FILE,
+        prepare_invariant_repairs,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import public_members
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    suite = _load_json(None, p5_dir / "invariant-suite.json", None, "invariant-suite.json")
+    result = prepare_invariant_repairs(
+        p5_dir, public_members=public_members(repo, str(suite.get("targetType") or "")))
+    _emit(p5_dir / TASKS_FILE, result, markdown=getattr(args, "markdown", False))
+
+
+def _cmd_invariant_repairs_apply(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.invariant_repairs import (
+        APPLY_FILE,
+        apply_invariant_repairs,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
+    )
+    require_apply_input("apply_invariant_repairs", output_dir)
+    proposals = _load_required_json(args.proposals, "invariant repairs")
+    result = apply_invariant_repairs(output_dir, proposals or [])
+    _emit(output_dir / "p5_dynamic_analysis" / APPLY_FILE, result,
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_severity_decisions_prepare(args: argparse.Namespace) -> None:
     from audit_core.phases.p7_severity_triage.severity_proposals import (
         prepare_severity_decision_tasks,
@@ -11382,6 +11417,32 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_is.set_defaults(func=_cmd_invariant_suite)
+
+    # ── 5B invariant repairs (prepare/apply handshake, AUDIT-211) ──────────
+    p_irp = sub.add_parser(
+        "invariant-repairs-prepare",
+        help="Phase 5B: one task per invariant solc rejected that still has a "
+             "repair left (two at most). Writes invariant-repair-tasks.json "
+             "(no LLM call)")
+    p_irp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_irp.add_argument("--markdown", dest="markdown_local", action="store_true")
+    p_irp.add_argument("--output-dir", type=Path, default=None,
+                       help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
+    p_irp.set_defaults(func=_cmd_invariant_repairs_prepare)
+
+    p_ira = sub.add_parser(
+        "invariant-repairs-apply",
+        help="Phase 5B: write corrected invariant expressions back to the "
+             "Phase 2 or Phase 4 record they came from. Run invariant-suite "
+             "afterwards to compile them")
+    p_ira.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ira.add_argument("--proposals", type=Path, required=True,
+                       help="JSON file of corrections (list of {invariantId, "
+                            "expression, notes})")
+    p_ira.add_argument("--markdown", dest="markdown_local", action="store_true")
+    p_ira.add_argument("--output-dir", type=Path, default=None,
+                       help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
+    p_ira.set_defaults(func=_cmd_invariant_repairs_apply)
 
     # ── 5.11 reference-differential (independent-impl cross-check, #3371) ──
     p_rd = sub.add_parser(

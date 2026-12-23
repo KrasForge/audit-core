@@ -49,6 +49,8 @@ APPLY_PREREQUISITES: dict[str, Prerequisite] = {
         "p4_manual_review",
         ("untested-invariants.json", "untested-invariant-expression-tasks.json"),
         "untested-invariant-expressions-prepare"),
+    "apply_invariant_repairs": Prerequisite(
+        "p5_dynamic_analysis", ("invariant-suite.json",), "invariant-suite"),
     "apply_author_field_proposals": Prerequisite(
         "p6_exploit_development", ("validated-findings.json",), "validated-findings"),
     "apply_refutations": Prerequisite(

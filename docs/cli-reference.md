@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 269 subcommands (269 core), plus
+The complete `audit-core` command surface: 271 subcommands (271 core), plus
 those of `audit-packs` when it is installed. This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -70,7 +70,7 @@ parallel skins over the same phase modules. A result is identical whichever way
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is 270 tools; the extra CLI subcommands are the ecosystem-pack commands, which
+is 272 tools; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -268,6 +268,8 @@ counterexamples. See [phases › p5](phases.md).
 | `interface-contracts` | `ifc` | Pair every recorded assumption with the callee guarantee that would make it hold, discharge the internal ones and surface the rest as residual trust assumptions, writes `interface-contracts.json` |
 | `bridge-contracts` | `brc` | Frame the cross-chain bridge interface as an assume-guarantee pair and report each destination assumption the source never guarantees, writes `bridge-interface-contracts.json` |
 | `invariant-suite` | none | Compile the consolidated invariants into fuzz (foundry/echidna) + formal (halmos) harnesses, writes `invariant-suite.json` |
+| `invariant-repairs-prepare` | none | For each invariant that did not compile, write the `solc` error for the agent to correct (at most 2 attempts). MCP: `prepare_invariant_repairs` |
+| `invariant-repairs-apply` | none | Take the corrected expressions (`--proposals`) and compile again. MCP: `apply_invariant_repairs` |
 | `concolic-seeds` | `concolic` | Solve for inputs crossing the branches the fuzzer never reached (`--coverage-history`), writes `concolic-seeds.json` |
 | `halmos-check` | none | Generate + run Halmos symbolic property tests |
 | `certora-prep` | none | Scaffold + run Certora CVL prover verification |

@@ -4632,6 +4632,66 @@ async def invariant_suite(
 
 
 @mcp.tool()
+async def prepare_invariant_repairs(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5B — prepare repair tasks for the invariants solc rejected (prepare step).
+
+    invariant_suite leaves out every expression that does not compile. This emits
+    one task per left-out property that still has a repair, with the expression,
+    solc's error, what was already tried and the target's public members. Each
+    property gets two repairs before it is dropped. The framework makes NO LLM
+    call: **you correct the Solidity** and call `apply_invariant_repairs`. Writes
+    invariant-repair-tasks.json. Reads invariant-suite.json.
+    """
+    from audit_core.phases.p5_dynamic_analysis.invariant_repairs import (
+        TASKS_FILE,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_repairs import (
+        prepare_invariant_repairs as _prepare,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import public_members
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    suite = _upstream(o, "p5_dynamic_analysis", "invariant-suite.json")
+    result = _prepare(
+        p5, public_members=public_members(r, str(suite.get("targetType") or "")))
+    return await _write_and_return(p5 / TASKS_FILE, result, ctx)
+
+
+@mcp.tool()
+async def apply_invariant_repairs(
+    repo: str,
+    proposals: list,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5B — write your corrected invariant expressions back (apply step).
+
+    *proposals* is a list of `{"invariantId": "INV-004", "expression": "..."}`.
+    Each correction replaces the expression in the invariants.json or
+    untested-invariants.json record it came from. Run invariant_suite afterwards
+    to compile it. An empty expression with `notes` drops the property with your
+    reason. A correction equal to one solc already rejected is refused and does
+    not use up a repair.
+    """
+    from audit_core.phases.p5_dynamic_analysis.invariant_repairs import (
+        APPLY_FILE,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_repairs import (
+        apply_invariant_repairs as _apply,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    require_apply_input("apply_invariant_repairs", o)
+    result = _apply(o, proposals)
+    return await _write_and_return(o / "p5_dynamic_analysis" / APPLY_FILE, result, ctx)
+
+
+@mcp.tool()
 async def attribution(
     runs: str,
     output_dir: str | None = None,

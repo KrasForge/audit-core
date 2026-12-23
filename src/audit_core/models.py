@@ -3217,6 +3217,14 @@ class InvariantSuite(_Artefact):
     #: routine: the properties were sound and a hardcoded forge-std import was
     #: the only thing wrong. (#3348)
     lostProperties: int = 0
+    #: One row per property solc rejected: ``{id, state, attempts, expression,
+    #: error, …}``. ``state: repairable`` is what ``prepare_invariant_repairs``
+    #: asks about; the other states are final. (AUDIT-211)
+    repairs: list[dict] = field(default_factory=list)
+    #: The survival gate: ``{status, floor, attempted, survived, survivalRate,
+    #: repairsOpen, dropped, maxAttempts}``. ``not-run`` when there was no forge
+    #: or no Foundry project, so nothing was compiled. (AUDIT-211)
+    compileGate: dict = field(default_factory=dict)
     #: Where a non-compiling harness was preserved. "Lost" used to mean
     #: unlinked: 19 encoded properties were written nowhere before deletion, so
     #: they could not be repaired or even read. Taking the harness out of the
@@ -4343,6 +4351,11 @@ class DynamicAnalysisResults(_Artefact):
     #: artefact where it was true. A list keyed by tool cannot be mistaken for
     #: the caller's own. (#3597, #3562)
     undecidedLanes: list[dict] = field(default_factory=list)
+    #: The handler revert-rate gate: ``{status, floor, handlers[], lowCoverage,
+    #: vacuousCampaigns, reason}``. A handler with under 5% non-reverting calls
+    #: carries ``flag: LOW_COVERAGE_HANDLER``; ``status: fail`` means a whole
+    #: campaign was, so its passes were made ``inconclusive``. (AUDIT-211)
+    handlerCoverage: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         d = _Artefact.to_dict(self)

@@ -18,6 +18,8 @@
   "buildVerified": false,
   "buildError": "",
   "lostProperties": 0,
+  "repairs": [],
+  "compileGate": {},
   "notes": "",
   "dischargeGate": {},
   "quarantinePath": "",

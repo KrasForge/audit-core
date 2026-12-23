@@ -135,6 +135,8 @@ def test_all_tools_registered() -> None:
         # 4C: the invariant-expression author cycle p4 never had (#3705)
         "prepare_untested_invariant_expressions",
         "apply_untested_invariant_expressions",
+        "prepare_invariant_repairs",
+        "apply_invariant_repairs",
         "message_catalog", "cross_instance_invariants",
         "review_planning",
         "checklist",
