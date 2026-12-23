@@ -9,6 +9,7 @@ what it does not cover.
 | An `apply` step without its input fails | `prerequisites.py` |
 | Secrets are removed before a file is written | `artifact_io.py`, `artifact_redaction.py` |
 | The target's code runs confined | `confinement.py`, `runner.py` |
+| An invariant is executable or it is reported as dropped | `invariant_repairs.py`, `handler_coverage.py` in p5 |
 
 ## A finding needs a proof
 
@@ -51,6 +52,14 @@ cannot be read, or when a source comment asks for it (`@custom:halmos --ffi`).
 
 A build cannot write to the target's `.git`
 either, because git runs commands named in `.git/config` and audit-core calls git outside the sandbox.
+
+## Invariants compile, and handlers do something
+
+When an invariant does not compile, `prepare_invariant_repairs` gives the agent the `solc` error and
+`apply_invariant_repairs` takes the correction, at most twice. What still fails is listed in `invariant-suite.json`
+under `compileGate`. A handler with fewer than 5% successful calls is flagged `LOW_COVERAGE_HANDLER` in
+`test-results.json`: its invariants passed because nothing happened. Only Foundry reports these counts; Echidna and
+Medusa results do not carry them.
 
 ## Engagement modes
 

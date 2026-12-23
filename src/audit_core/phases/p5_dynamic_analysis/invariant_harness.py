@@ -44,6 +44,8 @@ _ACTORS = ("0xA11CE", "0xB0B", "0xCAFE")
 # first because "unstake" contains "stake" (an inflow keyword). (#1142)
 _GHOST_DEPOSITS = "ghost_sumDeposits"
 _GHOST_WITHDRAWALS = "ghost_sumWithdrawals"
+_GHOST_CALLED = "ghost_called"
+_GHOST_REVERTED = "ghost_reverted"
 _INFLOW_RE = re.compile(r"deposit|mint|stake|supply", re.IGNORECASE)
 _OUTFLOW_RE = re.compile(r"withdraw|redeem|unstake|burn", re.IGNORECASE)
 # Half of that quartet is denominated in *shares*, not assets: ERC-4626
@@ -242,7 +244,7 @@ def _ghost_update(ep: EntryPoint, *, converter: str = "") -> tuple[list[str], st
             [
                 f"uint256 {_GHOST_LOCAL};",
                 f"try target.{converter}({amount}) returns (uint256 _a) "
-                f"{{ {_GHOST_LOCAL} = _a; }} catch {{ return; }}",
+                f"{{ {_GHOST_LOCAL} = _a; }} catch {{ {_GHOST_REVERTED}[msg.sig]++; return; }}",
             ],
             f"{ghost} += {_GHOST_LOCAL};",
         )
@@ -463,6 +465,9 @@ def _handler_function(
     # placed after it would consume the prank and leave the driven call
     # unpranked. (#2338)
     ghost_pre, ghost = _ghost_update(ep, converter=converter)
+    # Counted before the probe: a probe that reverts returns early, and that is
+    # a call which reached nothing. (AUDIT-211)
+    body.append(f"{_GHOST_CALLED}[msg.sig]++;")
     body += ghost_pre
     body.append("vm.prank(actor);")
     # Wrap the call in try/catch: under a `fail_on_revert = true` invariant
@@ -482,7 +487,7 @@ def _handler_function(
         value_call = "{value: pValue}"
     body.append(
         f"try target.{ep.name}{value_call}({', '.join(args)}) "
-        f"{{{success}}} catch {{}}")
+        f"{{{success}}} catch {{ {_GHOST_REVERTED}[msg.sig]++; }}")
 
     lines = [f"    function h_{hname}({', '.join(sig)}) public {{"]
     lines += [f"        {b}" for b in body]
@@ -582,6 +587,23 @@ def _type_imports(source_text: str, target_contract: str) -> list[str]:
     return names
 
 
+def report_coverage_function(contract: str, functions: list[str]) -> list[str]:
+    """``reportCoverage()``: log every function's counters for ``handler_coverage``.
+
+    Called from the suite's ``afterInvariant``, which is the one point where
+    forge still holds the state a run reached. (AUDIT-211)
+    """
+    lines = ["    function reportCoverage() external {"]
+    for name in functions:
+        for what, ghost in (("calls", _GHOST_CALLED), ("reverts", _GHOST_REVERTED)):
+            lines += [
+                "        emit log_named_uint(",
+                f'            "audit-core:{what}:{contract}.{name}",',
+                f"            {ghost}[this.{name}.selector]);",
+            ]
+    return [*lines, "    }"]
+
+
 def generate_handler(
     target_contract: str, import_path: str, entry_points: list[EntryPoint],
     source_text: str = "",
@@ -647,6 +669,12 @@ def generate_handler(
         f"    uint256 public {_GHOST_DEPOSITS};",
         f"    uint256 public {_GHOST_WITHDRAWALS};",
         "",
+        "    // Calls driven and calls the target reverted, per handler function.",
+        "    // The catch below hides a revert from forge, so without these a",
+        "    // campaign that never got past a precondition reads as a clean pass.",
+        f"    mapping(bytes4 => uint256) public {_GHOST_CALLED};",
+        f"    mapping(bytes4 => uint256) public {_GHOST_REVERTED};",
+        "",
         # Solidity <0.7 requires explicit constructor visibility; omitting it is
         # a hard SyntaxError, not a warning, so the generated handler could never
         # compile on a pre-0.7 target. (#3278)
@@ -677,6 +705,9 @@ def generate_handler(
     for acc in accessors:
         lines.append("")
         lines.append(acc)
+    if handler_names:
+        lines += ["", *report_coverage_function(
+            "Handler", [f"h_{n}" for n in handler_names])]
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -1281,6 +1312,14 @@ def generate_invariants(
         ),
     )
     lines.append("    }")
+    if handlers:
+        lines += [
+            "",
+            "    /// @dev forge calls this after each run; test-results reads the log.",
+            "    function afterInvariant() public {",
+            "        handler.reportCoverage();",
+            "    }",
+        ]
 
     seen: set[str] = set()
     for inv in invariants:
@@ -1533,7 +1572,8 @@ def run_invariants(
         result["skippedReason"] = "forge not found on PATH"
         return result
 
-    proc = run(["forge", "test", "--match-path", audit_core_test_rel(repo, "*")],
+    # `-vv` prints the logs, which is where the handler counters are.
+    proc = run(["forge", "test", "-vv", "--match-path", audit_core_test_rel(repo, "*")],
                cwd=repo, timeout=timeout)
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
     failures = parse_invariant_failures(text)
@@ -1562,6 +1602,8 @@ def run_invariants(
             "unverified, not a clean result")
         return result
     result["ran"] = True
+    result["handlerLog"] = "\n".join(
+        line for line in text.splitlines() if "audit-core:" in line)
     violations = _to_violations(failures)
     # `ok` keys on REAL violations: a suite whose only failures are unencoded
     # stubs has not broken any property, so it must not be reported as a failed

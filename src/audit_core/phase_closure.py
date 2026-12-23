@@ -277,6 +277,23 @@ def _classify_rows(rows: list[dict], default: str) -> str:
     return ERRORED
 
 
+def _coverage_gate_status(output_dir: Path, default: str) -> str:
+    """:data:`ERRORED` when the handler revert-rate gate failed. (AUDIT-211)
+
+    A campaign whose calls all reverted exits 0 and reports no violation, so
+    without this phase 5 closes on it. Errored keeps the phase open until the
+    campaign is fixed or the gap is waived with a reason.
+    """
+    path = Path(output_dir) / "p5_dynamic_analysis" / "test-results.json"
+    try:
+        body = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return default
+    gate = body.get("handlerCoverage") if isinstance(body, dict) else None
+    failed = isinstance(gate, dict) and gate.get("status") == "fail"
+    return ERRORED if failed else default
+
+
 def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
     """The ledger status for a completed *tool*, read from what it wrote.
 
@@ -295,6 +312,8 @@ def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
     the MCP one sees a digest rather than the artefact. (#3311)
     """
     key = canonical_tool(tool)
+    if key == "test_results":
+        return _coverage_gate_status(output_dir, default)
     scoped = RUN_SCOPED.get(key or "")
     owned = run_owned(key or "")
     relative = (

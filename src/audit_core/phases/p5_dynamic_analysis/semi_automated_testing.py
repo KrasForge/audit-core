@@ -38,6 +38,7 @@ from audit_core.phases.p4_manual_review.automated_review_prep import (
 )
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     abi_entries_from_source,
+    report_coverage_function,
 )
 from audit_core.runner import (
     CRYTIC_COMPILE,
@@ -156,6 +157,11 @@ _HANDLER_TEMPLATE = textwrap.dedent("""\
         uint256 public ghost_committed;
         uint256 public ghost_reverts;
         uint256 public ghost_skippedMoves;
+        // The same two counts per handler function. Call `reportCoverage()` from
+        // the suite's `afterInvariant()`: the catch in each action hides its
+        // reverts from forge, and test-results reads them from that log.
+        mapping(bytes4 => uint256) public ghost_called;
+        mapping(bytes4 => uint256) public ghost_reverted;
 
         constructor(address target_, address asset_) {{
             target = {iface}(target_);
@@ -190,6 +196,7 @@ _HANDLER_TEMPLATE = textwrap.dedent("""\
 
     {handlers}
     {moves}
+    {coverage_report}
     {invariant_checks}
     }}
 """)
@@ -202,6 +209,7 @@ _RESERVED_PARAM_NAMES = frozenset({
     "target", "asset", "actors", "actor", "actorSeed", "vm", "bound",
     "ghost_calls", "ghost_committed", "ghost_reverts", "ghost_skippedMoves",
     "ghost_sumDeposits", "ghost_sumWithdrawals",
+    "ghost_called", "ghost_reverted",
 })
 
 #: A parameter that denominates *value*. Bounding one of these to what the actor
@@ -230,11 +238,13 @@ _DONATE_ASSET_TEMPLATE = textwrap.dedent("""\
             address actor = _actor(actorSeed);
             amount = _capAmount(actor, amount);
             ghost_calls++;
+            ghost_called[msg.sig]++;
             vm.prank(actor);
             try asset.transfer(address(target), amount) {{
                 ghost_committed++;
             }} catch {{
                 ghost_reverts++;
+                ghost_reverted[msg.sig]++;
             }}
         }}
 """)
@@ -246,12 +256,14 @@ _DONATE_ETH_TEMPLATE = textwrap.dedent("""\
             address actor = _actor(actorSeed);
             amount = amount % (actor.balance + 1);
             ghost_calls++;
+            ghost_called[msg.sig]++;
             vm.prank(actor);
             (bool ok, ) = address(target).call{{value: amount}}("");
             if (ok) {{
                 ghost_committed++;
             }} else {{
                 ghost_reverts++;
+                ghost_reverted[msg.sig]++;
             }}
         }}
 """)
@@ -533,11 +545,13 @@ def _handler_action(fn: dict, action_name: str) -> str:
     lines += [line[4:] for line in prep]
     lines += [
         "    ghost_calls++;",
+        "    ghost_called[msg.sig]++;",
         "    vm.prank(actor);",
         f"    try target.{fn.get('name', '')}{value}({args}) {{",
         "        ghost_committed++;",
         "    } catch {",
         "        ghost_reverts++;",
+        "        ghost_reverted[msg.sig]++;",
         "    }",
         "}",
     ]
@@ -666,6 +680,9 @@ def build_handler_scaffold(
         structs=_struct_declarations(structs),
         handlers=_indent("\n".join(action_blocks)),
         moves=_indent("\n".join(move_blocks)),
+        coverage_report="\n".join(
+            report_coverage_function(f"Handler_{safe_name}", actions)
+        ) if actions else "",
         invariant_checks=_indent("\n".join(inv_blocks)),
     )
     return HandlerBuild(

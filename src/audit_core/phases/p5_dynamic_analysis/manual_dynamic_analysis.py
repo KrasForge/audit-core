@@ -33,7 +33,9 @@ from audit_core.phase_inputs import phase_output_dir
 from audit_core.phases.p4_manual_review.automated_review_prep import (
     _resolve_is_soroban,
 )
+from audit_core.phases.p5_dynamic_analysis import handler_coverage
 from audit_core.phases.p5_dynamic_analysis.automated_test_prep import _forge_gas
+from audit_core.phases.p5_dynamic_analysis.handler_coverage import LOG_PREFIX
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     run_invariants,
     should_autorun_campaign,
@@ -192,7 +194,11 @@ def parse_forge_test_results(raw: str) -> list[SuiteRun]:
             duration_str = _forge_duration_ms(t.get("duration"))
 
             counterexample = ""
-            ce = t.get("counterexample") or t.get("decoded_logs") or ""
+            # Logs explain a failure. On a pass they are the test's own chatter,
+            # and since the baseline runs with `-vv` every test has some.
+            logs = [ln for ln in (t.get("decoded_logs") or [])
+                    if LOG_PREFIX not in str(ln)] if result_str != "pass" else []
+            ce = t.get("counterexample") or logs or ""
             if ce:
                 counterexample = (
                     json.dumps(ce) if isinstance(ce, (dict, list)) else str(ce)
@@ -1274,7 +1280,9 @@ def _run_forge_baseline(repo: Path, output_dir: Path) -> bool:
         return False
     from audit_core.runner import run
 
-    proc = run(["forge", "test", "--json"], cwd=repo,
+    # `-vv` fills `decoded_logs`, where a handler reports the reverts its own
+    # try/catch hides from forge. (AUDIT-211)
+    proc = run(["forge", "test", "--json", "-vv"], cwd=repo,
                timeout=_FORGE_BASELINE_TIMEOUT)
     text = (proc.stdout or "").strip()
     if not text:
@@ -1314,6 +1322,28 @@ _SIBLING_SUMMARY_KEYS: tuple[str, ...] = (
 )
 
 
+def demote_vacuous_passes(
+    runs: list[SuiteRun], coverage: dict, measured: handler_coverage.Coverage,
+) -> None:
+    """Turn the passes of a vacuous campaign into ``inconclusive``. (AUDIT-211)
+
+    A pass deletes its property from ``untested-invariants.json`` and credits the
+    fuzz tier in p8, and this one was reached without a call getting through. A
+    violation from the same campaign is real and stays.
+    """
+    for r in runs:
+        if (r.tool != "forge" or r.result != "pass"
+                or not handler_coverage.is_vacuous(coverage, r.target)):
+            continue
+        campaigns = measured.tests.get(r.target)
+        if campaigns and r.property not in campaigns:
+            continue  # a unit test in the same contract
+        r.result = _INCONCLUSIVE
+        r.notes = "; ".join(filter(None, [
+            r.notes, f"{handler_coverage.LOW_COVERAGE_HANDLER}: almost every call "
+                     f"of this campaign reverted, so the pass decided nothing"]))
+
+
 def preserve_sibling_summaries(existing: dict | None, result: dict) -> dict:
     """*result*, with any sibling ``*Summary`` the run already computed kept.
 
@@ -1331,7 +1361,12 @@ def preserve_sibling_summaries(existing: dict | None, result: dict) -> dict:
     # `degraded` is a BOOLEAN, so the emptiness test above cannot carry it: a
     # rebuilt `False` is not "unset". A lane that recorded it stays recorded —
     # this tool never clears a degradation another one earned. (#3597)
-    if existing.get("degraded") is True:
+    # The one exception is this tool's own coverage gate: a rerun that passes it
+    # has to be able to clear what the last run set. (AUDIT-211)
+    gate = existing.get("handlerCoverage")
+    own_only = (isinstance(gate, dict) and gate.get("causedDegraded") is True
+                and not existing.get("undecidedLanes"))
+    if existing.get("degraded") is True and not own_only:
         merged["degraded"] = True
     return merged
 
@@ -1411,6 +1446,7 @@ def run_manual_dynamic_analysis(
 
     jev_on = jev.enabled()
     forge_reasons: dict[tuple[str, str], str] = {}
+    measured = handler_coverage.Coverage()
     for d in dirs_to_scan:
         if not d.is_dir():
             continue
@@ -1424,12 +1460,14 @@ def run_manual_dynamic_analysis(
             all_runs.extend(runs)
             all_violations.extend(viols)
             all_proven.extend(proven)
-            if fmt == "forge" and jev_on:
+            if fmt == "forge":
                 try:
-                    forge_reasons.update(
-                        forge_failure_reasons(path.read_text(errors="replace")))
+                    raw_json = path.read_text(errors="replace")
                 except OSError:
-                    pass
+                    raw_json = ""
+                measured.merge_missing(handler_coverage.from_forge_json(raw_json))
+                if jev_on:
+                    forge_reasons.update(forge_failure_reasons(raw_json))
             _log(f"  {path.name}: {len(runs)} runs, {len(viols)} violations ({fmt})")
 
     # ── Baseline Foundry invariant campaign (#1308) ──────────────────
@@ -1447,6 +1485,8 @@ def run_manual_dynamic_analysis(
             camp_runs, camp_viols = _campaign_to_models(camp)
             all_runs.extend(camp_runs)
             all_violations.extend(camp_viols)
+            measured.merge_missing(handler_coverage.from_forge_text(
+                str(camp.get("handlerLog") or ""), "Invariants"))
             _log(
                 f"ran Foundry invariant campaign: {len(camp_runs)} run(s), "
                 f"{len(camp_viols)} violation(s)"
@@ -1459,8 +1499,17 @@ def run_manual_dynamic_analysis(
         f"{len(all_proven)} proven properties"
     )
 
+    # ── Handler revert-rate gate (AUDIT-211) ─────────────────────────
+    coverage = handler_coverage.grade(measured)
+    if coverage["status"] == handler_coverage.FAIL:
+        demote_vacuous_passes(all_runs, coverage, measured)
+        _log(f"COVERAGE GATE FAILED: {coverage['reason']}")
+    elif coverage["status"] == handler_coverage.PARTIAL:
+        _log(coverage["reason"])
+
     # Build result
     result = DynamicAnalysisResults(
+        handlerCoverage=coverage,
         testRuns=all_runs,
         violations=all_violations,
         provenProperties=all_proven,
@@ -1495,6 +1544,15 @@ def run_manual_dynamic_analysis(
                 "files, no campaign run). Empty results are unknown, not a "
                 "clean pass."
             )
+
+    if coverage["status"] == handler_coverage.FAIL:
+        # `degraded` is what p6 and p8 read; the phase ledger reads the gate
+        # itself. Not `decided: false`: eleven producers write this document back
+        # after folding into it, and each would be recorded as undecided.
+        # (AUDIT-211)
+        coverage["causedDegraded"] = not result.degraded
+        result.degraded = True
+        result.notes += f" COVERAGE GATE FAILED. {coverage['reason']}."
 
     # ── Typed-decision triage (#3750, #3754, #3773) ─────────────────
     # Both passes are no-ops without TYPESAFE_API_KEY. They run before the

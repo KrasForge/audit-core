@@ -41,6 +41,16 @@ _NAME_MAP: dict[str, str] = {
     "message_lifecycle_analysis": "message-lifecycle",
     "oapp_integration_misuse_analysis": "oapp-integration-misuse",
     "promote_to_exploit_candidate": "promote-candidate",
+    # Absent until AUDIT-211: with no CLI name in the table, running these four
+    # from the CLI recorded nothing and their phase stayed open.
+    "prepare_invariant_expressions": "invariant-expressions-prepare",
+    "apply_invariant_expressions": "invariant-expressions-apply",
+    "prepare_untested_invariant_expressions":
+        "untested-invariant-expressions-prepare",
+    "apply_untested_invariant_expressions":
+        "untested-invariant-expressions-apply",
+    "prepare_invariant_repairs": "invariant-repairs-prepare",
+    "apply_invariant_repairs": "invariant-repairs-apply",
     "prepare_severity_decisions": "severity-decisions-prepare",
     "apply_severity_decisions": "severity-decisions-apply",
     "prepare_author_fields": "author-fields-prepare",

@@ -1997,6 +1997,12 @@ def _render_invariant_suite(d: dict) -> str:
         f"| **Regression properties:** {d.get('regressionProperties', 0)}"
         + (f" | **Test dir:** `{d['testDir']}`" if d.get("testDir") else "")
     )
+    gate = d.get("compileGate") or {}
+    if gate.get("survivalRate") is not None:
+        parts.append(
+            f"**Compile gate:** {gate.get('status', '')}, {gate['survivalRate']:.0%} of "
+            f"{gate.get('attempted', 0)} compile (floor {gate.get('floor', 0):.0%}), "
+            f"{gate.get('repairsOpen', 0)} repair(s) open")
     if d.get("notes"):
         parts.append(f"\n> {d['notes']}")
 
@@ -3051,6 +3057,20 @@ def _render_test_results(d: dict) -> str:
     parts.append(f"**Test Runs:** {len(runs)} | "
                  f"**Violations:** {len(violations)} | "
                  f"**Proven Properties:** {len(proven)}")
+
+    gate = d.get("handlerCoverage") or {}
+    if gate.get("status") in ("fail", "partial"):
+        failed = gate["status"] == "fail"
+        parts.append(f"\n> **Handler coverage gate: {'FAILED' if failed else 'partial'}.** "
+                     f"{gate.get('reason', '')}")
+    flagged = [h for h in gate.get("handlers") or [] if h.get("flag")]
+    if flagged:
+        parts.append(_h2(f"Low-coverage handlers ({len(flagged)})"))
+        parts.append(_table(
+            ["Campaign", "Handler", "Calls", "Not reverting"],
+            [[h.get("campaign", ""), h.get("handler", ""), str(h.get("calls", 0)),
+              f"{h.get('nonRevertingRate', 0):.1%}"] for h in flagged],
+        ))
 
     if violations:
         parts.append(_h2(f"Violations ({len(violations)})"))

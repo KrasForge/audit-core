@@ -438,6 +438,7 @@ def test_fold_into_test_results_absent_is_noop():
         # A lane's "decided nothing" verdict now has a schema owner, so a
         # rebuild cannot silently delete another producer's. (#3597)
         "undecidedLanes": [],
+        "handlerCoverage": {},
     }
     existing = {"testRuns": [{"tool": "x"}], "mutationSummary": None}
     assert mt.fold_into_test_results(existing, {}) == existing

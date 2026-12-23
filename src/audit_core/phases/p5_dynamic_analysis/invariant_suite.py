@@ -46,6 +46,7 @@ from pathlib import Path
 
 from audit_core.artifact_io import write_text
 from audit_core.models import InvariantSuite, InvariantSuiteFile
+from audit_core.phases.p5_dynamic_analysis import invariant_repairs
 from audit_core.phases.p5_dynamic_analysis.harness_shim import (
     SHIM_FILENAME as TEST_SHIM_FILE,
 )
@@ -2048,6 +2049,13 @@ def _skip_kinds(skipped: Sequence[Mapping]) -> dict[str, int]:
     return out
 
 
+def can_build(repo: Path) -> bool:
+    """Whether :func:`verify_build` compiles anything here or just passes."""
+    from audit_core.runner import which
+
+    return bool(which("forge")) and (Path(repo) / "foundry.toml").is_file()
+
+
 def verify_build(repo: Path) -> tuple[bool, str]:
     """Whether the target still builds, and the first error when it does not.
 
@@ -2056,13 +2064,13 @@ def verify_build(repo: Path) -> tuple[bool, str]:
     tool useless on a Hardhat-only box. The compile check is a guard against
     *this* generator's output, not a build requirement for the target.
     """
-    from audit_core.runner import run, which
+    from audit_core.runner import run
 
     # No forge, or no Foundry project to build: the check cannot run, and a
     # `forge build` in a non-Foundry tree fails for reasons that have nothing
     # to do with the emitted harness. Reporting that as "your harness is
     # broken" would delete a perfectly good suite on a Hardhat-only target.
-    if not which("forge") or not (repo / "foundry.toml").is_file():
+    if not can_build(repo):
         return True, ""
     proc = run(["forge", "build"], cwd=repo, timeout=900)
     if proc.returncode == 0:
@@ -2071,11 +2079,18 @@ def verify_build(repo: Path) -> tuple[bool, str]:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     # "Error: Compiler run failed:" is forge's banner and says nothing; solc's
     # "Error (8961): ..." is the one worth recording.
-    first = next(
-        (ln for ln in lines if _SOLC_ERROR_RE.match(ln)),
-        next((ln for ln in lines if "Error" in ln), text[:200]),
-    )
-    return False, first[:300]
+    at = next((i for i, ln in enumerate(lines) if _SOLC_ERROR_RE.match(ln)),
+              next((i for i, ln in enumerate(lines) if "Error" in ln), None))
+    if at is None:
+        return False, text[:200]
+    # "Undeclared identifier." names nothing by itself. The location and source
+    # line under it do, and a repair is written from this text. (AUDIT-211)
+    excerpt = [lines[at]]
+    for ln in lines[at + 1:at + 5]:
+        if not ln.startswith(("-->", "|")) and not ln[:1].isdigit():
+            break
+        excerpt.append(ln)
+    return False, " ".join(excerpt)[:500]
 
 
 def _write_sources(dest: Path, sources: Mapping[str, str]) -> list[Path]:
@@ -2105,6 +2120,9 @@ def _remove(written: Sequence[Path], dest: Path) -> None:
 #: unbounded search on a large suite would cost more than the suite is worth;
 #: whatever is proven good when the budget runs out is still shipped.
 _MIN_ISOLATION_BUILDS = 40
+#: The reason a property the budget did not reach carries. It was never compiled,
+#: so there is no error to repair.
+NOT_RETRIED = "not retried: compile-isolation budget exhausted"
 
 
 def _isolate_compiling_subset(
@@ -2160,7 +2178,7 @@ def _isolate_compiling_subset(
                    f"{len(untested)} property/properties were not retried")
         for pid in untested:
             rejected.setdefault(
-                pid, "not retried: compile-isolation budget exhausted")
+                pid, NOT_RETRIED)
 
     if last is None:
         result, sources = make(frozenset(all_ids))
@@ -2371,6 +2389,13 @@ def run_invariant_suite(
           str(e.get("description") or "")) for e in entries],
         discharge, output_dir=output_dir,
         consumer="p5_dynamic_analysis/invariant-suite.json#dischargeGate.decisions")
+    # A repaired expression replaces the one solc rejected, also where the source
+    # that stated it was regenerated since. (AUDIT-211)
+    ledger = invariant_repairs.load_ledger(output_dir)
+    if ledger:
+        entries = [dict(e) for e in invariant_repairs.overlay(list(entries), ledger)]
+        consolidated = {**consolidated, "invariants": entries}
+    authored = list(entries)
     entries, _gate = gate_entries(entries, discharge, priorities=priorities)
     # Every type the target itself declares, so a fixture binding can never
     # shadow one and a caller-supplied `target_type` can be validated against
@@ -2516,32 +2541,56 @@ def run_invariant_suite(
             result, sources, written, rejected = _isolate_compiling_subset(
                 repo, dest, _make, [p.id for p in props], log,
             )
+            repairs = invariant_repairs.classify(
+                rejected, authored, ledger,
+                not_compiled=[p for p, e in rejected.items() if e == NOT_RETRIED])
             if not sources:
                 _remove(written, dest)
-                return _compile_failed(
+                clean, own_error = verify_build(repo)
+                if not clean:
+                    # The project does not build without the harness either, so
+                    # no expression is at fault and none can be repaired.
+                    for row in repairs:
+                        row["state"] = invariant_repairs.UNTESTED
+                failed = _compile_failed(
                     result, error, rejected, log,
                     sources=encoded_sources, output_dir=output_dir,
                 )
+                failed.repairs = repairs
+                failed.compileGate = invariant_repairs.compile_gate(
+                    0, repairs, compiled=clean)
+                failed.notes += " " + (
+                    invariant_repairs.gate_note(failed.compileGate) if clean else
+                    f"The target itself does not build without the harness: {own_error}")
+                return failed
             result.testDir = str(dest)
             result.buildVerified = True
             result.lostProperties = len(rejected)
+            result.repairs = repairs
+            result.compileGate = invariant_repairs.compile_gate(
+                result.encoded, repairs, compiled=True)
             result.skipped = list(result.skipped) + [
-                {"id": pid, "reason": f"dropped: does not compile: {err}",
+                {"id": row["id"], "reason": invariant_repairs.skip_reason(row),
                  "evidence": ""}
-                for pid, err in rejected.items()
+                for row in repairs
             ]
             result.buildError = error
             result.notes = (
                 f"{result.encoded} property/properties compile and are shipped; "
-                f"{len(rejected)} were dropped because they do not compile "
+                f"{len(rejected)} were left out because they do not compile "
                 f"(each recorded in `skipped` with the compiler's reason). "
-                f"Dropping only the offenders keeps the rest of the suite, "
-                f"which an all-or-nothing rollback would have discarded."
-            )
-            log(PHASE, f"shipped {result.encoded} property/properties, "
-                       f"dropped {len(rejected)} that do not compile")
+                f"Leaving out only the offenders keeps the rest of the suite, "
+                f"which an all-or-nothing rollback would have discarded. "
+                f"{invariant_repairs.gate_note(result.compileGate)}"
+            ).strip()
+            log(PHASE, f"shipped {result.encoded} property/properties, left out "
+                       f"{len(rejected)} that do not compile")
+            if note := invariant_repairs.gate_note(result.compileGate):
+                log(PHASE, note)
             return result
         result.buildVerified = True
+        result.compileGate = invariant_repairs.compile_gate(
+            result.encoded, [], compiled=can_build(repo))
 
     log(PHASE, result.notes)
     return result

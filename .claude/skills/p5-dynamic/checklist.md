@@ -4,8 +4,9 @@
 
 Call `set_phase("p5")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `dynamic-analyst` · command: `/dynamic`.
 
-## MCP tools (25)
+## MCP tools (27)
 
+- [ ] `apply_invariant_repairs` — Phase 5B — write your corrected invariant expressions back (apply step).
 - [ ] `bridge_contracts` — Phase 5 — Frame the cross-chain bridge interface as an assume-guarantee pair.
 - [ ] `certora_prep` — Phase 5B — Scaffold a Certora CVL spec + conf and run the prover.
 - [ ] `concolic_seeds` — Phase 5B.9 — Solve for inputs that cross the branches the fuzzer never reached.
@@ -23,6 +24,7 @@ Call `set_phase("p5")` first. **Run every tool below whose precondition the targ
 - [ ] `invariant_suite` — Phase 5B — Compile the consolidated invariants into fuzz + formal harnesses.
 - [ ] `metamorphic` — Phase 5B.6 — Metamorphic relations (split / order / replay).
 - [ ] `mutation_test` — Phase 5.10 — Mutation testing: measure test-suite adequacy.
+- [ ] `prepare_invariant_repairs` — Phase 5B — prepare repair tasks for the invariants solc rejected (prepare step).
 - [ ] `reference_differential` — Phase 5.11 — Cross-check the target's arithmetic against an exact reference.
 - [ ] `scenario_seeds` — Phase 5B.8 — Compile p2 attack scenarios into fuzz SEED SEQUENCES.
 - [ ] `scribble_arm` — Phase 5B — Derive Scribble annotations and run scribble --arm.

@@ -35,5 +35,6 @@
   "gasDosSummary": null,
   "forkSummary": null,
   "degraded": false,
-  "undecidedLanes": []
+  "undecidedLanes": [],
+  "handlerCoverage": {}
 }
