@@ -5,7 +5,7 @@ description: How to install audit-core, choose an engagement mode, set options b
 tags: [installation, configuration, environment, engagement-mode, http, troubleshooting]
 verified:
   - by: openwiki/0.11.0
-    at: 2026-12-23T23:59:36.718Z
+    at: 2026-12-24T00:06:36.673Z
 sources:
   - id: openwiki-source-05ccef8d4cf1698187f20464
     resource: repo://pyproject.toml

@@ -9,11 +9,11 @@
       "completedRunId": "ece626e1-a157-4428-8e23-f3f285a60761"
     },
     "/docs/architecture/logic-layer.md": {
-      "gitHead": "09117c56f286ccd40d2acbec6822b44b6cf00bd5",
-      "sourceFingerprint": "sha256:8b46e3739079e90dcb0735cffcffc68f839226352f695f7b3e5056948ea08947",
-      "pageVersion": "sha256:b826fb3c8f16ef5561f6bab08f077542d0058ecf09a2680aa76b1df331ac54ab",
+      "pageVersion": "sha256:90fe91eb377b1a80d3a7c247b7431ae998fb51a0fb4d4b38a60ec5d12aa96f40",
       "completedBy": "claude-code",
-      "completedRunId": "ece626e1-a157-4428-8e23-f3f285a60761"
+      "completedRunId": "31373f2c-dfc6-4f59-abec-cc597bacfa41",
+      "gitHead": "c607835f787deb60e93d3ac8058127b89baca663",
+      "sourceFingerprint": "sha256:e925097a38c7b010f07471a7a330dd7294dce7964954e965051d8f33ac8e5b18"
     },
     "/docs/architecture/overview.md": {
       "gitHead": "09117c56f286ccd40d2acbec6822b44b6cf00bd5",
@@ -23,11 +23,11 @@
       "completedRunId": "ece626e1-a157-4428-8e23-f3f285a60761"
     },
     "/docs/architecture/tool-surfaces.md": {
+      "gitHead": "788ef405dfea163f689b41bbb9fdf9b0b3f6da58",
+      "sourceFingerprint": "sha256:72b0574b1a31c7b018d844778fcb0fcd8e03b9964bc978b07bc37ea1186aa9ef",
       "pageVersion": "sha256:0bc670c57f27852668f63f09c4eeb3790ab3eebd4579ee7acc37a5fc8218ae13",
       "completedBy": "claude-code",
-      "completedRunId": "34707b58-b5fa-432f-abb0-ca742788eb0d",
-      "gitHead": "788ef405dfea163f689b41bbb9fdf9b0b3f6da58",
-      "sourceFingerprint": "sha256:72b0574b1a31c7b018d844778fcb0fcd8e03b9964bc978b07bc37ea1186aa9ef"
+      "completedRunId": "34707b58-b5fa-432f-abb0-ca742788eb0d"
     },
     "/docs/development/contributing.md": {
       "gitHead": "09117c56f286ccd40d2acbec6822b44b6cf00bd5",
@@ -51,25 +51,25 @@
       "completedRunId": "ece626e1-a157-4428-8e23-f3f285a60761"
     },
     "/docs/integrations/external-tools.md": {
+      "gitHead": "788ef405dfea163f689b41bbb9fdf9b0b3f6da58",
+      "sourceFingerprint": "sha256:72b0574b1a31c7b018d844778fcb0fcd8e03b9964bc978b07bc37ea1186aa9ef",
       "pageVersion": "sha256:ee1744785f8d98d142ed92ce51113a12df7dd5edb450c48dcd4610588db03844",
       "completedBy": "claude-code",
-      "completedRunId": "34707b58-b5fa-432f-abb0-ca742788eb0d",
-      "gitHead": "788ef405dfea163f689b41bbb9fdf9b0b3f6da58",
-      "sourceFingerprint": "sha256:72b0574b1a31c7b018d844778fcb0fcd8e03b9964bc978b07bc37ea1186aa9ef"
+      "completedRunId": "34707b58-b5fa-432f-abb0-ca742788eb0d"
     },
     "/docs/integrations/jev.md": {
-      "gitHead": "09117c56f286ccd40d2acbec6822b44b6cf00bd5",
-      "sourceFingerprint": "sha256:8b46e3739079e90dcb0735cffcffc68f839226352f695f7b3e5056948ea08947",
-      "pageVersion": "sha256:d735e86a52178c8429fde4345692331fb0494ba037776f16ea5c67a6e29f0c88",
+      "pageVersion": "sha256:106fea4b4eb18251c5b7054bf1d7760768e31e355507fa2dfea6b795a4f9bb4a",
       "completedBy": "claude-code",
-      "completedRunId": "ece626e1-a157-4428-8e23-f3f285a60761"
+      "completedRunId": "31373f2c-dfc6-4f59-abec-cc597bacfa41",
+      "gitHead": "c607835f787deb60e93d3ac8058127b89baca663",
+      "sourceFingerprint": "sha256:e925097a38c7b010f07471a7a330dd7294dce7964954e965051d8f33ac8e5b18"
     },
     "/docs/operations/configuration.md": {
-      "pageVersion": "sha256:6cf904edf68371f13d571fb62856b26d75c3f949170f4ea1ab51722d8fb48bfe",
+      "pageVersion": "sha256:27cdd3c1613a4d724b544c90d808522ec25996f459228efd283de36a5b84d65c",
       "completedBy": "claude-code",
-      "completedRunId": "34707b58-b5fa-432f-abb0-ca742788eb0d",
-      "gitHead": "788ef405dfea163f689b41bbb9fdf9b0b3f6da58",
-      "sourceFingerprint": "sha256:72b0574b1a31c7b018d844778fcb0fcd8e03b9964bc978b07bc37ea1186aa9ef"
+      "completedRunId": "31373f2c-dfc6-4f59-abec-cc597bacfa41",
+      "gitHead": "c607835f787deb60e93d3ac8058127b89baca663",
+      "sourceFingerprint": "sha256:e925097a38c7b010f07471a7a330dd7294dce7964954e965051d8f33ac8e5b18"
     },
     "/docs/pipeline/detectors.md": {
       "gitHead": "09117c56f286ccd40d2acbec6822b44b6cf00bd5",
@@ -79,11 +79,11 @@
       "completedRunId": "ece626e1-a157-4428-8e23-f3f285a60761"
     },
     "/docs/pipeline/phases.md": {
+      "gitHead": "788ef405dfea163f689b41bbb9fdf9b0b3f6da58",
+      "sourceFingerprint": "sha256:72b0574b1a31c7b018d844778fcb0fcd8e03b9964bc978b07bc37ea1186aa9ef",
       "pageVersion": "sha256:0be6b14a71730bc94edead342456cb3a8d4efc94633433db4b86868f4cfd7d10",
       "completedBy": "claude-code",
-      "completedRunId": "34707b58-b5fa-432f-abb0-ca742788eb0d",
-      "gitHead": "788ef405dfea163f689b41bbb9fdf9b0b3f6da58",
-      "sourceFingerprint": "sha256:72b0574b1a31c7b018d844778fcb0fcd8e03b9964bc978b07bc37ea1186aa9ef"
+      "completedRunId": "34707b58-b5fa-432f-abb0-ca742788eb0d"
     },
     "/docs/pipeline/proof-and-sandbox.md": {
       "gitHead": "09117c56f286ccd40d2acbec6822b44b6cf00bd5",
@@ -100,18 +100,18 @@
       "completedRunId": "ece626e1-a157-4428-8e23-f3f285a60761"
     },
     "/docs/pipeline/severity-model.md": {
+      "gitHead": "788ef405dfea163f689b41bbb9fdf9b0b3f6da58",
+      "sourceFingerprint": "sha256:72b0574b1a31c7b018d844778fcb0fcd8e03b9964bc978b07bc37ea1186aa9ef",
       "pageVersion": "sha256:4a36a6cd66b1e970ad81cc66853e0c583dee124bb0a64b45e6511bdb0e739a76",
       "completedBy": "claude-code",
-      "completedRunId": "34707b58-b5fa-432f-abb0-ca742788eb0d",
-      "gitHead": "788ef405dfea163f689b41bbb9fdf9b0b3f6da58",
-      "sourceFingerprint": "sha256:72b0574b1a31c7b018d844778fcb0fcd8e03b9964bc978b07bc37ea1186aa9ef"
+      "completedRunId": "34707b58-b5fa-432f-abb0-ca742788eb0d"
     },
     "/docs/quickstart.md": {
+      "gitHead": "788ef405dfea163f689b41bbb9fdf9b0b3f6da58",
+      "sourceFingerprint": "sha256:72b0574b1a31c7b018d844778fcb0fcd8e03b9964bc978b07bc37ea1186aa9ef",
       "pageVersion": "sha256:8cd9111a4808f1f1ccd07ba7587c5a7636ef0520b3ca748bc1242c7275fae12b",
       "completedBy": "claude-code",
-      "completedRunId": "34707b58-b5fa-432f-abb0-ca742788eb0d",
-      "gitHead": "788ef405dfea163f689b41bbb9fdf9b0b3f6da58",
-      "sourceFingerprint": "sha256:72b0574b1a31c7b018d844778fcb0fcd8e03b9964bc978b07bc37ea1186aa9ef"
+      "completedRunId": "34707b58-b5fa-432f-abb0-ca742788eb0d"
     }
   }
 }

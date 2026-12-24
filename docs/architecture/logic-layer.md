@@ -5,7 +5,7 @@ description: The declarative and formal parts of audit-core, from the Solidity f
 tags: [datalog, specir, logos, model-checking, static-analysis]
 verified:
   - by: openwiki/0.11.0
-    at: 2026-12-23T21:41:46.709Z
+    at: 2026-12-24T00:06:36.673Z
 sources:
   - id: openwiki-source-0d7cf21146e76d2ca627e560
     resource: repo://src/audit_core/frontend.py

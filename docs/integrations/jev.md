@@ -5,7 +5,7 @@ description: The optional non-generative model that answers typed questions abou
 tags: [jev, typesafe, decision-model, privacy, calibration]
 verified:
   - by: openwiki/0.11.0
-    at: 2026-12-23T21:41:46.709Z
+    at: 2026-12-24T00:06:36.673Z
 sources:
   - id: openwiki-source-d808d87399771d30a55c7488
     resource: repo://src/audit_core/confidence.py
