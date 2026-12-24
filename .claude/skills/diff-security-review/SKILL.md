@@ -11,7 +11,7 @@ security review to audit-core's `review_diff` (MCP `mcp__audit-core__review_diff
 `audit-core review-diff`), the same engine behind the `/review-diff` command
 (`../../commands/review-diff.md`) and the shipped `pr-review` GitHub Action.
 
-Reach for a **full audit** instead (see `../../../docs/phases.md`) when you need a
+Reach for a **full audit** instead (see `../../../docs/pipeline/phases.md`) when you need a
 complete engagement — whole-tree coverage, threat model, dynamic analysis, exploit
 PoCs, calibrated severities, a client report. This skill is the fast pre-merge check,
 not that.
@@ -29,7 +29,7 @@ Signature: `review_diff(repo, base, head=None, output_dir=None, include_dependen
 severity_min="low")`. It computes the `.sol` files changed across `base..head`, widens
 that set to its **reverse-import closure** — because a change can break a file that
 *imports* it, not just the file that moved — and runs the curated, zero-false-positive
-`scan_all` detector set (the curated zero-false-positive passes; see `../../../docs/detectors.md`)
+`scan_all` detector set (the curated zero-false-positive passes; see `../../../docs/pipeline/detectors.md`)
 over the scoped sources. It writes `audit-output/review-diff.json` and returns the
 artifact. (Terse mode is on in this repo, so the tool returns a digest + an
 `audit://review-diff` resource URI; read that resource for finding-level detail.)
@@ -53,7 +53,7 @@ sorted severity-desc, `onChangedLine` first.
 
 Findings are **severity-gated** by `severity_min` (default `low`; the shipped Action
 raises it to `medium` to keep the bot quiet) and every string is run through the
-`audit_core.redact` guard (see `../../../docs/reporting.md`) before it leaves the module,
+`audit_core.redact` guard (see `../../../docs/pipeline/reporting.md`) before it leaves the module,
 since review comments are outward-facing. The tool return also includes a projected
 **`inlineComments`** list — `{path, line, body}` payloads for the `onChangedLine`
 findings only (GitHub inline comments must sit on a line that is part of the diff).
@@ -72,13 +72,13 @@ the `/review-diff` command.
 If the diff touches trust boundaries, upgrade/proxy wiring, oracle/pricing, or
 cross-chain messaging in a way this changed-lines scope can't fully reason about — or the
 PR is large enough to warrant an engagement — hand off to the full pipeline
-(`../../../docs/phases.md`), which layers manual review, dynamic analysis, and exploit
+(`../../../docs/pipeline/phases.md`), which layers manual review, dynamic analysis, and exploit
 development on top of these detectors.
 
 ## See also
 
 - `../../commands/review-diff.md` — the `/review-diff` command (same `review_diff` engine)
-- `../../../docs/detectors.md` — what the curated `scan_all` set finds
-- `../../../docs/reporting.md` — the redaction guard for outward-facing output
-- `../../../docs/phases.md` — the full 11-phase pipeline, for a complete audit
+- `../../../docs/pipeline/detectors.md` — what the curated `scan_all` set finds
+- `../../../docs/pipeline/reporting.md` — the redaction guard for outward-facing output
+- `../../../docs/pipeline/phases.md` — the full 11-phase pipeline, for a complete audit
 - `../../../src/audit_core/review_diff.py` — the implementation

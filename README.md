@@ -25,14 +25,14 @@ external tool like any other: opt-in, keyed by an env var, and skipped with a
 
 Every external tool is **optional**: a subcommand no-ops with a `skippedReason` when its
 binary is absent, so the pipeline runs on a bare machine and gets richer as you install
-tools. Run `audit-core doctor` to see what is available.
+tools. Run `audit-core tools` to see what is available.
 
 ## Highlights
 
 - **11-phase methodology** (p0–p10), each writing typed JSON artifacts that later phases consume.
 - **74 source-level detectors** (`*_scan`) folding into `static-analysis.json`, spanning oracle/pricing, arithmetic, access control, reentrancy, MEV (incl. spoofable on-chain-computed slippage bounds), randomness (block-entropy and Chainlink VRF integration misuse), upgradeability, cross-chain, L2/rollup semantics, account-abstraction, reward/interest accounting (stale sync-before-mutate accumulators), ERC-compliance, EIP-6780 SELFDESTRUCT semantics, unicode/Trojan-source, and more. `scan_all` runs 64 of them together as a zero-false-positive sweep (the informational hygiene passes, `taint-scan` and `vyper-scan` stay standalone).
 - **Composability detection**: read-only reentrancy maps, hook/callback inventory, token-compatibility matrix, approval-exposure graph, ERC-compliance behavioral diffs, and reentrancy-lock-scope analysis (cross-function/cross-contract gaps, TSTORE-bypass).
-- **Proof before publication**: a finding is validated only when its PoC passes, survives a cheatcode linter and fails with the attack removed. Target code runs in a sandbox without a network. See [what v2 guarantees](docs/hardening.md).
+- **Proof before publication**: a finding is validated only when its PoC passes, survives a cheatcode linter and fails with the attack removed. Target code runs in a sandbox without a network. See [what v2 guarantees](docs/pipeline/proof-and-sandbox.md).
 - **10 non-EVM ecosystem packs** (Solana, Cairo, Move, CosmWasm, ink!, Soroban, Stylus, Sway, TON, Cardano) plus a generic `rust_wasm` pack (11 in all), each with fingerprint / threat-model / detect / exploit-gen (and dynamic/prove/fuzz where tooling exists), bridged into the reused p7–p10 pipeline.
 - **Agent-native** uses phase-based tool gating (`set_phase`) to keep the surface small, terse returns (a compact digest + an `audit://` resource URI instead of full JSON), and a signature-level source `skeleton` so an agent reads the whole control surface at ~10–20% of the raw-source tokens.
 - **Fork-delta** detects a fork's canonical upstream and ranks the modified code first ("the bug lives in the diff").
@@ -40,16 +40,16 @@ tools. Run `audit-core doctor` to see what is available.
 
 ## Install
 
-Requires Python 3.11+. The only hard dependency is `mcp`.
+Requires Python 3.11+. The only hard dependencies are `mcp` and `cryptography`.
 
 ```bash
 git clone https://github.com/KrasForge/audit-core && cd audit-core
 pip install -e .
-audit-core doctor        # report which external tools are installed
+audit-core tools         # report which external tools are installed
 ```
 
 External analysis tools (Slither, Aderyn, Foundry, Echidna, Medusa, Halmos, …) are all
-optional. See [docs/external-tools.md](docs/external-tools.md). The bundled
+optional. See [docs/integrations/external-tools.md](docs/integrations/external-tools.md). The bundled
 `scripts/install-audit-toolchains.sh` installs the common ones.
 
 ## Quick start
@@ -78,7 +78,7 @@ Open it in Claude Code and drive the audit with slash commands:
 /pack-audit cairo ./t   # a non-EVM target
 ```
 
-See [docs/claude-code.md](docs/claude-code.md) for the full command + subagent surface.
+See [docs/integrations/claude-code.md](docs/integrations/claude-code.md) for the full command + subagent surface.
 
 ## Output
 
@@ -88,23 +88,13 @@ reach audit-core's own output. `--output-dir` overrides it.
 Later phases consume earlier artifacts, so the pipeline is resumable and inspectable at
 every step. The typed data model lives in
 [`src/audit_core/models.py`](src/audit_core/models.py); the per-phase artifact map is in
-[docs/phases.md](docs/phases.md).
+[docs/pipeline/phases.md](docs/pipeline/phases.md).
 
 ## Documentation
 
-Start at the **[documentation index](docs/README.md)**. Highlights:
-
-- [Getting started](docs/getting-started.md), install, first audit (CLI / MCP / Claude Code)
-- [Architecture](docs/architecture.md), the engine + pack model, artifact flow
-- [The 11 phases](docs/phases.md), purpose, tools, and artifacts per phase
-- [Tool surface](docs/tool-surface.md), [CLI reference](docs/cli-reference.md), [MCP reference](docs/mcp-reference.md), the command/tool surfaces
-- [Artifacts](docs/artifacts.md), the typed JSON schema every phase writes
-- [Claude Code](docs/claude-code.md), [Subagents](docs/subagents.md), the 18 commands + 40-subagent roster
-- [What v2 guarantees](docs/hardening.md), the proof gate, the sandbox, modes and the offline runner
-- [Ecosystem packs](docs/ecosystem-packs.md), the non-EVM targets (separate `audit-packs` repository)
-- [Detectors](docs/detectors.md), the 74 source-level passes
-- [Configuration](docs/configuration.md), [Contributing](docs/contributing.md), [Troubleshooting](docs/troubleshooting.md), [Glossary](docs/glossary.md)
-- [Severity model](docs/severity-model.md), [Reporting](docs/reporting.md), [External tools](docs/external-tools.md)
+Start at the **[wiki](docs/quickstart.md)**. [OpenWiki](https://github.com/langchain-ai/openwiki)
+writes it from the code; update it with `openwiki --update`, not by hand. The full lists come from the
+program: `audit-core --help`, `audit-core tools`, and the MCP tool `list_tool_groups`.
 
 ## Testing
 

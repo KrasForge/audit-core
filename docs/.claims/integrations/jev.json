@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:106fea4b4eb18251c5b7054bf1d7760768e31e355507fa2dfea6b795a4f9bb4a",
+  "claims": [
+    {
+      "id": "claim_012b230c1e574ac89be41b9a730f1bb8",
+      "statement": "Without TYPESAFE_API_KEY or the SDK no request is made and a run is byte-identical to one without the model.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/jev.py#L21-L24",
+          "version": "repo-lines-v1:sha256:7aacb49c73f114f5f09ff87f9d6f3f9a2b23da9603531a0df94e8203ddc0703b:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMzA4NjRlMzExZGI0MGE2N2ZhMjRhYTU0NGY2ZGMwN2E1NGM1MDFiMGQ1NzkyNjc5ZmU3OWYyZTRhYzBmZmVlMyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMTg4MWFjNjMyYWZkNDVjZmFkMTVlZDljOTdmZjkxYWJiZDgzYzY4NjEzYWRhNTk5MjNhZmE0MjM2YTJmMDg5OCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZjg4ZGE0OTkzYjlkMjI3NDQ1M2MwOTgyZGUzYmI0ZmQ2NzI1MzFmNzMwMjFkNTliNWYwMmYwZDY0YTQ0N2FlNCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNjhlNWM5NDZkODUzYjNhZWFmNDMxOWVkZGEwMTEyNGI0MzQ2YmNiZjYwMGU2YzhlODc4NjQyMDgzMjEzOTgxMiJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/jev.py#L46-L48",
+          "version": "repo-lines-v1:sha256:b63073838207fd9af171451f4b3b450f13c190c5126ffa34afbb1840786ba0c9:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYTI3ZTNkN2MyMThiZjU5YjRhMTA5NjU3MTkwZDMwNWI5NTJhNzY1MDdiZDMzYjFlZGFmMzAzZDE5NDA1MTFkZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZmIwYWFhMmNiZjNlNjFmMDM3Y2EyMTJhYjhlZjVjZGMxZjM1NjYzMzY5MjAzMTJmM2MwMTljMTk4YzRiZDllMSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNzkwMDUxNTEyMGRiZTE3ODJiOWIxZDc3NjVmOTUzYTliYzMxOGJiYWQ0ZDZmYTE3ZjcyN2M4ZTRiYzJmZmE0NiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWFhZjc2MzdjYjZlN2U1ZGI4NWQ2MzQyNzQ2MDE0ZGYwNDFjY2Q1NThhOTIwYjI5ZWI2YWM3MTlkN2JhZjVjMiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_2024925c26084a8f99c95d4089cdb0d7",
+      "statement": "An answer is a ranking signal that never sets a status or verified field, and an answer between the thresholds is recorded as unknown.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/jev.py#L25-L30",
+          "version": "repo-lines-v1:sha256:60845c757ec8acf5291e8d1ceae239cbd19f309a9c9b463b0fcdcf1323bdab4f:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZjQ4ZGZiMjU4ZmJlYTVlZTUyMjI3Mjg2MjFjMjUwYWY1YTZmZWQ3MTA1NWViYTk5YzBkOGIxZmY2NzI5YWJkOSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDI4NTA0ODhiMzEwZDQzMWM1N2M4Y2UwNjkwZGFhZDc1NGM2ZmU5MDQwM2Y0MGIyZjZmYmQ5MTJkNDM3ZWEwMCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZDRlZjZiNWUzNDI3MTExNzc3NmNjMWUwMDhhZjY4Y2M5ZWI0Yjc4YWI2ZWY2NGNlMDEyOGI3ODEzZmIxYjM5MiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMTA1MGJkZGM4ZWQ3MTJkMWY2OGFkYTY2NDM5NzY1MDQwMTEzM2JkYTU0NTU3YWJkMDI1NGIwMzJmMTFiMGQ3NCJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/jev.py#L80-L87",
+          "version": "repo-lines-v1:sha256:eb0e27baf4274cb016ddf4c966362179b99840ee9361d3554193387f9e791d05:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMDYxYWU1NzM2NWZhYjg4NzBiMDYwZmU4Zjc3ZTVhOGM1YTU5YmY5NmRlOGZmNmVlOGM5NzE3ODJmZWQwMDFhOSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNzM5NjZmYmI5OGVkOGE5NGQyNmQ0NzY3NjkwMzhlMDk2ZGY2ODI4ZjFlZWY4YTgzZTAyZTI5YjUwOWY0MWUzNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiODY1N2Y2M2NmMzhiYzhmMDVkNjE5Mzc0OTVjNzkzY2VhYTVhN2E2ZmZhNjgxYzEyYzdkN2ViMTRmMWFmMjkxMyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiM2YxN2UyNGI4MzY4MjRjMGUxZGJiNmIzOWYzYzA5NzFiNzc2ZjgxOWFkNWU1ODljZmVhNmU1ODBiZDNmNzk0OSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_3de10d9269b34ee088fc842631713538",
+      "statement": "Every answer is recorded in jev-decisions.json and validate checks that each decision id used by an artifact resolves.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/jev.py#L31-L35",
+          "version": "repo-lines-v1:sha256:8bf3d09923f53cf41bc42757abac419d0b4aa2569675408d592711cc43f54061:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZWZjZGU4Y2FlNGMyZWQ5MDg0MTBiZmNkMDhiMDZmODgwNjUwNmE0ZTNhYjVlODhlMzgxN2YzZTE1ODYyMDcwYSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiY2EwYmMyZGQ3MmFkZjU1NWM2NGFkYTc3NzdkOGQ4OWY1OGMxZmIyYjRiZDI1NGFkZThkMzQxMDEwZjM3YWRlOCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMjJhNTQ5ZGIyN2I5MWJhN2JhZDhkYWVkNzJmMTQ0NGYyNTAzN2E1NDJhODg5YzllNGMxNTNlYTcxOTFlMTU0MyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNzNhNjJlZTI1NGE1OGM4ZjhkOWY4NDA0MWVmNWFhOWFmZmRmNjRmMjRkYjk3YTVmZDAzYTk2YjZmMGM4ZDA5MCJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/validate.py#L931-L945",
+          "version": "repo-lines-v1:sha256:56e52bf196fa5b9e8e68f825f65e00b5487eda9d9aceb1174f96bc5031eae5b1:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU4M2FjNzNiNjI4MmNlY2E1NWZhN2Y3ZWQwZTQyOGM0MzZkYTdkNjNmMzM4NjYzMTRmZWU1OGRhODRjN2RmMjEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM2OTMwNWM1YTZiYjQzZTUwMzY3OGJiMDA5ZWQ4NTRiYThjNWEzZmUyNDExZjg5N2NkYmE4NGM2YTQ3MWY2YjUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjU5MjFjOWEzMWRiYTE1MThjODlmMzhlZTA2MzkyYTNlZTgxNWMxYTUyZTg5ZDU0NDk3ZmExYzE4YTUwYzg3YzMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjgxNDM0YTNlY2E2OWIzODQ5ZjJiMzY5ZWNiYzkwMTMwYTAwYjk5ZDQzZmI0YmJjNjkwNzdkM2U3NDM1ZjYyMDcifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_da870d64f7d142eeb1dac004bf9c1108",
+      "statement": "The state is redacted before it is sent, a state over the cap is not sent at all, and responses are cached per state, questions and model.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/jev.py#L36-L45",
+          "version": "repo-lines-v1:sha256:4439c4fac0e1e82750cea18f335219b278e0324dcfa401408795d59809d78372:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU0OGJiZTE3Yjg0OTQ3MzcxM2RjZmI5MTAxMTg3N2Y2ZGY1M2I2MDYxNDVhOTUxNTQwOTAxYjg4MGIxYTMzZDYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjljZmNjZDkxYzZmNzMwY2M3NDE1NmRiOWMwODZmOGNmNWJlNjM1MzIzMzFjYzA4YjExOGFlZGQyMmQzZDMzNWUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImI2MzA3MzgzODIwN2ZkOWFmMTcxNDUxZjRiM2I0NTBmMTNjMTkwYzUxMjZmZmEzNGFmYmIxODQwNzg2YmEwYzkifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/jev_state.py#L11-L19",
+          "version": "repo-lines-v1:sha256:ad12594b0cc1dd5ce095b891b15b7bf6f1d675cac932ce07a155b9437d2d6b21:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMjhmOTM1NTlkMTk1ZjczMjE5NTA4OWQ5NzRiYTlhN2FjNzgyNTQ4OTEzNWI0YjdkYmY4YTEwNzg0YzllZjkyNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZDkxMjdmODRhNGI2ZWIxOTI4ZDYzZTM2ZmFmNmU3MmVjOTczNmZjYjI0MWUxNTlhYmQ1MDc2Y2E1N2ExNzVjMyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMWU4NGJmNjE4MDI2MTgzZTcwZDk2ZmU2NzdhMmE5OWFlNDJlMjQ4NDVjOTUwYTYyODE1ZGE3ZmExODQ3MGExZiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWFhZjc2MzdjYjZlN2U1ZGI4NWQ2MzQyNzQ2MDE0ZGYwNDFjY2Q1NThhOTIwYjI5ZWI2YWM3MTlkN2JhZjVjMiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_78a2d2699c734c7fbee7c7cbd61f0cb0",
+      "statement": "validate treats a decision record whose consumer is a measured field such as poc.verified, a pocRun status or linkage.verified as an error.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/validate.py#L1020-L1030",
+          "version": "repo-lines-v1:sha256:b94bf84bef2614b0c2e837e17824aecc41f3d006188c92d51bffcd79fce933e1:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQzMGU2ZWNjY2U2NGI3MmNmY2FmYmNiYjdhNWY3YTlkMmJlMzkyMDkzZmFhNjdjNGI0MjEyZDhlNTNjNTkyYWUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImRmZjRmZDQ1ODU2NGYzYTVkZTc0MmZjOGJmYWQzNmVlOWNkY2NkOTVmM2E1ZTY0MGFkNmQ0Njk3YWZlYTIyZWQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjQ5OGJmOTcxODkwMWNhOGQzYjNlNDMzYWNjNWI1ZGU2ZjA4ZjVjZWIyNDRiZjk4ZjU3MWVkMjk5OWJiODRmNDIifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/validate.py#L998-L1006",
+          "version": "repo-lines-v1:sha256:8e45b74890109b8247d5c58a2035aba8bac893ec13e0cedf95d380649437399d:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZWM4YjUxOGYxNDQ5NGE5ZGNjMzgxMzAxODNhNGQ2Yjg1ZTExNzBhMjI5MDBhOTRhNDc4YzA4NDk3NTMxNDA1ZSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYjkxMTU3NTI5ZGMzNzdkM2U1YmI3NjNhYTA0ZGNkYzA1ZjhhZDQzYjY5YzAzOWY2NzliYzhhNDRhZmU0N2Y1ZiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZjg2N2JkNGY4ODNkMTkzYzBmYTUxMDk2YWU0MzkzMDZmNzE4ZTEwNDAxMWQ2NTZhMWY3OTU1NTlmMjMzOTBmZiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_3fe64d3b63a046148643a06888e44a46",
+      "statement": "The Jev signal has weight zero in the confidence score until it is calibrated.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/confidence.py#L42-L57",
+          "version": "repo-lines-v1:sha256:08ed6b093ec417bff25999c74b2c8673f2f1af890018221c5183bd2f05d44580:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEwNjQzYzgyYWMzZmVhYjM4NDkwMjM2YjcwOGM0MmI3Nzk1ZjRhMTU0NWM5MDJmNzNkODNhOTRiYmQ3MjY1MDIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ5ZWJmZGI3NzIyMDY4ZWE3N2VhMzFjNmY3MmY2NzAyMWE1MTE4MzA4MDk3NzM4ZDYzY2FmYmExZDNmNTVmMjIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjE0Njc2ZDdjNTMzNzBlYTdmMThjOWEzNWVmYjljMjk3NDIzNzczNjM1ZWRjZWFhYjc2MmI2NjBjZDE5M2UyMmYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImMyMmQwYjZkNDUyN2FmNTQ5NjZiNjQwMDZjNjljYjc1ZmQwNDU4ZDY3ZTJkMzMwNzFhNGIxODQ0NTdmM2RmZGYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_a7536878945044a5be9cae153d17ff6d",
+      "statement": "Questions asked in several phases are defined once so that identical questions about an identical state share a cached answer.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/jev_questions.py#L3-L12",
+          "version": "repo-lines-v1:sha256:95ebc92c4c42e235b9653f863804ba057252902c27a91d9f1555352c8e3fb597:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI2ZTk3YmQyYTZhZDJjYTEwMTdjNTFhMDQ5M2ZkNzllM2RiOTc0ZDNhOTNiODNjOTc3ZmQzMWVkM2M1MjM3ZjgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFlNDc0ZTNhODQyMTU1YmJjYTVkNGQ0OTAxZTQ4ZDVkYTJiOWIwOWY1OTczNzBmYzA4ZDc5M2I1ODhmZTIwN2MiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY5ZWJkMjUwNDU0NDUwMDUyOTY4Y2UxMjJhNjI3ZWYyMzZmMWMyMzcyNDQ2NjhkMjQ0NzUzMzAyZGJkOGEyYWMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhlNzc5ZWJjNjc2ZGNmN2VjZjQ0MjEzODgwZDYxMTFiZGQ3OWQzNTk4MTcyYzM5OGE2NmE1OWQxMGMzMTQ5NjcifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.11.0",
+    "at": "2026-12-24T00:06:36.673Z"
+  }
+}

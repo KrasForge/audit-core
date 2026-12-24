@@ -140,4 +140,4 @@ jobs:
   # un-degrade posture-B fork-validation and zk-provenance are NOT installed in
   # CI — they only execute against a real target, not in unit tests, and their
   # download hosts are often network-restricted. Install them for real audit
-  # runs via scripts/install-audit-toolchains.sh (see docs/toolchains.md).
+  # runs via scripts/install-audit-toolchains.sh (see docs/integrations/external-tools.md).

@@ -12,7 +12,7 @@
 // their numeric / ordered / path outputs are not Datalog-expressible, and a
 // transitive-closure over a large call graph is O(V^2) where the hand-rolled
 // versions are O(V+E) (graph_analysis runs a 3000-node SCC stress test). The
-// ADR (docs/adr-001) scopes the pure-Python engine to tiny fact volumes.
+// ADR (docs/architecture/logic-layer.md) scopes the pure-Python engine to tiny fact volumes.
 //
 // Facts:
 //   edge(X, Y)   // a directed edge X -> Y (call edge, or inheritance parent->child)

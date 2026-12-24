@@ -25,7 +25,7 @@ class ToolSpec:
     install: str = ""  # one-line install hint (empty = no scripted path / proprietary)
     #: One line saying what the tool *does*. The registry could say how to
     #: install a tool but not what it was for, so that sentence lived only in
-    #: `docs/external-tools.md` — where it was hand-maintained beside
+    #: `docs/integrations/external-tools.md` — where it was hand-maintained beside
     #: hand-maintained tables that drifted from this registry in every
     #: direction at once (wrong category counts, wrong phase columns, six tools
     #: never listed at all). Keeping the role beside the registration is what
@@ -741,7 +741,7 @@ TOOLS: list[ToolSpec] = [
 
 
 #: Per-category retirement notes. These used to live only in
-#: `docs/external-tools.md` as hand-written blockquotes duplicating the `#`
+#: `docs/integrations/external-tools.md` as hand-written blockquotes duplicating the `#`
 #: comments beside the removals above, which is how the doc could keep a
 #: "Solgraph was removed" note while its own category header still counted a
 #: tool that no longer existed. The doc is generated from here now, so the note
@@ -895,7 +895,7 @@ def probe_tools(
 def _phase_summary(results: list[dict]) -> list[dict]:
     """Per-phase ✓/✗ split + available/total counts, in pipeline order.
 
-    Every Phase-0 prose surface (docs/phases/p0-scoping.md, docs/phases.md, the
+    Every Phase-0 prose surface (docs/pipeline/phases.md, docs/pipeline/phases.md, the
     `/doctor` and `/scope` commands, the `scope-analyst` agent) describes this
     report as a ✓/✗ table "grouped by the phase that invokes each", and
     `/scope` tells the agent to present it that way and call out the

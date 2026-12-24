@@ -419,7 +419,7 @@ _UNDECLARED_OK: dict[tuple[str, str], set[str]] = {
 # in a template without putting the two guards in conflict. The one candidate
 # (#2202) is the per-finding `disclosure` block 8.6 overlays onto report.json
 # findings (`merge_embargo_into_report`, #1207); it is documented in
-# docs/artifacts.md instead. It is deliberately not a `ReportFinding` field
+# docs/architecture/artifacts.md instead. It is deliberately not a `ReportFinding` field
 # either — the key's *absence* is the signal that no embargo matched the
 # finding, which a dataclass default would erase.
 _ARTEFACT_ONLY_KEYS: dict[tuple[str, str], set[str]] = {}
@@ -671,7 +671,7 @@ def test_recorder_templates_scaffold_no_phantom_record(tmp_path: Path) -> None:
 
     An empty list is the documented, exempt template form for a record
     collection (see ``test_template_documents_every_model_field``), so the
-    record shape now lives in the model / docs/artifacts.md rather than in a
+    record shape now lives in the model / docs/architecture/artifacts.md rather than in a
     row the recorders can never remove.
     """
     from audit_core.phases.p4_manual_review.manual_findings import (
@@ -780,7 +780,7 @@ def test_p1_templates_scaffold_no_phantom_record(tmp_path: Path) -> None:
     Same resolution as the 4C recorders (#2427): ``[]`` is the documented,
     exempt template form for a record collection (see
     ``test_template_documents_every_model_field``), so the element shape lives
-    in the model / docs/artifacts.md rather than in a phantom row.
+    in the model / docs/architecture/artifacts.md rather than in a phantom row.
     """
     out = init_output(tmp_path / "audit-output") / "p1_fingerprinting"
     seeded: list[str] = []

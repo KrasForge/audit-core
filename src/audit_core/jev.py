@@ -12,7 +12,7 @@ question. Three primitives:
   over the levels and the expected level.
 
 The framework judges in ~240 places with a regex, a keyword table or a token
-overlap (``docs/jev-integration.md``). This client lets a producer ask the same
+overlap (``docs/integrations/jev.md``). This client lets a producer ask the same
 question of the code itself and get a calibrated answer. It is the ONE place
 audit-core talks to TypeSafe, and everything about how an answer may be used
 is enforced here or by :mod:`audit_core.validate`, not left to each consumer:

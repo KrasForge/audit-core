@@ -1,0 +1,150 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:0800f193a99f09c6d8ff3ba98de73f651f506b3568246c268d31eb7b308acfee",
+  "claims": [
+    {
+      "id": "claim_80263ddfd2a745f7a1ec4394da73af7c",
+      "statement": "A finding enters validated-findings.json only with a passing PoC whose lint, counterfactual and fork gates pass, a verified pack receipt, or a schema-checked carve-out.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/validation_gate.py#L3-L11",
+          "version": "repo-lines-v1:sha256:054a4904b974a8c22c0a4d7d00a68d2cecb036b9e80bbdd0083284bba4e85fd7:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMTA4NGQ4ZTU2MjRiY2Y4OGZlMTQxM2Q5ZGE3MmVjZTM4MjlkMDc3ZjRjNjViZjY0NGE3YTk2Y2FiYmExZTQzZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiOWI3NTdhMWQxMmEwNDY5N2E1NGNhYWI0ZjkwN2QyYjk4ZDQyNDg3YmUwMzAyOWY4NzVmMTc5OGY0OTY0YTdhZSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjIsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTViZmEyZDhiY2JkNjllZjk1M2ZkNzQ3YjQzMTA1MzdlZjRlZDkzMDkxYjM3OTIwZjFiZjM4ZDE5Mzc0ZjRmMSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWFhZjc2MzdjYjZlN2U1ZGI4NWQ2MzQyNzQ2MDE0ZGYwNDFjY2Q1NThhOTIwYjI5ZWI2YWM3MTlkN2JhZjVjMiJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/validation_gate.py#L63-L77",
+          "version": "repo-lines-v1:sha256:eff22913fe3be8a01c8db250d0c28d4e98c2ec7d4bf03b2ee42147c4df49d9d4:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY4NmJlNTM2ZjY4NjU3YWMzYzBhYzJkMDg5MGFhMzBkMzBlOThkMWFiZGQxNGUxZjZiMTg5MTlhNmI0ZjViMzQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFjYTA1MTVhMDczMmVkMzk4OWE1NDYyNTk5ZDI3NzViYWUxZTk4ODIwZmI1YjViOTdlN2UyMjE5N2Q1ZTc4N2QiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjRmYmQwMDkzMTRiYzI3MDg0MTY3MzRhMDJhZTVmZjM5YTFlNDhhMDUwYmU5MWY0M2IyZmFhOTIwMDJjNjJiZmMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE3MTM0ZDUyYTg0MjAxZDU4ODg1YjlkODA5ZGMxMGVkZmJkMjdiZTZmY2ZhYTg0Y2ZhNGY2ZmIxNWFhZDRmNWEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_e880a7ed448d4bfd925f0b98c0fd041e",
+      "statement": "A carve-out needs one of three categories, a reason and a demonstration, and informational or qa_gas contradicts a severity of Medium or above.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/validation_gate.py#L16-L24",
+          "version": "repo-lines-v1:sha256:13d7204ac15f7a91f133d0639c4d62cced7766b3d93277b6cba80ebadc43f403:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZjkwODdmYTYxNmFiZmFlZWIxNDQ4ZTBkZGZjNmE2NWRkNTMzZGEyZTUwNmMwYzVhZGJiZTI2NmY1ZjQ4ZDFiMiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYmY2MzcyYTcwODgxOTAwMmNmNjkyN2M2MWQxOWI1OGZhODU5ZWJhNmJmMGVhN2ZlMGFhYmExYTgyN2ZhNmQ1NiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNTViNmU4NzA2YjQzMDQ3ZjJhNmRiNjdmMTMyNjM4NTk1NjA0ZTY3ZjM2OTY2ODc2Y2UwMTU4ZjAwNTNlNmJkMSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYWZkMmM5ZDIzZGZjYWQyNDk2MjAxNTNlNDUyNmMzMzljZTk2NDU3NTk4NDRmNDY3MDJkZGUyODU5MjVmNjg0MCJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/validation_gate.py#L36-L51",
+          "version": "repo-lines-v1:sha256:d6f8fd9a83358ff945535975b080268d3484bfa088a8ab76aecb6fe3bd4fb06c:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEzODU1MTllNDY1N2Y4Y2YxM2I5MWZlMjc4NDNmMTMzNTZiYzBlMWMzYmQ2OTdjYTUwOTVjMDRjNTk2ZmViNzUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE1MTIyZDNlYjdmZTA0NDM5YjJmYmJkZDU2MGZmZTc1OWM1OTFiZmNkYzhhYmY2YzNmOWFmMWViYWUyOTMwZmEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjExZDY1NjNhOTg1MzMzZWUwMmRiMTBlMDYwMWRjNjZiNmI3NTIyOTM2NzBiZWNiMTQwNmVhYzUzZmMxY2I2MGMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjA2ZGE1ZWJmZTNjMWJiYzE2ZDFlODJmYzUzZmMyOWI4ZjQ2ZWEwNjI1MmE2ZTZhZDQ5NmY0Mjc3YzBjMmQxMmMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_437a9f2c29ca4565b827d3e5552e38f4",
+      "statement": "The PoC gates reject manufactured outcomes, require the test to fail its assertion with the attack removed, and check fork block and pool liquidity; an undecided gate does not admit.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p6_exploit_development/poc_gate.py#L3-L26",
+          "version": "repo-lines-v1:sha256:f380aa2fa1cce68419d10dee8ab633c96652b411c8e1c1c0ee0e6ad74c60202f:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU0M2U3YTA2MmE0MDk3Y2Q2NTA4ODI1ODk0MjMzZmQ4OTg1OGFkMzMzMzI0ZWMwZmQzNDM1MTg1MGM0ZjNmYzIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMwOGE3YWJjOWVhYWRlMTAzMDZhMGI0ODk4YjA1YjJhMTgyZmY1Yzc3YTBjZjQ2YjYxNTNjNjVkMjAyZjMwNTgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjZmZGM0YzFjMDgxOTI0MTA2MzFmNGRkN2Q5ODI5NDYyZjc3ZDYzZjQzNmM4Y2U4YTkyZWY2YTViMDdjYmVjYTciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_2d930291b55b4282891c9e026bd4dd18",
+      "statement": "A command that executes target code is refused when the host has no working sandbox, unless the operator accepts the risk through an environment variable.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/runner.py#L278-L302",
+          "version": "repo-lines-v1:sha256:62655d7b8f4dfd910a127decbc28ac1b00393b12ee7f296ab05d5030688ef1ac:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRjZDY3MTE1YWFiMGFlMDRlM2E0NDAwMDgyZjllMWMzMjk3NGE1NDRjZGQwYzQwY2RmODViNDU4ZTY5N2VlNzMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk2OGU1ZDYzN2YwYzI4ZWJmMzVjNDc1N2FkNjE0NWNjMTAxNTJmNzJhMjY2ZDI4ZDYzZjdjNDQ3MTNjODM1NzQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImIwYjRjYTY2Y2IzNmY5MmZiOWUwN2Q1NWY0MGZkOWY2NDg5ODFhMjBkNzUwODJhYjdmZmRjNjFkZDk2N2QxOWYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU5MjhkNDE2YzNkY2VjMTQwZjk4OGM4NzkyZWMwM2Y5Nzk2NGU5Yjc1MmQyMzAwOWZmNjk4ODkyZDBiY2VmMmQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_20ede9bdfbc64122a11ea664639f3945",
+      "statement": "bubblewrap is used only after a probe shows that it can create a namespace, then sandbox-exec, then docker with a named image.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/runner.py#L221-L251",
+          "version": "repo-lines-v1:sha256:eb6d37b010716c71eee3fcafbe2fac00d4c3178a31a224a523de05990cac87e7:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImVkNmYxOWY4ZTlkMGU5YmQwYjI5MDkxNzU0Mzc5OGZhMTUwNzhmMDY5OWEyYTk5NGUzNDY5NjUwYjZmODk5NTUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE1MTIyZDNlYjdmZTA0NDM5YjJmYmJkZDU2MGZmZTc1OWM1OTFiZmNkYzhhYmY2YzNmOWFmMWViYWUyOTMwZmEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjljY2NhMDgxMDYyMDBkMjhjMDYyMTExYWFiZmU3ZGY4N2VhYjFmNTMyZDhmNDc3NTZkYjE5OGY1MDMwYzZlMmEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImZjNWQ5OWZmYjRkZmU5NjE2YzU0ODkyMTkwMjQ3NmI1MGNmNmMyNjMyZmIxOGNlYTcwOGU3NjA0ODhkMDdhODMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_891ba6c4bf5f47ee8b6d7096080421ed",
+      "statement": "Inside bubblewrap the home folder is masked except for allowlisted toolchains, caches are writable only for a run that may download, and the network is unshared unless needed.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/confinement.py#L488-L534",
+          "version": "repo-lines-v1:sha256:8456db0ad4de5379941def5ec8d8634684e5d9ab54197b0d13ad524afb052036:eyJzZWxlY3RlZExpbmVDb3VudCI6NDcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhkODVkZDY1ZWI0OWJhNGY0NDJiMjhiNjM5YTFkZjczYjliYTBlMTcyYzcyNGE3ODRhODBkZTJiZmU4MTkxM2UiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjczM2ZmZGNhZDFjZDY5YzA4MTEzMjBlNDg5YThlMjhlNjY0MzU2M2U0NWY3MGQ3ZjExMTM1YmVmYTg5YTA1YzgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjIxNjc4NThmZWM5ZTc0YzhjMTI2OGU2NjlmZWU1YzExNDNkZTg5ODc3N2IyY2I3ZmUxZjlmODI1MTkzNjNjZDIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjAxOWJkZjgzNDA2OTEwYmVkMDVhNzZlMjdlNGJmMjY3OTA0YTcwYWFmMjUwZGYwYjJkYWMwOGVmY2FlZmQ2N2MifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/confinement.py#L71-L90",
+          "version": "repo-lines-v1:sha256:993fcfb40be044afb945b3100f2e3256061edd6b01be9199f889d4cee6f370ed:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA5YmExOWZmMDQzYzViYzkxMmM2N2JjYzdkNWUzMDJmMDVjZjhlZjFlOTllODlhMTMyYTljZTc2YjQ3YWNkNmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQzMWFhYjYwNzczNjE1N2Y4MmY1MjMxNjIyNWI1YTNlYTNmZGUyMTVmYjk3NDhkZmQ4YTc2NTdkMDU5MDJhNjQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY4MzcyNTI0NWI1Zjk2YTQxYmNlNjExY2ZhNWM2Mjc2YTA1ODI5YThiZTQzNTMzOWQyYjk4NDAxOWZlMGRmOGYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImVlYjQ5N2M4ZTNlODViZTAzNTliZDQyNGI4NmQ1YjlkMzNlZjI5NGQwMjhhY2IwMjFhOGY3ZDNlNjQxYjc3MmYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_3a8a355c792b42848ab1b7412b4d629a",
+      "statement": "Target code gets network access only for a dependency fetch, a remote-service tool, a configured fork endpoint, or explicit operator consent.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/confinement.py#L108-L126",
+          "version": "repo-lines-v1:sha256:a7624f524b0eb7fbe4d27c58e750f4fc0f2a59715df741891f11fceb729d3df3:eyJzZWxlY3RlZExpbmVDb3VudCI6MTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA0MzQxYTU2NzBmZDVmYWUwYzJjNjYxZDk2ZTc1ODQ4YWEwMzk4MmY5OGQyZjQ5NmM0MTM1MzVhZTBlYWI2OTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ3OGYxNDUzY2Q4MjBiZWViZThhOTJlNjVmZTI4Zjk1NWE3MTVjZmY4YWM4ZDVmM2Y5MTg0MzY1MDk5MjFmODIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjU1YTc0ODNkZWQ1ZTVhNWJhNTNlNGM3MDQxZGZhNDY1MDYxOWI4YWQyZjU3N2Y0ZjA0YzI3OWI4OGVlMDZiMTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImY5ZDk4MzNhZjkzODMxNDQ5MDY2YjczM2Q3MTk3MTNkYWUxMjFlZDg2MTM5OWM3Y2M4YTg5NTg4OTUwOWUyOWEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_096f3cddeeda4b988c662472f85b0515",
+      "statement": "FFI is disabled through a sanitised copy of the project's configuration, because foundry.toml overrides FOUNDRY_FFI=false.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/confinement.py#L13-L22",
+          "version": "repo-lines-v1:sha256:9bd95c5f26d2548778993bf9f869158e239b3588e625d80d7237d59a82ae96ab:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRkNmU3OWE3MWZkMTJlZWY1MDMzMDEyNjZhY2I2YWIyMmIxNzQ3OGU3N2Y2Mjc5ZmQ4ODg1YjA1YzAyMTM2Y2MiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBlZmJkOTQxODM2ZThmMGUyYzc1MTUyOGQ2ODJiZjgxNDIxODdjNGU3OTYzOWM5NjBkZDgxYjcxZTkzZTEwM2YiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQxNWQ5OWI1NDE5MzAzODgxODFhNWUxOGRhMWI4NzRlOTM5NTAwMTQyZDlmNjY1MzgwNTEzNzE4ODk5YzVhYjIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjcxMDUyZDEzNTQ2NDlkYTBhNjhkNDQ5NTVjMGM4MTczOTNiNGQwOWE4MTUwNjk0OThiMzhlNmZlNmFjMzIwYmIifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/confinement.py#L209-L231",
+          "version": "repo-lines-v1:sha256:7c429c3da65c956fd95f748af2f9e82c44170a55c76e3f87612e0deb87a04276:eyJzZWxlY3RlZExpbmVDb3VudCI6MjMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ4NDdlMjQ1MTg1ODUyNDIwMzQ1YjgzNmRlMjEyY2E5NzhhMDIxNTY3ZmZmMTM1MmUxZTQyYjhiZTE2NDczMDQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE4MTkxMmUwNWMzNmRlNjI3MWYyMzQ1ZDM5MWJiOTU1N2QzZTVmNWZiMzg3ZDhkNTFjMGRmMjc2YTc5MDFlOTAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQ3MDE0OWUwNjlhZDY3ZWNjZjQ3MzY0NmZmMWM3NTAwNTBkMzI5ZDExMDAxOGRjNTc2Njg3OGVhZmExZDYwN2QiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjgyMGViZWIyMzhlODY2MzZkY2YzZWM2ODlhZmI0YzYwNTBmNzhiM2Q4ZTAwYTQwOWRkY2Q1ZDIyNDRlMDg5ZjkifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_14ad655ff328487790782f0bb9d7e83a",
+      "statement": "Child processes receive an allowlisted environment plus the variables that a tool declares.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/runner.py#L124-L153",
+          "version": "repo-lines-v1:sha256:1dc4e92e2f9b5bd06aded5d850ac8b5518e8a60a9448c14575eaffedf0eeffb1:eyJzZWxlY3RlZExpbmVDb3VudCI6MzAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY1MzM3ZDM5ZmVmYjMyODQzNWZkMGQxNjFlZDA1ZmZhMTI0OTY0YjEyYzA0OWNhZTQ0NTE0MzFiZjgzODRlNmUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVlZGJmZDdkYTcwZWZkZWFiZGY5MDk1YzM0MWIyZWNjMzk5YTY2ODU5NzhiYmI0OGVhODlkNmQ3ZTBiYjg4NmMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY5MmNhNTBjMjBlNTc1MDg2ZWFkY2ZjYjE2ZDQxYjhkN2NmMzAzZWY2Yzk5ZjUxMzZiNGIwMTRiMGQ2YTg1ZGYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImViMDQ3YjJiN2IzODEyNGU3MWU0MmUwNmI1NTU4ZmY3YjQzZThkYzUzNDJlZWJlMGJlYjAxMGE4ODZjMzg4MzYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_663f52a68967468d835e5af82af56360",
+      "statement": "Without an explicit limit a tool runs in a cgroup with three quarters of physical memory and no swap, where the host supports it.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/runner.py#L378-L401",
+          "version": "repo-lines-v1:sha256:1e4ffbf7d198563e0a3568a692ad5c7b4f16aa9e2c03ceda7291b6e44cc5d9cc:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImVmZTI3ZTQ4ZTg5MmJmOTFmMTg1ZGMyYWZmYzBjZjRlYzU5M2YyOTIwZmMyZDk2MzZkYzY0YWZjYzdmMmVhYWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVjYTQxYTBhNWU2OTc1MzM2Y2M2OTU1ZjQ4NmE0ODA0ZGVlNmM5MzIyOGYxZDI3YTliMjAwOGIxNDIyNmY4OTgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjZmM2ZiMTFjZThhOWEyZTcyNmI0MDAwZTZkOWVkMTYwYTAwOTM0YjA3MmIyNWYwZDRiY2FiNzYyZWI0NmY4YWIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjRiYTY0OGMxNjI3ZDg5ZjM5YTQwNTVkZDA5NTZjZjBlZTQyYjZiZGJjYjRlYjdmZWI2MTdhMmQyMzk2NzE0YzEifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/runner.py#L424-L435",
+          "version": "repo-lines-v1:sha256:6c449a3a6f30ebc9908a88259b383785421a70ac32113942de2326c2e2645400:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZkOTE5ZWM1OGRlZTc5YjM5MzU0MzM1NzFmMWZkZmM0NWNmYjdiZGQ4M2NhNzc3ODMwNjAwYTMzZGU3YjUwNTMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBiNmEwMTBkNzA2ZDg2MDQ2ZDU4Nzg1MzY1YmYzZDg3NWVhOWQ5YTRiMWVjNDI5ODY4NzliNTkxZDFmYTBmYjQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY5OWVmZWRmZDJkOTcwNmQ4OTFjN2JhOTgzZTdmODRlMDVhZDBlMDE5MWMxMzI3OThiZTVlM2MxY2M1MzA0MjYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE0YTQyNjI2NzM4Mzg0NzIyOTM4ODlhODA1YzgyYTBkMTViNTcxNDRiYWQ0MmVhOTNiMDA1MzBkNWVjMGEzNzEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_0f727e1d2a7a454785be3493f88a36af",
+      "statement": "The target's git metadata is passed to the sandbox as read-only.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/runner.py#L303-L311",
+          "version": "repo-lines-v1:sha256:cda7eab0079c6a6419ccefc8c2649a12346edf90ca3c0e377d06218f93274cdc:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNjQ4MDM5N2RjZmNiM2U5Mzg1YjEwMzExMmYyMWYwMzk4YWY4NzY4NTc5YmJlMTllMTcxYWYzZmVmMjc1NzI3OCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYWNmYTVlYTM4YzYzZGFjMDhjNGRkNWFhZWJiZmU4ZTg5M2M1MWVjOWViZmFmYjc5NTM4YTQyMGRiMzExMzE5MCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiN2M2NjUyYWRhMjYxNzRhZDJhZTVhMDZkYjVhYzdhY2Y0MzI1YWQzZGQ0MjdhODQzNmE3ZGFhMzYxOTM1YmEzMiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiN2EzZjQ0NzlkOTJhYzlkNzEwODVlNzUzMmY2NzBlYjk0MTA0OTU3MGJmMTg4NTAyOTlhZDFlM2U2NzkwZDJjYyJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_33827c0f80c14ad38cfe9e8777101258",
+      "statement": "The write-time filter masks a 64-digit hex value only when it is labelled as a key or is one of the target's own secrets, and masks values learned from .env files and the environment wherever they appear.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/artifact_redaction.py#L8-L21",
+          "version": "repo-lines-v1:sha256:75ea66bc1af1e7586afe6d34f67d1cfd96e5640c916e80002f3d073b0cdf70e2:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhmNzYyNmMzZjZjNTI5ODE2MDk0ZTM0N2ZlNmZiNzMxMzE4YzhhYWVhMDlhZWRhZDNlYTdiNTAwODBkMDA2YWMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdhN2M3ODA4ZDdhYjkxYmI1MmZhMDQxMjA3M2MzNmNhNjM1MDg0MzQ5ZGU2NjY0M2NhYmE5OTdmNWRhM2QxMzkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ2NGE4OWY1OTg1ZjUwZTMzMTQ0MWUwNzk5NTk2ZmNjMGM0NzMzZDQ4MDQxZjY2MzQ3OTc0M2U3M2EyY2EwMGEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.11.0",
+    "at": "2026-12-23T21:41:46.709Z"
+  }
+}

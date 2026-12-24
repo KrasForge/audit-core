@@ -12476,7 +12476,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # global CLI<->MCP parity guard added with it.
     p_ercc = sub.add_parser(
         "erc-compliance-diff",
-        # `erc-compliance` is the spelling docs/phases/p1-fingerprinting.md and
+        # `erc-compliance` is the spelling docs/pipeline/phases.md and
         # the MCP tool use; without it `audit-core erc-compliance ./target`
         # died with "invalid choice". (#2725)
         aliases=["ercc", "erc-compliance"],
@@ -13971,7 +13971,7 @@ def _stamp_canonical_names(sub: argparse._SubParsersAction) -> None:
     Several of the aliases are not even obviously aliases — `least-privilege`,
     `missing-checks`, `economic-attack-paths` and `vm-semantic-diff` are the MCP
     tool's own name hyphenated, which is exactly what an operator translating
-    from `docs/mcp-reference.md` types.
+    from `docs/architecture/tool-surfaces.md` types.
 
     Stamped from the parser rather than from a second hand-kept table: the
     canonical name and the alias list are read from the same object, so the two

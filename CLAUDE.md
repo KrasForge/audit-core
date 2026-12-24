@@ -13,7 +13,7 @@ external tools and exposes the whole pipeline two ways: a CLI (`audit-core`) and
 an MCP server (`audit-core-mcp`, 278 tools) designed to be driven by an
 LLM agent, which is Claude Code. The framework itself makes no generative-model
 calls (a non-generative typed-decision model is an ordinary opt-in external tool,
-see `docs/architecture.md`).
+see `docs/architecture/overview.md`).
 *You* are the reasoning layer that sequences the tools and interprets the
 artifacts.
 
@@ -108,8 +108,8 @@ economic-viability. The `/audit` orchestrator and per-phase commands delegate to
 the leads. You can also invoke any specialist directly. Each lead's `## Specialists`
 section names its team.
 
-The exhaustive per-phase tool lists and playbooks are consolidated in
-`docs/phases.md`. Consult it when you need the full tool set for a phase. The
+The full tool list of each phase is its skill's generated `checklist.md`
+(`.claude/skills/pN-*/`). `docs/pipeline/phases.md` explains how the phases fit together. The
 slash commands intentionally name only the load-bearing tools.
 
 ## Working with the tool surface
@@ -123,7 +123,7 @@ slash commands intentionally name only the load-bearing tools.
 - **Completeness contract: run every tool that applies, each phase.** The slash
   commands and the tables above name only the *load-bearing* tools. Each phase
   exposes more. Enumerate a phase's full set with `set_phase("pN")` +
-  `list_tool_groups` (and the phase's tool table in `docs/phases.md`) and run
+  `list_tool_groups` (and the phase skill's `checklist.md`) and run
   every tool whose precondition the target meets: route by protocol category,
   ERCs/token standards, upgrade model, cross-chain/bridge surface, oracle/AMM
   usage (what p1/p2 found). For p3 that means `scan_all`, not a hand-picked subset.
@@ -191,7 +191,7 @@ slash commands intentionally name only the load-bearing tools.
 - **A validated finding needs a proof the code checks** (PoC passes, linter clean,
   fails with the attack removed), and target code runs in a sandbox without a
   network. What is enforced, the engagement modes and the offline runner:
-  `docs/hardening.md`.
+  `docs/pipeline/proof-and-sandbox.md`.
 - **Ecosystem packs** (non-EVM) live in the separate `audit-packs` repository, are
   found through the `audit_core.packs` entry points, and expose `<pack>-*` subcommands (Solana, Cairo, Move, CosmWasm, ink!,
   Soroban, Stylus, Sway, TON, Cardano, rust_wasm): fingerprint, detect,
@@ -313,3 +313,11 @@ guard (`audit_core.redact`) first. Never paste secrets into chat or a report.
    `audit-core doctor` is a *different* command (the cross-artefact consistency
    linter over a run's artefacts) and it says nothing about which binaries are
    installed.
+
+<!-- OPENWIKI:START -->
+
+## OpenWiki
+
+@AGENTS.md
+
+<!-- OPENWIKI:END -->

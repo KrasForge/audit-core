@@ -13,7 +13,7 @@ reachability / lifecycle checks over a small transition graph:
 
 Every derivation carries the facts that produced it (why-provenance, #1989), and
 the graphs are tiny (a handful of states), so the pure-Python engine is the right
-tool (cf. ``docs/adr-001-datalog-engine.md``).
+tool (cf. ``docs/architecture/logic-layer.md``).
 """
 
 from __future__ import annotations

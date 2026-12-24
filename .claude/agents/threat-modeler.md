@@ -36,9 +36,9 @@ Fan out to the Phase 2 specialists (in parallel), then synthesize into the threa
 
 **Record the fan-out as you go.** For every lane above, call `record_specialist(repo, phase="p2", specialist="<name>", status=...)`: `dispatched` when you spawned it, `lead` **only** when the specialist failed or is genuinely unavailable (not as a convenience shortcut), `not_applicable` (with a note) when the target has no surface for it. `phase_status` reports `specialists.unaccounted` and `validate` warns while a lane is unrecorded. Record each lane when it finishes, not in a batch at the end: an interrupt takes the batch with it.
 
-**Completeness:** run the core p2 tools plus **every conditional lane the fingerprint triggers** (cross-chain/messaging, state-machine, config-interaction — see the p2 table in `docs/phases.md`), not just the base set. A lane is skipped only when its surface is genuinely absent from the target (record which and why). Reconcile run / N/A / skipped before you synthesize.
+**Completeness:** run the core p2 tools plus **every conditional lane the fingerprint triggers** (cross-chain/messaging, state-machine, config-interaction — see the p2 table in `docs/pipeline/phases.md`), not just the base set. A lane is skipped only when its surface is genuinely absent from the target (record which and why). Reconcile run / N/A / skipped before you synthesize.
 
-The full Phase 2 playbook is in `docs/phases.md`.
+The full Phase 2 playbook is in `docs/pipeline/phases.md`.
 
 ## Phases run in order
 

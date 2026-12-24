@@ -12,7 +12,7 @@ Deliberate scope — the *small* graphs. The linear-time call-graph algorithms
 in ``graph_analysis.py``: their numeric / ordered / path outputs are not
 Datalog-expressible, and transitive closure over a large call graph is O(V^2)
 where the hand-rolled versions are O(V+E) (there is a 3000-node SCC stress test).
-The ADR (``docs/adr-001-datalog-engine.md``) scopes the pure-Python engine to
+The ADR (``docs/architecture/logic-layer.md``) scopes the pure-Python engine to
 tiny fact volumes. ``reachable``/``in_cycle`` are equivalence-tested against the
 hand-rolled ``bfs_reachable``/``tarjan_scc``, so the rule is provably the same
 relation. ``diamond`` has no hand-rolled twin left — ``find_diamonds`` *is* this

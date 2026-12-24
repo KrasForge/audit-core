@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:83b5a21051394ac7be54a31e4332f4ac72449ccb94e996f37fbce2b9745db41e",
+  "claims": [
+    {
+      "id": "claim_19fbe799904c48b6b50932018e32dd22",
+      "statement": "CI lints and type-checks the code and runs the suite on Python 3.11 to 3.13 with a coverage floor of 85 percent.",
+      "evidence": [
+        {
+          "resource": "repo://.github/workflows/ci.yml#L14-L76",
+          "version": "repo-lines-v1:sha256:aabebd3129895447131afa0e1cb0d21b89f9c9533e488f560885748ea686313a:eyJzZWxlY3RlZExpbmVDb3VudCI6NjMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY4ZmI3Mjc3ZmRkMjBkMmY4NDY2ZmM3M2I1ZTQyNzA0Nzg5YjA5OTkxNjYyODlkY2IxOTM1YzAwNDg1MTZlZGEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJmNTU5NzljZTczMDIwMzNlNmIyZmQ3ZDg4ZjUzN2EzYjhlMDkxZWEzMDVjODExZmZhMTI3NGJmNTc2NGVhNWUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ5YzFiNDdlNTc0MmE4Y2MwNjEwZmVlY2JlZjkwYzFmNjBiN2YzYmM4NzQ4YWZiMzNkNjI0ODlkNDEzYzI4ZWMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjdkZDY2NWFiZTNlZmI5Y2I4M2QzMTExMzhmMWE3MmU0MmMxNTU3MmY4ZmFjN2Q4MjUxMjEyMDkzNTgxMGEzNDEifQ"
+        },
+        {
+          "resource": "repo://pyproject.toml#L90-L96",
+          "version": "repo-lines-v1:sha256:52513497373181b65e41b3292b9f384f5f9f9823af268dd16b16ed184358a388:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNjNjY2NmNTk0ZjllZjA2NDZhOTNhMDI4NjYzMGJiN2FhOGU2OTExN2VjZjFkOTZjODYwMTI3N2JiNjVmYzgzZSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDNmZmQ5ZDgzZGE1YWI4ODlhMjM3YTNkMGJmMDEzMzgzZDBhZDg2NzdjNDgxZDg3NWE5OGQ2ZDY2NDc0YTQxNCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZWMyZThmNjI3MjVkOGY5MTYxMzQ2M2QzN2Y2M2ZjNWIyZjdmMmU1NzY4NWY5NWQzNDlhNDZlYzM4Njc5ZjFiNyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZDNhMzY2OTNlNzRlZGJmOTk2M2I5NTM0MTk2ODI0NGFhYmRiYTcwNzE3MmU5YmJhNjg0ZGY5NzkwN2JhMzk1NCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_0c9d259d94ed49b0b6d2f15b08accbe8",
+      "statement": "The test suite turns the phase-order gate off by default.",
+      "evidence": [
+        {
+          "resource": "repo://tests/conftest.py#L1-L24",
+          "version": "repo-lines-v1:sha256:e734f6bb3add35c234d6b8f376ec4fab8ac0eb40366bd2f1f3789702ffcb9163:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ4YTQ4MzM3ZmQ4OTUwMmZkMzBjYTlkNjUxNDNkNjI5NWM1MDJjODE5Zjc4ODMxOTA3ZTFiZjZjN2ZhMWY4OWIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImQ5NTRmOTMxMmRlMTk0NGNiMjRmNzIzZjdhNjc1OWU4ZDk0NjQ2MjJjZDczNzA1N2EzYzQ2MmIyODJhY2E5MTIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_5d68f08c23f04ba38e4dc240c3e4418f",
+      "statement": "A detector module exposes scan_findings, scan_repo and fold_into_static_analysis and is registered by one CLI row and one MCP row.",
+      "evidence": [
+        {
+          "resource": "repo://.claude/skills/add-detector/SKILL.md#L46-L95",
+          "version": "repo-lines-v1:sha256:db9dde88d64b5b68e90387dfae19a636ee8be293adf6d75e912dc9a66fac25ee:eyJzZWxlY3RlZExpbmVDb3VudCI6NTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIzN2Y2NWNhZTE5YWVlNjRiODUyNWNhZGY0NjY3NTI5OTk1Y2E4Mzk4ZjMxYzQ0NWUyMWUxMmZhNjk2YjIwMDQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijk5NDBiMzZmNGQ3MjBlNDU5ZjkwNGM5YTgyYWZjNjM5MDRlMjdlOTM3NTYyYjUwZWE1MzQzMmYxMmEwZGM0YmUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImQ0MGJhYTIwYTQ1Yjk2ZmY2NDA0YmRlMzUwOGM3NjQyZTE1NWYyZDJhN2Q3MTQ5YTI5MDJmZjIwYWQ1YmY0MjIifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/phases/p3_automated_triage/oracle_scan.py#L1-L21",
+          "version": "repo-lines-v1:sha256:e1a30f97c5543d2958e60f156abb6d7e1c58529e1dbbcc82c9fa8c2be2ae5dd3:eyJzZWxlY3RlZExpbmVDb3VudCI6MjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE0ZmNhNDE1Zjk3ZDEwYWE3Mjc2MWJjMjBlYjc0MzM0YmEzODQzZWNlYTI1NWM2NWU0MjBkZTk3NGNlMDQ2ZWMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEzMDNlY2RkNGE0ZDEwZjE5YzczZmQ0MmZkMTI0MzdmZDMzNTRhODI2ODE2MDVkYTUyNTVhOTdhMzkwNjhkYmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU1YjZlODcwNmI0MzA0N2YyYTZkYjY3ZjEzMjYzODU5NTYwNGU2N2YzNjk2Njg3NmNlMDE1OGYwMDUzZTZiZDEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_5f2af08803d949ac9ed036e411688393",
+      "statement": "MCP tools return through _write_and_return, which stamps the payload, writes it atomically and applies terse mode.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/mcp_server.py#L482-L505",
+          "version": "repo-lines-v1:sha256:bb99b16df877fc60c24798bbd7918a80c926c3f43b1da5c6fc85e0e1eac13a41:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY5ZmNlYTAyZTVkODdjNDY2YWQyYTVlYmQ5MTZlNzE4NDY5MzRmZmY5MDc2ZmRmNDRjN2FlNzg2NDI5ZWNmYjMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU4YWFlNzM3ZmI5ZGU0N2ZiOTU2MzQ5NjdkNTM2MzcxMDQ5MzRmNzZkOTMxOTg2YmI3ZmZmNWM3MjRjMGVlNDYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjBiNDY4YWQwYWJkNWRmODYyMGJiOTRiZGZmZTg1ZjQyMTEwZWNkYThhZjc2NGE0ZDVjM2JhMDZiYWE1Zjc3M2YiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk1YThjNjcxNTc2MmI2MmY1NTNkMDQ4YWNjYzNmYzcxNmFmMTI2YmRhZDk2YjMxYmIzNmY1MzIyOTI5ZDc0ZjQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_75a0cbe6ba034b4d90837e8eb61c6ba6",
+      "statement": "The core only lists the names of known packs; pack code and its registry are in the audit-packs repository.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/pack_api.py#L31-L37",
+          "version": "repo-lines-v1:sha256:7b928bf2c503d7211b0725eccc297eba03275562d1e093f5c2edc154207b9d08:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNjc0NTg5NWQ0NjJjNmVmNjdlZjYyYWJjYzhiZDhmZGFhOTJlZTIzOTg0ODQxMDIzNTliMzU1ZjZlMTBlNjQ5MCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiOTgyNGZiZTNmYjE5ZDVlZDM1ZmE0ZTY3NTU5NzUxMzY3NzZhNmI1MDc0NWFhODE3YTFmNjQ5NmI1YmFkMjA3ZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiY2Y3YzM1MjFmMTgwYzQyOGRkMzUwNTNhZDNkZWFiNjY5YTJkN2YyYjZmYzY2NGEzYWQ5YjlkN2ZmMzMyZTBhZCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYzFmZjRkZmVjYWY1NGRlZWM1MTc3ZGNjYTkzNDg4OWYxZWQzZDJiNDlkYzE2ZmYwMzc1MGM0ODViMmNlMjRiMCJ9"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.11.0",
+    "at": "2026-12-23T21:41:46.709Z"
+  }
+}
