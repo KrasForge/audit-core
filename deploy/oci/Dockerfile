@@ -2,9 +2,9 @@
 # audit-core with its analysers, its compilers and Logos inside. It needs no network to run.
 #   docker build -f deploy/oci/Dockerfile -t audit-core --build-arg LOGOS_IMAGE=logos:dev .
 #
-# Logos comes from its own signed image, so this build needs no access to its source. The digest is a placeholder
-# until that image is published; Renovate then proposes the real one.
-ARG LOGOS_IMAGE=ghcr.io/krasforge/logos@sha256:0000000000000000000000000000000000000000000000000000000000000000
+# Logos comes from its own signed image, so this build needs no access to its source. The image is private: its
+# package lists this repository for the workflow, and elsewhere `docker login ghcr.io` comes first.
+ARG LOGOS_IMAGE=ghcr.io/krasforge/logos@sha256:2d6cf0eb53ac833bfa896917f8d8fc49c2d04123b2c294f8f8fe69d96b91e854
 FROM ${LOGOS_IMAGE} AS logos
 FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14 AS base
 RUN apt-get update \

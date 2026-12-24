@@ -10,12 +10,10 @@ on:
 permissions: {}
 jobs:
   image:
-    # The Dockerfile takes Logos from its published image. Set the variable once that exists and the Dockerfile
-    # names its digest; before that this build can only fail.
-    if: vars.LOGOS_IMAGE_PUBLISHED == 'true'
     permissions: {contents: read, packages: write, id-token: write}
     uses: KrasForge/Oikos/.github/workflows/publish-image.yml@main
     with:
       image: audit-core
+      private_base: true   # Logos
       file: deploy/oci/Dockerfile
       test: deploy/oci/offline.sh "$IMAGE"
