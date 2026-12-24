@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:ee1744785f8d98d142ed92ce51113a12df7dd5edb450c48dcd4610588db03844",
+  "claims": [
+    {
+      "id": "claim_8cbde562443d40f9940a1e02e0c3fe14",
+      "statement": "The toolchain installer is idempotent and best effort, picks downloads for the machine's architecture, and offers pip-only and analysis-only modes.",
+      "evidence": [
+        {
+          "resource": "repo://scripts/install-audit-toolchains.sh#L27-L40",
+          "version": "repo-lines-v1:sha256:bfb16d6f9d50fe4559a8020e8a4cc92e1992c331e4fa24395eb8c2bcf98b7004:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMyYzQ4NThlMjJjYzJjOTY3YjQyMTUwZmE1NTA1NjJhMmM4MzljMmNlYmNhYWI5MWNhYmRmNmY0ZGEwMjAwMjIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZhMjQwMDlkYWE0NTA3MzBjYjFkZjlhNjY2OWI5OTFhMWY5OWMxYjAxMTRlNWUyNmQyMDU2NGYwMDE3ZjBlZjAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijk5YjA2NGM5OTZiYjJhYWU3OTcxNTRhNTQ0MjBkN2Q4ZGM1YWU0NmEyOGUxN2M3ODgzNThjZTA3N2Y5YWQwZTAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImE2MDdjNmM1ZjQ4NzcwZDk5YTk4ZDI0ODkyM2JhMjM2MjlhZGU5Y2EyMTJjZTU3NDk2ZGM0OTllNDg5MGU4MzMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_f63077add4344595bd21f35f077be607",
+      "statement": "audit-core tools starts each tool to detect an installed but broken one, and with --repo decides which conditional tools apply to the target.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/cli.py#L9367-L9391",
+          "version": "repo-lines-v1:sha256:7fee8cc55d9ff1807eb350e7ae642be0d481e71fc0b16be688700a2996fa09bf:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjIyNzRhMjA2MTk4NDJhYzEyYjhmOTc2YmI0NjE5YzJiMTA3NjQ5YTYzNDBjMjliOTUwYzNkOGE1MGY2MjlmOGQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMyNGNiOWNkYzM0NTc4YmY1MWM3MmFjYmYxODNlYTg4Mjg5ZGE2YzNiN2UxZGU0MTNhOWE5ZmZlZGZjZDZkZDEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjBmNmEzOWQzY2JlNzY0NWEwMzQ2NjlkYWNmZTZmYWVkNzA4OThiZjNkM2M5Yjc5MGQ0MjA4OWEzOWJlNTkyYjYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjMxNThmMTk5MzQ4OWI4OWNkNGE2NDUwODVhZTMyMjYxZTUzYjdlYjNjMjNhZDU4OTdjZDQ3YjI0NGNiMGNkMzMifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/tools_report.py#L109-L124",
+          "version": "repo-lines-v1:sha256:3f4ddbcdc0099c429a72f49926cd5e42e58d7c9c0a1e7f73a96bd74e52e1b481:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBjYTQ1YTM0NGM4ZDYwMzQ5NjczNzE3MzU5NDNlODI3NGY3Y2FiMWI5ZTAwYzdmY2YzZmE0YzQ4NTg2MDYyOTUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJiZjc4MDg1NGI2Y2UzMTY5MGVmMzI5ODg5ZWI3OTA1NjBiODg1ODViMGFiMjc5NTgwNWI1MWI3NDA4YmE0OGIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJlNGQ1YTY2MTVmMzczNGRjOGI5OTk5OWI3NGI2ODIyMmQxZWE4MWUwN2FhMTUxNWVlNTNkOGJlNDExNGI4YTIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjI4ODUwNmY3ZTRiMGY4NWMwODI4MzMyMzQ3Mjg0YmMyZDRmMDI2ZDg2ZDUwNGYyZjU0OGQ3NjYyMjgxMzdjNjMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_bb11a273bc674208973caa47bbbbded2",
+      "statement": "A missing or failed external tool yields a recorded skip reason instead of an exception.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/runner.py#L1868-L1882",
+          "version": "repo-lines-v1:sha256:26656caaaedefef1c57fc8190ee9299ddf85728bcbf771d913f51d7b2061540b:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFiZDExZTE0ZDcwNGUzMjQ5ZjhiYWVmMjEzMjdlMWVjZTkzZjVkNjBkNTkwNzE0MTdlOGZjZDdhNDcyM2QwOTEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE1MTIyZDNlYjdmZTA0NDM5YjJmYmJkZDU2MGZmZTc1OWM1OTFiZmNkYzhhYmY2YzNmOWFmMWViYWUyOTMwZmEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjZhNjA2NjFkMzA2M2UxNTVjMzM5ZDY3M2EwODk5ZTNlNTE4YTZmNmVmNjEzNGI0N2RjM2I5M2YwYjc0NzUxYzkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImY0ZGY3Y2VmNTZmZGRhYmRlYzM1MzI2OWFmZDQ4NWRiMTU1YmVlNDNmYTgxYWI2M2RkYzQwY2MzMjYxYzViZTEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_ae5da39b92594fd4add98e204d7774e0",
+      "statement": "Each external tool gets a memory ceiling and is made the kernel's preferred out-of-memory victim, so that the tool dies and not the pipeline.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/runner.py#L424-L435",
+          "version": "repo-lines-v1:sha256:6c449a3a6f30ebc9908a88259b383785421a70ac32113942de2326c2e2645400:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZkOTE5ZWM1OGRlZTc5YjM5MzU0MzM1NzFmMWZkZmM0NWNmYjdiZGQ4M2NhNzc3ODMwNjAwYTMzZGU3YjUwNTMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBiNmEwMTBkNzA2ZDg2MDQ2ZDU4Nzg1MzY1YmYzZDg3NWVhOWQ5YTRiMWVjNDI5ODY4NzliNTkxZDFmYTBmYjQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY5OWVmZWRmZDJkOTcwNmQ4OTFjN2JhOTgzZTdmODRlMDVhZDBlMDE5MWMxMzI3OThiZTVlM2MxY2M1MzA0MjYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE0YTQyNjI2NzM4Mzg0NzIyOTM4ODlhODA1YzgyYTBkMTViNTcxNDRiYWQ0MmVhOTNiMDA1MzBkNWVjMGEzNzEifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/runner.py#L449-L487",
+          "version": "repo-lines-v1:sha256:f10a40e61daf92ed2eb0f313bf4206b074ec8fbf36232dc2161bcc38bc77831f:eyJzZWxlY3RlZExpbmVDb3VudCI6MzksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRhOGRkYmVmMGQ2M2Y5MzJkYzViNjlmNjMwZmRkMzc3OWJhYzJkNTg5M2FmZjgzYmQ2NmI3ZmVhMTIzZThjNDQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdhM2M0MjZmMTEyMWFhNWFhMzViOTI4Yjg4YjIyNTFiYjdhODBmYjFhOTBlZDYwMGZhNGQzZGQ3YzViZWYxOTgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjhjYzRhN2QxY2M3OTZhYmEzZTQ2NzIzMzI3ZjUxN2U5ZjgxMTk4MmQyNTBmMDcwMjk4NmU0YjU3NjRhZDk1ODkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFkOTE3MDY2OTYwOGQ3OWMxNWVhZDcxMzJiNWNjNzYzYjc4MzRmMzhlNTFkMDljMDkxODJmOTE2MjQxZGQ5YTAifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_890b95363bae4cd8bae7193526d5afc3",
+      "statement": "In the project config the deny list always wins and a non-empty allow list restricts tools to its members.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/config.py#L92-L100",
+          "version": "repo-lines-v1:sha256:448b300f26df51edd82bea2a87937a02ac2cba56e9fb06f640e4d0df50c8c0b3:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiOTFhNzYzZjUwMmVlYTA4ZTQ2Y2UzNWE1ODQzOTdlNzdjODhkNzc5NGE4OWU1ZjA5NzA4ZmQ0MjRmOTJlYmVhZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZDdjMTM0YzdjNzI0NWEwODUwNzA4MzdkMzI0OWU3MTEwNzYwZGQ3ZWVjOGRkMjBhNDJlMTk4YmQ2NWU5Zjc0ZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiM2JhNWY3NjkxZGJlZGZkMjcxNzE5ZDU1YjhmNTRlZmIyNjMyYTZhNTgwMzllZTNmNjA2ZmFlOGE1MGM0ZDNiOSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjAsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_6d905b6bb36e4b76884e4187c5b052f8",
+      "statement": "runner-doctor treats a tool that a runner image should ship but that is missing or not working as a failure.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/runner_doctor.py#L1-L19",
+          "version": "repo-lines-v1:sha256:61ec80dc8f798a7256e707f6795940c9317feae5ecb99b31558b4e689916027a:eyJzZWxlY3RlZExpbmVDb3VudCI6MTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVkYTFhOTEwNjA4MmZlYzVjOWZjNjFiNWRkZDE5MWM5OTAyMzFiZWIwYWYyYmIyN2YwZDM3YmY0YWM0NmM2NjciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEzMDNlY2RkNGE0ZDEwZjE5YzczZmQ0MmZkMTI0MzdmZDMzNTRhODI2ODE2MDVkYTUyNTVhOTdhMzkwNjhkYmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU1YjZlODcwNmI0MzA0N2YyYTZkYjY3ZjEzMjYzODU5NTYwNGU2N2YzNjk2Njg3NmNlMDE1OGYwMDUzZTZiZDEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_9e233472c2464ab782a4ff823104407f",
+      "statement": "Chora is registered as an optional Phase 6 tool for economic simulation, used by chora-sweep.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/tools_report.py#L557-L559",
+          "version": "repo-lines-v1:sha256:96caab6b34702142c1512f22b417dddbe98335028718829cb8058c9cc4d9773d:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZjk0MWE1ZjNmYThkY2MzM2U4MjJhZjJhM2IzYTBkZDgxYzVhOWMxZjViMGJkNzVhNjM2MzE2ZWQwODg5NWNiOCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNzZkNzMxY2E0NjEwNTVjYjkwZDRlY2FhNWRmNDQ2NWJlMjc5YzJlNzJiNWFhODhlN2Q2Zjc2MWE1ZjI5NzBiNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYTU4YmNjNDhjNTg1ODA1ZGU3OTAxMmJmOTY1ZjYzMzdhYTlkMTUxNmQxZTg2YmIxYTc5ZTAwMzI3NDAxMDY5ZiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNDdhNTRhMzBmODc4OTU3NDEwMzA1OWYxNjFiZDVhZmZhNTgyMjcwZDUwNzdhZDBkOGRiMmU3OTQzYTNmOGM5MiJ9"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.11.0",
+    "at": "2026-12-23T23:59:36.718Z"
+  }
+}

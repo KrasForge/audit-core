@@ -506,7 +506,7 @@ def test_transitive_walk_stops_at_dependency_boundary(tmp_path):
 def test_scope_conflicts_artefact_renders_markdown(tmp_path):
     # scope-conflicts.json was one of only two p0 artefacts with no renderer, so
     # `render()` returned "" and both the CLI `_emit` and the MCP writer skipped
-    # the .md sibling docs/artifacts.md promises — the auditor's scope-boundary
+    # the .md sibling docs/architecture/artifacts.md promises — the auditor's scope-boundary
     # evidence shipped JSON-only. (#3078)
     _write(tmp_path, "src/Vault.sol", 'import "./Lib.sol";\ncontract Vault {}\n')
     _write(tmp_path, "src/Lib.sol", "library Lib {}\n")

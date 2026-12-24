@@ -1,6 +1,6 @@
 // Taxonomy -> invariant/harness derivation rules (#1986).
 //
-// The bug taxonomy (docs/bug-taxonomy.md) is implicitly relational:
+// The bug taxonomy (docs/pipeline/detectors.md) is implicitly relational:
 //   bug family -> preconditions (contract features) -> applicable invariants
 //   -> harness skeleton.
 // This ruleset makes that mapping declarative. Facts about a target are

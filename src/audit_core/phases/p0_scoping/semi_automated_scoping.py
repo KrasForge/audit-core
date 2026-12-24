@@ -591,7 +591,7 @@ def run_semi_automated_scoping(
 
 
 # ── scope-conflicts.json markdown renderer ─────────────────────────────
-# docs/artifacts.md promises every artefact a rendered ``.md`` sibling, but
+# docs/architecture/artifacts.md promises every artefact a rendered ``.md`` sibling, but
 # scope-conflicts.json had no entry in ``render._RENDERERS``: ``render()``
 # returned ``""``, and both the CLI ``_emit`` and the MCP writer treat that as
 # "nothing to write", so the artefact an auditor hands the client to argue the

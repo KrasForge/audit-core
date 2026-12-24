@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:094f5bdae6811a9a0669ffad5a8dca8ce4b710ebd533530a1dbcb54c322d7ac7",
+  "claims": [
+    {
+      "id": "claim_5fcfcd52225d46d089ca4ce76182b2fc",
+      "statement": "Reporting runs in three tiers: 8A prepares ids, fields and order, 8B checks completeness and platform rules, and 8C writes report.json with traceability.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p8_reporting/automated_report_prep.py#L4-L13",
+          "version": "repo-lines-v1:sha256:4d60c9a8d991ebfcdd19a5a7b83de8952bb6106df7e0871304b9f865f671fa8b:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMyMDZkZjY0ZDRmMTYwMWI1NTJmZmFkMDZmZDg0ODdmYjcyNGY1MTIyYmRlZTI4ZTc5NjIzNWM4NjMwMzNjZmQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImM1MjE3MDA4ODQxY2YwNzkwOTE1NGQzOWY1ZjYzNGUwYzJiYjY3Zjg1YjE4ZDYyMzk1ZDM5YjkwYjk0NDZhYmEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJhZWM4OGM3MmRlNDAwZDAwZjE5YmMzMzZiMzc0ZGZjOWZlZGQ2YjQyNTI0MDc5NGZjNjI4NTlhYzIxZWExYTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/phases/p8_reporting/manual_report_writing.py#L4-L12",
+          "version": "repo-lines-v1:sha256:663e6e9d91a2e5c5d31a6ba793ba146ee642af11c5fa30fb0412d90dacff4619:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNjU1NmYzNjRjNGFkOTZhZWI3ZjE4OTBkNTg5ZGUzNTA3MjQ2NTcxNzBlOThlODFiN2Q1MDM0M2IxNjljYzE2MCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMWRhYmZjOWEwZjcyNTRiM2UxOWFkMDcyMjJiZWM0NzExMGE4ZTBhZGNkNTIyODNiNmUwNTRlYjAwYTA0N2U2ZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZWM5N2E0YTQ3NjhiMDgyOTdkOTgwZmZiN2E4OTNmOTAxMjZhYWNlOTQ4MWQyYjM2NWE3NDFjNmM5MThkMDM1MCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWFhZjc2MzdjYjZlN2U1ZGI4NWQ2MzQyNzQ2MDE0ZGYwNDFjY2Q1NThhOTIwYjI5ZWI2YWM3MTlkN2JhZjVjMiJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/phases/p8_reporting/semi_automated_report_validation.py#L4-L11",
+          "version": "repo-lines-v1:sha256:ed04c8c53c463ac68a30b375b9a3dc9fd0e2bb88ff997a964ce79350b838c8ef:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZGQxMTZiMjJjMWFmZjQ1OTgwMWNjY2QwMDI3OTJiY2VkZmI4ODc5NjYxOGYyMTA3ODdjYTA2Mzk5NGRkNzEwNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMzA2YTQ3YTliNGYzMzg1M2YwMDQ3NmE3ZDQ5YTBmZGEzYmU3NGJmYjcxNjBjNTRjNjZmYjZiMjU0YjI3NjBmMyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNTk0NWMxZDBmM2I5ZDAzYTFjYWVjOThmYmVhMTc4OGE2M2Y1NzI1ZjI3Njg0MjYxOWU4NjZmZjNkZWEyODMzNSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWFhZjc2MzdjYjZlN2U1ZGI4NWQ2MzQyNzQ2MDE0ZGYwNDFjY2Q1NThhOTIwYjI5ZWI2YWM3MTlkN2JhZjVjMiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_9b71870fae694c8dab2a8727fd7326d6",
+      "statement": "apply_report_writeups fills only blank prose fields and never overwrites text the auditor wrote.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p8_reporting/report_proposals.py#L10-L18",
+          "version": "repo-lines-v1:sha256:c642ad626e082191d54668436b657bcb0f3229894d72f8b206bb0f61921da28b:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMGI0OTcxNTYyOWU4MDE5YmNjNGY1YmYwMDQzOTNiZTU5N2QwZTNlNDA2YzI0OTFlMTBkMmQ1NTcyMzFhZWY3YyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMTdiYjdmZTUyNTJhYzAxMjk2ZDNjMmVjY2FjMzk1M2M5YzUwN2Q2YTk1ZmMyNjA1NGI3ZGY1ZjlmNWFjNWEzMiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYTgyNDNjZGUxYWFiODE0ZGFhNTUxMGRiOTFjYjMyNWRlNTIxN2QxNzVhNjYyYmM1ZTUwNDUzMjc3OTI1YjRjMSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWFhZjc2MzdjYjZlN2U1ZGI4NWQ2MzQyNzQ2MDE0ZGYwNDFjY2Q1NThhOTIwYjI5ZWI2YWM3MTlkN2JhZjVjMiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_f7c49b1a471541959242e0483c58e8ba",
+      "statement": "A per-finding submission embeds the exploit source, is not written for a finding without a runnable PoC or out of scope, and is marked needs argument when validity rests on a privileged or unestablished precondition.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p8_reporting/immunefi_reports.py#L19-L34",
+          "version": "repo-lines-v1:sha256:5c4dd4acdbd19773dd9f41fc0fefc8e8dc5b2b7d5789ca94d3c89de4701a91ef:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMzMGI3OTI3YzA1OGYwYTNhY2E0MjAwMjRjYjBjYThjNTQ2NjMyOTlhOWQyODU2YmE2ZGM4ZTIxNzFhYWY0NmUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJiN2Y4NWI1MTcxN2NmMDY3MmJiNjI0MDE3MTM5N2M5MDU4NDUxOTk1YmYzYTExYjc2NGIyZDMxYjZjN2M3MmUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjZhZTkwMTY5MWZiMjIyMDMxYTA5Y2RiNDBiYTFjMWE5ZWUzMDEwMzQwYzYyODc4NTQyNmYwZDdmZDVmN2FhNGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjVkZDg3N2MwM2E1YjQ1M2E4OWYwZDc4Y2QxMTM2NzE2NGJmNzlkMjYxMTI4OGNmYzIzOGNlNjAyOGI4MGI1ZjgifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_a4f9f33d24124375bc07158bd6da584c",
+      "statement": "Internal pipeline ids are resolved to descriptions in the assembled submission text, which is then rescanned.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p8_reporting/submission_ids.py#L16-L25",
+          "version": "repo-lines-v1:sha256:f70aedec2f9bfccc82e325eadaf0165daab1cafae7a9d5e4697648b3b8b79f38:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE4NjYwOWQ0YzEwZTQ5ZTE3YzA3ZmU2ZTI4NzgzNWI3ZDQ4YzZmYzE4ZjI2ZjZhODdhN2ZlYzdhZTNmZWJkYmUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjYzMmNhZTVjOTkwMDZhODBjZTI1MGFkMTdmNzYyZTNlMTIwN2RiOTM2ZDcxMjJjZTI3OTE3M2IzOTcwNTllZDciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ2MDk5Mjk3MjQwOTVjZTBkNDg4YTM2Y2YxNWI2MTAyMTNlZGQ1YWJlOTg5ZGJiZGEwMzFlYTg0OWMyMzA4NDYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_211dd9467b9a43fe93ed875e9f7f9370",
+      "statement": "A retracted claim in a PoC message is flagged and never rewritten.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p8_reporting/poc_prose.py#L23-L28",
+          "version": "repo-lines-v1:sha256:467fe9457f7d073d991ad77a462f253e20d805cf03117af2a0da6be95b6351cc:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiOWZiYzUyNTEzYjc0NjY2NWUwNjZhZDJkN2MzZTg1YzlmMjhlZTJmNDdhMDBkMWYzZDQ0OTE0MWQ5MGEwNDQ5MCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDcyYzg2MDM5NDJmMDM4MTg4MDk0MTU2OTUzMTg4ODY4NjhkMTg1NTAyYmM0YzU0ZmEwNjQwMWI3ZmMwZDAwMyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiODk3MGRlMjU3ZDI3ZWZhNTdkMDNiMjI0NTU2MDMyYjE5NzViZmFhYjc2NDJhMjQwNjZmZmQ5YWZhYzA0OWIyMSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNDkxZWIwODE5OTUxMWE2MzRhMGMzYmQ0NzcxYTkxMzE5OGJiNWE4MDA3NGE4ODUyMDEyNjE1ZmIyYmQ3YTRjYyJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_366d565542e945fd870fd2a8bf498102",
+      "statement": "Disclosure assigns each finding a track and embargo from policy with fixed precedence, takes dates as inputs, and keeps a public-release gate closed until the embargo elapses.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p8_reporting/disclosure_embargo.py#L3-L15",
+          "version": "repo-lines-v1:sha256:23d09e06f3af9ab706b789f201e80dff97c4ea680fe8a892b5da68041ab889a4:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQyYzljMTVlMjExMTlmM2U1NTE0MDY5NGI4NDNkN2Y5MmU1MjM2NTAyMzk0NThiOWMyNWQ0Y2I0MGU1YWQ1OGMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImYyMDc2OTQ3OGRmZDQ0NmM0MTc2Mjc1MGRjZTI5ZmJjZDBhMmYxYWRkZTNhNjkyYzZhNDAyYTQ0YTEyYjQ2OTUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI2M2Y2OTMxOGY5YjAzZTllOGQwN2IyMzgwNGFkZjJiMGM2OTdhMGY0MGI1Yjk1NGI5YjcwNmQ1NzA0MzBkNGQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/phases/p8_reporting/disclosure_policy.py#L10-L16",
+          "version": "repo-lines-v1:sha256:22939d6e44979a097423bf8d6fc8b65b04e59e2590ab2023e0649c5349041367:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZTkyNDgyZGYyMjQ3NGZhYjFhYzdiZjk2MmMyNzdmNDU5MzFhMzRkMTA5ZTc5YTRlYzM4MDE0ZDdlZGNjNzRkNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiN2YxMzU1OGViOTYwOTlkN2FiM2U3ZGViNDVlNGM2ZDkzZjE3M2EyZTg2MjY1ZTBhNzA2MWVkMDkzYjMwYjM5YyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMjlhMmEyMmRhY2U5YmY4OWZjN2I0ZTEyMTUxMTg2M2QzNzY5NjI4YTI5ZDE2ZDliMzJhMGRjMWZjMmQ1NTViZCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWFhZjc2MzdjYjZlN2U1ZGI4NWQ2MzQyNzQ2MDE0ZGYwNDFjY2Q1NThhOTIwYjI5ZWI2YWM3MTlkN2JhZjVjMiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_faac31411b3046a9a432379f88b1101c",
+      "statement": "The default embargo gets shorter as severity rises.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p8_reporting/disclosure_policy.py#L32-L34",
+          "version": "repo-lines-v1:sha256:a06cd798bfd3b637cbcb0a5e267efc20f2580c3d6d519b9aab0ee1296754a4c4:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNTllMmFmOTAwZTU0NjE3MmZhZWM0ZmI4YjYyN2M3OWE5NjkwY2MxZTZkZGJiMGUxNzE2ZDA5ZDM1ZTc2NzM4ZSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNzBmOGQwNDQwNzBkMGUwMTc0MDljY2UxODJhNGVhN2IxMzhhNDliZTlmMWI0M2NkYTdmNzNjMTU4YjU2YWQ1NSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiOGYwZWI3NmJkNjlkOTdkMGMxMmYxNTVlNzM5ZmI2ZjU4YTczZjI2MDk3MGVmZjUyZjM1NTA0MzgxNjdjODJkZCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNGU4N2E5OGIxZGZkNTAzMDNkMDFlYjY5MGIzMzZiMTQ1ZmFhYzNmMDQ1ZTZmYmIxYmM2ZDYxMjMxOWNjYmNlZSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_615c257834ef4eb69455af279d5dd02e",
+      "statement": "Every ledger status other than ran is read into the report's coverage limitations.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phase_closure.py#L24-L30",
+          "version": "repo-lines-v1:sha256:daf3a721de68b5685f33e4c55ef62a8178b7c9fd5a4a3fb47c194b3cbce0d94d:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZWI3ZGU0MjdjZDZjOWI4OTc5MWJiMzk3NWQ3MzVjMmNhNTMxM2EzNDU5ZTc1MDdiNGQ2MzU5NDM1NWRhMmFmOCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMTcwZjc3YTNjM2M1ODQ1YTA3MjZjNjI5MjBkZTVkZWI0ZmM3Mjg5ZjUxYWNmZmM3MmFjNTZhNGQyZmZhODVjMSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiM2I4ZWE0MTI2NTg1NDc4YTI5MzRiNjg5OWIxZTdmMjEzMDZlMzI0M2ZmODBmMDE4NDdmMjM2ZWI5ZTA0MDcyYSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNzJlZmQ5MWMwYmIwN2E5NGJhOTM1ZmEyNGEzODllMzcwNmE4YmE0NTk3ZmVjOGJlMGJjMDQ5ZmJlMDU0YTYzMyJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_db56c7acc7d64724aa64b7e53f771509",
+      "statement": "The SARIF export merges static-analysis hits with triaged findings and takes a manual finding's location from the phase 4 findings.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/sarif.py#L3-L12",
+          "version": "repo-lines-v1:sha256:b32a218e52ed46b7fd959bff635584f2b0166277bd473f4c82d4fa8b39e131a9:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFhMWYzMGIxNDRlZTZiNmJjNDlhYjQ1MjIwNzEzZTVjNDc1MjcwM2Q0ZTU4Y2VhMmVhNWFmMDY3ZjQxMmZlMTEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA2OGU5MDBmMGNjYTk5OTc4MmFkYjdmNjk3MjU3YTBkMmYxMTM3NDJiMDhhYTNmZDRhNDBjMjRjODZjOWEyNDMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijk4ZGUzNWQ2NTY5YjVkODdiYzEwOGZiZGJlZmJkODE1ZWYzMGNiYzI3MTFkZDM1ZjAwYTY5MjgzODgyNGQ4NjEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImRkYjI0ZGIwMzk1ODVkOWMxMWQ4OGM3MmMyODM5MjM4ZTY0NTNmNTc1MDMwNTkwZjJkYmEyZDU2ODAwYTE0N2UifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_ad3fa04f8d1c42cb86ea0d6d32200c24",
+      "statement": "review-diff runs the curated detectors on changed Solidity files and their importers and marks whether a finding is on a changed line.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/review_diff.py#L7-L17",
+          "version": "repo-lines-v1:sha256:f83d77c0745a243a331ae8ea85c742ca254c845e5cd263cbd605bf9573c39627:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFhMTBjZTJhMzdlNWM1NjRlOTU5MzU1ZTBjYjJhYTVmMDg1YjU2NTUwNjlmZDUzNDAzYmMyYWQyNmY5MjU5MzMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEyMzgyMGQzNTgzYTU0MjE1ZTJlMWU4ZDZhNjg1OGE4MTEwOWYwMTE2ZjQ5YzVjYTM0NDdkNzBmNmEwMTg0MDIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQwNDc3MWYxNDg1ZDliZDY0Yzg0NWUxYjMwN2RjY2YxMmNhZTQ0ODA5MmU0YzUwZjZmYjU0ODUzOWRiMTI4NzEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.11.0",
+    "at": "2026-12-23T21:41:46.709Z"
+  }
+}

@@ -25,7 +25,7 @@ signatures. If none are in the fingerprint, this group is N/A (record why).
 Run **every** detector in [`checklist.md`](checklist.md) whose precondition the target
 meets; a detector is unrun only when N/A or its binary is absent (these are pure
 source-level passes, so absence is rare). Full playbook:
-[`../../../docs/phases.md`](../../../docs/phases.md) (p3 section).
+[`../../../docs/pipeline/phases.md`](../../../docs/pipeline/phases.md) (p3 section).
 
 ## Phases run in order
 

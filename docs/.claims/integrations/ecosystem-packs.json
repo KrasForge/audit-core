@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:8c76c7a8ae5e9dc5d982490ce403666c1dade99d489da69639937028c1067620",
+  "claims": [
+    {
+      "id": "claim_3fe8dca7d94d43fb84e77ced62a00084",
+      "statement": "Packs are discovered through the audit_core.packs entry point group and tied to one bridge API version, and the core lists all known pack names so that an absent pack is told apart from a misspelt one.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/pack_api.py#L1-L37",
+          "version": "repo-lines-v1:sha256:4f1e4b27e650eeee6c58001b4d449fbf6c99ef83b7f503ab111e8f9e263e2762:eyJzZWxlY3RlZExpbmVDb3VudCI6MzcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjcxMWJmMTYzYzZkODdmNGRhMmMwMTQxZThmNzkyM2RhMWMwOTQ0ODQ0M2NhYzExZDRjNWQ2Y2M3MjFmMWFkMTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk4MjRmYmUzZmIxOWQ1ZWQzNWZhNGU2NzU1OTc1MTM2Nzc2YTZiNTA3NDVhYTgxN2ExZjY0OTZiNWJhZDIwN2YiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImMxZmY0ZGZlY2FmNTRkZWVjNTE3N2RjY2E5MzQ4ODlmMWVkM2QyYjQ5ZGMxNmZmMDM3NTBjNDg1YjJjZTI0YjAifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_da256fbd630149e59b8df6dbcf7cddc1",
+      "statement": "Only installed packs with a matching bridge version are used, and the reason for an absent one is reported.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/pack_api.py#L74-L101",
+          "version": "repo-lines-v1:sha256:5daeb1ad199e54abefab3bb5837c0cdfa73a9cdfc8361913b26b2005ca715d64:eyJzZWxlY3RlZExpbmVDb3VudCI6MjgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwMDMxOGYxYTBkOWE3YzFmYzE4ZDkzODNjZTFhODUxNTZiYmU5Y2U2ZGI3MjY4ODJiN2U0YjBlN2YwNzhlYjQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY5ZmQzZWE3OTQ3OTBmNjk1ZjdjY2Y1NjVkNzI0MzQ2MTZmMDZkY2MyMWE2YmE2Y2QzZmRhY2UxN2IxMjhmM2MiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQwNTYxYzYyM2JkMzg5MmRlYzEwODA4YmYzYzAwNjIzYTAxNDEwZTE2NDg2YTAyNmQ2NTdiZWMxY2NiN2JiMDQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImQ0NDNhM2I1N2E5NmFmMmVjM2JhMDA4NGQyZmY1ZGUzY2ViNDM0NTQ2ZTZmM2NlNDJmYmM1YjY1M2I4OGE1NWMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_4f66a94966d64069a763da4380809910",
+      "statement": "An execution receipt binds the finding by id and content fingerprint, the PoC source and the captured output by digest, and is evidence rather than a signature.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/pack_receipt.py#L10-L22",
+          "version": "repo-lines-v1:sha256:8b4db1b167a5667d40401c3853383490ec020a0f29407fb05527df4fd0d51ff5:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEzMDNlY2RkNGE0ZDEwZjE5YzczZmQ0MmZkMTI0MzdmZDMzNTRhODI2ODE2MDVkYTUyNTVhOTdhMzkwNjhkYmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQxZGZjMWViMzE0NDY5ZTA5Y2EwMDBjNDNjMWUxNDJiOTAzNzQwNGE4MjA3YTkxN2I5N2VjNWE4MDU5ZDUyZTAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU1YjZlODcwNmI0MzA0N2YyYTZkYjY3ZjEzMjYzODU5NTYwNGU2N2YzNjk2Njg3NmNlMDE1OGYwMDUzZTZiZDEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_9c1fe2499d3f4074a0fc13e819c1f3f6",
+      "statement": "pack-verify executes a named PoC through the pack's runner and writes a receipt only if it passed.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/pack_receipt.py#L83-L143",
+          "version": "repo-lines-v1:sha256:05da1d141e5ab9ee3cbed94c54ef32f2b53022dce75d93e053d54323dbb63d89:eyJzZWxlY3RlZExpbmVDb3VudCI6NjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIwMzBjOWNlNDA0MWQzNTAzNzc2ZTc2Nzg2NjI3YjcyNWM3MDJjMDI4NmE2ZmZmYzIzOTI4NDY2MDA0NTk4NjEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImVmMGU0MDJmYWRjM2E0NDM3N2VlMzU1MTU4ZDc2NTc5ODg5YWRhNmJlMWE0MjhlMTU2ODcyMmQ1NDJkZWU0MTciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQ3MDE0OWUwNjlhZDY3ZWNjZjQ3MzY0NmZmMWM3NTAwNTBkMzI5ZDExMDAxOGRjNTc2Njg3OGVhZmExZDYwN2QiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjI3YjFkMDk2YmNiOTY0ODlhYTJlOTU4YWUzMDQ3ZTM0M2FjZTljMTM1MmI3NDIzYmNiZTE3ZDMwNDczNmEwZWIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_25e78132b5e74c00a8e417216551a0a3",
+      "statement": "The bridge splits pack output into proven findings and unproven candidates; without a verified receipt only a valid carve-out is a finding.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/pack_bridge.py#L233-L243",
+          "version": "repo-lines-v1:sha256:8c842d9aa8c06f8116494014f8f871cdd0ed1d8e8535ab64db861fe302e61925:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA0NTBkMmQxNTI1YWU1ODEyYzI0Y2NlMzA1NGU5OGEwYzdjZTQ0NTViM2U4Yjc2NTUyNDkzMjVjNWFkNDNiM2QiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjljMzBmM2NhODZjMzI3ZjM0MTY5ZTg0MTBhYzdmZGQ3YzcyNTRlMjE2YWJlYjJmNDE0YTE3MjFlN2ZkYTM1YTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjM4YTFiYzljN2M1YWE3NGI2YWZjZTcyNmM1ODljMDUzZWZkNmMyZmNjODhmZGZiODU3YTI4OGExMzRhZmJlMWYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImVmYzdjMmYxZGMwYTJiYjVmMjljZjQ0MTdiOTAzNDNlZjQ2NzAzNWQ4MTdkZDIzMzhmMzdhYzYzODE1NzJmZDQifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/pack_bridge.py#L320-L335",
+          "version": "repo-lines-v1:sha256:09cfc5118667c12fca491bccd0dda1750a73f32f258db4a9452df7c1cc800646:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ3ZGQ2YjUxYTMzMGY0Y2M5NWM1NDU3ZGFkOTlmNzIwY2JkYjAyNGMxZmE1MDU5MmQwYTgyNWNiNmQ5NzFkMzMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjIxN2Y0YjQ5ZjE2ZmUxZDI0NTYwMTNlOWZmODVjNTgyNDdjNWJhNDlhMDZiMzY0OWE3NDY4MmZkMjQ1ZWFmNDUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI0MjgwMTMxMmM3YjFlZjU0ZTBjZGU3MWE0N2YzMzQyMmU1ZTU1NDBjNTM5NDJjMzk0YmI3ZGM4ZGQ5ZjA0NzIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjBkYjlhNWFjYjg2MmI3ZTAxYjdiZDJiOGRiZGNiZDVmMGE4NGFiMjYzOTZhOTBlMzZlY2JkYWQzZTJiZWU3MzcifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_435a460549304f749e5830f8c5538dc9",
+      "statement": "Pack subcommands are registered at start from the installed packs.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/cli.py#L13925-L13934",
+          "version": "repo-lines-v1:sha256:4c3252bfa62aade1c7c5db26e7124ae5f3f9033f76a455f6ee1311960987b084:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU4NTJiZDQ1NzM3YzBmNGJjNTY1N2FjNDI3MjY5YjY2MWZkZjg4Mjk5YjM1YjljYTYyN2FkMjk5YTQ4YTFmZWEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQwYTkxNzM0MzcwZGMyNzg4MjY2Mjk3NGM0M2MyMzY0ODQ5NDEzOGZkMDJlMjBkNTZiMTgwYzE5M2Y3N2RiNjgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjU3MThiMzFhMGE4OGZkYzRiMGQ4YTA5OWZiMGIyZTNlNWVkZGNjODVlMmVjMzIxN2M4NTQ5NTc4MjNkMGRiZDgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjIyYzE1ODQyY2RjNGY4NDEwOGU0Yjk3NWM5YTc4MzAxMmYzOWJmMGNkZGM4NTY3NmQzNDlmNmM4MWUwNDZiNDAifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.11.0",
+    "at": "2026-12-23T21:41:46.709Z"
+  }
+}

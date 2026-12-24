@@ -11,10 +11,10 @@ API, gets reached identically from the CLI (`audit-core <name>-scan`) and the MC
 server (`mcp__audit-core__<name>_scan`), and folds its findings into
 `p3_automated_triage/static-analysis.json` so they flow through triage → severity
 → report. This skill operationalizes the canonical procedure in
-[`../../../docs/contributing.md`](../../../docs/contributing.md) ("Adding a
-source-level detector"); see also [`../../../docs/detectors.md`](../../../docs/detectors.md)
+[`../../../docs/development/contributing.md`](../../../docs/development/contributing.md) ("Adding a
+source-level detector"); see also [`../../../docs/pipeline/detectors.md`](../../../docs/pipeline/detectors.md)
 (detector catalog + zero-false-positive discipline) and
-[`../../../docs/mcp-reference.md`](../../../docs/mcp-reference.md) (the MCP tool
+[`../../../docs/architecture/tool-surfaces.md`](../../../docs/architecture/tool-surfaces.md) (the MCP tool
 surface).
 
 **Golden rule:** detectors are **sink-anchored** and, where relevant,
@@ -159,8 +159,8 @@ ruff check --select E,W,F,I,B,C4,UP --ignore E501 .
 Both are blocking in CI (so is `mypy` over `src/audit_core`). Green means: the
 golden fixtures pass, the CLI↔MCP parity guard passes, and no lint regressions.
 Finally, update the docs the change touches —
-[`../../../docs/contributing.md`](../../../docs/contributing.md) and
-[`../../../docs/detectors.md`](../../../docs/detectors.md) (detector catalog).
+[`../../../docs/development/contributing.md`](../../../docs/development/contributing.md) and
+[`../../../docs/pipeline/detectors.md`](../../../docs/pipeline/detectors.md) (detector catalog).
 
 A new `*_scan` detector also lands in the Phase-3 skill checklist —
 **regenerate it** and commit the result, or `tests/test_phase_checklists.py`

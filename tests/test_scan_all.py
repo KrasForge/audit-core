@@ -166,8 +166,8 @@ def test_passes_exclusion_note_matches_the_pinned_allowlist():
 def test_every_doc_that_lists_the_standalone_passes_lists_all_of_them():
     """The exclusion list is restated in prose an auditor reads to decide what
     still has to be run, and every hand-maintained copy has drifted: the p3
-    skill said seven while nine were excluded, `docs/phases.md` said six, and
-    `docs/cli-reference.md` said nine but with a different nine.
+    skill said seven while nine were excluded, `docs/pipeline/phases.md` said six, and
+    `docs/architecture/tool-surfaces.md` said nine but with a different nine.
 
     The derived set (`phase_surface.SCAN_ALL_STANDALONE`, subtracted from the
     live `p3-scan:*` surface) is the only source of truth. A restating document
@@ -180,8 +180,8 @@ def test_every_doc_that_lists_the_standalone_passes_lists_all_of_them():
 
     root = pathlib.Path(__file__).resolve().parents[1]
     docs = {
-        "docs/phases.md": "Standalone (not in `scan_all`)",
-        "docs/cli-reference.md": "standalone passes",
+        "docs/pipeline/phases.md": "Standalone (not in `scan_all`)",
+        "docs/architecture/tool-surfaces.md": "standalone passes",
         ".claude/skills/p3-triage/SKILL.md": "not exhaustive",
     }
     for rel, anchor in docs.items():

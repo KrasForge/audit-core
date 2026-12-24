@@ -7,9 +7,9 @@ receipt (MODULO-INV-02) and asks again before it accepts a decision: a finding
 that changed after the reviewer saw it has another digest, and the decision is
 refused rather than applied to something else.
 
-audit-core offers cards and accepts no decisions here. Modulo owns who may
-decide and what a decision is. Its inbox has no published card schema yet, so
-:data:`SCHEMA` is this side's proposal, versioned so that it can change.
+Modulo owns who may decide and what a decision is. Its signed receipts come back
+through :mod:`audit_core.reviewer_decisions`; a finding that was decided and has
+not changed since gets no card. :data:`SCHEMA` is versioned so that it can change.
 
 Titles and summaries come from an audit of untrusted code. They are plain text
 of bounded length, to be shown and never interpreted.
@@ -30,6 +30,7 @@ KIND = "security_finding_triage"
 ARTIFACT = "reviewer-cards.json"
 TRIAGED = "p7_severity_triage/triaged-findings.json"
 VALIDATED = "p6_exploit_development/validated-findings.json"
+DECISIONS = "p7_severity_triage/reviewer-decisions.json"
 
 _RANK = {"critical": 0, "high": 1, "medium": 2, "undetermined": 3}
 _TITLE, _TEXT = 160, 1200
@@ -99,12 +100,24 @@ def make_card(finding: dict, proof: dict | None, *, engagement: str) -> dict:
     }
 
 
-def _findings(path: Path) -> list[dict]:
+def read_findings(path: Path) -> list[dict]:
     data = json.loads(path.read_text(encoding="utf-8"))
     rows = data.get("findings") if isinstance(data, dict) else None
     if not isinstance(rows, list):
         raise ValueError(f"{path.name} has no findings list")
     return [r for r in rows if isinstance(r, dict)]
+
+
+def read_decisions(output_dir: Path) -> list[dict]:
+    """The decisions that were applied so far."""
+    path = output_dir / DECISIONS
+    if not path.is_file():
+        return []
+    data = json.loads(path.read_text(encoding="utf-8"))
+    rows = data.get("decisions") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError(f"{path.name} has no decisions list")
+    return rows
 
 
 def make_cards(findings: Iterable[dict], proofs: Iterable[dict], *, engagement: str) -> list[dict]:
@@ -122,10 +135,13 @@ def run_reviewer_cards(output_dir: Path, *, engagement: str) -> dict:
     base = {"schema": SCHEMA, "engagement": engagement, "cards": []}
     if not triaged.is_file():
         return {**base, "skippedReason": "Phase 7 has not written triaged-findings.json"}
-    findings = _findings(triaged)
-    proofs = _findings(validated) if validated.is_file() else []
+    findings = read_findings(triaged)
+    proofs = read_findings(validated) if validated.is_file() else []
+    decided = {(d["findingId"], d["resultSha256"]) for d in read_decisions(output_dir)}
     without_id = sum(1 for f in findings if not f.get("id"))
-    out = {**base, "cards": make_cards(findings, proofs, engagement=engagement)}
+    cards = make_cards(findings, proofs, engagement=engagement)
+    out = {**base, "cards": [c for c in cards
+                             if (c["findingId"], c["artifact"]["sha256"]) not in decided]}
     if without_id:
         out["notes"] = [f"{without_id} finding(s) have no id and got no card"]
     return out

@@ -4131,7 +4131,7 @@ def _coverage_limitation_lines(d: dict) -> list[str]:
 def _severity_table(findings: list) -> list[str]:
     """Calibrated severity table — counts by tier. (#2203)
 
-    ``docs/reporting.md``, ``docs/phases/p8-reporting.md`` and the
+    ``docs/pipeline/reporting.md``, ``docs/pipeline/phases.md`` and the
     ``report-writer`` brief all promise "a calibrated severity table (counts by
     tier)"; the Markdown path emitted none (only the HTML pills conveyed it) and
     the only tier counts anywhere were inside the exec-summary sentence.
@@ -4410,7 +4410,7 @@ def _render_report(d: dict) -> str:
             ] for t in trace],
         ))
 
-    # Tools-run appendix — promised by docs/reporting.md and the report-writer
+    # Tools-run appendix — promised by docs/pipeline/reporting.md and the report-writer
     # brief, and previously only a single "**Tools:** a, b, c" line in the meta
     # block. (#2203)
     tools = (d.get("meta", {}) or {}).get("toolsUsed", []) or []

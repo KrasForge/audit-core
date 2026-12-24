@@ -70,7 +70,7 @@ custom ``error`` declarations, NatSpec, ``unchecked`` blocks, ``try``/``catch``,
 entry here and asserts zero findings; ``tests/test_evm_corpus_recall.py`` mutates
 each guard away and asserts the matching pass fires again;
 ``tests/test_evm_clean_review.py`` pins the idiom coverage itself, so a shape
-cannot silently fall back out of the corpus. See ``docs/ecosystem-packs.md``.
+cannot silently fall back out of the corpus. See ``docs/integrations/ecosystem-packs.md``.
 """
 
 from __future__ import annotations

@@ -1,0 +1,140 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:ca3fbc583a709706864d7dc72092b446c365c4363a29670c1de5d531c1fcea37",
+  "claims": [
+    {
+      "id": "claim_d7e92b7939f541cfb9d18d483d49d28a",
+      "statement": "The output tree lies beside the target because an output folder inside it was scanned as target source, which double-counted contracts.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/output_location.py#L3-L35",
+          "version": "repo-lines-v1:sha256:808390af34e0f4c1f779b3a3639c8f82d49292ae90abb6b8f983af9f70684abf:eyJzZWxlY3RlZExpbmVDb3VudCI6MzMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJkNzI3MTUwODg4YzViZjliZGFjMTJlZTIxZmFmYTFmM2JkM2YxYzVhZDJkNjNkNGY3ZDE0YTY0MDg1NWE3YWYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImMyMjQxZWUxMzRkNWUwOTc0MDJhZDhmMWVjZjIxOGUzN2M1MWJkZGQ1MGYxYzRlYzkwN2E5YmJkOThiOWFkZDMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ2NzQ4YzkzYTc4OTdjZjRiNjliN2FlYzg4NjgxNjAzMjUwNjc5YWY1NDRiM2UzOWYzMzg5N2M0MTVlMTA2ODIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_21fd137c77b249df995f8cfefd252870",
+      "statement": "load_artifact deserialises through a dataclass and in strict mode raises ArtifactSchemaError on unknown keys instead of dropping them.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/artifact_io.py#L292-L304",
+          "version": "repo-lines-v1:sha256:479a228326e3ba455f653658ea69e38737cfea1bef939f1d58e3f405a7d4ac52:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBiZGY3NjlmNmEwMzk1N2ZiNzk2NzE4MTA4NmNiMjY3ZDk4YzM3MjlhNGRjY2E4OGUzZGVmOTUyODZhZjM4MmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJkOTBmNTkxMTcxZmZjMDZkMjE0ZTk4NTcyYzU4Njc1NjVmYTZiYWE1ZWJjNmY2NzE0OGU2ZjZjOGNiZGVkZWIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijg3NDVhM2FjMmM5MDk0Y2MyZDQzNWE1ZjFmYzFlYjc1MmI3YjIyZDc1ZjVkOTIwNWFmZjBjMjVjY2Y3ZDFjYjAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFmYWY3OTE0NzQxMGJlOTRkZjY0ODQ3MzIzZjVjZjQxYTJlZGI2MWYwZWViYWI0Yjk1ZTEyYjM5NDQwMzJmZDYifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/artifact_io.py#L307-L319",
+          "version": "repo-lines-v1:sha256:95f77dbfbebe8d28e3f09929c2c569938b50dfda3e7656ad42a18730744b68c8:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU1YzU4ZmMxMjYxNjUxMTliMzVkNzNhYjBkM2FlOTNjMDY1NjFjZDRhY2E2MDc0MWQzNjdmMmM3MjE0OGY0NzkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFhMTZmYzhmNjY2ZjcyMjNmMTQ4NjdlMzA3MDk0OGE5MDg5NTY2MzQ4ZGRjNDIwY2NhODAzZWQ5OThhMTY3OGEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQ3ZDVjNTgxMGQ0ZTg0OTI1OGRhMTY5ODExMjFmMThhZDA5MGUxMDNjNzY1MGY1M2M2NmUwM2E0ZGJjZjNjNmIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjYyNjhkZjI5YjMzYTg1MTZmZjBiNWMxMjllODM2NWZlYjhmNzk2OGI5ZDA4NTYwYWE1ZjlmMjUyMGRiNzVhNDgifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_959f018928c34b59b88e819da18c6b58",
+      "statement": "All text files are written through artifact_io, which masks secrets in data and prose files and leaves generated source unchanged.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/artifact_io.py#L239-L252",
+          "version": "repo-lines-v1:sha256:1bdb5e23d2690e8ecaca35374f85e1367f1a20df60e502d1cf67cb8e8023826a:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjllOTZkMGRkZTcxMWJlNWUyZDUzMjExZjU1NjU4MmExZDA1YWU0ODRiZDMzY2ZkMTY5MDBlMmZlY2Q1ZDBkOWQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI5N2JjODdlZmRiMTkyYTYxZjQzOWMwZGI2NzBhY2M2OTk5ZWFmOTkzNDRhMGJiYzVmNWYyMWU5NGY4ODliYjQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjEwNDQ2OGIwZmZjZjRjMGY3YzYxODA4YzE2ZGFhYWJlOTMzOGEzMmUzN2Y1OTI5M2UxNDRkZDVjYTQxZWYyNmMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE0ZWM4M2E1Mzk0M2I1YzI1ZGIwNTQ4MWJlODkwNjMxMDdmNGI2NjQxZGQzODFhYmVlMjY2NzU1M2YzNDI4ZWQifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/artifact_redaction.py#L36-L39",
+          "version": "repo-lines-v1:sha256:aea66f7e5348d76e02cbecd24e90e224fe28804b9930c97ab01ae394453ec393:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMmI5MWVhZGJlODE3Y2I3N2Q2ZWRjZTA1ZTYxNzJjNWMwN2MxMzBjMGE2YmZkMWFiMjEzZWQzMWZiMWJlMWVlNyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZmQ2MjBjZjc3MzhkYzY3MjM4ODNmZGMwNWU3OTllZDk2ZDNkZmY4N2Q2ZWY3ZDMzODZlOTcyYjYzYzk4MmJiOSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZmMyZDcwZWY2YzhjMmRiMWUyNzc5YmYzMjIwNTY2M2Y3NjBjZjNiNDMwYmI0MjY4NGMxY2Y4YTM4MjY3OTg2MiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYWU4M2U0N2IyZTI1ZWNjNzdlOTY1N2Y5MGQ2ZTc1NDU3ZjIxZDk4MjNiNWM2ODJjNjYzMjFkYTRiYjVjZGU5YSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_76fe66fd54d84e8fbe1a73abd486a11f",
+      "statement": "atomic_write_text writes to a temporary sibling, flushes it to disk and renames it, so a reader never sees a partial artifact.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/artifact_io.py#L255-L289",
+          "version": "repo-lines-v1:sha256:6ad802fdc0badd57cf891e9ea21d979bba7d9207fa346c7dd7065fb1f360b399:eyJzZWxlY3RlZExpbmVDb3VudCI6MzUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjllMTNkNzAxMzViYjk3YmFkMzAyYWI5MTViYjZjMDc1ZWM4MjBkNmQyMDdkYjYzZWM1NjdlMjYxMzYwOTczOTIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBmMDg2OGQ4NjJlNTk2ZTFmYTBhMGE1ODc4YjA1MGVlYWZjNmUzNGQwZTE2MmJlMzhjNmFmM2IxY2JhY2U4ZmMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijg5YjVmZmU0YTQxMTI1MjRhOTdlYzExZWE0ZDliODM5ODAwNzQ4NDQ5MmRjOWVmZTkxYzA5ZjQwZDM1M2ZiZmEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImMzNmYyOTNjNjAxNWJiMjk2Y2IwOTdlMDI0NTlhOGVlMWU1NGFiNjk5Mzg0NjM5MjJlODMxMjNlODRkZDkwN2UifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_1d551690efd547ecb6c14b9bc4acbee0",
+      "statement": "Each phase input spec has a gate mode: refuse stops the consumer, degrade lets it run and stamp its output incomplete, none declares that it has no upstream input.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phase_inputs.py#L76-L105",
+          "version": "repo-lines-v1:sha256:2d7411512b132653a4e3e7476e3e692fcef1f718bbcd0dff2b383a4bd893de67:eyJzZWxlY3RlZExpbmVDb3VudCI6MzAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg1Zjk4Y2IwOThiNTRjZmExZGE0Nzk2ODBkZGUzMzE2YzcwZDk3MTBmOTJiMzZmYWYwNDQ2ZmM0NGVmODk0YzgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk4NWE2MTNhZTFhZTZjMDVmYzAwZTMwMzkwNGRmZGM0NmU5OTU2MGIzOGRmNjY0NTE1MWU3MTA5MDljODU3ZGMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjM4ZGQwZjRmYmNkODI5MjBhMTdiOTlmNDc2ZjlkOTc1ODM2Y2Y5ZDQyNGQ1YzkyZmQ4NGQ0OWMyYTBhNWQ5MmQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImNhZDIyODQ3Mjk1NmI4ODRlM2I5ZmNmNzJlM2RmZjc4MzAwNWU2ZTVkOTI0YTE4NGVlNDQzN2Y2MWFjZmQxMDMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_1f913cd7d7474b53b60626ed97e91d1f",
+      "statement": "The incomplete stamp names the missing artifacts and their producing commands and propagates to consumers of a stamped artifact.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phase_inputs.py#L1482-L1512",
+          "version": "repo-lines-v1:sha256:fc794ec9f3f621b0f2ac8f1711540a2180d0e1768e77528404256f2768d32cb5:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY2MzQyM2ZlMzNlNTc0ZDUxMWVjMWZkMGRjM2ExNTgzMDZmMjdjNzZkOGJjOWQ5YzcyYjAyYzIxZmNjMThmMWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU2YjA0NDkxNDY5NzIyZTgzNjNhOTRlNDA0NDUzOGUwMTNhMmEyMTdlMzZiMWU1NjhiYTYwYWNiN2I0YzhmMmUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImZiOWUwMmQ0ZjY0ZjVjNWQ1MzI4MTBmNmRlZWIyMWEzZjRhNWU4MDYyNGZjMDVkNDFiZWViZjY1OTk1ZDU1ZjkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImYwNjU4NWVmMWI1YTkwMmY4Y2VhMjM3NTZmNDYyMTI2NDhiMzcwOGQxYWM2ZjliNWFjZGQzZWQ1ZDI2MmY1M2EifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/phase_inputs.py#L1559-L1585",
+          "version": "repo-lines-v1:sha256:7630888f0bff467348dc57df438a26a67e2be089f010fbdb5ee653acf2051fbd:eyJzZWxlY3RlZExpbmVDb3VudCI6MjcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ1MjRmNmM2YmE4ZTI2YzA2ODFmNDQzNmY5Mzk2OTA5NDk2YThkYTljZjYxYjI3OWRjZmQzMjUzODI2NTI2YTgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdlYWFhYzdiOTVkNzAzNWMyYTEyY2RjNzMyZTc4YzA3MGQwMDQ4ZDA5Y2I1YzgyNmIxZjdkNmVlZWIxZjY1ZTUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImE1YzY4MDk3NDEwZDIwOWM5NzAzMzI0OTU4ZjEzMjc3NTJmMzNlZDM4ZTMwZTUwZTIwMzQ4YjY5ZjRlYzFhZmYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjRlM2NlYmUxNjAxYzc2NWUyNmZhZGJiNzdjNGQwODk2NGI2OTBjOWRlN2U1OTVlYTIzNmE2YzIxYWFiZGQ0ODQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_664ac203ec4f4339b79d983d6a451325",
+      "statement": "--allow-incomplete-upstream downgrades a refusal to a warning but does not suppress the incomplete stamp.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/cli.py#L473-L497",
+          "version": "repo-lines-v1:sha256:f865c411f9bbd4e39ffc23e08ec64be60805ae302e8fd0e601ad6694fd5339c1:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJmNDQ1ZDBhNjc3YzY4YjNkZmM0OGM4YjRjZDU5MDRmMDFjYTk2NGIwMWNlNjBmOGQ4MmRlYWE1NzMwYmU2MzYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk1YTNlYTBhNTM2MjI1N2U3Y2M5MGY5MmVkNzQzYTIyZGZkYTQ5MmY4YWYwZjU2ODJiMzJmN2JhZTNhODM4MzAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImMyZmQ3NDVlYmU5NTIzZDdjMDc4NmZlOGNmZjIwYWMyYmJhMzcwNmU0NmI5ZjIwMTcyYWZhNGJiNDc1NTUzYzEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjgzMDE1YmFhNTBkYjI3YWFiMThkNmZmNDUzY2I1Y2Y1YjdkZTMzYWE4ZDVkYjU0ZGY4MzgxMDM0YTNlNzU1MDQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_eff21ad8896749b096d69ee87d85fa44",
+      "statement": "An apply step whose upstream artifact is absent or unreadable raises an error instead of reporting zero applied answers.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/prerequisites.py#L1-L10",
+          "version": "repo-lines-v1:sha256:1aa3a0df967e41e1b71d49b33fd82ab5e093ec608b93fb9c5f74d0ed8e239146:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFhYWYyYzRhOTIzMjI5OTY1MGMwZDRhMDE3MjQxMjk5ZDUzZWY1NGEwOGM1MjUyMDQ3ZmE2NWUzMGRjODAxMDkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEzMDNlY2RkNGE0ZDEwZjE5YzczZmQ0MmZkMTI0MzdmZDMzNTRhODI2ODE2MDVkYTUyNTVhOTdhMzkwNjhkYmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU1YjZlODcwNmI0MzA0N2YyYTZkYjY3ZjEzMjYzODU5NTYwNGU2N2YzNjk2Njg3NmNlMDE1OGYwMDUzZTZiZDEifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/prerequisites.py#L69-L92",
+          "version": "repo-lines-v1:sha256:868f99a6746264bb5e8dfeb00e946585936509150ee1cb633130286063e92474:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjlmOGQ0MjE1ZTg3YTZiMDE3YTVhODNiZjI5OWUyOTgyNDExYjkwMTc3YmUyZDExNjNlY2VhZGVjZDBhNDZlMzkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNjZjYxNjViYjAzM2JlNTRhMjE1OGY4YjBlNTcyZDg2ZjJjNTU5ODQzNTRkYjI3NDNmZWNhOWNhMjIzYjVkMGQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjA5ZjkzMDgzYzE5NzEyMWI5ODI3MDBiYThhZmFiZDE3MjJjZjFkM2U3NDA0NTA5ZTgwZWZhMjcyNDdmNjJmMDciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_fb70b6b0b983497e9110c0cd13d51ae7",
+      "statement": "Rows in the shared static-analysis.json are keyed by tool: a re-run replaces its own rows in place and leaves those of other producers.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p3_automated_triage/_sa_merge.py#L21-L23",
+          "version": "repo-lines-v1:sha256:f9096b2f179c2d0328450cdf3369072e355eb4ee14d15772a69ae34a4108ba18:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNzM5ZmRlMjNjN2M4Y2ExZWM0ZWJhNjk4MDBlYzBmODU2YzAyNzJjYWMzZDRiMGI5NGY4MjhmMGZkN2IwZTE5ZCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNzE2MzA0ODQzMzU0YjM3YjU5NjA1ZjliNjA0MGQwNWM3NzRhMTI5NGVhYzc1MTZjMWNiY2M4ODk3ZjFjZGZlMyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZDU5NTA3ODczODhkYTUxMmYyYjQ0NTZiOTM4NTg0OTY3OWM3N2E3MDFkZTNkZjczNzI0YzYwNjg5ODgwNDViMSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWFhZjc2MzdjYjZlN2U1ZGI4NWQ2MzQyNzQ2MDE0ZGYwNDFjY2Q1NThhOTIwYjI5ZWI2YWM3MTlkN2JhZjVjMiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_b421a85e2da14bcdbd5af9ccdcdbe787",
+      "statement": "validate checks artifact shapes against templates and cross-phase rules, while doctor checks that one run is consistent across phases and exits non-zero on red problems.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/doctor.py#L3-L16",
+          "version": "repo-lines-v1:sha256:810ea6c1e759bff47b6ea76006ea57091a77389ea6206905c7bf851cab8a4a26:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZlYjMwYmYzNTkxZjQ4MWJjMjI5NDFiYjhiYTcyMWVmY2EyZjM1NDc3N2I2MjM0MTM0NDc2NTE3Zjk0M2ZiZGIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA0M2QyNzI4Y2M1NjJmZDdhNGUwYWJhZWZmYjMxOGIwNDQxNmE5YTgyMzA3MjQwOWE2MzNmOGU3YjQwNjQzMGUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImI0MzhmOWJhYWEwMjgyYTY3N2UwYzI2NWQ4MWJmY2Q1NTliOGUwNDY0ZGFhYzQwZmE2YmY5YjI4YTNmODFkZTAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/validate.py#L3-L22",
+          "version": "repo-lines-v1:sha256:01bee154752eb9b4d93eb44d444adafa67388a68223416c6f58c0b2e2d8864ec:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFiZDNhZTJhZWM4Mjc5NGRhNmYxMjk5MDA4NjZhYTFiZjE1YTU4ZTQ5NTA5N2E2Mzg3YWM0MzA2ZjAxZWJiM2EiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFhMGIzN2E2YTFhMjAyYWZhNmRhZTg4ZWQxMzAyZDc2ODBjMDZlNDM2ZjJiNDEzYTkzMGVjMzIyY2NlZTFiYTMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjoyLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjgzYzFlZWEzYzAwZmJiNGNlZmM0YWJhNGZlNmE2ZDExNGM2ZWI4YWI4MTZkZWQ3NTU0ZDU3NTJkZmM2ZjhhODkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhYWY3NjM3Y2I2ZTdlNWRiODVkNjM0Mjc0NjAxNGRmMDQxY2NkNTU4YTkyMGIyOWViNmFjNzE5ZDdiYWY1YzIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_e8419a386659480095b8ba55dcb54553",
+      "statement": "run-manifest.json records the audit-core version, target commit, available tools and written artifacts, and is written at the end of audit-core run.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/manifest.py#L1-L18",
+          "version": "repo-lines-v1:sha256:2b3c084da89051f175b4d2330d1eb22ae4c62bbc6239c46ea4341d416f4d181a:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBhNjM2YWYzYWY3OTE4NmMwZGZlMWU1MGJlMmNmZDNlNjliOWI1MGNlMjI0NmMxZjg3YzVkNjY1NzAzYjY1YTgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEzMDNlY2RkNGE0ZDEwZjE5YzczZmQ0MmZkMTI0MzdmZDMzNTRhODI2ODE2MDVkYTUyNTVhOTdhMzkwNjhkYmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU1YjZlODcwNmI0MzA0N2YyYTZkYjY3ZjEzMjYzODU5NTYwNGU2N2YzNjk2Njg3NmNlMDE1OGYwMDUzZTZiZDEifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.11.0",
+    "at": "2026-12-23T21:41:46.709Z"
+  }
+}

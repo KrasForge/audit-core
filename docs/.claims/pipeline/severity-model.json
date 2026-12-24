@@ -1,0 +1,210 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:4a36a6cd66b1e970ad81cc66853e0c583dee124bb0a64b45e6511bdb0e739a76",
+  "claims": [
+    {
+      "id": "claim_5671bc58fc36440697ba0ae39036fea0",
+      "statement": "Each finding classification maps to an impact category and a typical severity, with theft the only Critical one.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p7_severity_triage/automated_severity_prep.py#L51-L65",
+          "version": "repo-lines-v1:sha256:a0ab7c2de35b144fd8348b4ad298dff36b4c43ef7176ab9e6fff82171f1a0f57:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjkzNDZiYTE0NTc5N2ZmNTY1MmY0NDViNDBiODMxZTgxYTg2OWM5MzI0MDU2ZTNiYjM2YWZlNTI2NjEwZDQzYWQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImU5MDE1NGQ5NmRhM2MwNjRjOWJhODE0NTMzNzJlMDRmMWUxNTI0MmYzZDI2NjQwYzA1ODcyZDJmNDI3NWM3OTgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjgxYTNhOTBmOGIwMjMwMmQ4MjZjYzMxZGNlMzEyN2FjYzMzZDA1YjZjNmJiMGYwYTA3MjJkNTAwYzE1MDcxNmYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_95f5c76b5b684b03885e3929a057d2d6",
+      "statement": "Generic caps limit low-confidence and privileged findings to Medium and single-user Critical to High, and the low-confidence cap is suppressed when the threat model floors the impact at High.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p7_severity_triage/automated_severity_prep.py#L931-L949",
+          "version": "repo-lines-v1:sha256:f06c35fca5c942824e43509b227feb843c7cfe3d5814cef30ca828f93e81d756:eyJzZWxlY3RlZExpbmVDb3VudCI6MTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYzQ1MzRkZWZmOGUxNWNlMDMzZWQyNzE4OGZlMmNkMGI4Y2JjYzRjM2FlZWE1MWNkOGZjYzg2OTc3ZDEzOWYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdkNjc0ZTc5YzkwODliZGJhOThkMDYxZWNlODc4NzBmNjJlZjA2MzU4NzdhY2FlNjk2MTI1Y2NjYjQ3YzVlYjIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjRmYmQwMDkzMTRiYzI3MDg0MTY3MzRhMDJhZTVmZjM5YTFlNDhhMDUwYmU5MWY0M2IyZmFhOTIwMDJjNjJiZmMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImNmNmEyZDVhZDgxOGZhZWFiNmU0ZjRjOWIwMGJhMWUwMTNiM2I0ZDA0OWE3N2Q5ZGIxNTBiMjczMWZlYzJjNTIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_5c6e3b421076491c9493eeea96916a97",
+      "statement": "Code4rena and CodeHawks fold Critical into High and sub-Medium into QA, and Sherlock marks anything below Medium invalid.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p7_severity_triage/automated_severity_prep.py#L952-L973",
+          "version": "repo-lines-v1:sha256:752118aa35144e737c13595e60d14d5cfcdf8687551a751d0ab1780803fb52be:eyJzZWxlY3RlZExpbmVDb3VudCI6MjIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE2ZjYwNzUzZDY2ZmZhMDUyMjJmZGU3OThiMTIyMTAzNjNhODhlNTEzODRmOWE1Njg0NzJkMTViYjFlNWM1N2YiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdkNjc0ZTc5YzkwODliZGJhOThkMDYxZWNlODc4NzBmNjJlZjA2MzU4NzdhY2FlNjk2MTI1Y2NjYjQ3YzVlYjIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjRkNmUyNDBjNmYzMzcwMjBmNTRlMTE2ZTljYWM5NjM2MTg2OTYyMzg0OTc0ZjA1NzRmMjA2MjVlYjc0ODgxMTEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjZlZjBjNWVhZTA0Zjg0NjUyYjM5YmI4ZjI4OTI1YjE4Y2RmZTZkZDE0N2E4M2ZiOTk1ZjNjYWUyMGJkNzJlMWEifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/phases/p7_severity_triage/manual_severity_judgment.py#L990-L1003",
+          "version": "repo-lines-v1:sha256:f659a86100c7a65ec37117b891e01ef207d4cf74387fd25144abd3df5847dd6e:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjIzNTFjMTJlODdhM2YyMzM4ZWVjNzkzM2M4MTEzOWI0OTdjNWJkNDEzYjM4ODk5ZTQ4MTBjMTcxOTVjZTA2N2YiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY1MGE2YzhmNDEyMGZhZjdiNDg2MTI2ZTdiYmU3ZTM4ZjA3NTYxZDY5Yjc5MDU0ZGY3YmUzNTA4NjM5YWJjYWMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU3MWVjNzI3ODJiYTdmYTczNmIwNTllYjUwYzBjMGI5MzNiZWM0ODRlYzY5MDQxZDNjYmUzODVlZWZjNTc1YWIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_ac23fb0e810e40a681d58eacead08b3c",
+      "statement": "Sherlock's loss floors are overridable defaults applied only when the loss magnitude is known.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p7_severity_triage/manual_severity_judgment.py#L1169-L1175",
+          "version": "repo-lines-v1:sha256:6c6b43735350487c26717b45e25f60e62a255790c4f402dbe044ae21746e29b0:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNjI2N2EzYTM0ZTEyZGQ3NDBlM2IwNjc0NjIwNmI0MmRkNmM4Mzk4YWZkYjY4ZTYxNzQ2MjAzMjgxY2YwMjUxNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNTUwMzJlOTY0ZDA5MzIzNTFlNWQxODUyNjkyODFiMTcxYTNhMDliMDhiMjg2ZTY2MWVhNDcwMzIzYzgyZWI0ZCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiOGY0OTdiYThjNDJjMzcwOGMxZjZjYTliNGRjMmNhZDZlY2UwNjEyZDllNzkyMmJkY2M1NmI1MzI3Y2RmYmU5NyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMTNiYzM2N2ViM2Q1MTg0ZTE4NmVmMWU4OTMzNjlmNzdiOTcyMzU4NjcyYmMyNDFiMDRmYTIyYWU4MGU0NzBjNCJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/phases/p7_severity_triage/manual_severity_judgment.py#L68-L76",
+          "version": "repo-lines-v1:sha256:66a71f757f67b45b2e6316ba3c0bcdec6dcd139750cdc4610e81e6b50f514cb3:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMTc4NTFlNmJhZTkyNGYwM2U3ZDA0NDkxN2RiYTAxZGY4ZjViMzFlM2IxZjY1Y2NjNmEwMGNmMzUyZTA0M2I0ZSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiOTFhMzYwZWY3ZDNjYzA5Mzc0ZWE0N2JlZjM0NzczZDFjYzVlNGVjNjI0OTJkYzc0YzAyMzFkZjVlMTBkMGZkNSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZGE2ZjllNjk4YjNjZjAwMzY2MWM5NzkxNTA0MjY5Yzk1MWE4MGVkZWQwOGNjZmQ5ZGYxZWMyMDE0OTRkMzY5OSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiODg0MDVmYTY3MDU4OTc4MWJiNDIyZTYwY2QxNzZhY2NjYWE2NzA4N2Q4NjY4OWEzMGI0Y2IwYTI4ZWJmN2MxYSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_e27bba8ecb554562930b453415cfdfef",
+      "statement": "Chain severity escalates to Critical when a conditional or privileged issue combines with permissionless loss, and never re-grades a finding the platform put below its reporting bar.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p7_severity_triage/semi_automated_calibration.py#L338-L394",
+          "version": "repo-lines-v1:sha256:5325a6f53726add514f8821c5b55e7a70a71a5fa2e5c342c99d2e2923736439e:eyJzZWxlY3RlZExpbmVDb3VudCI6NTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjNmYjc3ZTZhNGM4OTg3MGFhNjg1MjQxMzVjZTdiNDAwZWFhNjk3ZmViODNiOWViZmUxYjZkNzA5ZGI4Y2ZlZTciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU5MDlhNTNhNjE4ZDAyOGUxZDMwMDBjMGE3YWJjZWVjYmU1ZmIzN2Y0ZTUxMWVmZTQ2NjQzZmFkNmU2Njg3MmYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjVkMTI0MjI2OTFhMjNjNDZjN2FjZjdkMDY0OTZhY2I4OGVlZjVjYjg0NjAwZDAxMTljMWIwYzllNWViYWU3YzciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjBhMjMxYmFiMTk1NzE3NjcwNTk0NWQwNTE3N2RlZWVjODk5YTk5YzA2NDE1ZWUxNzIzZDQwOGNhNWUwZmYzMzYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_7ffe43053c5443bab60ce52d1ea82369",
+      "statement": "Confidence is a weighted geometric mean of detection, validation and economic evidence over the observed phases only, plus a capped bonus for several strong phases.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/confidence.py#L21-L31",
+          "version": "repo-lines-v1:sha256:67eaf8bab5047e243d6cbfded1f5006e03f51fa91c975b3e8c847c4a5c0770de:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ0YzU2ZGNhZjMwNWM0M2VhNzZkYjgzNjc4MjZhMzJmZWJkOWMwZjAxOTllMGYzMDBjZTRiZDQzYjliNWIzOWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImYzZDQxMDU0MzFiZTg2ZmFjZDMxZDFiMTBjNTA3YTA4NTYxMGExOGZlM2IwZTQ4YTQ1NTRlNmZhYjRjOTk3YWUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjEwYzk5MmFkYTAyYWQxN2JiMDE4Njk0NWQzNzhmNDg2NzA5OGQxN2NkODZkZGU1NjZhOTUwZGUzYWYzYzEwZGYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhjYjNhN2IyN2YzYzcwMDAyYTNjYTA3YjRjYmU4ZDQyNzUxMmViODAxMDQyNDViMjRiY2JhOTIyMTc3NmE1ZTgifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/confidence.py#L47-L67",
+          "version": "repo-lines-v1:sha256:7fa970b4f35f3358d90991b8edc7cb1128ec2e284cebc7b903ef4e10c6a69f4b:eyJzZWxlY3RlZExpbmVDb3VudCI6MjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRkYzJkZDM5MTU0MmRkMTNmZTJkMTU3ZDJjMGRhNjIyNDBkMDI4OTM0NWY3NDFlYjA0NDk4YWVmZWNiZTlkMWEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhhZTc5MDE5YTgyMjJmZmIxZTM1MTcxNmI4YTQ2MTRiOTU4ODJkNDAyNjM5OGJkM2VjNjUxNGNmZDc1ZTBmZjMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjhlMDNiOGQ0OWY4ZGE2ZTQyOWUwN2NhZmY2ODI0YzY5MjYwZDk2MGU4ZGU4ODMxYjk4ZGVjYjAwZjNkMDQ4ZGQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhMGIyZTYzMWU2YjY2ODVkMjc0NDRmMWNjNTJmZWQ4ZGYzMmIzNWU3NmZjMzY2MTM2MzU0MDNiNmFkODNjYjQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_3482f9711e314abdbfc6a3100d8eda43",
+      "statement": "An auditor's confidenceOverride or auditorConfidence replaces the computed confidence.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/confidence.py#L279-L296",
+          "version": "repo-lines-v1:sha256:773842dde641849e0ecb2d54d0778094ec615dbb2867217edf12e216cff7ffd8:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjkxOWQ5N2U0ODM4N2Q1ZTdhYTc4ZjE4MmY4NTAzNmYwNGQzMjRlNWM4ZDZhZDU1YjZlNDA0YjlkMzNmZjQwOGIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ4OTYwMGE3M2QyZTAyZjM1MmI5MGZlZjFkOGQ2MzgxMWJhNGE4ZWUwYzFiZWFhN2FlNDY1OGYzNmFhMmUxOTgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjljNWNhNDZiYWE3ZDNiZjBkMzliNzJmOGM5MWM5ZmI5NmM4MWIwOGVkMTBhMzc2ZmUwNmQ3ODViZmM3NzQxZjQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijc5NGQ0OGMwNzljZDAyZWU5NTUwZWNmNzJlMDY3MDA5ZThlYzVkM2RjNjMwYTYxZTJkYjM2ODJiYWE5MWY4MzAifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_8cde9b9873874616a13bb21de3bc64c7",
+      "statement": "apply_severity_decisions never overwrites a finalSeverity the auditor already set.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p7_severity_triage/severity_proposals.py#L16-L19",
+          "version": "repo-lines-v1:sha256:8ec19d18e3bf401fd75e16ce9194697870a957c19199afa7ce8585793e2ef66e:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMmIxMjA1NDI3YjM1NTliYWNkNDVlZDc5MjU0MDM5NDljYzRiMjUwZGU3Y2ZlYWVhY2Y2YjMyM2E2YTIxNDdhOSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNGE4YzVjMTVmMjRhNjllODY4MjkxMTczMjQ5ZTIyZjU5NDI1YzJlY2I3ZjE4OTE3YmQzZGY2MzUzMDg1YTcyZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTM2NjM3ZTgyZmI1YWQ5NzEzZGJhMjE2MmU1NDYyZGZjYTc1ZTJhZDljYzU0YTI5YzFhZDAzYmZjNjFlOTNkYyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWFhZjc2MzdjYjZlN2U1ZGI4NWQ2MzQyNzQ2MDE0ZGYwNDFjY2Q1NThhOTIwYjI5ZWI2YWM3MTlkN2JhZjVjMiJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/phases/p7_severity_triage/severity_proposals.py#L386-L389",
+          "version": "repo-lines-v1:sha256:e7873e05b6e3967f466f8efe20a7e4bce329583e7ae9af9f3e75293c3606566d:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMDY2YjUzMzhhMTdjYTJjYzAwMmM3NWUzMGFmMWRhYzU3M2QzMzU4MjFhNDlkZGZkYjc0MTM1MjM5NmQ5YzNmNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYTZhNzE1MjU3MmVlODRmMTA5MDZjNzRiOWYyYTkyNDM0ZGRhYjBlM2M0MjgxM2IwNGU1OTdlZmNlYzk1MWIyNiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZDUyYmNiN2QzZjNjOGMzMDg3MDUzYjg4ZjFkYmZiODExNGU4ODIxNTc2ZDE0ZWNlMDUxZjAzYzU0ZWYxZjE5MiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZjcxMjk3ZDM0NjU2MWMzZDMzMTlkY2YwZjU2MTg3OGJkYzhhYzAyZDJhYTA4MWM5YmQ3NjNlM2VmYjllYjJhZCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_1edc90f55e15484e912ee8b6069b8d80",
+      "statement": "Platform rubrics are versioned data and all consumers order tiers by one severity ladder.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/severity_rubrics.py#L19-L29",
+          "version": "repo-lines-v1:sha256:b615eb1f0556d333946a0c7f1a2354b650d92edbce527b399d181a1c22a5d1ab:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRjYzAyZTcwNWMzM2UzNzc2ZDNlOWIwY2Y3MDkzYjYyMzI4Y2JkNjc3MzI5ZTYwOTM5MzUzYzFmMzYxMDdiMjgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZhZmJhMDUyN2MzOTUzYzRiNmUwZTViNTczOWJhODM2MTJmODA1M2JjZGM5NDY2NzMwMTkzY2QxZDU5MGI0MDgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQxNWM5NGUxZjRjMDlhMjVjZjJmOTUzNDdlNTUxMDU2MjgxZTlmMDgxMmFiNjQ5ZmZmY2VhODE5YmFlYTk4YjQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjdlZTNmNjkxMTg3NzI0ZWFhOTBiMDZiYTJhOWZhZGJlZjYzMTQwODc0OWU3MjdmNTcxNDk5NGQyZDQ3ZWNlNjYifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/severity_rubrics.py#L3-L8",
+          "version": "repo-lines-v1:sha256:6d5fa96757f61dffb4fb5016c6c26d76677e886fe9eb84113b33330a3878b289:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMTQ5MzRkOTFmZWVhNjRjMjZmMjJiOTllZWUwNWRhMmE2ZDQ4MWJiOTFjMWFlNWI5YjY4MGEzNWZhNGU2YTQ2MCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMGUxOTlhNDlmYTMyN2NkZTdjNmUzNTI3ZTYzN2ViM2JhNWViNWQ0YmRiNTVjZTlkYzliYWI2NDczMzllZGJlYiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjIsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiN2MxNDczN2VhNTgyMjIyNDQyNTExZmRmNWQ0NmYxZjkzNGY2YzAwOTM5ZGRkZTliYzFhZDI4YWE0ZjM1YTI4NCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWFhZjc2MzdjYjZlN2U1ZGI4NWQ2MzQyNzQ2MDE0ZGYwNDFjY2Q1NThhOTIwYjI5ZWI2YWM3MTlkN2JhZjVjMiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_b662a320cd1d45e2a28fcfc5e5827446",
+      "statement": "Exploit chains use enabler, pivot and extractor roles and link findings only when they share a code token.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/exploit_chaining.py#L18-L28",
+          "version": "repo-lines-v1:sha256:2e44974fc64706f2bac2d128630d030ee3bb2f069051bc949588808f8fa9638d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA2NjI3MjJiYTljMzE2MGY0NjE4NTJmMThiMGQyZjAwMzFkNDFmM2JiZjAxNDIzYzRjZDkzNjRhN2JjOTc0OGIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImViNzNmMTk0MTYwMDljNGZkMjRiMTMwNTY0YTMxZGZmODE1OTMwZGY4NDJkZjBkNDljYzhjMjE1N2QyMjZkMzYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjMxMjdlYzY5NGJjOWY2MDI2NzU0NDY2NjQ0NDJmNTU0N2YxN2Y1ZmQ5NDUzZDEwOGZlMDM5ZDIwMjFmY2ZjNTkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE3YTIwZTg1NDJjOTQwMzA3ZDMxZWQ2ZjM5NmZlZDA3NzQ1ODFlZDZmZDE5NmM0YjNjNDY4N2E5ODA4MzQ4Y2IifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_3544c8edf2ef48c3bc5c4128a9870a93",
+      "statement": "Reviewer cards cover findings of medium severity or above and undetermined ones, and carry a digest of the finding and its proof.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/reviewer_cards.py#L123-L129",
+          "version": "repo-lines-v1:sha256:4b3e8cda0e05f252ea85eaa1bf0c6b402dfab7faaea71e06928defb4ab1ec97c:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNDc2MGQ5MjgzMDJiN2M2NTQ0ODdiODI0OGRlMGIwOTAwN2RkODliNDBmYjljMWIzZDUzY2Q5ODgxYWIwNzAzNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMzA0NTg4OWVmMDVhODQxYWU3ZjI2NTc2YzA0NGZhNTY1YThlNjE5ZDQyNDZmZDNiNzQwOTI1OGRkZjYwNDQ1ZCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMjRiMmE0NGE2NjI5OTkxNjc0NjE2NmEyNjk5MDU5MmZkZmZiZjdhM2EzMDEzNDRkNjE0OTIyMGUzNzhjMGQxOCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZDUxODM1NWJhZGNmNDIzNzAxOGI4NzZhYzQzNjY0ZGM2MTU3OTAzNTU5ZWNhYWRmNzlmNmYzM2UyMmJjYWIyZCJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/reviewer_cards.py#L35-L35",
+          "version": "repo-lines-v1:sha256:5c5002ad82f4544e34266d805d79d77569da9d4b4c72ed582f23ac24eea00b28:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNWM1MDAyYWQ4MmY0NTQ0ZTM0MjY2ZDgwNWQ3OWQ3NzU2OWRhOWQ0YjRjNzJlZDU4MmYyM2FjMjRlZWEwMGIyOCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNWM1MDAyYWQ4MmY0NTQ0ZTM0MjY2ZDgwNWQ3OWQ3NzU2OWRhOWQ0YjRjNzJlZDU4MmYyM2FjMjRlZWEwMGIyOCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMGE0ZDkwNWI3MzkwN2ExZjZjNjI2NGJjNDA4MzRkMGZkNjkxYzAzNWJmNTQ3MDI3ZmZkNGExOTY1MTQ3ZGZmYSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMDY0MmNhNzI5MjEwOWVkN2UxMWYwNmQ3MGU0ZGEyZjMwYWVmNDEzM2NjZGZjM2JkYjRiOTU5Yjc3Mzk3ZjI5OSJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/reviewer_cards.py#L44-L48",
+          "version": "repo-lines-v1:sha256:189f769da84b8cb8f4aca755078254ce5cedccd4e69f017ed6abd22a208ba504:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMDA2MzZlYjg4NzA4ODc3Zjg5YTdiMGZhMzY1N2IzMTA4ZjAzNjVmNjk2NDk0MDk3NmJmYjA1MDZhNzNmYWE5YiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZmNkZjdkYWQ4M2VhYWM1ZmI2M2NkYTk1YTg0NmZkNmZlYmM0ZWMzNGI2MzNhZWZmODQ0YTQ4ODgzYjA1MmU2ZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNWU4MmFhY2IzNDhiN2M4NmQ3NWEwYWI3OWE4OGFmNWJjNWRkN2RhODU5OTUwMGViNjNiYjM2Nzk1YTkwMDUwNSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZjg0OTM2ZjJiNzY1NTQ3Y2I0NDFhOTI5NjgwYTg4YzZmYTU1ZjBhOTVmNTI1YWYxZDE4OGI2Yzk4NDhiNDk1OSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_8db2a0f159214665b00c3141fe5a8f98",
+      "statement": "A finding that was decided and has not changed since gets no new card.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/reviewer_cards.py#L140-L144",
+          "version": "repo-lines-v1:sha256:629d98fcca555d66610da14d308ef8246c02af4b2027a003b7255987fe27182f:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMjYyNmYzNDg2OGExYmQ4YWI4MjViZTZjNDNlY2MyOGM0OTE1MTYyM2JlMDNmZTJjMzU1Y2E1ZTU4ZTgzNWFmOSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYmEyMGQzOWRlMzgwOWM4ZDY1NDYyOTMxNTBhMGZiNmU1MWY0ZGY2MWY1NTA0ZjYyZGE0MzJkZmM4NDE2YTFkMCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZDcwZTUwYTM1MGZmMjExMTkyYjExNTdhMmQyODY3ZGQ3OWNkNWM2ZDA1OWM5MGZkOWQwMGM0Zjc5NjM3ZmExNyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNGY2MzAzZjhjNDc4ZDA1MjVlNjVlYTcyMWVhYmJmYjQxZWQ4ODU0NGYxYmI1NjRjZjRhNmUwMWM5MTViNTg5ZiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_3b4adb1053e7473dac4b9e5f6e6ceeeb",
+      "statement": "Receipts count only with a valid Ed25519 signature of the pinned key, and one bad receipt stops the whole file before anything is applied.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/reviewer_decisions.py#L205-L211",
+          "version": "repo-lines-v1:sha256:9ec492709ba2fdbe825e273e8b0d190237d83fa955062bf3d47bb3c79d0f02c6:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNzJhMmRjZmIzZjYxMjY1MTc0NmEwYmM3NjRkYzNiM2VjMWVmZmRiNDJiZTQ3M2E2ZWNjNWE0N2QyNDhiNmFiMCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiN2ZjM2JhZjBmZGE4ZDlhNjhjMGMyYjNiYzVlNTgzYzQyYjkwMTM5MGIyODQwYTY5YTk2NWYxM2I3ZjI3MWQzZCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZGJjNGVhNzcwZDk4Mjc4MDk2ZDAwY2M3OWU5Y2Y0OTNjMmU5NDg3MTFlZGE5MWVhNTY1MmYwNDFjMmUxNmJkMyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNzM1N2U4ZmE4ZjRiOGFlMWNmOTJlNjk1MWIzNGMyZTk0N2MzNjViYWRkZWIxYzMxZDgxM2I5MGMyN2Y2OWEzZiJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/reviewer_decisions.py#L72-L106",
+          "version": "repo-lines-v1:sha256:1c781b618db1ee8dc12933580d7fd0ae075e3972983ae784dd4a97939aa4c6a9:eyJzZWxlY3RlZExpbmVDb3VudCI6MzUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA5MWE0YjNjNmJmM2FmZDY1OTFiNTExNjJmMDAzZWI0MDc0YzkzMmY1YzljNDY1M2MwMTQyOWUwOWQ1NGU1MjEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMwZjkxMWMwMmNjMzQwZGY4YTM3MWFkNWUyZTdhZTU3YWY5NmMwZDI1YTdmNzY5YzMxOTAzYjBiYjQ1MGVmMWMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImZkYTJmMzYwY2M1Yjk5MzFjNGJmNWVjNjFkMTkxZjYxODhmM2UxMDRkZDBiMmVhM2FiZmEzNzhkZmZlODAwYjAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjczYTQ1OGZmNWU0Nzk5OWIwOWY2ZGViYWQyNzMyNGUyZTNiYTQ4ZjE2OWY4NGNhYjVkMzJjMWNlMjgwNDhiYjYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_cb554c71451e4ca0b4f39b4a138fc012",
+      "statement": "A decision is refused when the finding changed after the reviewer saw it.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/reviewer_decisions.py#L164-L175",
+          "version": "repo-lines-v1:sha256:741b7ca02514f4d9b3348ff71fce8fa09bdf4a7b826892ad48ace8ddde01948b:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdiMTVjMDViOWVkODlhMDRlN2NmOTMzN2E1MjA3MGRhMTU1Y2Q5MzUzN2Y1NGQ0ZDNkMGU0NTdmYjQ0ZTU4MGUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY2YWQwNTJjNDRiOTUzZjBkODMyODZhMmRkZGVjMjE4NWU3ZjE4OWRiMGU0ZjUwMmM2ZjA2ZjM0NzU4NDU0YTQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImM3ZjIzOTVkNjE5MjcyZjJiY2QyM2EyM2I2YWM5YmVkMTEwMDI5YTE0ZTJkMGI1ODM2ZjcwYzg5ZWEyYTQzNDciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU1YmE0MjNhYWJmOTkzODM4YjhmOGE3ZmQ0YzRiODM3ZTM1YmI5N2FlZmVlZTEzYTM0ODhkNmM0MDI1OWUwYjYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_de4858a0b2b644b7a504e01e4763c47c",
+      "statement": "An approval makes the proposed severity final, a rejection or a merge closes the record, and a waiver changes nothing in the finding.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/reviewer_decisions.py#L11-L16",
+          "version": "repo-lines-v1:sha256:5f6516d49c7295b52c0ff0187c20827c7db3d9cb5afdb3b09f424631be3333d7:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMDE4N2FiZWVlODA1OTNiY2IyOTVmY2ZlODc5YjVlMjg4N2FmNmMxNDU0ZThlMmVlMGRhOWRhNDYyMjE0ZTlmOCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMmVkMzFjYWZlYWU5YmMxODkxNTlmMGI2NDQzMjdkNzM3ODU2Nzc3YWJhMjIyYzBkZjNmZDA0MTFmNTQ0N2ZhNiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZDg0NzA3NTFhN2Q4MjBjN2FmMTE3NTYyZDQzMThkZDM0YWRkOGY2NzZkMGFiNjJmZDkxYWQ3YjVjOGFiNmNlNiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMzI5OTZlYjk2OGZiYzNiMGU1Y2RhZjA2ODZlYmVhZjRhOTEzZWNmNGM0ZTdkY2YxNzA2ZTgyZTE4YjI2Mzg0MiJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/reviewer_decisions.py#L115-L130",
+          "version": "repo-lines-v1:sha256:532713411164862eeb1c0fcf9469e6b6941452c5fdd0e9fb43209ab4a4d5a703:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY2MGM1ZTM0N2JmZGEyZWYxM2M3ZDI4ZjIxNzgzZmIyMjY2MjNhNmJhMDg4MDIyOTc5YjY3NWY1ZDIxMDVlMzkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRmOWM3NDJmMmFhYzllZWY4ZDQ3YTg5ZTVlNTE4YzVlNmUwZGVjYzEyOWY5NDg4MDhiMDFmYzVjZmE4YWNmYjciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImRmYjI0Y2E5YTliOTA5N2RlN2YwMGE1ZGI3YWFkYzY0OTBkMzBlYTU2NmY0Mjk1Y2QwMDlmNGRmMGViYWVmOTkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjgxNDFmZDRmNzA0ZTk4ZDkxYzc5OTIwMzg1ZWEzYzk5MjhlOTIyZTc1MDUyZDU2YmM0MDYzMmYzYTQ1MWE3ZDgifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_4db581c7d61c4a579c066f06ac849a4c",
+      "statement": "Applied decisions are stored with their signed receipts in reviewer-decisions.json.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/reviewer_decisions.py#L18-L20",
+          "version": "repo-lines-v1:sha256:42a5f80c4a2305f0f4c2750d41d9763c53e30c543bf002b3d13d1b517f3fff54:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNWUxMjBlYWU2ZGQ4NDk2NWM1NDllMGNkNGYxNWY5ZGRlOTg5ZWFiM2FmNTgxNzQzODIyMzNmMzNmYTU0Y2M4NSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYTMwM2VjZGQ0YTRkMTBmMTljNzNmZDQyZmQxMjQzN2ZkMzM1NGE4MjY4MTYwNWRhNTI1NWE5N2EzOTA2OGRiYiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiN2QzY2VmZTlkMGNkOGZjMDg5MmIxZWEzYjM1NTIyOTI0ZWUzYzU1MzMxOTgxNWZjNDRkZTc3YTYzNWU4MTQ0MiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNTViNmU4NzA2YjQzMDQ3ZjJhNmRiNjdmMTMyNjM4NTk1NjA0ZTY3ZjM2OTY2ODc2Y2UwMTU4ZjAwNTNlNmJkMSJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/reviewer_decisions.py#L190-L195",
+          "version": "repo-lines-v1:sha256:6bedd4088a2520a3192629cc05506c909f5e63d27af830c8f58841e4547838ea:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMTBmMjY3ZjA5NmU0OTk3ZWQ5OGRhZmIxZTg3ODI4YjMzZWFlYzAyZDc1YjE2NzM1NDNhYTY0NTRkODg1YjM4MiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZTZiMDQ0OTE0Njk3MjJlODM2M2E5NGU0MDQ0NTM4ZTAxM2EyYTIxN2UzNmIxZTU2OGJhNjBhY2I3YjRjOGYyZSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNWI2OTk2ZDc0ZTdkYTExYjg0ZjYzZDJmYjY3OGZkNzczZGNjNWM0NWJkZDkyZjgyMjFhMWQxZjBhYWI1ZjU5NSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNTVhZTE5MDczYzIwMjhiZDg0MDk5OGIwZWQ3NmZiYjUzMzgwZjY2NjdkMGM1OTI1ZTFhNTdhNzczZGE3NDE5MiJ9"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.11.0",
+    "at": "2026-12-23T23:59:36.718Z"
+  }
+}

@@ -6,16 +6,9 @@ prepare/apply severity-decision pair. (#2219, #1959)
 every proposal is skipped — the file holds no records yet — and, because
 `apply_severity_decisions` writes `triaged-findings.json` itself, a records-less
 file is left on disk for the subsequent `severity_triage` to merge over. The code
-emits an actionable diagnostic for exactly this sequence (#1959), the skill,
-`docs/phases.md` and the phase deep-dive all state the constraint...
-
-...except `docs/phases/p7-severity-triage.md` numbered the severity-decision loop
-step 4 and triaged findings step 5, and its runnable snippet did the same — so
-following the deep-dive verbatim silently discarded every severity decision the
-agent produced. Separately, `.claude/commands/severity.md` never mentioned the
-two proposal tools at all, while its own step 0 instructs the agent to reconcile
-against a checklist that lists all five — guaranteeing two unreconciled tools on
-every `/severity` run, against the completeness contract in CLAUDE.md.
+emits an actionable diagnostic for exactly this sequence (#1959). The phase
+documentation once listed the two steps the other way round, and
+`.claude/commands/severity.md` did not name the two proposal tools at all.
 
 This pins the constraint everywhere it is stated, so a doc edit that reintroduces
 the #1959 ordering fails CI.
@@ -31,8 +24,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 
 # Every ordered listing of the p7 tool sequence.
 _ORDERED_LISTINGS = (
-    "docs/phases.md",
-    "docs/phases/p7-severity-triage.md",
+    "docs/pipeline/phases.md",
     ".claude/skills/p7-severity/SKILL.md",
     ".claude/commands/severity.md",
 )

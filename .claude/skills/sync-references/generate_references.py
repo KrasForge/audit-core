@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Introspect the live audit-core surface and emit the reference-doc extracts.
+"""Introspect the live audit-core surface: extracts, counts and a drift check.
 
-This is the engine behind the ``sync-references`` skill. It never edits the
-committed docs — it reads the *real* registered surface (the CLI parser, the MCP
-tool registry, and the ``_Artefact`` dataclasses) and writes markdown-ready
-extract files plus an authoritative count summary and a drift check, so a human
-or agent can update:
+This is the engine behind the ``sync-references`` skill. It edits nothing in the
+repository. It reads the *real* registered surface (the CLI parser, the MCP tool
+registry, and the ``_Artefact`` dataclasses) and writes:
 
-  * ``docs/cli-reference.md``   (the full subcommand catalogue)
-  * ``docs/mcp-reference.md``   (every MCP tool, grouped by phase)
-  * ``docs/artifacts.md``       (every ``_Artefact`` schema)
-  * the headline counts in ``README.md`` / ``AGENTS.md`` / ``docs/`` guarded by
-    ``tests/test_readme_counts.py``, and every phrasing :func:`run_drift_check`
-    knows, which ``tests/test_p3_docs_review.py`` runs in CI.
+  * ``cli_extract.md``: every subcommand with its arguments
+  * ``mcp_extract.md``: every MCP tool, grouped by phase
+  * ``artifacts_extract.md``: every ``_Artefact`` schema
+
+It then compares the counts stated in ``README.md``, ``AGENTS.md``, ``CLAUDE.md``
+and the wiki in ``docs/`` with the live ones. ``tests/test_readme_counts.py``
+and ``tests/test_p3_docs_review.py`` run the same comparison in CI.
 
 Run it (needs ``src`` importable — an editable install or ``PYTHONPATH=src``):
 
@@ -125,8 +124,7 @@ def render_cli_extract(core, packs) -> str:
     lines = ["# CLI reference — generated extract", ""]
     lines.append(
         f"Distinct subparsers (aliases folded): **{len(core)} core** + "
-        f"**{len(packs)} pack** = **{len(core) + len(packs)} total**. "
-        "Source of truth for `docs/cli-reference.md`."
+        f"**{len(packs)} pack** = **{len(core) + len(packs)} total**."
     )
     lines.append("")
 
@@ -251,7 +249,7 @@ def render_mcp_extract(tools, grouped) -> str:
     lines = ["# MCP tool reference — generated extract", ""]
     lines.append(
         f"**{len(tools)} `mcp__audit-core__*` tools**, grouped by their "
-        "`_GROUP_MAP` phase gate. Source of truth for `docs/mcp-reference.md`."
+        "`_GROUP_MAP` phase gate."
     )
     lines.append("")
     for grp in sorted(grouped):
@@ -312,7 +310,7 @@ def render_artefacts_extract(classes) -> str:
     lines = ["# Artefact reference — generated extract", ""]
     lines.append(
         f"**{len(classes)} top-level `_Artefact` classes** (in models.py "
-        "definition order). Source of truth for the count in `docs/artifacts.md`."
+        "definition order)."
     )
     lines.append("")
     for cls in classes:
@@ -340,22 +338,20 @@ def _drift_files() -> list[Path]:
         _REPO_ROOT / "AGENTS.md",
         _REPO_ROOT / "CLAUDE.md",
     ]
-    files += sorted((_REPO_ROOT / "docs").glob("*.md"))
+    files += sorted((_REPO_ROOT / "docs").rglob("*.md"))
     return [f for f in files if f.exists()]
 
 
 def _p3_drift_files() -> list[Path]:
     """The p3 detector rules sweep wider than the headline-count rules.
 
-    `docs/phases/*.md` and `.claude/commands/*.md` were outside the sweep, so
-    `docs/phases/p3-automated-triage.md` and `.claude/commands/triage.md` carried
-    their own stale detector numbers (63 and ~53) while the top-level docs stated
-    three others. They stay out of :func:`_drift_files` because the numbers *they*
-    quote for tools are deliberately phase-local ("the p2 surface is 21 tools"),
-    which the global `N MCP tools` rules would misread as drift. (#2809)
+    `.claude/commands/*.md` was outside the sweep, so `.claude/commands/triage.md`
+    carried its own stale detector number. The commands stay out of
+    :func:`_drift_files` because the numbers they quote for tools are phase-local
+    ("the p2 surface is 21 tools"), which the global `N MCP tools` rules would
+    misread as drift. (#2809)
     """
     files = _drift_files()
-    files += sorted((_REPO_ROOT / "docs" / "phases").glob("*.md"))
     files += sorted((_REPO_ROOT / ".claude" / "commands").glob("*.md"))
     return [f for f in files if f.exists()]
 
@@ -387,7 +383,7 @@ def run_drift_check(counts: dict) -> list[str]:
         (r"(\d+)\s+MCP tools", {mcp}, "'N MCP tools'"),
         (r"\*\*(\d+)\s+tools\*\*", {mcp}, "'**N tools**'"),
         # The tool count is spelled several other ways in prose. Matching only
-        # the literal phrase "N MCP tools" let docs/mcp-reference.md carry
+        # the literal phrase "N MCP tools" let docs/architecture/tool-surfaces.md carry
         # "199 `mcp__audit-core__*` tools" and "the full 199-tool surface" while
         # the same file said 212 fourteen lines later — the drift checker
         # reported "no drift" for a document that contradicted itself and, per
@@ -529,7 +525,7 @@ def main(argv: list[str] | None = None) -> int:
     print()
 
     print("=" * 70)
-    print("DRIFT CHECK (stated counts in README.md / AGENTS.md / docs/*.md)")
+    print("DRIFT CHECK (stated counts in README.md / AGENTS.md / docs/)")
     print("=" * 70)
     for line in run_drift_check(counts):
         print(line)
@@ -541,9 +537,8 @@ def main(argv: list[str] | None = None) -> int:
     for name in extracts:
         print(f"  {out_dir / name}")
     print()
-    print("Next: update docs/cli-reference.md, docs/mcp-reference.md,")
-    print("docs/artifacts.md and the README/AGENTS/docs counts from these")
-    print("extracts, then run: python -m pytest tests/test_readme_counts.py")
+    print("Next: update the counts in README.md, AGENTS.md and CLAUDE.md, run")
+    print("`openwiki --update` for the wiki, then: python -m pytest tests/test_readme_counts.py")
     return 0
 
 

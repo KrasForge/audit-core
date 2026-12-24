@@ -862,7 +862,7 @@ def test_oapp_cli_auto_detects_the_feature_flags(tmp_path: Path) -> None:
 # ── #2539 / #2554: the documented MCP spellings must resolve on the CLI ───
 
 def test_p2_subcommands_resolve_under_their_mcp_names() -> None:
-    # docs/mcp-reference.md and docs/contributing.md promise "MCP names
+    # docs/architecture/tool-surfaces.md and docs/development/contributing.md promise "MCP names
     # snake-cased, CLI names dash-cased", but six p2 subcommands were registered
     # only under a shortened name: an agent following the documented rule — or
     # the p2 checklist, which lists MCP tool names — hit argparse "invalid

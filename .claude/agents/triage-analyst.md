@@ -33,7 +33,7 @@ After you separate true positives from noise, hand off to:
 
 **Completeness:** before triaging, make sure `scan_all` ran *every* `*_scan` detector (not a hand-picked subset) so the input is the full detector surface; if any scanner skipped for a missing binary, flag it (it may be installable from the Phase-0 pre-flight / `/doctor`) rather than treating its silence as "clean".
 
-The exhaustive triage playbook (detector-by-detector guidance) is in `docs/phases.md`.
+The exhaustive triage playbook (detector-by-detector guidance) is in `docs/pipeline/phases.md`.
 
 ## Phases run in order
 

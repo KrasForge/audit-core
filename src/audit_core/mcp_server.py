@@ -4846,6 +4846,36 @@ async def reviewer_cards(
 
 
 @mcp.tool()
+async def reviewer_decisions(
+    repo: str,
+    receipts: str,
+    output_dir: str | None = None,
+    engagement: str = "",
+) -> dict:
+    """Apply the signed decisions of Modulo's Reviewer Inbox to the triaged findings.
+
+    `receipts` is a file with the answer of Modulo's
+    `GET /api/inbox/receipts?source=audit-core`. Each receipt needs a valid
+    signature of the key in AUDIT_CORE_REVIEWER_KEY, which only the operator of
+    this server can set, and a finding that has not changed since the reviewer
+    saw its card. Writes reviewer-decisions.json.
+    """
+    import os
+
+    from audit_core.reviewer_decisions import KEY_VARIABLE, run_reviewer_decisions
+
+    r, o = _resolve(repo, output_dir)
+    trusted = os.environ.get(KEY_VARIABLE, "")
+    if not trusted:
+        return {"error": f"the operator of this server has not set {KEY_VARIABLE}"}
+    try:
+        data = json.loads(Path(receipts).read_text(encoding="utf-8"))
+        return run_reviewer_decisions(o, data, trusted=trusted, engagement=engagement or r.name)
+    except (OSError, ValueError) as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
 async def token_usage(
     output_dir: str,
     transcripts: str,
@@ -6264,6 +6294,38 @@ async def economic_modeling(
     result = run_economic_modeling(
         r, ep, vf, fp, tm, scope, output_dir=p6, attacker_capital=attacker_capital)
     return await _write_and_return(p6 / "economic-modeling.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def chora_sweep(
+    repo: str,
+    market: str | None = None,
+    runs: int = 4000,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6D — Chora sweep: bad debt over many blocks from oracle lag, auctions and waiting liquidators.
+
+    Applies when the target has a price oracle together with collateral factors
+    or liquidations, or a bonding curve. Needs chora-market.json with values read
+    from the target; without it, writes chora-market.template.json and lists what
+    is missing. Simulates thousands of seeds and writes the first failing run as
+    a Foundry test in the target's test/ folder.
+
+    status ``reproduced``: the test passed on the target's contracts (a
+    ``candidate``). ``model_result``: only the model shows it (a ``lead``, no
+    finding). ``none``, ``needs-market``, ``not-applicable``, ``failed``.
+
+    Writes chora-sweep.json.
+    """
+    from audit_core.phases.p6_exploit_development.chora_sweep import run_chora_sweep
+
+    r, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    result = await asyncio.to_thread(
+        run_chora_sweep, r, p6, market=Path(market) if market else None, runs=runs, skip_tools=skip_tools)
+    return await _write_and_return(p6 / "chora-sweep.json", result, ctx)
 
 
 @mcp.tool()
