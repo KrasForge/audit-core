@@ -40,7 +40,7 @@ tools. Run `audit-core tools` to see what is available.
 
 ## Install
 
-Requires Python 3.11+. The only hard dependency is `mcp`.
+Requires Python 3.11+. The only hard dependencies are `mcp` and `cryptography`.
 
 ```bash
 git clone https://github.com/KrasForge/audit-core && cd audit-core
