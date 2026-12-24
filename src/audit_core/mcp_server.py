@@ -6297,6 +6297,38 @@ async def economic_modeling(
 
 
 @mcp.tool()
+async def chora_sweep(
+    repo: str,
+    market: str | None = None,
+    runs: int = 4000,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6D — Chora sweep: bad debt over many blocks from oracle lag, auctions and waiting liquidators.
+
+    Applies when the target has a price oracle together with collateral factors
+    or liquidations, or a bonding curve. Needs chora-market.json with values read
+    from the target; without it, writes chora-market.template.json and lists what
+    is missing. Simulates thousands of seeds and writes the first failing run as
+    a Foundry test in the target's test/ folder.
+
+    status ``reproduced``: the test passed on the target's contracts (a
+    ``candidate``). ``model_result``: only the model shows it (a ``lead``, no
+    finding). ``none``, ``needs-market``, ``not-applicable``, ``failed``.
+
+    Writes chora-sweep.json.
+    """
+    from audit_core.phases.p6_exploit_development.chora_sweep import run_chora_sweep
+
+    r, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    result = await asyncio.to_thread(
+        run_chora_sweep, r, p6, market=Path(market) if market else None, runs=runs, skip_tools=skip_tools)
+    return await _write_and_return(p6 / "chora-sweep.json", result, ctx)
+
+
+@mcp.tool()
 async def profitability_ledger(
     repo: str,
     output_dir: str | None = None,

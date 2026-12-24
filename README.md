@@ -19,8 +19,8 @@ returns a typed label or probability over state the framework supplies, is an
 external tool like any other: opt-in, keyed by an env var, and skipped with a
 `skippedReason` when the key is absent. audit-core exposes the whole pipeline three ways:
 
-- a **CLI** (`audit-core`) with 276 CLI subcommands, plus per-ecosystem pack subcommands;
-- an **MCP server** (`audit-core-mcp`) with 277 MCP tools, designed to be driven by an agent;
+- a **CLI** (`audit-core`) with 277 CLI subcommands, plus per-ecosystem pack subcommands;
+- an **MCP server** (`audit-core-mcp`) with 278 MCP tools, designed to be driven by an agent;
 - a **Claude Code integration** with 18 slash commands + 40 specialist subagents (see below).
 
 Every external tool is **optional**: a subcommand no-ops with a `skippedReason` when its

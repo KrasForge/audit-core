@@ -554,6 +554,9 @@ TOOLS: list[ToolSpec] = [
              role="Solver for `design-model-check`, `mitigation-cutset`, "
                   "`economic-optimum`, `exploit-frontier` and the Soufflé arm of "
                   "`rule-equivalence`"),
+    ToolSpec("Chora", "chora", "Economic simulation", ("p6",),
+             install="https://github.com/KrasForge/Chora",
+             role="Bad debt over many blocks for `chora-sweep`"),
     # ── ZK ───────────────────────────────────────────────────────────────
     # Both binaries are Phase 1.9 (`zk_provenance`), which gates on
     # `all(which(t) for t in ("circom", "snarkjs"))` and shells out to circom for

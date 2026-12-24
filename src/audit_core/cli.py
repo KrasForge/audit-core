@@ -6631,6 +6631,16 @@ def _cmd_economic_modeling(args: argparse.Namespace) -> None:
     _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_chora_sweep(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.chora_sweep import run_chora_sweep
+
+    repo: Path = args.repo.resolve()
+    output_dir = args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
+    p6_dir = output_dir / "p6_exploit_development"
+    result = run_chora_sweep(repo, p6_dir, market=args.market, runs=args.runs, skip_tools=args.skip_tools)
+    _emit(p6_dir / "chora-sweep.json", result, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_economic_paths(args: argparse.Namespace) -> None:
     from audit_core.phases.p6_exploit_development.economic_paths import (
         run_economic_paths,
@@ -12538,6 +12548,20 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_em.set_defaults(func=_cmd_economic_modeling)
+
+    p_cs = sub.add_parser(
+        "chora-sweep",
+        help="Search a lending market for bad debt over many blocks, and reproduce it with Foundry",
+    )
+    p_cs.add_argument("repo", type=Path)
+    p_cs.add_argument("--market", type=Path, default=None, help="chora.market-v1 (defaults to chora-market.json in the p6 output)")
+    p_cs.add_argument("--runs", type=int, default=4000)
+    p_cs.add_argument("--skip-tools", action="store_true", dest="skip_tools")
+    p_cs.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_cs.set_defaults(func=_cmd_chora_sweep)
 
     # ── 6.8 economic-paths ────────────────────────────────────────────────
     p_ep = sub.add_parser(
