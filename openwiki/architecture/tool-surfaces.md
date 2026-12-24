@@ -5,7 +5,7 @@ description: How the command line and the MCP server expose the same analysis, h
 tags: [cli, mcp, set-phase, terse, http]
 verified:
   - by: openwiki/0.11.0
-    at: 2026-12-23T21:41:46.709Z
+    at: 2026-12-23T23:59:36.718Z
 sources:
   - id: openwiki-source-c31ab1efa948136b0a832724
     resource: repo://src/audit_core/cli.py
@@ -19,12 +19,12 @@ sources:
     resource: repo://src/audit_core/mcp_worker.py
   - id: openwiki-source-ffe4739273bfb42b797454cc
     resource: repo://src/audit_core/phase_surface.py
-generated: { by: "claude-code", at: "2026-12-23T21:41:46.709Z" }
+generated: { by: "claude-code", at: "2026-12-23T23:59:36.718Z" }
 ---
 
 # CLI and MCP tool surfaces
 
-audit-core has 275 core CLI subcommands and 276 MCP tools. Installed [ecosystem packs](../integrations/ecosystem-packs.md) add their own subcommands. The two surfaces run the same code. A subcommand is written with dashes (`scope-recon`) and its tool with underscores (`scope_recon`).
+audit-core has 277 core CLI subcommands and 278 MCP tools. Installed [ecosystem packs](../integrations/ecosystem-packs.md) add their own subcommands. The two surfaces run the same code. A subcommand is written with dashes (`scope-recon`) and its tool with underscores (`scope_recon`).
 
 To see the lists, use `audit-core --help` and the MCP tool `list_tool_groups`. They come from the running program and cannot be out of date.
 

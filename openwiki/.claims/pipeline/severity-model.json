@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:680e91077497b0d1302f9233d5e6447e925f0f7df1bf71afdc6ee0699fb8dce3",
+  "pageVersion": "sha256:4a36a6cd66b1e970ad81cc66853e0c583dee124bb0a64b45e6511bdb0e739a76",
   "claims": [
     {
       "id": "claim_5671bc58fc36440697ba0ae39036fea0",
@@ -121,10 +121,90 @@
           "version": "repo-lines-v1:sha256:2e44974fc64706f2bac2d128630d030ee3bb2f069051bc949588808f8fa9638d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA2NjI3MjJiYTljMzE2MGY0NjE4NTJmMThiMGQyZjAwMzFkNDFmM2JiZjAxNDIzYzRjZDkzNjRhN2JjOTc0OGIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImViNzNmMTk0MTYwMDljNGZkMjRiMTMwNTY0YTMxZGZmODE1OTMwZGY4NDJkZjBkNDljYzhjMjE1N2QyMjZkMzYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjMxMjdlYzY5NGJjOWY2MDI2NzU0NDY2NjQ0NDJmNTU0N2YxN2Y1ZmQ5NDUzZDEwOGZlMDM5ZDIwMjFmY2ZjNTkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE3YTIwZTg1NDJjOTQwMzA3ZDMxZWQ2ZjM5NmZlZDA3NzQ1ODFlZDZmZDE5NmM0YjNjNDY4N2E5ODA4MzQ4Y2IifQ"
         }
       ]
+    },
+    {
+      "id": "claim_3544c8edf2ef48c3bc5c4128a9870a93",
+      "statement": "Reviewer cards cover findings of medium severity or above and undetermined ones, and carry a digest of the finding and its proof.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/reviewer_cards.py#L123-L129",
+          "version": "repo-lines-v1:sha256:4b3e8cda0e05f252ea85eaa1bf0c6b402dfab7faaea71e06928defb4ab1ec97c:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNDc2MGQ5MjgzMDJiN2M2NTQ0ODdiODI0OGRlMGIwOTAwN2RkODliNDBmYjljMWIzZDUzY2Q5ODgxYWIwNzAzNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMzA0NTg4OWVmMDVhODQxYWU3ZjI2NTc2YzA0NGZhNTY1YThlNjE5ZDQyNDZmZDNiNzQwOTI1OGRkZjYwNDQ1ZCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMjRiMmE0NGE2NjI5OTkxNjc0NjE2NmEyNjk5MDU5MmZkZmZiZjdhM2EzMDEzNDRkNjE0OTIyMGUzNzhjMGQxOCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZDUxODM1NWJhZGNmNDIzNzAxOGI4NzZhYzQzNjY0ZGM2MTU3OTAzNTU5ZWNhYWRmNzlmNmYzM2UyMmJjYWIyZCJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/reviewer_cards.py#L35-L35",
+          "version": "repo-lines-v1:sha256:5c5002ad82f4544e34266d805d79d77569da9d4b4c72ed582f23ac24eea00b28:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNWM1MDAyYWQ4MmY0NTQ0ZTM0MjY2ZDgwNWQ3OWQ3NzU2OWRhOWQ0YjRjNzJlZDU4MmYyM2FjMjRlZWEwMGIyOCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNWM1MDAyYWQ4MmY0NTQ0ZTM0MjY2ZDgwNWQ3OWQ3NzU2OWRhOWQ0YjRjNzJlZDU4MmYyM2FjMjRlZWEwMGIyOCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMGE0ZDkwNWI3MzkwN2ExZjZjNjI2NGJjNDA4MzRkMGZkNjkxYzAzNWJmNTQ3MDI3ZmZkNGExOTY1MTQ3ZGZmYSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMDY0MmNhNzI5MjEwOWVkN2UxMWYwNmQ3MGU0ZGEyZjMwYWVmNDEzM2NjZGZjM2JkYjRiOTU5Yjc3Mzk3ZjI5OSJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/reviewer_cards.py#L44-L48",
+          "version": "repo-lines-v1:sha256:189f769da84b8cb8f4aca755078254ce5cedccd4e69f017ed6abd22a208ba504:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMDA2MzZlYjg4NzA4ODc3Zjg5YTdiMGZhMzY1N2IzMTA4ZjAzNjVmNjk2NDk0MDk3NmJmYjA1MDZhNzNmYWE5YiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZmNkZjdkYWQ4M2VhYWM1ZmI2M2NkYTk1YTg0NmZkNmZlYmM0ZWMzNGI2MzNhZWZmODQ0YTQ4ODgzYjA1MmU2ZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNWU4MmFhY2IzNDhiN2M4NmQ3NWEwYWI3OWE4OGFmNWJjNWRkN2RhODU5OTUwMGViNjNiYjM2Nzk1YTkwMDUwNSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZjg0OTM2ZjJiNzY1NTQ3Y2I0NDFhOTI5NjgwYTg4YzZmYTU1ZjBhOTVmNTI1YWYxZDE4OGI2Yzk4NDhiNDk1OSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_8db2a0f159214665b00c3141fe5a8f98",
+      "statement": "A finding that was decided and has not changed since gets no new card.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/reviewer_cards.py#L140-L144",
+          "version": "repo-lines-v1:sha256:629d98fcca555d66610da14d308ef8246c02af4b2027a003b7255987fe27182f:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMjYyNmYzNDg2OGExYmQ4YWI4MjViZTZjNDNlY2MyOGM0OTE1MTYyM2JlMDNmZTJjMzU1Y2E1ZTU4ZTgzNWFmOSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYmEyMGQzOWRlMzgwOWM4ZDY1NDYyOTMxNTBhMGZiNmU1MWY0ZGY2MWY1NTA0ZjYyZGE0MzJkZmM4NDE2YTFkMCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZDcwZTUwYTM1MGZmMjExMTkyYjExNTdhMmQyODY3ZGQ3OWNkNWM2ZDA1OWM5MGZkOWQwMGM0Zjc5NjM3ZmExNyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNGY2MzAzZjhjNDc4ZDA1MjVlNjVlYTcyMWVhYmJmYjQxZWQ4ODU0NGYxYmI1NjRjZjRhNmUwMWM5MTViNTg5ZiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_3b4adb1053e7473dac4b9e5f6e6ceeeb",
+      "statement": "Receipts count only with a valid Ed25519 signature of the pinned key, and one bad receipt stops the whole file before anything is applied.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/reviewer_decisions.py#L205-L211",
+          "version": "repo-lines-v1:sha256:9ec492709ba2fdbe825e273e8b0d190237d83fa955062bf3d47bb3c79d0f02c6:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNzJhMmRjZmIzZjYxMjY1MTc0NmEwYmM3NjRkYzNiM2VjMWVmZmRiNDJiZTQ3M2E2ZWNjNWE0N2QyNDhiNmFiMCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiN2ZjM2JhZjBmZGE4ZDlhNjhjMGMyYjNiYzVlNTgzYzQyYjkwMTM5MGIyODQwYTY5YTk2NWYxM2I3ZjI3MWQzZCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZGJjNGVhNzcwZDk4Mjc4MDk2ZDAwY2M3OWU5Y2Y0OTNjMmU5NDg3MTFlZGE5MWVhNTY1MmYwNDFjMmUxNmJkMyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNzM1N2U4ZmE4ZjRiOGFlMWNmOTJlNjk1MWIzNGMyZTk0N2MzNjViYWRkZWIxYzMxZDgxM2I5MGMyN2Y2OWEzZiJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/reviewer_decisions.py#L72-L106",
+          "version": "repo-lines-v1:sha256:1c781b618db1ee8dc12933580d7fd0ae075e3972983ae784dd4a97939aa4c6a9:eyJzZWxlY3RlZExpbmVDb3VudCI6MzUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA5MWE0YjNjNmJmM2FmZDY1OTFiNTExNjJmMDAzZWI0MDc0YzkzMmY1YzljNDY1M2MwMTQyOWUwOWQ1NGU1MjEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMwZjkxMWMwMmNjMzQwZGY4YTM3MWFkNWUyZTdhZTU3YWY5NmMwZDI1YTdmNzY5YzMxOTAzYjBiYjQ1MGVmMWMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImZkYTJmMzYwY2M1Yjk5MzFjNGJmNWVjNjFkMTkxZjYxODhmM2UxMDRkZDBiMmVhM2FiZmEzNzhkZmZlODAwYjAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjczYTQ1OGZmNWU0Nzk5OWIwOWY2ZGViYWQyNzMyNGUyZTNiYTQ4ZjE2OWY4NGNhYjVkMzJjMWNlMjgwNDhiYjYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_cb554c71451e4ca0b4f39b4a138fc012",
+      "statement": "A decision is refused when the finding changed after the reviewer saw it.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/reviewer_decisions.py#L164-L175",
+          "version": "repo-lines-v1:sha256:741b7ca02514f4d9b3348ff71fce8fa09bdf4a7b826892ad48ace8ddde01948b:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdiMTVjMDViOWVkODlhMDRlN2NmOTMzN2E1MjA3MGRhMTU1Y2Q5MzUzN2Y1NGQ0ZDNkMGU0NTdmYjQ0ZTU4MGUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY2YWQwNTJjNDRiOTUzZjBkODMyODZhMmRkZGVjMjE4NWU3ZjE4OWRiMGU0ZjUwMmM2ZjA2ZjM0NzU4NDU0YTQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImM3ZjIzOTVkNjE5MjcyZjJiY2QyM2EyM2I2YWM5YmVkMTEwMDI5YTE0ZTJkMGI1ODM2ZjcwYzg5ZWEyYTQzNDciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU1YmE0MjNhYWJmOTkzODM4YjhmOGE3ZmQ0YzRiODM3ZTM1YmI5N2FlZmVlZTEzYTM0ODhkNmM0MDI1OWUwYjYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_de4858a0b2b644b7a504e01e4763c47c",
+      "statement": "An approval makes the proposed severity final, a rejection or a merge closes the record, and a waiver changes nothing in the finding.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/reviewer_decisions.py#L11-L16",
+          "version": "repo-lines-v1:sha256:5f6516d49c7295b52c0ff0187c20827c7db3d9cb5afdb3b09f424631be3333d7:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMDE4N2FiZWVlODA1OTNiY2IyOTVmY2ZlODc5YjVlMjg4N2FmNmMxNDU0ZThlMmVlMGRhOWRhNDYyMjE0ZTlmOCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMmVkMzFjYWZlYWU5YmMxODkxNTlmMGI2NDQzMjdkNzM3ODU2Nzc3YWJhMjIyYzBkZjNmZDA0MTFmNTQ0N2ZhNiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZDg0NzA3NTFhN2Q4MjBjN2FmMTE3NTYyZDQzMThkZDM0YWRkOGY2NzZkMGFiNjJmZDkxYWQ3YjVjOGFiNmNlNiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMzI5OTZlYjk2OGZiYzNiMGU1Y2RhZjA2ODZlYmVhZjRhOTEzZWNmNGM0ZTdkY2YxNzA2ZTgyZTE4YjI2Mzg0MiJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/reviewer_decisions.py#L115-L130",
+          "version": "repo-lines-v1:sha256:532713411164862eeb1c0fcf9469e6b6941452c5fdd0e9fb43209ab4a4d5a703:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY2MGM1ZTM0N2JmZGEyZWYxM2M3ZDI4ZjIxNzgzZmIyMjY2MjNhNmJhMDg4MDIyOTc5YjY3NWY1ZDIxMDVlMzkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRmOWM3NDJmMmFhYzllZWY4ZDQ3YTg5ZTVlNTE4YzVlNmUwZGVjYzEyOWY5NDg4MDhiMDFmYzVjZmE4YWNmYjciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImRmYjI0Y2E5YTliOTA5N2RlN2YwMGE1ZGI3YWFkYzY0OTBkMzBlYTU2NmY0Mjk1Y2QwMDlmNGRmMGViYWVmOTkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjgxNDFmZDRmNzA0ZTk4ZDkxYzc5OTIwMzg1ZWEzYzk5MjhlOTIyZTc1MDUyZDU2YmM0MDYzMmYzYTQ1MWE3ZDgifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_4db581c7d61c4a579c066f06ac849a4c",
+      "statement": "Applied decisions are stored with their signed receipts in reviewer-decisions.json.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/reviewer_decisions.py#L18-L20",
+          "version": "repo-lines-v1:sha256:42a5f80c4a2305f0f4c2750d41d9763c53e30c543bf002b3d13d1b517f3fff54:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNWUxMjBlYWU2ZGQ4NDk2NWM1NDllMGNkNGYxNWY5ZGRlOTg5ZWFiM2FmNTgxNzQzODIyMzNmMzNmYTU0Y2M4NSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYTMwM2VjZGQ0YTRkMTBmMTljNzNmZDQyZmQxMjQzN2ZkMzM1NGE4MjY4MTYwNWRhNTI1NWE5N2EzOTA2OGRiYiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiN2QzY2VmZTlkMGNkOGZjMDg5MmIxZWEzYjM1NTIyOTI0ZWUzYzU1MzMxOTgxNWZjNDRkZTc3YTYzNWU4MTQ0MiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNTViNmU4NzA2YjQzMDQ3ZjJhNmRiNjdmMTMyNjM4NTk1NjA0ZTY3ZjM2OTY2ODc2Y2UwMTU4ZjAwNTNlNmJkMSJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/reviewer_decisions.py#L190-L195",
+          "version": "repo-lines-v1:sha256:6bedd4088a2520a3192629cc05506c909f5e63d27af830c8f58841e4547838ea:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMTBmMjY3ZjA5NmU0OTk3ZWQ5OGRhZmIxZTg3ODI4YjMzZWFlYzAyZDc1YjE2NzM1NDNhYTY0NTRkODg1YjM4MiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZTZiMDQ0OTE0Njk3MjJlODM2M2E5NGU0MDQ0NTM4ZTAxM2EyYTIxN2UzNmIxZTU2OGJhNjBhY2I3YjRjOGYyZSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNWI2OTk2ZDc0ZTdkYTExYjg0ZjYzZDJmYjY3OGZkNzczZGNjNWM0NWJkZDkyZjgyMjFhMWQxZjBhYWI1ZjU5NSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNTVhZTE5MDczYzIwMjhiZDg0MDk5OGIwZWQ3NmZiYjUzMzgwZjY2NjdkMGM1OTI1ZTFhNTdhNzczZGE3NDE5MiJ9"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.11.0",
-    "at": "2026-12-23T21:41:46.709Z"
+    "at": "2026-12-23T23:59:36.718Z"
   }
 }

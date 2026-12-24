@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:6d0e839e50f8e084208ec7aa4fc144c89b73445c2e1c108f4bb960a410a7668e",
+  "pageVersion": "sha256:0be6b14a71730bc94edead342456cb3a8d4efc94633433db4b86868f4cfd7d10",
   "claims": [
     {
       "id": "claim_fee8da14006a4b44b5da8f0fbc854647",
@@ -65,11 +65,11 @@
       "statement": "One scan_all call accounts only for the detectors it runs; nine standalone passes stay open until run or waived, and pragma_scan is owed by no phase.",
       "evidence": [
         {
-          "resource": "repo://src/audit_core/phase_surface.py#L278-L290",
+          "resource": "repo://src/audit_core/phase_surface.py#L279-L291",
           "version": "repo-lines-v1:sha256:9d3941fc25d3ccd416059a6811adbfcd3bfda15337080812ea71af3478dc7ddf:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhjOTAxYmRkODA2MDZkMjkwNDZjYmJhMDczMTU4NDI1MzM2NjAxMmNhOWUxNzUzYmU4MjhmNTY4MTY4N2RmZDAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk0MTI2NjYxMTcyYWYyNTVjYzJhNWFjZWU4MjY3MDUyNjk2NTk0YTE0ZmQxNjVlN2JjZTViNDBkYThkNGU2YTAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjA5YWQwYjEwYjI2Mjk1NDM4YjQ4NGU1NGJmY2ExYzYyNmZhZTVhOTVlZDBlMGQwOTU4ZDJlYzk3NTZmOTliYzEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImFkNzJiZjUzNDVmM2YxMGJhNTIyYjJlY2QzYmM2OWFjNTc5MGJmNjE3ZTA3NTA2NzNiNzZjZjRjZDE5OGU4YWEifQ"
         },
         {
-          "resource": "repo://src/audit_core/phase_surface.py#L368-L385",
+          "resource": "repo://src/audit_core/phase_surface.py#L369-L386",
           "version": "repo-lines-v1:sha256:8e7de780892c07ba4aa00dc3d1c80e77917b14726cde8c5ca3e9c23e4abfce45:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjNkNmM5ZDg3ZmM1NTE0MDE2MjBiNDQzZjI4NDFhN2ZmNzA3ZGNkOTM5YzU4MWIyMTUxNzhlNDlhODdkMWFjZDciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZhZmJhMDUyN2MzOTUzYzRiNmUwZTViNTczOWJhODM2MTJmODA1M2JjZGM5NDY2NzMwMTkzY2QxZDU5MGI0MDgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImI4NjVlNzJiNDhiMDJlNDc0YjIzOWVlNDIyYTQxMDYyNWFlYmU3ODlkMzkzNTUyMTdjNGExZWI2ZmVhZWU4NjMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
         }
       ]
@@ -157,10 +157,62 @@
           "version": "repo-lines-v1:sha256:595c78814301aa045ed6cae60895dd56ff4cc42e9608a35b7e31a7d31931d737:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMGY1MjcyMTgwZDI0NmY3MGZhN2MxMDBhYmI0YmJkMGZmNWJkM2JiOTA1MzIxMGZlOGQ4ZGEwZmU0ZjVjZmFjZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYTMwM2VjZGQ0YTRkMTBmMTljNzNmZDQyZmQxMjQzN2ZkMzM1NGE4MjY4MTYwNWRhNTI1NWE5N2EzOTA2OGRiYiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiY2U0YzZmNjE5ZGY4NjM5YTI5MTRlMmM2ZWUzNTQ0YTJjZDNmNzNjNzkxYmI4NjAxNTg5NzBlMmEzZjVmNWVmMiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNTViNmU4NzA2YjQzMDQ3ZjJhNmRiNjdmMTMyNjM4NTk1NjA0ZTY3ZjM2OTY2ODc2Y2UwMTU4ZjAwNTNlNmJkMSJ9"
         }
       ]
+    },
+    {
+      "id": "claim_e19e6d507440473d80a34b88d393d46e",
+      "statement": "A Chora result is a candidate only when its Foundry test passed on the target's contracts; otherwise it is kept as a lead.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p6_exploit_development/chora_sweep.py#L140-L149",
+          "version": "repo-lines-v1:sha256:580b464f1cc5bf811c1d189642bbacdbcf9e8bb813da9fba94817768ec5b150f:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjkzYTlmMTZlYmI4ODAzYmEyZTdhYWU0MmQzN2Q5NDUzYzhmNWMyOTAwNTc2Y2MyOGM1NTUxYzc5OGQzZWMyNWIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdiMDg1ZmZmYWY5N2Y3OTZkMzg1MjA5MTQ0MDYxMDBjZDkxZDY5ZmYwODIwN2M1YTM5ZWU2NGIzYzRlOGNhMmEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI1NWQxMDZmZWZmMDFmOGFhODg0ZDI2OGExZjY2ODM4OGQ2ZjhlM2Y0MDFjNWNjYzdlMGZlNjZhNGY1MWE5OTAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjBhMGVlYTdkMTJlMGU3NDMwNWNjMTczOTI0YTZmNzEzOWUzZTRkNmZjYTc0NTcyZTYwZTM2NWIyYTE4ZDgxNzcifQ"
+        },
+        {
+          "resource": "repo://src/audit_core/phases/p6_exploit_development/chora_sweep.py#L9-L16",
+          "version": "repo-lines-v1:sha256:a855f226425d4d949724fbd92c25fad334fc03508aab00b38620532ae8e146d4:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZjBmYTQzNDA2NTQ0ZDkwZTJlMTc5NWY3Y2ExNTkxZjhiMjNjZWQ5YmExMTU3MjcyNWM1ZTdjM2FmYWI5ZjU4ZSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiM2QwMjJkNTZlMjJiYTZhM2UzNDAwZWM2MzYzNTU5ODUzNDUxYjM0NzBiYTNlOWNjZTZiZDA5YjcwODE4MjhmOCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMTIzZDc2OWYyMWM0MTQ3Y2NjM2VmYWE0Y2I2MjNkZmFmMjZjMjkxNTkxMGQxZDVlZjQzOWJhODk5NzI2YmRjZCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWFhZjc2MzdjYjZlN2U1ZGI4NWQ2MzQyNzQ2MDE0ZGYwNDFjY2Q1NThhOTIwYjI5ZWI2YWM3MTlkN2JhZjVjMiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_c8706812992748fd951c6686c048aa76",
+      "statement": "chora-sweep does not run until every market value has been filled in, and otherwise writes a template and lists the missing values.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p6_exploit_development/chora_sweep.py#L104-L119",
+          "version": "repo-lines-v1:sha256:612099ad679f2ed3219ee4573690e85859b7378f6ff94bd28dded8dcc43fdefc:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhkZTZkZWRlNzJhMzVmY2RhNmQ1ODZmNzdmNzIyZTNiYzg3NTdiZWY0N2ZhOWRiOThhMWNmMzY3MTY5NzE4ZTgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZkODk0ZTNlZTVjNzU1MTg0NTE3OGMzNjBkMGJlMTA4ZjFiNjg2NDZiMDIwOTZlMWE3ZjFjNmEwMzhhMzIwMTYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY1OGE0Mjc2OGRjYjFmNGY4YjdjODRlNTY0NjRhZTg5ZTk0MmM0Y2RjZTYxZTA0YmRmNTExZTY1OTAyYTRkZmUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImIwZGI3ZmQ4ZDdjODAwNThkMzZmMGNhYmFhMjgwNzMyYmU3M2RkMzFjNGFiNmU2OTYxYWMxZmFmYjIxOTkxZTgifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_e02a1a66be254e7b849b9c9e46390fe4",
+      "statement": "chora-sweep applies to targets with a bonding curve, or with a price oracle and collateral factors or liquidations.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p6_exploit_development/chora_sweep.py#L105-L106",
+          "version": "repo-lines-v1:sha256:b4fc076f9a17972d3304d767d3d5904af909b0b69d956ee1571f62e9697e5049:eyJzZWxlY3RlZExpbmVDb3VudCI6MiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYTMxNTJjZWFmZTA3YWNhOWZkNzFkYWVmNjRhNDg1ZjlhNDljZmViM2EyZGFhOTc5OWM3NGQ3MDg4OTQ4MjcwZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZjlkMTRjNDZjMTNlM2I3ODUyODFhZjU2NjFmY2Q0NTUyODEyMmM5ZjA3ZTBkYzkyYWI2NWY1MDcxMjZlZjE5OCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiM2ZiYjcxYmVlMDg2MDkzODQ0OWJkNTk1ZDMwZTYxZjAzYmNjZGEwNWNmZTNlYmMzOGExMGUxOTVjOTU3NWQyYiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWI2ODI1NWI2YWUwMjFlYWU5MWU0ZjQ5NjAwNWJlZmI1MzY2ZjNlMjcxN2U0NzQ3MzQyNjBlMGFhNWEwMWIyZCJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/phases/p6_exploit_development/chora_sweep.py#L77-L78",
+          "version": "repo-lines-v1:sha256:19fcdf50e12e32c1ef4a88c4c7e8a7f51d6e65e7170cb67d16b1180d5b58554f:eyJzZWxlY3RlZExpbmVDb3VudCI6MiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiOTBiYWJiZDk3NzdiODg3YWRhOThlMzE3MWY0OThiYjFjYTAyZTZiNGFhMzQwMzM2MGFlYWZmYWMwY2JhOWFkMiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNzRlY2E5ZmE0OGVmZWI1NDI1YzA3Y2QwM2QwNjc4MDk0M2YyMjA2YmMxNmFhNGFlZGViZDQzYzZhNzYzY2ViMCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNTk4YzlmNjc4NGNmMzc0YmUyZjc2NzU1MDE4NGEzMTQyNjg1NzhiZDdiYTYyNjVkOTVhNTllOGEwMzA0MzZlNCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiOWExNGI2Njc4Y2NjZGM1YWUyODE3OWE0MmNlNzJlMzFlY2Q0ZmIyNjgyMzJlODlhNTE5NTJmNWM4YmZjNjhjNiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_3b43c05389e54981b3ca99f42931d015",
+      "statement": "Chora receives the market file and not the target, and its test is written into the target's test folder and run there with forge.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/phases/p6_exploit_development/chora_sweep.py#L124-L126",
+          "version": "repo-lines-v1:sha256:0919b1cdbc8b803b785af23d1b355a9f0b1528cc707b67cc5178bebbe96c7eb6:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiODY5NTE3ZDgxNzM3MThmMDQ4M2U4YzY2NTY5NTE1NGRjNGVlZTE2MzgxYmI0MzVhYmQ0MTIwYTMyNGRlMzBhMiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZjM1MGFkNmRlNDlhNTNmMzU2YTAzYjA1YTNkYzNjOGIyNmU4YzJlNTA1YWNmYjU5ZWYxNzUwMWFjZjBiNzZkZSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiM2UzZTI0NjIzMGZkOGE3Y2EzYzZhZDg4MjBkOWQxM2RmNTUyNjFjNzlmODUwYjhhNTQwMGNmNDhhMTEwMGQzMiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZWQ3ZDQ4MzcwNTI1Y2I4NzBhZGRmMzU5OTljZTk0NmI1MjU5NzY5ZmZhMzhhYzhlZDNmNzhmNDA1OGM0YjA4NiJ9"
+        },
+        {
+          "resource": "repo://src/audit_core/phases/p6_exploit_development/chora_sweep.py#L152-L164",
+          "version": "repo-lines-v1:sha256:ad9c40a863b666fab9a3628c99f1d134396812a731a7ac499c995c0063a98f55:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQzZDc0ZTc5N2FhZmQ2MzI1ODhjMmUwZDc3YzAxNzYwNzBlYTM3NmJhMjE1MWNhMjYzMGM2MzJhOTFjMjYzZmUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRhNmY0MzA3MDEzMDRhMTYxZWU5OGE3NmU0NWIzOGNiNTc0OWExNjkxNjJlNWEwYzM4ZDRkMjY5YjE3MGYxYzciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjYwNThhZTJlZDUzYjQ3NjQ5ZDYwNTM0YzYxYTc5MDc2MWVhNGU3MWI4OGFlMGE5ODg3MWFhMjVkMjNlYTc3OTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.11.0",
-    "at": "2026-12-23T21:41:46.709Z"
+    "at": "2026-12-23T23:59:36.718Z"
   }
 }

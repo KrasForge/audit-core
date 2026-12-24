@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:c74a44301a92ab68a8ecd40411f3c2b2c597128f51c7ad2221a033e3b67c8b5a",
+  "pageVersion": "sha256:ee1744785f8d98d142ed92ce51113a12df7dd5edb450c48dcd4610588db03844",
   "claims": [
     {
       "id": "claim_8cbde562443d40f9940a1e02e0c3fe14",
@@ -17,7 +17,7 @@
       "statement": "audit-core tools starts each tool to detect an installed but broken one, and with --repo decides which conditional tools apply to the target.",
       "evidence": [
         {
-          "resource": "repo://src/audit_core/cli.py#L9336-L9360",
+          "resource": "repo://src/audit_core/cli.py#L9367-L9391",
           "version": "repo-lines-v1:sha256:7fee8cc55d9ff1807eb350e7ae642be0d481e71fc0b16be688700a2996fa09bf:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjIyNzRhMjA2MTk4NDJhYzEyYjhmOTc2YmI0NjE5YzJiMTA3NjQ5YTYzNDBjMjliOTUwYzNkOGE1MGY2MjlmOGQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMyNGNiOWNkYzM0NTc4YmY1MWM3MmFjYmYxODNlYTg4Mjg5ZGE2YzNiN2UxZGU0MTNhOWE5ZmZlZGZjZDZkZDEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjBmNmEzOWQzY2JlNzY0NWEwMzQ2NjlkYWNmZTZmYWVkNzA4OThiZjNkM2M5Yjc5MGQ0MjA4OWEzOWJlNTkyYjYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjMxNThmMTk5MzQ4OWI4OWNkNGE2NDUwODVhZTMyMjYxZTUzYjdlYjNjMjNhZDU4OTdjZDQ3YjI0NGNiMGNkMzMifQ"
         },
         {
@@ -69,10 +69,20 @@
           "version": "repo-lines-v1:sha256:61ec80dc8f798a7256e707f6795940c9317feae5ecb99b31558b4e689916027a:eyJzZWxlY3RlZExpbmVDb3VudCI6MTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVkYTFhOTEwNjA4MmZlYzVjOWZjNjFiNWRkZDE5MWM5OTAyMzFiZWIwYWYyYmIyN2YwZDM3YmY0YWM0NmM2NjciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEzMDNlY2RkNGE0ZDEwZjE5YzczZmQ0MmZkMTI0MzdmZDMzNTRhODI2ODE2MDVkYTUyNTVhOTdhMzkwNjhkYmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU1YjZlODcwNmI0MzA0N2YyYTZkYjY3ZjEzMjYzODU5NTYwNGU2N2YzNjk2Njg3NmNlMDE1OGYwMDUzZTZiZDEifQ"
         }
       ]
+    },
+    {
+      "id": "claim_9e233472c2464ab782a4ff823104407f",
+      "statement": "Chora is registered as an optional Phase 6 tool for economic simulation, used by chora-sweep.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/tools_report.py#L557-L559",
+          "version": "repo-lines-v1:sha256:96caab6b34702142c1512f22b417dddbe98335028718829cb8058c9cc4d9773d:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZjk0MWE1ZjNmYThkY2MzM2U4MjJhZjJhM2IzYTBkZDgxYzVhOWMxZjViMGJkNzVhNjM2MzE2ZWQwODg5NWNiOCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNzZkNzMxY2E0NjEwNTVjYjkwZDRlY2FhNWRmNDQ2NWJlMjc5YzJlNzJiNWFhODhlN2Q2Zjc2MWE1ZjI5NzBiNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYTU4YmNjNDhjNTg1ODA1ZGU3OTAxMmJmOTY1ZjYzMzdhYTlkMTUxNmQxZTg2YmIxYTc5ZTAwMzI3NDAxMDY5ZiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNDdhNTRhMzBmODc4OTU3NDEwMzA1OWYxNjFiZDVhZmZhNTgyMjcwZDUwNzdhZDBkOGRiMmU3OTQzYTNmOGM5MiJ9"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.11.0",
-    "at": "2026-12-23T21:41:46.709Z"
+    "at": "2026-12-23T23:59:36.718Z"
   }
 }

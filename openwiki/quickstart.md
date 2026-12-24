@@ -5,7 +5,7 @@ description: What audit-core is, how to run a first audit from the command line 
 tags: [quickstart, overview, cli, mcp]
 verified:
   - by: openwiki/0.11.0
-    at: 2026-12-23T21:41:46.709Z
+    at: 2026-12-23T23:59:36.718Z
 sources:
   - id: openwiki-source-05ccef8d4cf1698187f20464
     resource: repo://pyproject.toml

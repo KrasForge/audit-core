@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:55e6cf66b16b6e075b42c4f9b2ee84f4828ce4fb57110a55622d91a4e781c7a9",
+  "pageVersion": "sha256:6cf904edf68371f13d571fb62856b26d75c3f949170f4ea1ab51722d8fb48bfe",
   "claims": [
     {
       "id": "claim_93a31b130b8d485fb5d0b03a3faedf20",
       "statement": "The package has the optional extras dev, sim, solvers and jev and installs the commands audit-core and audit-core-mcp.",
       "evidence": [
         {
-          "resource": "repo://pyproject.toml#L44-L71",
+          "resource": "repo://pyproject.toml#L45-L72",
           "version": "repo-lines-v1:sha256:687a8b88c742f8c442f0c2beba5714f23d303f33d31cbd5036b1231af7517eeb:eyJzZWxlY3RlZExpbmVDb3VudCI6MjgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU5MjE4ZGM0Y2U5NzFjYmUzZDM4ZDc3NDMwZTYzOTkxODg4NGRkNzdkNzE4NGM3YjkzZGZkYzJlOTk4NjkxYjQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjYzNDQ5MjUxMTRhODk1ZTM4NGFkMjc5ZDBlZWUwYTJiZjJiMjM3OGJhNjhkMGJhMWQ3YjdhYzg5MzIxOGQwZDMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQzNWE4NTZjNGZiOTk3MDZiZGI2NjMxNWVhZjc0YTYwNDliYzlhZWU3ZWQwNDJmMjM5NGM3ZDBiOWQyYTU5NjgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjUxYjJjMzFhYWVjY2E1ZDJiZThhZjg4YTE0YWIwNGQ3Yzk0NjJlNDVhN2Y2NmE4YmJiNTFmNjhmYjJkYjM1NzMifQ"
         }
       ]
@@ -79,10 +79,20 @@
           "version": "repo-lines-v1:sha256:adcffa57e793c7444c1b4588bd0d681d2ead4b22a34935dfd07ef2c28443f6eb:eyJzZWxlY3RlZExpbmVDb3VudCI6MzksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjgwZTMwYTZkZTIzMDJmNzRiNmY3Mjc3MGQ4ODc4ZmRkNmQxOGJmMjIzMjE2YjkwOTViZTAyNTFkZTE3OGVhNmQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFhMDBiMTMzZTQ1MWZiZDc4OGQ1NDVlMDIxOTMyOTNiOTMxNTY2MjczZWIxNGU2MDllMjU3ZGZkN2M3N2NjNjAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImFiODIyMzQzMjEyMTI3Njc2ZDAwYThmMTM4MmExZjAyYmI1NDY1ODdmM2UyMzgzZmI4ZWYwOTI0MjIxZjUwNWYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjVhNWRiZmZlZTBiMjE3NzI1ZjZkNTYxYzkxODg3ZTlhZDgzOGFiODljZTU0ODA0OWY1NjI3YmFmY2FjZTg4ZjYifQ"
         }
       ]
+    },
+    {
+      "id": "claim_aa98f5fe60ac48b8b818033743e1b906",
+      "statement": "The MCP server accepts the trusted reviewer key only from AUDIT_CORE_REVIEWER_KEY.",
+      "evidence": [
+        {
+          "resource": "repo://src/audit_core/mcp_server.py#L4863-L4873",
+          "version": "repo-lines-v1:sha256:0e324b80b1358352485c1c20872ea4d7af0fed9fad53f92bc428c06f253e56d0:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZjMTA3ZWNkYTMxN2U3Mzg1MjdhMTI0NDViZWExOGVjY2JiYmNjODkzZGRjM2Q2MTJjMDRlMjVkYzk4NGFhMmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImExYWU2ZGExN2IzMWNjNDExM2ZiODRiNjkzMThlMTYxMTllZWU4NDM2YWZlNDE1NTFkZDZhNjlmODY4ZjM2NzAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjdiZDg3ZDE2YjZjYTgyMmNlYTgwNDk2OTE1YThhNzIwZmJlNjRhOTU0MzM2ODc4NzViZGFkY2VlOWUwN2MzMzEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImE3Mjc0MjE4MWE2ZmRiZDI5NjZkYjY4NDI3NGZhZTMxNDZlNzEyMjc5OTRmNDBjMTllZmU2Yzg2ZGEwNDBlNGYifQ"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.11.0",
-    "at": "2026-12-23T21:41:46.709Z"
+    "at": "2026-12-23T23:59:36.718Z"
   }
 }

@@ -5,7 +5,7 @@ description: How to install audit-core, choose an engagement mode, set options b
 tags: [installation, configuration, environment, engagement-mode, http, troubleshooting]
 verified:
   - by: openwiki/0.11.0
-    at: 2026-12-23T21:41:46.709Z
+    at: 2026-12-23T23:59:36.718Z
 sources:
   - id: openwiki-source-05ccef8d4cf1698187f20464
     resource: repo://pyproject.toml
@@ -17,9 +17,11 @@ sources:
     resource: repo://src/audit_core/engagement_mode.py
   - id: openwiki-source-a5962eff2393ca9d633663fa
     resource: repo://src/audit_core/mcp_http.py
+  - id: openwiki-source-5584e76405097ba433b40153
+    resource: repo://src/audit_core/mcp_server.py
   - id: openwiki-source-9975aed53c49d75de17f9e83
     resource: repo://src/audit_core/runner.py
-generated: { by: "claude-code", at: "2026-12-23T21:41:46.709Z" }
+generated: { by: "claude-code", at: "2026-12-23T23:59:36.718Z" }
 ---
 
 # Installation, configuration and troubleshooting
@@ -81,6 +83,7 @@ The rules for disclosure have a file of their own; see [Disclosure](../pipeline/
 | `AUDIT_CORE_RPC_<chain id>`, `AUDIT_CORE_RPC_URL`, `ETH_RPC_URL` | Endpoints for bytecode, tried in this order |
 | `FORK_RPC_URL` | Endpoint for fork tests |
 | `AUDIT_CORE_MCP_PHASES`, `AUDIT_CORE_MCP_TERSE` | Start values of the MCP server |
+| `AUDIT_CORE_REVIEWER_KEY` | SHA-256 of the key that signs [reviewer decisions](../pipeline/severity-model.md#a-person-decides-modulos-reviewer-inbox) |
 | `TYPESAFE_API_KEY` | Turns on Jev, which **sends source code out** |
 
 ## The server over HTTP

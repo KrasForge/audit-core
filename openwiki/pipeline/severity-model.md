@@ -5,7 +5,7 @@ description: How Phase 7 derives a severity from impact, platform rules and chai
 tags: [severity, confidence, code4rena, sherlock, immunefi]
 verified:
   - by: openwiki/0.11.0
-    at: 2026-12-23T21:41:46.709Z
+    at: 2026-12-23T23:59:36.718Z
 sources:
   - id: openwiki-source-d808d87399771d30a55c7488
     resource: repo://src/audit_core/confidence.py
@@ -19,9 +19,13 @@ sources:
     resource: repo://src/audit_core/phases/p7_severity_triage/semi_automated_calibration.py
   - id: openwiki-source-4b37e0afdcfa29ad25482ed9
     resource: repo://src/audit_core/phases/p7_severity_triage/severity_proposals.py
+  - id: openwiki-source-cf119ffc84572845c6b65929
+    resource: repo://src/audit_core/reviewer_cards.py
+  - id: openwiki-source-c093d66371b1854b7843bc1d
+    resource: repo://src/audit_core/reviewer_decisions.py
   - id: openwiki-source-52ca5077d07864b1497454b9
     resource: repo://src/audit_core/severity_rubrics.py
-generated: { by: "claude-code", at: "2026-12-23T21:41:46.709Z" }
+generated: { by: "claude-code", at: "2026-12-23T23:59:36.718Z" }
 ---
 
 # Severity and confidence
@@ -36,6 +40,38 @@ Phase 7 answers two separate questions about a finding. **Severity**: how bad is
 4. **`prepare_severity_decisions`** gives an agent the signals for each finding. **`apply_severity_decisions`** merges its `finalSeverity` and `justification`. It never replaces a final severity that a person has set.
 
 Step 3 must run before step 4.
+
+## A person decides: Modulo's Reviewer Inbox
+
+An audit can be signed off by a person in [Modulo](https://github.com/KrasForge/Modulo). Two commands connect the two programs:
+
+1. **`reviewer-cards`** writes a card for each finding of Medium or above, and for those with an undetermined severity. The card shows the proposed severity, whether a proof passed the gate, and what is still open. It contains a digest of the finding and its proof.
+2. **`reviewer-decisions`** brings the answers back. Modulo signs each decision over that digest.
+
+```sh
+curl -fsS -H @token "$MODULO/api/inbox/receipts?source=audit-core&limit=200" > receipts.json
+audit-core reviewer-decisions <repo> --receipts receipts.json --trusted-key <sha256>
+```
+
+The trusted key is the SHA-256 of Modulo's public signing key in DER form (`sha256sum` of the file).
+
+| Decision | Effect |
+|---|---|
+| Approved | The proposed severity becomes final |
+| Rejected | The record is closed as not a finding |
+| Merged | The record is closed as a duplicate |
+| Waived | The finding stays as it is. The waiver is recorded |
+
+What protects this:
+
+- One wrong signature stops the whole file, and nothing is applied.
+- A finding that changed after the reviewer saw it is refused and gets a new card. A finding that was decided and has not changed gets none.
+- The MCP tool takes the key only from `AUDIT_CORE_REVIEWER_KEY`, so an agent cannot name its own.
+- `reviewer-decisions.json` keeps each signed receipt, so that a decision can be checked later without Modulo.
+
+Cards and decisions need the same `--engagement`. The default is the name of the repository's folder.
+
+An agent that can write the audit's files can still change a severity directly. The receipts then show what was really signed.
 
 ## The starting point
 

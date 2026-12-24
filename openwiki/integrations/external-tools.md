@@ -5,7 +5,7 @@ description: Which optional analyzers, fuzzers and provers audit-core can use, h
 tags: [external-tools, installation, slither, foundry, doctor]
 verified:
   - by: openwiki/0.11.0
-    at: 2026-12-23T21:41:46.709Z
+    at: 2026-12-23T23:59:36.718Z
 sources:
   - id: openwiki-source-d64af08cf94cf29729306f9b
     resource: repo://scripts/install-audit-toolchains.sh
@@ -19,7 +19,7 @@ sources:
     resource: repo://src/audit_core/runner.py
   - id: openwiki-source-78cd114052d68545a8c82326
     resource: repo://src/audit_core/tools_report.py
-generated: { by: "claude-code", at: "2026-12-23T21:41:46.709Z" }
+generated: { by: "claude-code", at: "2026-12-23T23:59:36.718Z" }
 ---
 
 # External tools
@@ -53,6 +53,7 @@ If you install by hand, begin with **Foundry** and **Slither**. Without Foundry 
 | Zero knowledge | circom, circomspect, snarkjs | p1, p3 |
 | Metrics | tokei, cloc, solidity-code-metrics | p0 |
 | Threat modeling | erc20-verifier | p2 |
+| Economic simulation | [Chora](../pipeline/phases.md#bad-debt-over-many-blocks) | p6 |
 | Decision model | [Jev](jev.md) | all |
 
 A further group holds the toolchains of other ecosystems and helpers such as cast, npm and cargo. The exact list with an installation hint for each is what `audit-core tools` prints.

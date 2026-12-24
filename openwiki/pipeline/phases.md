@@ -5,7 +5,7 @@ description: What each audit phase p0 to p10 does, what it writes, who leads it,
 tags: [pipeline, phases, phase-gate, workflow]
 verified:
   - by: openwiki/0.11.0
-    at: 2026-12-23T21:41:46.709Z
+    at: 2026-12-23T23:59:36.718Z
 sources:
   - id: openwiki-source-f2dd61a42ad8d499ba86d6d1
     resource: repo://src/audit_core/engagement_mode.py
@@ -23,6 +23,8 @@ sources:
     resource: repo://src/audit_core/phases/p5_dynamic_analysis/handler_coverage.py
   - id: openwiki-source-cea94ae5b98c8b4b89c8512c
     resource: repo://src/audit_core/phases/p5_dynamic_analysis/invariant_repairs.py
+  - id: openwiki-source-be34015d25f52aa99a539fe4
+    resource: repo://src/audit_core/phases/p6_exploit_development/chora_sweep.py
   - id: openwiki-source-4b37e0afdcfa29ad25482ed9
     resource: repo://src/audit_core/phases/p7_severity_triage/severity_proposals.py
   - id: openwiki-source-6d0e943002d16b426482218c
@@ -33,7 +35,7 @@ sources:
     resource: repo://src/audit_core/reaudit_trigger.py
   - id: openwiki-source-96fdcb9ba1644ff7677b5823
     resource: repo://src/audit_core/run_pipeline.py
-generated: { by: "claude-code", at: "2026-12-23T21:41:46.709Z" }
+generated: { by: "claude-code", at: "2026-12-23T23:59:36.718Z" }
 ---
 
 # The eleven phases
@@ -160,11 +162,28 @@ Tries to turn a candidate into a proof.
 - `prepare_refutations` and `apply_refutations` go the other way. They take conclusions such as "harmless" and try to break them.
 - `exploit-chains` joins findings into sequences, and `economic-modeling` asks whether an attack pays.
 
+### Bad debt over many blocks
+
+A late oracle, an auction that starts too high and liquidators who wait can each be harmless. Together, over many blocks, they can leave a lending market with bad debt. `chora-sweep` looks for this with [Chora](https://github.com/KrasForge/Chora), which simulates the market thousands of times.
+
+It applies if the target has a price oracle together with collateral factors or liquidations, or if it has a bonding curve. You must fill in the market's values from the code and the chain. Without them the command writes `chora-market.template.json`, lists what is missing, and stops. It never guesses a value.
+
+| Status | Meaning |
+|---|---|
+| `reproduced` | Chora's Foundry test passed on the target's own contracts. This is a candidate |
+| `model_result` | Only the model shows it. This is a lead and not a finding |
+| `none` | The simulation found no bad debt for these values |
+| `needs-market`, `not-applicable`, `not-run`, `failed` | Nothing was examined, and the reason is given |
+
+The test is written into the target's `test/` folder. Chora itself receives only the market's values and never the target's code.
+
 ## p7 Severity
 
 Rates each finding by the rules of the platform. See [Severity and confidence](severity-model.md).
 
 The order matters here (#1959): `severity_triage` must run before `prepare_severity_decisions` and `apply_severity_decisions`. It writes the finding records in `triaged-findings.json`, and the decisions are merged into those records. Without them, no proposal would match.
+
+A person can also decide, with [signed decisions](severity-model.md#a-person-decides-modulos-reviewer-inbox) from Modulo.
 
 ## p8 Reporting
 

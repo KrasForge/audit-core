@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:6dec6aed5c80a3e7c9e4a019305d0ea12f989e807e52c3676739900498ad3e9a",
+  "pageVersion": "sha256:8cd9111a4808f1f1ccd07ba7587c5a7636ef0520b3ca748bc1242c7275fae12b",
   "claims": [
     {
       "id": "claim_291a703b3d9e48059e91b3c733b457fa",
@@ -34,17 +34,17 @@
     },
     {
       "id": "claim_60989855805d411c9ce58cbc5f6c134a",
-      "statement": "audit-core needs Python 3.11 or later and has mcp as its only required dependency.",
+      "statement": "audit-core needs Python 3.11 or later and requires only the packages mcp and cryptography.",
       "evidence": [
         {
-          "resource": "repo://pyproject.toml#L11-L15",
-          "version": "repo-lines-v1:sha256:d96d94d05cd2b41baa5b57db9d88ad996c9598e0329403190c7bc52d6d72bbbb:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYmFhZTNiMWZmMWJhZjg2MWNlMTBhNTIxMmVjZjNjNmExZWFmNWM0NWQ4NGVkYjRmZjMyMDcwZTVjYWUzOTRjYyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNjI0MDRjMWFhMmY0NTIxMmRmZGIzZjE3ZTM0YzExYTA4MDk2MGNkYzAzNjgxOWI2ODVhZmZiNzNjZmQwMjhhNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMjg1MGE0NmZiODA0NGYxZjJiN2E0NmI3OWQ1ZmU5Y2QyMjIxMzdhNzc3NWYxZTU5NTFlNjRmYWYwMzg1ZWVjYiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWEwNDQwM2RhODI4M2NjYzYzMWMxZGQ3MjM5MWE1MGMzYTRjOWFlNzEwMmVmMjU4MWVkOTNhMzVmZjA3MzBmNSJ9"
+          "resource": "repo://pyproject.toml#L11-L16",
+          "version": "repo-lines-v1:sha256:487958e628c860153284b220fde3e7b8ca25589e0d4e5e84f8eb34d834973f09:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYmFhZTNiMWZmMWJhZjg2MWNlMTBhNTIxMmVjZjNjNmExZWFmNWM0NWQ4NGVkYjRmZjMyMDcwZTVjYWUzOTRjYyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNzFlNDJmZTk0ODc5NTI1NWU1YjY5ZTczYTVkNGViM2M5ZDE1YTk2NGE2MTM4YTUxMmQ5NzhjOWI1YTdmMmY0MSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMjg1MGE0NmZiODA0NGYxZjJiN2E0NmI3OWQ1ZmU5Y2QyMjIxMzdhNzc3NWYxZTU5NTFlNjRmYWYwMzg1ZWVjYiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMWEwNDQwM2RhODI4M2NjYzYzMWMxZGQ3MjM5MWE1MGMzYTRjOWFlNzEwMmVmMjU4MWVkOTNhMzVmZjA3MzBmNSJ9"
         }
       ]
     }
   ],
   "verification": {
     "by": "openwiki/0.11.0",
-    "at": "2026-12-23T21:41:46.709Z"
+    "at": "2026-12-23T23:59:36.718Z"
   }
 }
