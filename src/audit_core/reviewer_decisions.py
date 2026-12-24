@@ -46,13 +46,18 @@ from audit_core.reviewer_cards import (
 SCHEMA = "audit-core.reviewer-decisions/v1"
 KEY_VARIABLE = "AUDIT_CORE_REVIEWER_KEY"
 
-#: The fields of ``modulo.approval.decision.v1``, in the order in which they are signed.
+#: The fields of ``modulo.signoff-v1``, in the order in which they are signed.
+_SIGNOFF = (
+    "format", "key_id", "receipt_id", "card_id", "card_revision", "source", "kind", "external_id",
+    "artifact_sha256", "artifact_checked", "outcome", "principal", "rationale", "decided_at",
+)
+#: Receipts from before that are ``modulo.approval.decision.v1``. They still count.
 _FIELDS = (
     "format", "keyId", "decisionId", "requestId", "requestRevision", "runId", "runAttempt",
     "nodeId", "blueprintDigest", "evidenceDigest", "policyDigest", "nonceDigest", "checkpoint",
     "actor", "outcome", "comment", "commentDigest", "decidedAt", "idempotencyKey",
 )
-_FORMAT = "modulo.approval.decision.v1"
+_FORMATS = {"modulo.signoff-v1": _SIGNOFF, "modulo.approval.decision.v1": _FIELDS}
 _LARGEST_STATEMENT = 32768
 
 
@@ -70,7 +75,10 @@ def trusted_key_id(text: str) -> str:
 
 
 def verify(envelope: object, trusted: str) -> dict[str, str]:
-    """The signed fields of one receipt. Raises ``ValueError`` if it proves nothing."""
+    """The signed fields of one receipt, named as in ``modulo.signoff-v1``.
+
+    Raises ``ValueError`` if it proves nothing.
+    """
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     from cryptography.hazmat.primitives.serialization import load_der_public_key
@@ -97,11 +105,22 @@ def verify(envelope: object, trusted: str) -> dict[str, str]:
         raise ValueError("a receipt is damaged") from None
     # From here on everything read was signed.
     values = json.loads(statement)
-    if not isinstance(values, list) or len(values) != len(_FIELDS) \
-            or not all(isinstance(v, str) for v in values):
+    if not isinstance(values, list) or not values or not all(isinstance(v, str) for v in values):
         raise ValueError("a receipt has an unknown format")
-    fields = dict(zip(_FIELDS, values, strict=True))
-    if fields["format"] != _FORMAT or fields["keyId"] != trusted:
+    names = _FORMATS.get(values[0], ())
+    if len(values) != len(names):
+        raise ValueError("a receipt has an unknown format")
+    fields = dict(zip(names, values, strict=True))
+    if names is _FIELDS:
+        fields = {
+            "format": fields["format"], "key_id": fields["keyId"],
+            "receipt_id": fields["decisionId"], "source": fields["runId"],
+            "kind": fields["nodeId"].removeprefix("inbox:"), "external_id": fields["runAttempt"],
+            "artifact_sha256": fields["evidenceDigest"], "outcome": fields["outcome"],
+            "principal": fields["actor"], "rationale": fields["comment"],
+            "decided_at": fields["decidedAt"],
+        }
+    if fields["key_id"] != trusted:
         raise ValueError("a receipt has an unknown format")
     return fields
 
@@ -150,11 +169,11 @@ def apply_decisions(
     refused: list[dict] = []
     known = 0
     for fields, envelope in decisions:
-        ident, outcome = fields["decisionId"], fields["outcome"]
-        if fields["runId"] != "audit-core" or fields["nodeId"] != f"inbox:{KIND}":
+        ident, outcome = fields["receipt_id"], fields["outcome"]
+        if fields["source"] != "audit-core" or fields["kind"] != KIND:
             refused.append({"decisionId": ident, "reason": "not a decision about a finding"})
             continue
-        found = findings.get(fields["runAttempt"])
+        found = findings.get(fields["external_id"])
         if found is None:
             refused.append({"decisionId": ident,
                             "reason": f"engagement '{engagement}' has no such finding"})
@@ -162,7 +181,7 @@ def apply_decisions(
         name = str(found["id"])
         proof = by_id.get(name)
         card = make_card(found, proof, engagement=engagement)
-        seen = "sha256:" + fields["evidenceDigest"]
+        seen = "sha256:" + fields["artifact_sha256"]
         now = card["artifact"]["sha256"]
         # In the ledger but not in the findings: the last run was interrupted between the two.
         if ident in ledger and (now != seen or ledger[ident]["resultSha256"] == seen):
@@ -177,7 +196,7 @@ def apply_decisions(
             refused.append({"decisionId": ident, "findingId": name,
                             "reason": f"'{outcome}' was not offered"})
             continue
-        proposal = _proposal(found, outcome, fields["comment"])
+        proposal = _proposal(found, outcome, fields["rationale"])
         changed: list[str] = []
         if proposal:
             key = str(found.get("findingId") or name)
@@ -189,8 +208,8 @@ def apply_decisions(
             changed = result["applied"][0]["setKeys"]
         ledger[ident] = {
             "decisionId": ident, "findingId": name, "outcome": outcome,
-            "severity": card["severity"], "actor": fields["actor"],
-            "rationale": fields["comment"], "decidedAt": fields["decidedAt"],
+            "severity": card["severity"], "actor": fields["principal"],
+            "rationale": fields["rationale"], "decidedAt": fields["decided_at"],
             "artifactSha256": seen, "resultSha256": digest(found, proof), "receipt": envelope,
         }
         applied.append({"decisionId": ident, "findingId": name, "outcome": outcome,
@@ -209,7 +228,7 @@ def run_reviewer_decisions(
         fields = verify(envelope, key)
         assert isinstance(envelope, dict)
         decisions.append((fields, envelope))
-    decisions.sort(key=lambda one: one[0]["decidedAt"])
+    decisions.sort(key=lambda one: one[0]["decided_at"])
     triaged_path, validated = output_dir / TRIAGED, output_dir / VALIDATED
     if not triaged_path.is_file():
         raise ValueError("Phase 7 has not written triaged-findings.json")
