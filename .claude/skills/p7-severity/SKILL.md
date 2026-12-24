@@ -28,7 +28,7 @@ binaries, so nothing here degrades.
 Calibrate **every** confirmed finding — none left un-triaged. See [`checklist.md`](checklist.md)
 for the exhaustive p7 tool list. Use the platform rubric in force (from p0 scope) and the p6
 economic evidence; record the impact × likelihood rationale per finding. Full playbook:
-[`../../../openwiki/pipeline/phases.md`](../../../openwiki/pipeline/phases.md).
+[`../../../docs/pipeline/phases.md`](../../../docs/pipeline/phases.md).
 
 ## Phases run in order
 

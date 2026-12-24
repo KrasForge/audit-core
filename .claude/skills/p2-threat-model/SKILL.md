@@ -66,7 +66,7 @@ Run the core tools **plus every conditional lane the fingerprint triggers** — 
 lane that applies. See [`checklist.md`](checklist.md) for the exhaustive p2 tool list. A
 lane is skipped only when its surface is genuinely absent from the target (record which and
 why); close by reconciling **run / N/A / skipped**. Flag which invariants are **untested**.
-Full playbook: [`../../../openwiki/pipeline/phases.md`](../../../openwiki/pipeline/phases.md).
+Full playbook: [`../../../docs/pipeline/phases.md`](../../../docs/pipeline/phases.md).
 
 ## Phases run in order
 

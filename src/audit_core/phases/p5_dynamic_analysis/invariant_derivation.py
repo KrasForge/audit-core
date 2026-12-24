@@ -1,6 +1,6 @@
 """Phase 5 — Taxonomy → invariant/harness derivation engine (#1986).
 
-The bug taxonomy (openwiki/pipeline/detectors.md) is implicitly relational: *bug family →
+The bug taxonomy (docs/pipeline/detectors.md) is implicitly relational: *bug family →
 preconditions (contract features) → applicable invariants → harness skeleton*.
 This module makes that mapping declarative. It extracts **facts** about a target
 (protocol type, exposed getters, risk features) from the source and the p1

@@ -50,7 +50,7 @@ campaign that checked anything:
 
 Close with a property tally — how many **asserted**, how many **unimplemented**, how many
 **decided** — alongside the tool tally. Full playbook:
-[`../../../openwiki/pipeline/phases.md`](../../../openwiki/pipeline/phases.md).
+[`../../../docs/pipeline/phases.md`](../../../docs/pipeline/phases.md).
 
 ## Phases run in order
 

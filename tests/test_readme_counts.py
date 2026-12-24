@@ -20,7 +20,7 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parent.parent
 _README = _ROOT / "README.md"
 _AGENTS = _ROOT / "AGENTS.md"
-_WIKI = _ROOT / "openwiki"
+_WIKI = _ROOT / "docs"
 
 
 def _cli_subcommand_count() -> int:
@@ -94,7 +94,7 @@ def test_no_document_places_a_pack_in_this_repository() -> None:
 
 
 # The drift check keyed only on "N MCP tools" / "**N tools**" / "N-tool
-# surface", so CLAUDE.md's "(`audit-core-mcp`, 249 tools)", openwiki/quickstart.md's
+# surface", so CLAUDE.md's "(`audit-core-mcp`, 249 tools)", docs/quickstart.md's
 # "MCP server (239 tools)", tool-surface.md's "registers 221 tools",
 # architecture.md's "248 core subcmds" and CLAUDE.md's "391 counting packs" all
 # sat beside a correct headline while the check said "no drift". Pin the

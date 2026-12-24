@@ -1,6 +1,6 @@
 """Guards for the Phase-3 detector counts an agent sizes the phase from.
 
-`README.md`, `CLAUDE.md`, the wiki in `openwiki/`
+`README.md`, `CLAUDE.md`, the wiki in `docs/`
 and `.claude/commands/triage.md` all restate how big Phase 3 is — how many
 `*_scan` detectors exist, how many `scan_all` runs, and what survives
 `set_phase("p3")`. None of it was pinned, so the same number was published five
@@ -88,7 +88,7 @@ def test_p3_drift_rules_cover_the_phase_page_and_the_slash_command() -> None:
     # They are exactly the two documents a run is driven from. (#2809)
     gen = _generator()
     swept = {p.relative_to(_ROOT).as_posix() for p in gen._p3_drift_files()}
-    assert "openwiki/pipeline/phases.md" in swept
+    assert "docs/pipeline/phases.md" in swept
     assert ".claude/commands/triage.md" in swept
 
 

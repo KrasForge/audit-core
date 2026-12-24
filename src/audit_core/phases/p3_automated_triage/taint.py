@@ -46,7 +46,7 @@ Design note for adopters
 -------------------------
 Detectors keep their own *shape* logic (what is interesting) and delegate only
 the *reachability* question to this layer. Nothing here is wired into any pass
-yet — see ``openwiki/pipeline/detectors.md`` for adoption guidance and the intended
+yet — see ``docs/pipeline/detectors.md`` for adoption guidance and the intended
 consumers (V4 hook settlement, EIP-7702 storage collisions, ERC-7540 lifecycle).
 """
 

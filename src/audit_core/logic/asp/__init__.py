@@ -3,7 +3,7 @@
 The Datalog rulesets (``logic/rules/*.dl``) express *derivation* — the deductive
 closure of facts. The ASP programs here express *search + optimization*: "find
 the sequence / subset that maximises impact", which plain Datalog cannot. They
-are a **new capability, not a Datalog backend** (see ``openwiki/architecture/logic-layer.md``), gated
+are a **new capability, not a Datalog backend** (see ``docs/architecture/logic-layer.md``), gated
 behind graceful degradation — the adapters no-op with a ``skippedReason`` when
 ``clingo`` is not installed.
 

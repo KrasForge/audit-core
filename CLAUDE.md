@@ -13,7 +13,7 @@ external tools and exposes the whole pipeline two ways: a CLI (`audit-core`) and
 an MCP server (`audit-core-mcp`, 278 tools) designed to be driven by an
 LLM agent, which is Claude Code. The framework itself makes no generative-model
 calls (a non-generative typed-decision model is an ordinary opt-in external tool,
-see `openwiki/architecture/overview.md`).
+see `docs/architecture/overview.md`).
 *You* are the reasoning layer that sequences the tools and interprets the
 artifacts.
 
@@ -109,7 +109,7 @@ the leads. You can also invoke any specialist directly. Each lead's `## Speciali
 section names its team.
 
 The full tool list of each phase is its skill's generated `checklist.md`
-(`.claude/skills/pN-*/`). `openwiki/pipeline/phases.md` explains how the phases fit together. The
+(`.claude/skills/pN-*/`). `docs/pipeline/phases.md` explains how the phases fit together. The
 slash commands intentionally name only the load-bearing tools.
 
 ## Working with the tool surface
@@ -191,7 +191,7 @@ slash commands intentionally name only the load-bearing tools.
 - **A validated finding needs a proof the code checks** (PoC passes, linter clean,
   fails with the attack removed), and target code runs in a sandbox without a
   network. What is enforced, the engagement modes and the offline runner:
-  `openwiki/pipeline/proof-and-sandbox.md`.
+  `docs/pipeline/proof-and-sandbox.md`.
 - **Ecosystem packs** (non-EVM) live in the separate `audit-packs` repository, are
   found through the `audit_core.packs` entry points, and expose `<pack>-*` subcommands (Solana, Cairo, Move, CosmWasm, ink!,
   Soroban, Stylus, Sway, TON, Cardano, rust_wasm): fingerprint, detect,
@@ -270,7 +270,7 @@ Report narrative is written with the `ste-plain-writing` skill
 - **Strict mode** for procedures: `## Recommendation` sections, p9 remediation
   steps, p10 IR runbooks, and the `skippedReason` / `coverageLimitation` /
   `error` strings someone reads under pressure to decide whether a phase ran.
-- **STE-flavored mode** for `report.md`, per-finding narrative, PR text, `openwiki/`.
+- **STE-flavored mode** for `report.md`, per-finding narrative, PR text, `docs/`.
 - **Never** for **audit-core's own source** — `src/**`, `tests/**`, their
   identifiers and comments — nor for the target's own contracts, nor command
   syntax. Audit-core's causal comment style ("this used to X, which hid Y, so

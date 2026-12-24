@@ -10,7 +10,7 @@ registry, and the ``_Artefact`` dataclasses) and writes:
   * ``artifacts_extract.md``: every ``_Artefact`` schema
 
 It then compares the counts stated in ``README.md``, ``AGENTS.md``, ``CLAUDE.md``
-and the wiki in ``openwiki/`` with the live ones. ``tests/test_readme_counts.py``
+and the wiki in ``docs/`` with the live ones. ``tests/test_readme_counts.py``
 and ``tests/test_p3_docs_review.py`` run the same comparison in CI.
 
 Run it (needs ``src`` importable — an editable install or ``PYTHONPATH=src``):
@@ -338,7 +338,7 @@ def _drift_files() -> list[Path]:
         _REPO_ROOT / "AGENTS.md",
         _REPO_ROOT / "CLAUDE.md",
     ]
-    files += sorted((_REPO_ROOT / "openwiki").rglob("*.md"))
+    files += sorted((_REPO_ROOT / "docs").rglob("*.md"))
     return [f for f in files if f.exists()]
 
 
@@ -383,7 +383,7 @@ def run_drift_check(counts: dict) -> list[str]:
         (r"(\d+)\s+MCP tools", {mcp}, "'N MCP tools'"),
         (r"\*\*(\d+)\s+tools\*\*", {mcp}, "'**N tools**'"),
         # The tool count is spelled several other ways in prose. Matching only
-        # the literal phrase "N MCP tools" let openwiki/architecture/tool-surfaces.md carry
+        # the literal phrase "N MCP tools" let docs/architecture/tool-surfaces.md carry
         # "199 `mcp__audit-core__*` tools" and "the full 199-tool surface" while
         # the same file said 212 fourteen lines later — the drift checker
         # reported "no drift" for a document that contradicted itself and, per
@@ -525,7 +525,7 @@ def main(argv: list[str] | None = None) -> int:
     print()
 
     print("=" * 70)
-    print("DRIFT CHECK (stated counts in README.md / AGENTS.md / openwiki/)")
+    print("DRIFT CHECK (stated counts in README.md / AGENTS.md / docs/)")
     print("=" * 70)
     for line in run_drift_check(counts):
         print(line)

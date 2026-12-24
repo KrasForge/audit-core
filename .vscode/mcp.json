@@ -1,5 +1,5 @@
 {
-  "//": "Portable, team-shareable MCP wiring for audit-core. Secrets come from the workspace .env via per-server env scoping (least privilege) or, for the audit-core server itself, envFile. Package versions are pinned so a supply-chain change doesn't land silently on `npx -y`. Machine-specific overrides (Flatpak launchers, local-clone servers like tenderly/dune, extra keys) belong in .vscode/mcp.local.json (gitignored) — copy this file and adapt. See openwiki/integrations/external-tools.md.",
+  "//": "Portable, team-shareable MCP wiring for audit-core. Secrets come from the workspace .env via per-server env scoping (least privilege) or, for the audit-core server itself, envFile. Package versions are pinned so a supply-chain change doesn't land silently on `npx -y`. Machine-specific overrides (Flatpak launchers, local-clone servers like tenderly/dune, extra keys) belong in .vscode/mcp.local.json (gitignored) — copy this file and adapt. See docs/integrations/external-tools.md.",
   "servers": {
     "audit-core": {
       "type": "stdio",

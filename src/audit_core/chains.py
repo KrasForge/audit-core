@@ -6,7 +6,7 @@ individual phase modules (gas defaults, L2 keyword lists, sequencer-uptime
 awareness, chain-id mappings) into a single source of truth.
 
 Consumers should resolve chains through this registry rather than hardcoding
-per-chain constants.  See ``openwiki/architecture/overview.md`` for the registry shape, how
+per-chain constants.  See ``docs/architecture/overview.md`` for the registry shape, how
 consumers use it, and how to add a chain.
 """
 
@@ -200,7 +200,7 @@ CHAINS: dict[str, ChainProfile] = {
         aliases=("zkevm",),
     ),
     # Parallel-execution, EVM-equivalent L1.  chain_id 143 is mainnet;
-    # 10143 is Monad testnet (see openwiki/architecture/overview.md).  Marked parallel_execution
+    # 10143 is Monad testnet (see docs/architecture/overview.md).  Marked parallel_execution
     # because optimistic parallel execution changes tx-ordering / MEV and
     # state-contention assumptions relative to a serial-EVM L1.
     "monad": ChainProfile(
@@ -215,7 +215,7 @@ CHAINS: dict[str, ChainProfile] = {
         aliases=("monad-testnet",),
     ),
     # Real-time OP-stack L2.  chain_id 6342 is the MegaETH testnet;
-    # mainnet is TBD (see openwiki/architecture/overview.md).
+    # mainnet is TBD (see docs/architecture/overview.md).
     "megaeth": ChainProfile(
         name="megaeth",
         chain_id=6342,
@@ -228,7 +228,7 @@ CHAINS: dict[str, ChainProfile] = {
         aliases=("mega-eth", "megaeth-testnet"),
     ),
     # Ink Chain (Kraken) — OP-stack L2.  chain_id 57073 is mainnet; testnet
-    # Ink Sepolia is 763373 (see openwiki/architecture/overview.md).  NOTE: the registry is
+    # Ink Sepolia is 763373 (see docs/architecture/overview.md).  NOTE: the registry is
     # EVM-only, so the key "ink" here is the EVM L2 and is unrelated to the
     # ink! Substrate language pack, in the companion ``audit-packs`` repository.
     "ink": ChainProfile(

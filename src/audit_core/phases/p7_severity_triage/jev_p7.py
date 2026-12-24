@@ -1,5 +1,5 @@
 """Phase 7 typed-decision consumers (#3719, rows 7.1 to 7.15 of
-``openwiki/integrations/jev.md`` §3.7).
+``docs/integrations/jev.md`` §3.7).
 
 Phase 7 judges in about fifteen places from the finding's prose: a keyword
 list decides who can reach the bug, a substring on ``impact`` decides who it

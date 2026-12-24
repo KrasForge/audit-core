@@ -1418,7 +1418,7 @@ def _fill_severity_rubric(scope: ScopeArtefact) -> None:
     `severityRubric` was declared on the model and shipped in the template with
     no producer, so every run surfaced `severityRubric: ""` — which reads as an
     unfilled scoping gap on a target where the rubric is fully determined, and
-    `openwiki/architecture/artifacts.md` documents it as "Platform rubric in force", a claim the
+    `docs/architecture/artifacts.md` documents it as "Platform rubric in force", a claim the
     artifact never made.
 
     Nothing behaves differently: p7 keys off `engagement.platform` and always

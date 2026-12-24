@@ -308,7 +308,7 @@ if [ "$mode" = "pip-only" ]; then write_record; echo "done (--pip-only)"; exit 0
 # NOTE: either path still needs solc from binaries.soliditylang.org at BUILD
 # time (svm-rs-builds) AND at RUN time (forge compiles the harness). If that
 # host is blocked, forge cannot build or run and dynamic analysis stays degraded
-# regardless of which acquisition path succeeds. See openwiki/integrations/external-tools.md
+# regardless of which acquisition path succeeds. See docs/integrations/external-tools.md
 # ("Required network hosts").
 # foundryup selects its own asset from `uname`, and the cargo fallback builds
 # from source, so both paths already serve aarch64. Only the outcome is recorded.

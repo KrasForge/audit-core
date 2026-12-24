@@ -292,7 +292,7 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
             #
             # The first three are NOT required, and that is the same rule the
             # block above states rather than an exception to it: they are the
-            # *conditional* cross-chain / state-machine lanes (openwiki/architecture/artifacts.md
+            # *conditional* cross-chain / state-machine lanes (docs/architecture/artifacts.md
             # groups them under that heading), so an absent one legitimately
             # means "this target has no messaging surface" and not "the producer
             # never ran". Marking them required would stamp every non-bridge

@@ -293,7 +293,7 @@ def _formula_policy(sentence: str) -> tuple[str, bool] | None:
 # by NatSpec alone. The candidate pass below is deterministic identifier
 # overlap between the sentence and the declared function names, scoped to the
 # contract the sentence names when it names one. Row 2.21 of
-# ``openwiki/integrations/jev.md`` (a model-assisted Choice over functions) lands on
+# ``docs/integrations/jev.md`` (a model-assisted Choice over functions) lands on
 # top of the same field.
 
 _CONTRACT_RE = re.compile(

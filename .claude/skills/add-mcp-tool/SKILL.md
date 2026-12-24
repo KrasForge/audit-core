@@ -33,10 +33,10 @@ upstream artifacts, and write one phase artifact.
   loader both entrypoints route through so their input sets can't drift.
 - `tests/test_cli_mcp_scan_parity.py`, `tests/test_phase_inputs.py`,
   `tests/test_readme_counts.py` — the parity + count guards you must keep green.
-- Docs: [`../../../openwiki/development/contributing.md`](../../../openwiki/development/contributing.md)
+- Docs: [`../../../docs/development/contributing.md`](../../../docs/development/contributing.md)
   ("Adding an MCP tool / CLI subcommand"),
-  [`../../../openwiki/architecture/tool-surfaces.md`](../../../openwiki/architecture/tool-surfaces.md),
-  [`../../../openwiki/architecture/tool-surfaces.md`](../../../openwiki/architecture/tool-surfaces.md)
+  [`../../../docs/architecture/tool-surfaces.md`](../../../docs/architecture/tool-surfaces.md),
+  [`../../../docs/architecture/tool-surfaces.md`](../../../docs/architecture/tool-surfaces.md)
   (the CLI ↔ MCP parity guarantee).
 
 ## Procedure
@@ -111,7 +111,7 @@ URI (not the full JSON). Full JSON is one `set_verbosity("full")` away.
 - Add a test exercising the orchestrator and/or the wrappers.
 - Adding a tool bumps the registered surface, so update the headline counts —
   README (`N MCP tools`, `N CLI subcommands`), AGENTS.md (`N subcommands`), and
-  `openwiki/architecture/tool-surfaces.md` (`N core subcommands`, `N tools`) — or
+  `docs/architecture/tool-surfaces.md` (`N core subcommands`, `N tools`) — or
   `tests/test_readme_counts.py` fails. **Use the `sync-references` skill** to
   recompute and patch those counts from the live surface.
 - `tests/test_cli_mcp_scan_parity.py` covers the `*_scan` family specifically;

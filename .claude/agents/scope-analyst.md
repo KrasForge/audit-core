@@ -35,7 +35,7 @@ You coordinate the Phase 0 specialists — delegate and synthesize:
 
 **Record the fan-out as you go.** For every lane above, call `record_specialist(repo, phase="p0", specialist="<name>", status=...)`: `dispatched` when you spawned it, `lead` when you did it yourself, `not_applicable` (with a note) when the target has no surface for it. `phase_status` reports `specialists.unaccounted` and `validate` warns while a lane is unrecorded. Record each lane when it finishes, not in a batch at the end: an interrupt takes the batch with it.
 
-The full Phase 0 playbook is in `openwiki/pipeline/phases.md`.
+The full Phase 0 playbook is in `docs/pipeline/phases.md`.
 
 ## Phases run in order
 

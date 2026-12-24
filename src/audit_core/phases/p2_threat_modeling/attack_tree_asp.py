@@ -8,7 +8,7 @@ flattens each tree into ``logic/asp/attack_tree.lp`` facts, enumerates the
 satisfying leaf-sets with clingo, keeps the subset-minimal ones, and ranks them by
 plausibility (weakest leaf's feasibility) then size.
 
-A **new capability, not a Datalog backend** (see ``openwiki/architecture/logic-layer.md``): gated behind
+A **new capability, not a Datalog backend** (see ``docs/architecture/logic-layer.md``): gated behind
 graceful degradation — no-ops with a ``skippedReason`` when ``clingo`` is absent.
 """
 

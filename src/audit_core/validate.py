@@ -1000,7 +1000,7 @@ def _check_jev_decisions(output_dir: Path) -> list[ValidationIssue]:
 #: consumer: a decision record naming one is a model answer written over
 #: evidence. ``linkage.verified`` and the transition counts are set only by an
 #: executed chain transition (#3696); a pocRun status and ``poc.verified`` only
-#: by a PoC run (#3531). (#3860, openwiki/integrations/jev.md §2.5)
+#: by a PoC run (#3531). (#3860, docs/integrations/jev.md §2.5)
 _JEV_FORBIDDEN_CONSUMER_RE = re.compile(
     r"(?:\blinkage\.(?:verified|refuted|assumed|unconstrained|transitions)\b"
     r"|\bpoc\.verified\b|\bpocRuns\[[^\]]*\]\.status\b|\bmeasuredDeltas\b)")

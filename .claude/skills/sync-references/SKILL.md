@@ -5,7 +5,7 @@ description: Use after adding or removing a CLI subcommand, an MCP tool, or an `
 
 # Check the stated counts against the code
 
-`README.md`, `AGENTS.md`, `CLAUDE.md` and the wiki in `openwiki/` state how many
+`README.md`, `AGENTS.md`, `CLAUDE.md` and the wiki in `docs/` state how many
 subcommands, MCP tools and detectors there are. Adding or removing one makes
 those numbers wrong, and CI fails.
 

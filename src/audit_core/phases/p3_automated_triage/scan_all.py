@@ -146,7 +146,7 @@ DEMOTED: dict[str, str] = {
 #                           reports only the violable+silent wrap sites, so the
 #                           standalone run stays zero-FP.
 # This list had drifted to four entries while six detectors were excluded, and
-# openwiki/pipeline/phases.md repeated the short version. (#2668) It then drifted again:
+# docs/pipeline/phases.md repeated the short version. (#2668) It then drifted again:
 # conservation_scan and effect_scan were pinned in the guard's allowlist but never
 # named here, and the closing pointer cited a test name that exists nowhere in the
 # repo — so the comment an auditor reads as the source of truth for the curated

@@ -27,7 +27,7 @@ pick one from (a value-moving upgradeable protocol with ERCs runs the value, upg
 *and* structure branches). See [`checklist.md`](checklist.md) for the exhaustive p1 tool
 list (MCP + external binaries with install hints). A tool is left unrun only when genuinely
 N/A (record why) or its binary is absent (auto-`skippedReason`); close by reconciling
-**run / N/A / skipped**. Full playbook: [`../../../openwiki/pipeline/phases.md`](../../../openwiki/pipeline/phases.md).
+**run / N/A / skipped**. Full playbook: [`../../../docs/pipeline/phases.md`](../../../docs/pipeline/phases.md).
 
 ## Phases run in order
 

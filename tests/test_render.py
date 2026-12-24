@@ -1060,7 +1060,7 @@ class TestReportRenderGaps:
         assert "2026-02-01" in md
 
     def test_severity_table_is_rendered(self):
-        # openwiki/pipeline/reporting.md and the report-writer brief both promise a
+        # docs/pipeline/reporting.md and the report-writer brief both promise a
         # calibrated severity table (counts by tier); Markdown emitted none.
         md = self._md()
         assert "Severity Summary" in md

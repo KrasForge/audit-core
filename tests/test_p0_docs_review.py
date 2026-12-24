@@ -89,7 +89,7 @@ def test_least_privilege_paragraph_matches_the_agent_front_matter() -> None:
 def test_agents_naming_rule_matches_the_registered_subcommands() -> None:
     # AGENTS.md's Naming bullet said "CLI commands use snake_case" — the
     # opposite of every registered subcommand (`scope-recon`, `provenance-check`,
-    # …) and of the dash-cased-CLI ⇄ snake-cased-MCP mapping openwiki/architecture/tool-surfaces.md
+    # …) and of the dash-cased-CLI ⇄ snake-cased-MCP mapping docs/architecture/tool-surfaces.md
     # states as the invariant. An agent following it registers `scope_conflicts`
     # and a mirrored MCP name that cannot be a kebab-cased identifier. (#2958)
     from audit_core.cli import _subparser_action, build_parser

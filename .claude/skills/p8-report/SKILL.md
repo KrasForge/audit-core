@@ -49,7 +49,7 @@ no PoC and no recorded N/A reason is unproven and must not be reported — send 
 `/exploit`, don't ship it. See [`checklist.md`](checklist.md)
 for the exhaustive p8 tool list. **Before sharing anything outward, run it through the
 redaction guard (`audit_core.redact`)** — reports can carry private RPC URLs, API keys, or
-mnemonics from artifacts. Full playbook: [`../../../openwiki/pipeline/phases.md`](../../../openwiki/pipeline/phases.md).
+mnemonics from artifacts. Full playbook: [`../../../docs/pipeline/phases.md`](../../../docs/pipeline/phases.md).
 
 ## Phases run in order
 

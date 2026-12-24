@@ -24,7 +24,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 
 # Every ordered listing of the p7 tool sequence.
 _ORDERED_LISTINGS = (
-    "openwiki/pipeline/phases.md",
+    "docs/pipeline/phases.md",
     ".claude/skills/p7-severity/SKILL.md",
     ".claude/commands/severity.md",
 )
