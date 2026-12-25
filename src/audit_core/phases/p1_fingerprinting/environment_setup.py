@@ -110,11 +110,10 @@ def _note_failure(
     same sentence once per package with nothing to tell them apart, so a reader
     could not see which package's tallies were the unknown ones. (#3708)
 
-    ``_foundry_test``/``_hardhat_test``/``_soroban_test`` and the three coverage
-    parsers used to parse whatever text came back and record nothing when the
-    tool failed, so "the run crashed" was emitted as "zero tests, zero failures,
-    no coverage gaps" — the "empty ≠ clean" hazard the codebase makes explicit
-    elsewhere. (#2837)
+    ``_foundry_test``/``_hardhat_test`` and the coverage parsers used to parse
+    whatever text came back and record nothing when the tool failed, so "the run
+    crashed" was emitted as "zero tests, zero failures, no coverage gaps" — the
+    "empty ≠ clean" hazard the codebase makes explicit elsewhere. (#2837)
     """
     if rc == 0:
         return
@@ -989,119 +988,57 @@ def _find_soroban_workspace(repo: Path) -> Path:
     return repo
 
 
-def _soroban_build(env: Environment, repo: Path) -> str:
-    """Build Soroban contracts via stellar contract build or cargo build."""
-    ws = _find_soroban_workspace(repo)
+def _soroban_via_pack(
+    env: Environment,
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+    skip_tests: bool = False,
+    skip_coverage: bool = False,
+) -> None:
+    """Delegate Soroban build/test/coverage to the ``soroban`` pack (AUDIT-209).
 
-    # Prefer `stellar contract build` when available
-    if which("stellar"):
-        _log("stellar contract build")
-        r = run(["stellar", "contract", "build"], cwd=ws, timeout=600)
-    else:
-        _log("cargo build --target wasm32-unknown-unknown --release (stellar-cli not found)")
-        r = run(
-            ["cargo", "build", "--target", "wasm32-unknown-unknown", "--release"],
-            cwd=ws, timeout=600,
-        )
+    Soroban toolchain execution lives behind ``pack_bridge_api = "v1"`` in
+    ``audit-packs``; core no longer ships ``_soroban_build`` / ``_soroban_test``
+    / ``_soroban_coverage``. Without the pack installed, record an explicit
+    skipped state rather than a silent pass.
+    """
+    from audit_core.pack_api import pack_module, pack_skip_reason
 
-    stderr = r.stderr or ""
-    env.buildSuccess = r.returncode == 0
-    env.buildStatus = "ok" if env.buildSuccess else "failed"
-
-    for line in stderr.splitlines():
-        stripped = line.strip()
-        if stripped and "warning" in stripped.lower():
-            env.buildWarnings.append(redact(stripped))  # (#2834)
-
-    if not env.buildSuccess:
-        _log(f"build failed:\n{stderr}")
-
-    return _combine(r)
-
-
-def _extract_soroban_compiler_settings(env: Environment, repo: Path) -> None:
-    """Extract Rust toolchain version used for compilation."""
-    r = run(["rustc", "--version"], cwd=repo, timeout=10)
-    if r.returncode == 0 and r.stdout:
-        env.compilerVersions = [r.stdout.strip()]
-
-    # Soroban doesn't use a Solidity optimizer. That used to be written as
-    # `Optimizer(enabled=False, runs=0)`, which reads as "the optimizer was
-    # measured and it is off" rather than "this field does not apply here".
-    # (#3699)
     env.optimizer = None
     env.optimizerSource = "not-applicable-non-evm"
-    # Same reasoning for viaIR, which is a Solidity codegen setting and does not
-    # apply to a Rust/wasm target either. `False` read as "measured, and off".
-    # (#3699, #3708)
     env.viaIR = None
 
+    reason = pack_skip_reason("soroban")
+    if reason:
+        env.buildSuccess = False
+        env.buildStatus = "skipped"
+        env.notes += f"Soroban build/test/coverage skipped (pack_bridge_api=v1): {reason}\n"
+        _log(f"soroban environment skipped: {reason}")
+        return
 
-def _soroban_test(env: Environment, repo: Path) -> str:
-    """Run ``cargo test`` for Soroban projects."""
-    ws = _find_soroban_workspace(repo)
-    _log("cargo test")
-    r = run(["cargo", "test"], cwd=ws, timeout=600)
-
-    combined = _combine(r)
-    _note_failure(env, "cargo test", r.returncode, r.stderr or "")
-
-    # Parse Rust test output: "test result: ok. 42 passed; 0 failed; 0 ignored".
-    # A cargo workspace reports one such line PER test binary, so always
-    # accumulate across all of them — a single re.search counted only the first
-    # binary and dropped the rest. (#924)
-    for m_sub in re.finditer(
-        r"test result:.*?(\d+)\s+passed;\s*(\d+)\s+failed;\s*(\d+)\s+ignored",
-        combined,
-    ):
-        env.testResults.passed += int(m_sub.group(1))
-        env.testResults.failed += int(m_sub.group(2))
-        env.testResults.skipped += int(m_sub.group(3))
-
-    # Collect individual failures: "test <name> ... FAILED"
-    for m_fail in re.finditer(r"test\s+(\S+)\s+\.\.\.\s+FAILED", combined):
-        env.testResults.brokenTests.append(redact(m_fail.group(1)))  # (#2834)
-
-    # Mock detection over the target's own tests, not any "mock" substring in a
-    # vendored crate's output. (#3048)
-    if _mocks_own_tests(repo, combined) or "register_stellar_asset" in combined:
-        env.testResults.mocksCriticalDeps = True
-
-    return combined
-
-
-def _soroban_coverage(env: Environment, repo: Path) -> str:
-    """Run coverage for Soroban via cargo-tarpaulin if available."""
-    ws = _find_soroban_workspace(repo)
-
-    if not which("cargo-tarpaulin"):
-        _log("cargo-tarpaulin not found, skipping Soroban coverage")
+    try:
+        mod = pack_module("soroban", "environment")
+    except ImportError:
+        env.buildSuccess = False
+        env.buildStatus = "skipped"
         env.notes += (
-            "cargo-tarpaulin not found. Install: cargo install cargo-tarpaulin\n"
+            "Soroban build/test/coverage is owned by the soroban pack "
+            "(run `audit-core soroban-audit` via pack_bridge_api=v1).\n"
         )
-        return ""
+        return
 
-    _log("cargo tarpaulin")
-    r = run(
-        ["cargo", "tarpaulin", "--out", "Stdout", "--skip-clean"],
-        cwd=ws, timeout=900,
-    )
-
-    combined = _combine(r)
-    _note_failure(env, "cargo tarpaulin", r.returncode, r.stderr or "")
-
-    # Parse tarpaulin output: "src/foo.rs: 0/20 lines, 0.00%"
-    for m_line in re.finditer(
-        r"([\w/.-]+\.rs):\s+\d+/\d+\s+lines?,?\s+([\d.]+)%", combined,
-    ):
-        fname = m_line.group(1)
-        pct = float(m_line.group(2))
-        if pct == 0.0:
-            env.coverage.zeroCoverage.append(fname)
-        elif pct < 20.0:
-            env.coverage.lowBranchCoverage.append(fname)
-
-    return combined
+    runner = getattr(mod, "run_environment", None)
+    if callable(runner):
+        runner(env, repo, output_dir=output_dir,
+               skip_tests=skip_tests, skip_coverage=skip_coverage)
+    else:
+        env.buildSuccess = False
+        env.buildStatus = "skipped"
+        env.notes += (
+            "Installed soroban pack does not expose environment.run_environment; "
+            "run `audit-core soroban-audit` via pack_bridge_api=v1.\n"
+        )
 
 
 # ── 1.1.3 L2 / chain-specific behavior check ────────────────────────────────
@@ -1759,10 +1696,12 @@ def run_environment_setup(
             # monorepo's reflects ALL its packages, not just the last. (#1800)
             oks: list[bool] = []
             if is_soroban:
-                save_raw(output_dir, "soroban-build",
-                         redact(_soroban_build(env, repo)))
-                oks.append(env.buildSuccess)
-                _extract_soroban_compiler_settings(env, repo)
+                _soroban_via_pack(
+                    env, repo, output_dir=output_dir,
+                    skip_tests=skip_tests, skip_coverage=skip_coverage,
+                )
+                if env.buildStatus in ("ok", "failed"):
+                    oks.append(env.buildSuccess)
             for root in foundry_roots:
                 save_raw(output_dir, _raw_name(repo, root, "forge-build"),
                          redact(_foundry_build(env, root)))
@@ -1783,9 +1722,6 @@ def run_environment_setup(
 
             # tests
             if not skip_tests:
-                if is_soroban:
-                    save_raw(output_dir, "cargo-test",
-                             redact(_soroban_test(env, repo)))
                 for root in foundry_roots:
                     save_raw(output_dir, _raw_name(repo, root, "forge-test"),
                              redact(_foundry_test(env, root,
@@ -1797,10 +1733,7 @@ def run_environment_setup(
 
             # coverage
             if not skip_coverage:
-                if is_soroban:
-                    save_raw(output_dir, "cargo-tarpaulin",
-                             redact(_soroban_coverage(env, repo)))
-                elif is_foundry:
+                if is_foundry:
                     for root in foundry_roots:
                         save_raw(
                             output_dir, _raw_name(repo, root, "forge-coverage"),

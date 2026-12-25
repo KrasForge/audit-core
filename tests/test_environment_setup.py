@@ -162,30 +162,23 @@ def test_foundry_test_suite_totals_and_env_var(tmp_path: Path) -> None:
     assert "PRIVATE_KEY" in env.testResults.missingEnvVars
 
 
-def test_soroban_test_accumulates_multiple_binaries(tmp_path: Path) -> None:
-    # #924: a cargo workspace reports one "test result:" per binary — accumulate
-    # across all of them, not just the first.
-    import subprocess
+def test_soroban_helpers_removed_and_delegated_via_pack_api(tmp_path: Path) -> None:
+    # AUDIT-209: Soroban build/test/coverage helpers moved behind pack_bridge_api="v1".
     from unittest.mock import patch
 
-    from audit_core.phases.p1_fingerprinting.environment_setup import _soroban_test
+    from audit_core.phases.p1_fingerprinting import environment_setup as es
 
-    out = (
-        "test result: ok. 10 passed; 0 failed; 0 ignored\n"
-        "test result: FAILED. 5 passed; 1 failed; 2 ignored\n"
-    )
+    for removed in ("_soroban_build", "_soroban_test", "_soroban_coverage"):
+        assert not hasattr(es, removed), f"{removed} should be removed from core"
+
     env = Environment(framework="soroban")
-    with patch(
-        "audit_core.phases.p1_fingerprinting.environment_setup.run",
-        return_value=subprocess.CompletedProcess([], 0, stdout=out, stderr=""),
-    ), patch(
-        "audit_core.phases.p1_fingerprinting.environment_setup._find_soroban_workspace",
-        return_value=tmp_path,
-    ):
-        _soroban_test(env, tmp_path)
-    assert env.testResults.passed == 15
-    assert env.testResults.failed == 1
-    assert env.testResults.skipped == 2
+    with patch("audit_core.pack_api.pack_skip_reason", return_value="soroban pack not installed"):
+        es._soroban_via_pack(env, tmp_path)
+    assert env.buildStatus == "skipped"
+    assert env.buildSuccess is False
+    assert env.optimizer is None
+    assert env.viaIR is None
+    assert "pack_bridge_api=v1" in env.notes
 
 
 def test_chain_checks_populates_l2_signals(tmp_path: Path) -> None:

@@ -8,12 +8,11 @@ Call `set_phase("p3-scan:crypto")` first. **Run every tool below whose precondit
 
 > **`scan_all` does NOT run 3 of these:** `code_hygiene_scan`, `process_defect_scan`, `vyper_scan`. Run each explicitly where it applies, or waive it N/A with a reason — the phase ledger holds them open until you do.
 
-## MCP tools (13)
+## MCP tools (12)
 
 - [ ] `attested_settlement_scan` — Phase 3.1.49: off-chain-attested reward settlement / Merkle-distributor safety (live root swappable with no timelock/delay, which allows retroactive dilution/redirect, claim payout to msg.sender/arbitrary `to` instead of the proof-committed earner, index-only nullifier replayable across root updates, deadline-less unclaimed-funds sweep seizing valid claims).
 - [ ] `blob_scan` — Phase 3.1.63: EIP-4844 blob-opcode semantics, the source-level sibling of transient_scan.
 - [ ] `checkpoint_scan` — Phase 3.1.46a: governance checkpoint accounting (hand-rolled checkpoint binary-search off-by-one vs OZ Checkpoints; ERC20Votes transfer hook that never moves delegated voting power).
-- [ ] `circom_scan` — Phase 3.1.75: Circom ZK-circuit constraint shapes, toolchain-free (the floor under circomspect_analysis, which needs a Rust toolchain).
 - [ ] `code_hygiene_scan` **standalone — `scan_all` does not run this** — Phase 3.1: code-hygiene class 34 dedicated pattern-matches: evaluation-order-dependent statements (34.3) and hardcoded constants / magic numbers (34.6).
 - [ ] `fiat_shamir_scan` — Phase 3.1.50: Fiat-Shamir transcript-completeness (taxonomy 16.7, the "Frozen Heart" class).
 - [ ] `hook_scan` — Phase 3.1.35: Uniswap V4 / singleton-AMM hook safety (callback auth, unsettled deltas, permission mismatch).

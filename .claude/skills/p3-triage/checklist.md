@@ -8,7 +8,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 
 > **`scan_all` is not exhaustive: 9 standalone passes are deliberately outside it**, so the curated aggregate stays zero-false-positive — `code_hygiene_scan`, `conservation_scan`, `effect_scan`, `interval_scan`, `pause_coverage_scan`, `process_defect_scan`, `spec_conformance_scan`, `taint_scan`, `vyper_scan`. They are marked **standalone** in the lists below (here and in the subphase checklists). Each is a separate reconciliation item: run it where its precondition holds, or waive it N/A with a reason. A `scan_all` run does **not** close them in the phase ledger.
 
-## MCP tools (61)
+## MCP tools (60)
 
 - [ ] `access_scan` — Phase 3.1.9: Access control (unprotected init, tx.origin auth, unguarded setters).
 - [ ] `accrual_scan` — Phase 3.1.53: Stale reward/interest accumulator ("sync before mutate").
@@ -18,7 +18,6 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `bridge_scan` — Phase 3.1.17: Cross-chain / bridge safety (untrusted remote, blocking receive).
 - [ ] `bytecode_evm_analysis` — Phase 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode) folded into static-analysis.json.
 - [ ] `callback_auth_scan` — Phase 3.1.54: Receiver-side flash-loan / DEX pool callback authentication.
-- [ ] `circomspect_analysis` — Phase 3.1.74 — circomspect over the target's ZK circuits, folded into static-analysis.json.
 - [ ] `codeless_call_scan` **demoted — not owed; run it only when the question comes up** — Phase 3.1.57: Call to a codeless address ("phantom function").
 - [ ] `conservation_scan` **standalone — `scan_all` does not run this** — Phase 3.1.61.
 - [ ] `context_hazard_scan` **demoted — not owed; run it only when the question comes up** — Phase 3.1.34: Latent context hazards (immutable in upgradeable, tx.gasprice-dependent logic).

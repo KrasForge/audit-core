@@ -70,9 +70,6 @@ UNCOVERED: dict[str, str] = {
     "blob-scan": "no EIP-4844 blobhash / blobbasefee path",
     "callback-auth-scan": "no flash-loan or DEX-pool callback receiver",
     "checkpoint-scan": "the governor reads snapshots; it writes no checkpoints",
-    "circom-scan": (
-        "reads .circom circuits, never Solidity; its precision floor is the "
-        "circomlib reference set in tests/test_circom_scan.py"),
     "erc2771-scan": "no trusted-forwarder / _msgSender() context",
     "erc3009-scan": "no transferWithAuthorization implementation",
     "fiat-shamir-scan": "no ZK verifier or Fiat-Shamir transcript",

@@ -78,7 +78,6 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("attested-settlement-scan", "attested_settlement_scan", "scan_findings"),
     ("precompile-crypto-scan", "precompile_crypto_scan", "scan_findings"),
     ("fiat-shamir-scan", "fiat_shamir_scan", "scan_findings"),
-    ("circom-scan", "circom_scan", "scan_findings"),
     ("l2-scan", "l2_scan", "scan_findings"),
     ("accrual-scan", "accrual_scan", "scan_findings"),
     ("callback-auth-scan", "callback_auth_scan", "scan_findings"),
@@ -197,12 +196,10 @@ DEMOTED: dict[str, str] = {
 # keeps this NOTE in step with it.
 
 
-#: Passes whose corpus is the target's ZK circuits rather than its Solidity.
-#: :func:`run_findings` hands them only the circuit rows and every other pass
-#: only the rest, so adding circuit text to the gathered corpus cannot reach a
-#: detector whose regexes were written for Solidity (the reason #3703 kept the
-#: circuit enumerator a sibling of ``iter_source_paths``). (#3705)
-_CIRCUIT_PASSES: frozenset[str] = frozenset({"circom-scan"})
+#: Passes whose corpus is ZK circuits rather than Solidity.
+#: Circom passes moved behind ``pack_bridge_api = "v1"`` in ``audit-packs``
+#: (AUDIT-209), so core's default sweep runs Solidity passes only.
+_CIRCUIT_PASSES: frozenset[str] = frozenset()
 _CIRCUIT_SUFFIXES: tuple[str, ...] = (".circom",)
 
 
