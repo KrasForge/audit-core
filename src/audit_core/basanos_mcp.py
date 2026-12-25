@@ -42,9 +42,22 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from audit_core import phase_closure as pc
+from audit_core.agent_tools.coverage_diagnose import (
+    coverage_blocker_diagnose,
+    grade_multi_substrate_coverage,
+    parse_coverage_py_json,
+    parse_jacoco_xml,
+    parse_llvm_cov_json,
+    synthesize_guard_witness,
+)
 from audit_core.agent_tools.cpg_lens import cpg_slice, guard_chain_inspect
 from audit_core.agent_tools.envelope import wrap_untrusted_code
 from audit_core.agent_tools.fork_delta import run_multi_language_fork_delta
+from audit_core.agent_tools.laplace_bridge import (
+    detonate_supply_chain_package,
+    laplace_trace_inspect,
+    summarize_syscalls,
+)
 from audit_core.agent_tools.layout_lens import macro_and_layout_expand
 from audit_core.agent_tools.spec_crosswalk import spec_claim_crosswalk
 from audit_core.agent_tools.variant_sweep import semantic_variant_sweep
@@ -55,19 +68,42 @@ from audit_core.substrates import (
     AirgapKnowledgeBase,
     IsolatedLaneShardStore,
     ShardValidationError,
+    TransitionKernelSpec,
+    UnreproducedModelResultError,
+    ZeroSourceViolationError,
+    apply_assumption_challenges,
+    apply_harness_stages,
+    apply_multi_substrate_invariant_repairs,
+    apply_multi_substrate_refutations,
     build_lane_briefing,
+    build_multi_substrate_exploit_chains,
     build_surface_sweep,
     compute_lane_convergence,
     default_registry,
+    evaluate_three_proof_gates,
     export_leads_only_checkpoint,
     init_engagement_airgap_kb,
+    lint_poc_no_cheatcode_or_mock,
     merge_lane_shards,
+    parse_cargo_mutants_outcomes,
+    parse_mull_report,
+    parse_mutmut_output,
+    parse_pit_mutations_xml,
+    prepare_assumption_challenges,
+    prepare_harness_stages,
+    prepare_multi_substrate_invariant_repairs,
+    prepare_multi_substrate_refutations,
+    promote_chora_result_to_validated_findings,
+    record_compile_round,
     record_safety_assumption,
     record_suspicious_site,
     resume_p5_from_prioritized_leads,
+    run_generalized_chora_sweep,
+    run_multi_substrate_invariant_discharge,
     run_multi_substrate_sbom,
     run_multi_substrate_scope_recon,
     run_unattended_p0_to_p3,
+    score_mutants,
 )
 
 PORT = 8600
@@ -680,6 +716,229 @@ class BasanosMcpServer:
                 except (FileNotFoundError, ValueError) as exc:
                     return {"ok": False, "error": str(exc)}
                 return {"ok": True, **resumed}
+
+        if tool == "run_dynamic_and_oracles":
+            if action == "prepare_assumption_challenges":
+                res = prepare_assumption_challenges(
+                    output_dir,
+                    substrate=str(args.get("substrate") or "app_service"),
+                    assumptions=args.get("assumptions"),
+                )
+                return {"ok": True, **res}
+            if action == "apply_assumption_challenges":
+                res = apply_assumption_challenges(
+                    output_dir,
+                    challenges=args.get("challenges"),
+                    outcomes=args.get("outcomes"),
+                )
+                return {"ok": True, **res}
+            if action == "prepare_harness_stages":
+                try:
+                    res = prepare_harness_stages(
+                        output_dir,
+                        harness_id=str(args.get("harness_id") or "default"),
+                        substrate=str(args.get("substrate") or "app_service"),
+                        framework=str(args.get("framework") or "hypothesis"),
+                        target_symbol=str(args.get("target_symbol") or "target"),
+                        stage=str(args["stage"]) if args.get("stage") else None,
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                return {"ok": True, **res}
+            if action == "apply_harness_stages":
+                try:
+                    res = apply_harness_stages(
+                        output_dir,
+                        harness_id=str(args.get("harness_id") or "default"),
+                        stage=str(args.get("stage") or "stage1_bootstrap"),
+                        code=str(args.get("code") or ""),
+                        substrate=str(args.get("substrate") or "app_service"),
+                        framework=str(args.get("framework") or "hypothesis"),
+                        target_symbol=str(args.get("target_symbol") or ""),
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                return {"ok": not bool(res.get("rolledBack")), **res}
+            if action == "record_compile_round":
+                try:
+                    res = record_compile_round(
+                        output_dir,
+                        compiler=str(args.get("compiler") or "rustc"),
+                        entries=args.get("entries") or (),
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                return {"ok": True, **res}
+            if action == "prepare_invariant_repairs":
+                res = prepare_multi_substrate_invariant_repairs(
+                    output_dir,
+                    public_members=args.get("public_members") or (),
+                )
+                return {"ok": True, **res}
+            if action == "apply_invariant_repairs":
+                res = apply_multi_substrate_invariant_repairs(
+                    output_dir,
+                    args.get("proposals") or {},
+                )
+                return {"ok": True, **res}
+            if action == "coverage_grade":
+                fmt = str(args.get("format") or "coverage.py").lower()
+                raw = args.get("report") or ""
+                if fmt == "llvm-cov":
+                    cov = parse_llvm_cov_json(raw)
+                elif fmt == "jacoco":
+                    cov = parse_jacoco_xml(str(raw))
+                else:
+                    cov = parse_coverage_py_json(raw)
+                graded = grade_multi_substrate_coverage(
+                    cov,
+                    floor=float(args["floor"]) if args.get("floor") is not None else 0.05,
+                )
+                return {"ok": graded["status"] != "fail", **graded}
+            if action == "coverage_blocker_diagnose":
+                diag = coverage_blocker_diagnose(
+                    handler=str(args.get("handler") or "handler"),
+                    source_text=str(args.get("source_text") or ""),
+                    branch_histogram=args.get("branch_histogram") or (),
+                    source_path=str(args.get("source_path") or "<target>"),
+                    total_inputs=int(args.get("total_inputs") or 0),
+                    rejected_inputs=int(args.get("rejected_inputs") or 0),
+                )
+                diag.pop("seedBytes", None)
+                return {"ok": True, **diag}
+            if action == "synthesize_guard_witness":
+                magic_hex = str(args.get("magic_hex") or "")
+                w = synthesize_guard_witness(
+                    magic_bytes=bytes.fromhex(magic_hex) if magic_hex else b"",
+                    min_length=int(args.get("min_length") or 0),
+                    byte_constraints=args.get("byte_constraints") or (),
+                    int_constraints=args.get("int_constraints") or (),
+                    crc32_tail=bool(args.get("crc32_tail", False)),
+                )
+                w.pop("seedBytes", None)
+                return {"ok": bool(w.get("sat")), **w}
+            if action == "mutation_score":
+                mtool = str(args.get("tool") or "mutmut").lower()
+                raw = args.get("report") or ""
+                if mtool == "cargo-mutants":
+                    outcomes = parse_cargo_mutants_outcomes(raw)
+                elif mtool == "mull":
+                    outcomes = parse_mull_report(raw)
+                elif mtool == "pit":
+                    outcomes = parse_pit_mutations_xml(str(raw))
+                else:
+                    outcomes = parse_mutmut_output(str(raw))
+                scored = score_mutants(
+                    outcomes,
+                    substrate=str(args.get("substrate") or "app_service"),
+                    tool=mtool,
+                    min_kill_rate=float(args["min_kill_rate"]) if args.get("min_kill_rate") is not None else 0.60,
+                )
+                return {"ok": scored["gateStatus"] == "pass", **scored}
+            if action == "invariant_discharge":
+                raw_specs = args.get("specs") or ()
+                specs = [
+                    TransitionKernelSpec(
+                        name=str(sp.get("name") or "kernel"),
+                        substrate=str(sp.get("substrate") or "systems_native"),
+                        engine=str(sp.get("engine") or "kani"),
+                        bit_width=int(sp.get("bit_width") or 32),
+                        var_bounds={
+                            str(k): (int(v[0]), int(v[1]))
+                            for k, v in (sp.get("var_bounds") or {}).items()
+                        },
+                        property_kind=str(sp.get("property_kind") or "overflow_free_add"),
+                        params=dict(sp.get("params") or {}),
+                    )
+                    for sp in raw_specs
+                    if isinstance(sp, Mapping)
+                ]
+                res = run_multi_substrate_invariant_discharge(output_dir, specs=specs)
+                return {"ok": res["refutedCount"] == 0, **res}
+
+        if tool == "run_exploit_and_replay":
+            repo = self._resolve_repo(args)
+            if action == "lint_poc":
+                try:
+                    res = lint_poc_no_cheatcode_or_mock(
+                        str(args.get("poc_code") or ""),
+                        language=str(args.get("language") or "python"),
+                        in_scope_targets=args.get("in_scope_targets") or (),
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                return {"ok": res["status"] == "pass", **res}
+            if action == "evaluate_proof_gates":
+                try:
+                    res = evaluate_three_proof_gates(
+                        poc_code=str(args.get("poc_code") or ""),
+                        language=str(args.get("language") or "python"),
+                        in_scope_targets=args.get("in_scope_targets") or (),
+                        real_target=args.get("real_target") or {},
+                        counterfactual=args.get("counterfactual") or {},
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                return {"ok": bool(res["admitted"]), **res}
+            if action == "laplace_trace_inspect":
+                try:
+                    res = laplace_trace_inspect(
+                        action=str(args.get("inspect_action") or "watch_last_write"),
+                        trace=args.get("trace"),
+                        address=str(args.get("address") or ""),
+                        before_epoch=int(args["before_epoch"]) if args.get("before_epoch") is not None else None,
+                        logos_counterexample=args.get("logos_counterexample"),
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                return res
+            if action == "summarize_syscalls":
+                res = summarize_syscalls(args.get("syscalls") or ())
+                return {"ok": True, **res}
+            if action == "detonate_supply_chain":
+                pkg_dir = Path(str(args.get("package_dir") or repo))
+                res = detonate_supply_chain_package(pkg_dir, output_dir=output_dir)
+                return {"ok": bool(res.get("verified")), **res}
+            if action == "prepare_refutations":
+                res = prepare_multi_substrate_refutations(
+                    output_dir,
+                    dismissed_findings=args.get("dismissed_findings") or (),
+                    deployment_set=args.get("deployment_set"),
+                )
+                return {"ok": True, **res}
+            if action == "apply_refutations":
+                res = apply_multi_substrate_refutations(
+                    output_dir,
+                    args.get("verdicts") or (),
+                )
+                return {"ok": True, **res}
+            if action == "exploit_chains":
+                res = build_multi_substrate_exploit_chains(
+                    output_dir,
+                    primitives=args.get("primitives") or (),
+                )
+                return {"ok": True, **res}
+            if action == "chora_sweep":
+                try:
+                    res = run_generalized_chora_sweep(
+                        repo,
+                        output_dir,
+                        mode=str(args.get("mode") or "auto"),
+                        params_doc=args.get("params_doc"),
+                        runs=int(args.get("runs") or 4000),
+                    )
+                except ZeroSourceViolationError as exc:
+                    return {"ok": False, "code": exc.code, "error": str(exc)}
+                return {"ok": True, **res}
+            if action == "promote_chora_result":
+                try:
+                    rec = promote_chora_result_to_validated_findings(
+                        args.get("chora_result") or {},
+                        output_dir,
+                    )
+                except UnreproducedModelResultError as exc:
+                    return {"ok": False, "code": exc.code, "error": str(exc)}
+                return {"ok": True, "finding": rec}
 
         # Phase-gated p4..p10 namespaces return structured acknowledgement once gate passes
         return {
