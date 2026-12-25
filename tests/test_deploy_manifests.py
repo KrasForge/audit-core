@@ -88,3 +88,33 @@ def test_the_doctor_checks_what_the_image_ships():
     shipped = {b for t in json.loads((DEPLOY / "oci/tools.json").read_text()) for b in t["binaries"]}
     assert shipped <= set(SHIPPED)
     assert set(COMPILERS) <= set(json.loads((DEPLOY / "oci/solc.json").read_text()))
+
+
+def test_python_312_floor_and_four_package_workspace():
+    """AUDIT-212 / STRUCTURE: Python >=3.12 floor and 4-package uv workspace."""
+    import importlib.util
+    import tomllib
+
+    root = DEPLOY.parent
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["requires-python"] == ">=3.12"
+    assert pyproject["tool"]["uv"]["workspace"]["members"] == ["packages/*"]
+
+    expected = {
+        "audit-schema": "audit_schema",
+        "audit-evm": "audit_evm",
+        "audit-pipeline": "audit_pipeline",
+        "audit-mcp": "audit_mcp",
+    }
+    for pkg_dir, mod_name in expected.items():
+        pkg_root = root / "packages" / pkg_dir
+        meta = tomllib.loads((pkg_root / "pyproject.toml").read_text(encoding="utf-8"))
+        assert meta["project"]["name"] == pkg_dir
+        assert meta["project"]["requires-python"] == ">=3.12"
+        init_py = pkg_root / "src" / mod_name / "__init__.py"
+        assert init_py.is_file()
+        spec = importlib.util.spec_from_file_location(mod_name, init_py)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        assert mod.__all__

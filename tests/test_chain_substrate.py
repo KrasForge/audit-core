@@ -19,6 +19,8 @@ from __future__ import annotations
 from dataclasses import asdict
 from pathlib import Path
 
+import pytest
+
 from audit_core.phases.p6_exploit_development.chain_execution import (
     SEPARABLE_ASSERT,
     SEPARABLE_ATTACK,
@@ -49,8 +51,6 @@ from audit_core.phases.p6_exploit_development.chained_exploit import (
     _state_evidence,
     run_chained_exploit,
 )
-import pytest
-
 from audit_core.phases.p6_exploit_development.exploit_chain_asp import (
     _facts,
     run_optimal_exploit_chains,

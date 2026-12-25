@@ -1,0 +1,13 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "audit-evm"
+version = "0.1.0"
+description = "audit-core EVM AST/SolQL detectors, skeleton generator, and p6 PoC linter (Spec §2)"
+requires-python = ">=3.12"
+dependencies = ["audit-core"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/audit_evm"]

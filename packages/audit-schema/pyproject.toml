@@ -1,0 +1,13 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "audit-schema"
+version = "0.1.0"
+description = "audit-core p0..p10 JSON schemas, write-time redaction serializer, and validator (Spec §2)"
+requires-python = ">=3.12"
+dependencies = ["audit-core"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/audit_schema"]

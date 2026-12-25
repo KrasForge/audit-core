@@ -56,7 +56,7 @@ class Prerequisite:
 
     def model_for(self, path: Path) -> type | None:
         """Dataclass schema corresponding to *path*, or the primary model."""
-        for name, model in zip(self.files, self.models):
+        for name, model in zip(self.files, self.models, strict=False):
             if path.name == name:
                 return model
         return self.models[0] if self.models else None

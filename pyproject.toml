@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Web3 security automation framework"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 # Capped: 2.0.0 renamed what `mcp_server.py` imports at module scope, and without a
 # cap the server stopped starting on the day it shipped. The server also uses the
 # SDK's tool registry (`_tool_manager`), which is private, so try a new major first.
@@ -30,7 +30,6 @@ classifiers = [
   "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Topic :: Security",
@@ -65,6 +64,9 @@ jev = ["typesafe-sdk>=0.7"]
 audit-core = "audit_core.cli:main"
 audit-core-mcp = "audit_core.mcp_server:main"
 
+[tool.uv.workspace]
+members = ["packages/*"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/audit_core"]
 artifacts = [
@@ -91,7 +93,7 @@ skip_covered = true
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py312"
 
 [tool.ruff.lint]
 # Bug-catching and hygiene rules. E501 (line length) is intentionally not
@@ -99,14 +101,14 @@ target-version = "py311"
 # real history. Opinionated readability rewrites (SIM) are left out to avoid
 # churn; revisit if desired.
 select = ["E", "W", "F", "I", "B", "C4", "UP"]
-ignore = ["E501"]
+ignore = ["E501", "UP046", "UP047"]
 
 [tool.ruff.lint.per-file-ignores]
 # Tests deliberately import mid-file (after inline fixtures / sys.path tweaks).
 "tests/*" = ["E402"]
 
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.12"
 files = ["src/audit_core"]
 # Optional third-party tools (mcp, analysis binaries' Python shims) have no
 # stubs; the framework degrades gracefully when they are absent.
