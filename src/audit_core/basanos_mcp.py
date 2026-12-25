@@ -59,6 +59,7 @@ from audit_core.agent_tools.laplace_bridge import (
     summarize_syscalls,
 )
 from audit_core.agent_tools.layout_lens import macro_and_layout_expand
+from audit_core.agent_tools.monitor_dryrun import monitor_dryrun_replay
 from audit_core.agent_tools.spec_crosswalk import spec_claim_crosswalk
 from audit_core.agent_tools.variant_sweep import semantic_variant_sweep
 from audit_core.facts.parquet_io import ColumnSpec, read_parquet, write_parquet
@@ -66,43 +67,65 @@ from audit_core.facts.schema import FactBundle
 from audit_core.substrates import (
     CUSTODY_ENGAGEMENT_AIRGAP,
     AirgapKnowledgeBase,
+    ArtifactDriftError,
     IsolatedLaneShardStore,
+    SeverityOrderViolation,
     ShardValidationError,
+    TlpCeilingViolation,
     TransitionKernelSpec,
     UnreproducedModelResultError,
+    UnverifiedMonitorError,
     ZeroSourceViolationError,
     apply_assumption_challenges,
     apply_harness_stages,
     apply_multi_substrate_invariant_repairs,
     apply_multi_substrate_refutations,
+    apply_multi_substrate_rootcause_verdicts,
+    apply_multi_substrate_severity_decisions,
     build_lane_briefing,
+    build_multi_substrate_autofix_patch,
     build_multi_substrate_exploit_chains,
+    build_sarif_210_bundle,
+    build_stix_21_bundle,
     build_surface_sweep,
+    build_tlp_disclosure_capsule,
+    compile_multi_substrate_monitors,
+    compile_multi_substrate_report,
     compute_lane_convergence,
     default_registry,
     evaluate_three_proof_gates,
     export_leads_only_checkpoint,
+    finalize_multi_substrate_remediation,
     init_engagement_airgap_kb,
     lint_poc_no_cheatcode_or_mock,
     merge_lane_shards,
+    merge_modulo_decision_receipts,
     parse_cargo_mutants_outcomes,
     parse_mull_report,
     parse_mutmut_output,
     parse_pit_mutations_xml,
+    place_verified_monitors,
     prepare_assumption_challenges,
     prepare_harness_stages,
     prepare_multi_substrate_invariant_repairs,
     prepare_multi_substrate_refutations,
+    prepare_multi_substrate_rootcause_verdicts,
+    prepare_multi_substrate_severity_decisions,
     promote_chora_result_to_validated_findings,
     record_compile_round,
     record_safety_assumption,
     record_suspicious_site,
     resume_p5_from_prioritized_leads,
+    run_cross_language_reaudit_delta,
     run_generalized_chora_sweep,
     run_multi_substrate_invariant_discharge,
+    run_multi_substrate_remediation_check,
+    run_multi_substrate_remediation_review,
     run_multi_substrate_sbom,
     run_multi_substrate_scope_recon,
+    run_multi_substrate_severity_triage,
     run_unattended_p0_to_p3,
+    score_multi_substrate_finding,
     score_mutants,
 )
 
@@ -384,7 +407,10 @@ class BasanosMcpServer:
             if req_phase in ("p7", "p8"):
                 return req_phase
             action = str(args.get("action") or "")
-            if "report" in action or "disclosure" in action or "engagement_gate" in action:
+            if any(
+                tok in action
+                for tok in ("report", "disclosure", "engagement_gate", "sarif", "stix", "dossier", "tlp")
+            ):
                 return "p8"
             return "p7"
         if tool == "verify_remediation_and_monitor":
@@ -940,7 +966,237 @@ class BasanosMcpServer:
                     return {"ok": False, "code": exc.code, "error": str(exc)}
                 return {"ok": True, "finding": rec}
 
-        # Phase-gated p4..p10 namespaces return structured acknowledgement once gate passes
+        if tool == "triage_severity_and_report":
+            repo = self._resolve_repo(args)
+            if action == "score_finding":
+                try:
+                    scored = score_multi_substrate_finding(
+                        args.get("finding") or {},
+                        platform=str(args.get("platform") or "default"),
+                        engagement_mode=str(args.get("engagement_mode") or "formal"),
+                        substrate=str(args.get("substrate") or ""),
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                return {"ok": True, **scored}
+            if action == "severity_triage":
+                res = run_multi_substrate_severity_triage(
+                    output_dir,
+                    args.get("findings") or (),
+                    platform=str(args.get("platform") or "default"),
+                    engagement_mode=str(
+                        args.get("engagement_mode") or pc.engagement_mode(output_dir).get("name") or "formal"
+                    ),
+                )
+                return {"ok": True, **res}
+            if action == "prepare_severity_decisions":
+                try:
+                    res = prepare_multi_substrate_severity_decisions(
+                        output_dir,
+                        severity_prep=args.get("severity_prep"),
+                        severity_calibration=args.get("severity_calibration"),
+                        triaged_findings=args.get("triaged_findings"),
+                        platform=str(args.get("platform") or "default"),
+                    )
+                except SeverityOrderViolation as exc:
+                    return {"ok": False, "code": exc.code, "error": str(exc)}
+                return {"ok": True, **res}
+            if action == "apply_severity_decisions":
+                try:
+                    res = apply_multi_substrate_severity_decisions(
+                        output_dir,
+                        args.get("proposals") or {},
+                        triaged_findings=args.get("triaged_findings"),
+                    )
+                except (SeverityOrderViolation, ValueError) as exc:
+                    code = getattr(exc, "code", "INVALID_PROPOSAL")
+                    return {"ok": False, "code": code, "error": str(exc)}
+                return {"ok": True, **res}
+            if action == "merge_modulo_receipts":
+                try:
+                    res = merge_modulo_decision_receipts(
+                        output_dir,
+                        args.get("receipts") or (),
+                        trusted_public_key=args.get("trusted_public_key") or "",
+                        engagement=str(args.get("engagement") or repo.name or "engagement"),
+                    )
+                except ArtifactDriftError as exc:
+                    return {
+                        "ok": False,
+                        "statusCode": exc.status_code,
+                        "code": exc.code,
+                        "error": str(exc),
+                        "findingId": exc.finding_id,
+                    }
+                except (SeverityOrderViolation, ValueError) as exc:
+                    code = getattr(exc, "code", "RECEIPT_ERROR")
+                    return {"ok": False, "code": code, "error": str(exc)}
+                return {"ok": True, **res}
+            if action == "export_sarif":
+                try:
+                    sarif = build_sarif_210_bundle(
+                        args.get("findings") or (),
+                        feed_tlp_ceiling=str(args.get("feed_tlp_ceiling") or "TLP:RED"),
+                    )
+                except (TlpCeilingViolation, ValueError) as exc:
+                    return {"ok": False, "code": getattr(exc, "code", "TLP_ERROR"), "error": str(exc)}
+                return {"ok": True, "sarif": sarif}
+            if action == "export_stix":
+                try:
+                    stix = build_stix_21_bundle(
+                        args.get("findings") or (),
+                        engagement=str(args.get("engagement") or repo.name or "engagement"),
+                        feed_tlp_ceiling=str(args.get("feed_tlp_ceiling") or "TLP:RED"),
+                    )
+                except (TlpCeilingViolation, ValueError) as exc:
+                    return {"ok": False, "code": getattr(exc, "code", "TLP_ERROR"), "error": str(exc)}
+                return {"ok": True, "stix": stix}
+            if action == "export_disclosure":
+                try:
+                    disc = build_tlp_disclosure_capsule(
+                        args.get("findings") or (),
+                        feed_tlp_ceiling=str(args.get("feed_tlp_ceiling") or "TLP:AMBER+STRICT"),
+                        age_recipients=args.get("age_recipients") or (),
+                        engagement=str(args.get("engagement") or repo.name or "engagement"),
+                        repo=repo,
+                        output_dir=output_dir,
+                    )
+                except (TlpCeilingViolation, ValueError) as exc:
+                    return {"ok": False, "code": getattr(exc, "code", "TLP_ERROR"), "error": str(exc)}
+                return {"ok": True, "disclosure": disc}
+            if action in ("compile_report", "engagement_gates"):
+                try:
+                    compiled = compile_multi_substrate_report(
+                        output_dir,
+                        args.get("findings") or (),
+                        engagement=str(args.get("engagement") or repo.name or "engagement"),
+                        validated_findings=args.get("validated_findings") or (),
+                        intake=args.get("intake"),
+                        engagement_terms=args.get("engagement_terms"),
+                        signoff=args.get("signoff"),
+                        feed_tlp_ceiling=str(args.get("feed_tlp_ceiling") or "TLP:RED"),
+                        age_recipients=args.get("age_recipients") or (),
+                        repo=repo,
+                    )
+                except (TlpCeilingViolation, ValueError) as exc:
+                    return {"ok": False, "code": getattr(exc, "code", "REPORT_ERROR"), "error": str(exc)}
+                return {"ok": True, **compiled}
+
+        if tool == "verify_remediation_and_monitor":
+            repo = self._resolve_repo(args)
+            facts_dir = output_dir / "p1_fingerprinting" / "facts"
+            if action == "remediation_check":
+                bundle = FactBundle.load_parquet(facts_dir) if facts_dir.is_dir() else default_registry().extract_all_facts(repo)
+                res = run_multi_substrate_remediation_check(
+                    output_dir,
+                    finding=args.get("finding") or {},
+                    patch_diff=str(args.get("patch_diff") or ""),
+                    fact_bundle=bundle,
+                    repo=repo if repo.is_dir() else None,
+                    p6_pocs=args.get("p6_pocs") or (),
+                    laplace_transcripts=args.get("laplace_transcripts") or (),
+                    p5_invariants=args.get("p5_invariants") or (),
+                )
+                return {"ok": bool(res.get("passed")), **res}
+            if action == "remediation_review":
+                bundle = FactBundle.load_parquet(facts_dir) if facts_dir.is_dir() else default_registry().extract_all_facts(repo)
+                res = run_multi_substrate_remediation_review(
+                    output_dir,
+                    findings=args.get("findings") or (),
+                    patches=args.get("patches") or {},
+                    fact_bundle=bundle,
+                    repo=repo if repo.is_dir() else None,
+                    p6_pocs_by_finding=args.get("p6_pocs_by_finding"),
+                    laplace_by_finding=args.get("laplace_by_finding"),
+                    invariants_by_finding=args.get("invariants_by_finding"),
+                )
+                return {"ok": res["failedCount"] == 0, **res}
+            if action == "prepare_rootcause_verdicts":
+                res = prepare_multi_substrate_rootcause_verdicts(
+                    output_dir,
+                    remediation=args.get("remediation") or {},
+                    triaged_findings=args.get("triaged_findings") or {},
+                    repo=repo,
+                    skip_tools=True,
+                )
+                return {"ok": True, **res}
+            if action == "apply_rootcause_verdicts":
+                try:
+                    res = apply_multi_substrate_rootcause_verdicts(
+                        output_dir,
+                        args.get("proposals") or {},
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                return {"ok": True, **res}
+            if action == "autofix_patch":
+                raw_sources = args.get("sources") or ()
+                sources = [(str(item[0]), str(item[1])) for item in raw_sources if len(item) >= 2]
+                res = build_multi_substrate_autofix_patch(
+                    args.get("findings") or (),
+                    sources,
+                    output_dir=output_dir,
+                )
+                return {"ok": True, **res}
+            if action == "remediation_finalize":
+                res = finalize_multi_substrate_remediation(
+                    output_dir,
+                    args.get("review_result") or {},
+                )
+                return {"ok": True, **res}
+            if action == "monitor_compile":
+                try:
+                    res = compile_multi_substrate_monitors(
+                        args.get("specs") or (),
+                        output_dir=output_dir,
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                return {"ok": True, **res}
+            if action == "monitor_dryrun_replay":
+                res = monitor_dryrun_replay(
+                    args.get("monitors") or (),
+                    exploit_traces=args.get("exploit_traces") or (),
+                    benign_traces=args.get("benign_traces") or (),
+                    output_dir=output_dir,
+                )
+                return {"ok": bool(res.get("allPassed")), **res}
+            if action == "monitor_placement":
+                try:
+                    res = place_verified_monitors(
+                        args.get("monitors") or (),
+                        flows=args.get("flows") or (),
+                        dryrun_report=args.get("dryrun_report"),
+                        budget=int(args.get("budget") or 10),
+                        strict=bool(args.get("strict", True)),
+                        use_logos=bool(args.get("use_logos", False)),
+                        output_dir=output_dir,
+                    )
+                except UnverifiedMonitorError as exc:
+                    return {
+                        "ok": False,
+                        "code": exc.code,
+                        "error": str(exc),
+                        "rejectedMonitorIds": list(exc.rejected_ids),
+                    }
+                return {"ok": True, **res}
+            if action == "reaudit_delta":
+                bundle = FactBundle.load_parquet(facts_dir) if facts_dir.is_dir() else default_registry().extract_all_facts(repo)
+                res = run_cross_language_reaudit_delta(
+                    bundle,
+                    changed_files=args.get("changed_files") or (),
+                    changed_symbols=args.get("changed_symbols") or (),
+                    changes=args.get("changes") or (),
+                    in_scope=args.get("in_scope"),
+                    baseline_findings=args.get("baseline_findings") or (),
+                    current_findings=args.get("current_findings") or (),
+                    baseline_ref=str(args.get("baseline_ref") or ""),
+                    repo_label=str(repo),
+                    output_dir=output_dir,
+                )
+                return {"ok": True, **res}
+
+        # Fallback acknowledgement when action is omitted
         return {
             "ok": True,
             "namespace": tool,
@@ -1023,7 +1279,11 @@ def create_basanos_mcp_app(server: BasanosMcpServer) -> Starlette:
         if not isinstance(body, Mapping):
             return JSONResponse({"error": "body must be a JSON object"}, status_code=400)
         resp = server.call_tool(tool_name, body, headers=dict(request.headers))
-        status = 409 if resp.get("code") == PHASE_ORDER_VIOLATION else 200
+        status = (
+            409
+            if resp.get("code") == PHASE_ORDER_VIOLATION or resp.get("statusCode") == 409
+            else 200
+        )
         return JSONResponse(resp, status_code=status)
 
     return Starlette(

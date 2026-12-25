@@ -36,6 +36,11 @@ from audit_core.agent_tools.layout_lens import (
     parse_c_structs,
     parse_rust_structs,
 )
+from audit_core.agent_tools.monitor_dryrun import (
+    MONITOR_DRYRUN_SCHEMA,
+    monitor_dryrun_replay,
+    monitor_matches_trace,
+)
 from audit_core.agent_tools.spec_crosswalk import (
     ExtractedQuantity,
     crosswalk_for_spec_reconstruction,
@@ -58,6 +63,7 @@ __all__ = [
     "HOST_EGRESS_VIOLATION",
     "HandlerCoverageRow",
     "HandlerRecord",
+    "MONITOR_DRYRUN_SCHEMA",
     "MultiSubstrateCoverage",
     "SIGNATURE_UNK_DEADDROP",
     "SUPPORTED_FAULTS",
@@ -79,6 +85,8 @@ __all__ = [
     "guard_chain_inspect",
     "laplace_trace_inspect",
     "macro_and_layout_expand",
+    "monitor_dryrun_replay",
+    "monitor_matches_trace",
     "parse_c_structs",
     "parse_coverage_py_json",
     "parse_jacoco_xml",
