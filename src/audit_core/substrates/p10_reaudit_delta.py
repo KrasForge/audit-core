@@ -339,6 +339,8 @@ def run_cross_language_reaudit_delta(
     repo_label: str = ".",
     output_dir: Path | None = None,
     record_ledger: bool = True,
+    value_flow_weights: Mapping[str, float] | None = None,
+    include_csr_weights: bool = False,
 ) -> dict[str, Any]:
     """Run cross-language caller-inclusive ``reaudit_delta`` over ``basanos.facts-v1``.
 
@@ -408,6 +410,22 @@ def run_cross_language_reaudit_delta(
         "changeDecisions": decisions,
         "findingsDelta": findings_delta,
     }
+
+    if include_csr_weights or value_flow_weights is not None:
+        from audit_core.chora_v1_bridge import compute_p10_blast_radius_csr_weights
+
+        csr_weights = compute_p10_blast_radius_csr_weights(
+            fact_bundle,
+            changed_files=changed_files,
+            changed_symbols=changed_symbols,
+            value_flow_weights=value_flow_weights,
+        )
+        payload["csrBlastWeights"] = {
+            "csrSha256": csr_weights["csrSha256"],
+            "weightedBlastScore": csr_weights["weightedBlastScore"],
+            "blastRadiusWeights": csr_weights["blastRadiusWeights"],
+            "rankedEntrypoints": csr_weights["rankedEntrypoints"],
+        }
 
     if output_dir is not None:
         p10_dir = Path(output_dir) / "p10_monitoring"

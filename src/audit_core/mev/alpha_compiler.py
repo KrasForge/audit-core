@@ -455,3 +455,38 @@ def compile_alpha_spec(
     receipt = verify_alpha_spec_safety(spec)
     spec["logos_safety_receipt"] = receipt
     return spec
+
+
+def compile_and_gate_alpha_bundle_v1(
+    alpha_spec: Mapping[str, Any],
+    gas_shocks: Sequence[Mapping[str, Any]],
+    *,
+    strategy_metrics: Mapping[str, Any] | None = None,
+    metron_dataset_ref: str = "metron://d330/gas_shocks",
+    metron_digest: str | None = None,
+    master_seed: int = 20261225,
+    max_revert_grief_rate: float = 0.25,
+    output_path: Path | None = None,
+) -> dict[str, Any]:
+    """Run ``BASANOS-266`` Chora ``fixed_u256`` tail-risk ``SimGate`` before exporting ``alpha-bundle-v1``.
+
+    Raises :class:`audit_core.chora_v1_bridge.AlphaSimGateError` fail-closed if
+    the strategy fails the 99th-percentile gas/adverse-selection tail check.
+    """
+    from audit_core.chora_v1_bridge import (
+        evaluate_alpha_tail_simgate,
+        export_alpha_bundle_v1,
+    )
+
+    merged_strategy = dict(alpha_spec)
+    if strategy_metrics:
+        merged_strategy.update(strategy_metrics)
+    simgate = evaluate_alpha_tail_simgate(
+        merged_strategy,
+        gas_shocks,
+        metron_dataset_ref=metron_dataset_ref,
+        metron_digest=metron_digest,
+        master_seed=master_seed,
+        max_revert_grief_rate=max_revert_grief_rate,
+    )
+    return export_alpha_bundle_v1(alpha_spec, simgate, output_path=output_path)
