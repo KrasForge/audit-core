@@ -29,6 +29,7 @@ import dataclasses
 import json
 import os
 import threading
+import types
 import typing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -89,7 +90,7 @@ def _dataclass_arg(tp: Any) -> type | None:
         if args and isinstance(args[0], type) and dataclasses.is_dataclass(args[0]):
             return args[0]
         return None
-    if origin is typing.Union:  # Optional[Dataclass] / X | None
+    if origin in (typing.Union, types.UnionType):  # Optional[Dataclass] / X | None
         for a in args:
             if isinstance(a, type) and dataclasses.is_dataclass(a):
                 return a
@@ -289,17 +290,91 @@ def atomic_write_text(path: str | Path, text: str) -> None:
             pass
 
 
+def _type_errors_for_value(value: Any, tp: Any, path: str) -> list[str]:
+    """Return schema type-mismatch descriptions for *value* against *tp*."""
+    if tp is typing.Any or tp is object:
+        return []
+    origin = typing.get_origin(tp)
+    args = typing.get_args(tp)
+    if origin in (typing.Union, types.UnionType):
+        if value is None and type(None) in args:
+            return []
+        for member in args:
+            if member is not type(None) and not _type_errors_for_value(value, member, path):
+                return []
+        return [f"{path}: got {type(value).__name__}, expected {tp}"]
+    if value is None:
+        return [f"{path}: got NoneType, expected {tp}"]
+    if isinstance(tp, type) and dataclasses.is_dataclass(tp):
+        if not isinstance(value, dict):
+            return [f"{path}: expected object for {tp.__name__}, got {type(value).__name__}"]
+        return _type_errors(value, tp, path)
+    if origin is list or tp is list:
+        if not isinstance(value, list):
+            return [f"{path}: expected array, got {type(value).__name__}"]
+        if args:
+            errs: list[str] = []
+            for idx, item in enumerate(value):
+                errs.extend(_type_errors_for_value(item, args[0], f"{path}[{idx}]"))
+            return errs
+        return []
+    if origin is dict or tp is dict:
+        if not isinstance(value, dict):
+            return [f"{path}: expected object, got {type(value).__name__}"]
+        return []
+    if tp is bool:
+        if not isinstance(value, bool):
+            return [f"{path}: expected bool, got {type(value).__name__}"]
+        return []
+    if tp is int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return [f"{path}: expected int, got {type(value).__name__}"]
+        return []
+    if tp is float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return [f"{path}: expected number, got {type(value).__name__}"]
+        return []
+    if tp is str:
+        if not isinstance(value, str):
+            return [f"{path}: expected str, got {type(value).__name__}"]
+        return []
+    return []
+
+
+def _type_errors(data: Any, model: type, prefix: str = "") -> list[str]:
+    """Validate present field values in *data* against *model*'s declared types."""
+    if not isinstance(data, dict):
+        return [f"{prefix or model.__name__}: expected object, got {type(data).__name__}"]
+    hints = _hints(model)
+    errs: list[str] = []
+    for f in dataclasses.fields(model):
+        if f.name not in data:
+            continue
+        full = f"{prefix}.{f.name}" if prefix else f.name
+        errs.extend(_type_errors_for_value(data[f.name], hints.get(f.name, f.type), full))
+    return errs
+
+
 def loads_artifact(text: str, model: type[T], *, strict: bool = False) -> T:
     """Deserialise a JSON *string* into ``model`` (see :func:`load_artifact`)."""
     try:
         data = json.loads(text)
     except json.JSONDecodeError as e:
         raise ArtifactSchemaError(f"invalid JSON for {model.__name__}: {e}") from e
+    if not isinstance(data, dict):
+        raise ArtifactSchemaError(
+            f"expected a JSON object for {model.__name__}, got {type(data).__name__}"
+        )
     if strict:
         report = schema_report(data, model)
         if report.unknown_keys:
             raise ArtifactSchemaError(
                 f"{model.__name__} artefact has unknown keys: {report.unknown_keys}"
+            )
+        type_errs = _type_errors(data, model)
+        if type_errs:
+            raise ArtifactSchemaError(
+                f"{model.__name__} artefact has schema type errors: {type_errs}"
             )
     return from_dict(model, data)
 

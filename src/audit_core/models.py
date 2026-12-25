@@ -7953,6 +7953,7 @@ class ProvenInvariant:
 class UntestedInvariants(_Artefact):
     invariants: list[UntestedInvariant] = field(default_factory=list)
     provenProperties: list[ProvenInvariant] = field(default_factory=list)
+    nextInvariantSeq: int = 0
 
 
 # ── Phase 4C — lane-shard-merge.json (#3330) ─────────────────────────────
