@@ -43,6 +43,7 @@ SUPPORTED_FRAMEWORKS: dict[str, tuple[str, ...]] = {
     SubstrateId.EVM_PROTOCOL.value: ("foundry",),
     SubstrateId.INFRA_POLICY.value: ("rego-test", "logos-z3"),
     SubstrateId.SUPPLY_CHAIN.value: ("laplace-detonate",),
+    SubstrateId.HW_RTL.value: ("symbiyosys", "verilator", "laplace-cosim"),
 }
 
 _FRAMEWORK_EXTENSIONS: dict[str, str] = {
@@ -53,6 +54,9 @@ _FRAMEWORK_EXTENSIONS: dict[str, str] = {
     "junit": "java",
     "fast-check": "ts",
     "foundry": "t.sol",
+    "symbiyosys": "sby",
+    "verilator": "sv",
+    "laplace-cosim": "sv",
     "rego-test": "rego",
     "logos-z3": "py",
     "laplace-detonate": "json",

@@ -48,6 +48,7 @@ ESTIMATED_PROXY_COSTS: dict[str, int] = {
     "opa_rego": 2,
     "cilium_network": 2,
     "supply_chain_hook": 2,
+    "hw_sva_rtl": 2,
 }
 
 _EXACT_PLACEMENT_LIMIT = 22
@@ -304,6 +305,10 @@ def compile_multi_substrate_monitors(
             compiled.append(compile_otlp_span_monitor(raw))
         elif sub == "infra_policy":
             compiled.append(compile_infra_policy_monitor(raw))
+        elif sub == "hw_rtl":
+            from audit_core.substrates.p10_hw_monitors import compile_sva_to_rtl_monitor
+
+            compiled.append(compile_sva_to_rtl_monitor(raw))
         else:
             raise ValueError(f"unsupported monitor substrate: {sub!r}")
 

@@ -22,6 +22,7 @@ _CONTROL_RE = re.compile(
     r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]"
 )
 _CLOSING_TAG_RE = re.compile(r"</\s*untrusted_target_code\s*>", re.IGNORECASE)
+_CLOSING_RTL_TAG_RE = re.compile(r"</\s*untrusted_ip_rtl\s*>", re.IGNORECASE)
 
 
 def strip_control_chars(text: str) -> str:
@@ -39,3 +40,12 @@ def wrap_untrusted_code(text: str, *, source: str = "") -> str:
     digest = hashlib.sha256(sanitized.encode("utf-8")).hexdigest()
     src_attr = f' source="{strip_control_chars(source)}"' if source else ""
     return f'<untrusted_target_code sha256="{digest}"{src_attr}>\n{sanitized}\n</untrusted_target_code>'
+
+
+def wrap_untrusted_ip_rtl(text: str, *, source: str = "") -> str:
+    """Sanitize third-party IP RTL *text* and wrap in ``<untrusted_ip_rtl sha256="...">`` (ADR-0018)."""
+    sanitized = strip_control_chars(text)
+    sanitized = _CLOSING_RTL_TAG_RE.sub("[/untrusted_ip_rtl]", sanitized)
+    digest = hashlib.sha256(sanitized.encode("utf-8")).hexdigest()
+    src_attr = f' source="{strip_control_chars(source)}"' if source else ""
+    return f'<untrusted_ip_rtl sha256="{digest}"{src_attr}>\n{sanitized}\n</untrusted_ip_rtl>'

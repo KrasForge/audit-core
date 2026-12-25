@@ -123,6 +123,13 @@ SUBSTRATE_P4_LANES: dict[str, tuple[str, ...]] = {
         "cicd-provenance-buildhook-reviewer",
         "dependency-reachability-reviewer",
     ),
+    "hw_rtl": (
+        "privilege_mmio",
+        "crypto_constant_time",
+        "cdc_reset_glitch",
+        "bus_dma_isolation",
+        "debug_jtag_lifecycle",
+    ),
 }
 
 

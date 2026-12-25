@@ -13,11 +13,14 @@ from audit_core.substrates.scoping import is_excluded_path
 
 
 class InfraPolicyAdapter(SubstrateAdapter):
-    """Kubernetes / Talos / Cilium / Kyverno / OPA Rego / Terraform / GHA / Dockerfile substrate."""
+    """Kubernetes / Talos / Cilium / Kyverno / OPA Rego / Terraform / NixOS / systemd / Bubblewrap / nftables / RLS."""
 
     substrate_id: ClassVar[SubstrateId] = SubstrateId.INFRA_POLICY
-    display_name: ClassVar[str] = "Infrastructure & Policy (K8s / Cilium / Kyverno / OPA / TF)"
-    extensions: ClassVar[tuple[str, ...]] = (".yaml", ".yml", ".rego", ".tf", ".hcl")
+    display_name: ClassVar[str] = "Infrastructure & Policy (K8s / Cilium / NixOS / systemd / bwrap / nftables / RLS)"
+    extensions: ClassVar[tuple[str, ...]] = (
+        ".yaml", ".yml", ".rego", ".tf", ".hcl",
+        ".nix", ".service", ".slice", ".socket", ".nft", ".bwrap",
+    )
 
     def detect(
         self, repo: Path, scope: Mapping[str, Any] | None = None
@@ -53,6 +56,14 @@ class InfraPolicyAdapter(SubstrateAdapter):
             frameworks.append("github_actions")
         if any(f.endswith((".yaml", ".yml")) and ".github/workflows/" not in f for f in files):
             frameworks.append("kubernetes")
+        if any(f.endswith(".nix") for f in files):
+            frameworks.append("nixos")
+        if any(f.endswith((".service", ".slice", ".socket")) for f in files):
+            frameworks.append("systemd")
+        if any(f.endswith(".bwrap") or f.endswith(".bwrap.json") for f in files):
+            frameworks.append("bubblewrap")
+        if any(f.endswith(".nft") or Path(f).name == "nftables.conf" for f in files):
+            frameworks.append("nftables")
 
         detected = bool(files)
         return SubstrateDetection(

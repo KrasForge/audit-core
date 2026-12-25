@@ -126,6 +126,13 @@ SUBSTRATE_CONSEQUENCE_CHECKLISTS: dict[SubstrateId, tuple[str, ...]] = {
         "Are transitive vulnerable dependencies reachable from public entrypoints?",
         "Does lockfile provenance match signed attestations and reproducible build hashes?",
     ),
+    SubstrateId.HW_RTL: (
+        "Can unprivileged MMIO/CSR writes bypass privilege rings or lock-bits after secure boot?",
+        "Do secret/AES key registers flow combinationally or sequentially to JTAG/UART/debug/status buses?",
+        "Are multi-bit CDC crossings Gray-coded or async-FIFO synchronized, and are async resets glitch-free?",
+        "Can DMA initiators address protected OTP/key apertures or violate bus isolation boundaries?",
+        "Do rare magic-value comparison cones or debug lifecycle transitions expose unauthorized backdoors?",
+    ),
 }
 
 

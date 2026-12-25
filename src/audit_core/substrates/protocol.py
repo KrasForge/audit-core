@@ -26,13 +26,14 @@ TARGET_PROFILE_SCHEMA_V2 = "basanos.target-profile-v2"
 
 
 class SubstrateId(StrEnum):
-    """Canonical identifiers for the five ADR-0015 verification substrates."""
+    """Canonical identifiers for ADR-0015 + ADR-0018 verification substrates."""
 
     EVM_PROTOCOL = "evm_protocol"
     SYSTEMS_NATIVE = "systems_native"
     APP_SERVICE = "app_service"
     INFRA_POLICY = "infra_policy"
     SUPPLY_CHAIN = "supply_chain"
+    HW_RTL = "hw_rtl"
 
 
 ALL_SUBSTRATE_IDS: tuple[SubstrateId, ...] = tuple(SubstrateId)
@@ -183,6 +184,9 @@ class TargetProfileSignals:
     multi_principal_storage_count: int | None = None
     coupled_feedback_dynamics: bool | None = None
     oracle_or_curve_present: bool | None = None
+    has_clock_domain_crossings: bool | None = None
+    has_crypto_datapath: bool | None = None
+    pdk_nda_airgap: bool | None = None
     frameworks: list[str] = field(default_factory=list)
     compilers: list[str] = field(default_factory=list)
     languages: list[str] = field(default_factory=list)
@@ -208,6 +212,9 @@ class TargetProfileSignals:
             multi_principal_storage_count=_opt_int("multiPrincipalStorageCount"),
             coupled_feedback_dynamics=_opt_bool("coupledFeedbackDynamics"),
             oracle_or_curve_present=_opt_bool("oracleOrCurvePresent"),
+            has_clock_domain_crossings=_opt_bool("hasClockDomainCrossings"),
+            has_crypto_datapath=_opt_bool("hasCryptoDatapath"),
+            pdk_nda_airgap=_opt_bool("pdkNdaAirgap"),
             frameworks=[str(x) for x in (raw.get("frameworks") or []) if isinstance(x, str)],
             compilers=[str(x) for x in (raw.get("compilers") or []) if isinstance(x, str)],
             languages=[str(x) for x in (raw.get("languages") or []) if isinstance(x, str)],
@@ -225,6 +232,12 @@ class TargetProfileSignals:
             out["coupledFeedbackDynamics"] = self.coupled_feedback_dynamics
         if self.oracle_or_curve_present is not None:
             out["oracleOrCurvePresent"] = self.oracle_or_curve_present
+        if self.has_clock_domain_crossings is not None:
+            out["hasClockDomainCrossings"] = self.has_clock_domain_crossings
+        if self.has_crypto_datapath is not None:
+            out["hasCryptoDatapath"] = self.has_crypto_datapath
+        if self.pdk_nda_airgap is not None:
+            out["pdkNdaAirgap"] = self.pdk_nda_airgap
         if self.frameworks:
             out["frameworks"] = list(self.frameworks)
         if self.compilers:

@@ -101,6 +101,18 @@ _EXT_TO_LANGUAGE: dict[str, tuple[str, SubstrateId]] = {
     ".tf": ("terraform", SubstrateId.INFRA_POLICY),
     ".hcl": ("hcl", SubstrateId.INFRA_POLICY),
     ".rego": ("rego", SubstrateId.INFRA_POLICY),
+    ".nix": ("nix", SubstrateId.INFRA_POLICY),
+    ".service": ("systemd", SubstrateId.INFRA_POLICY),
+    ".slice": ("systemd", SubstrateId.INFRA_POLICY),
+    ".socket": ("systemd", SubstrateId.INFRA_POLICY),
+    ".nft": ("nftables", SubstrateId.INFRA_POLICY),
+    ".bwrap": ("bubblewrap", SubstrateId.INFRA_POLICY),
+    ".sv": ("systemverilog", SubstrateId.HW_RTL),
+    ".svh": ("systemverilog", SubstrateId.HW_RTL),
+    ".v": ("verilog", SubstrateId.HW_RTL),
+    ".vh": ("verilog", SubstrateId.HW_RTL),
+    ".il": ("rtlil", SubstrateId.HW_RTL),
+    ".rtlil": ("rtlil", SubstrateId.HW_RTL),
 }
 
 _LOCKFILE_NAMES: frozenset[str] = frozenset({

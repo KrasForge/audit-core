@@ -16,8 +16,19 @@ from audit_core.agent_tools.differential_oracle import (
     differential_oracle_probe,
     float_ulp_distance,
 )
-from audit_core.agent_tools.envelope import strip_control_chars, wrap_untrusted_code
+from audit_core.agent_tools.envelope import (
+    strip_control_chars,
+    wrap_untrusted_code,
+    wrap_untrusted_ip_rtl,
+)
 from audit_core.agent_tools.fork_delta import run_multi_language_fork_delta
+from audit_core.agent_tools.hw_rtl_lens import (
+    CDC_RESET_LENS_SCHEMA,
+    HW_SECURITY_RULES_PATH,
+    cdc_and_reset_graph_lens,
+    evaluate_hw_security_datalog,
+    load_hw_security_rules_raw,
+)
 from audit_core.agent_tools.laplace_bridge import (
     HOST_EGRESS_VIOLATION,
     SIGNATURE_UNK_DEADDROP,
@@ -57,10 +68,12 @@ from audit_core.agent_tools.witness_minimize import (
 )
 
 __all__ = [
+    "CDC_RESET_LENS_SCHEMA",
     "ExtractedQuantity",
     "FaultScheduleConfig",
     "FieldLayout",
     "HOST_EGRESS_VIOLATION",
+    "HW_SECURITY_RULES_PATH",
     "HandlerCoverageRow",
     "HandlerRecord",
     "MONITOR_DRYRUN_SCHEMA",
@@ -70,6 +83,7 @@ __all__ = [
     "SUPPORTED_WITNESS_KINDS",
     "StructLayout",
     "TargetOutcome",
+    "cdc_and_reset_graph_lens",
     "compare_struct_layouts",
     "coverage_blocker_diagnose",
     "cpg_slice",
@@ -78,12 +92,14 @@ __all__ = [
     "ddmin",
     "detonate_supply_chain_package",
     "differential_oracle_probe",
+    "evaluate_hw_security_datalog",
     "extract_quantities",
     "fault_schedule_probe",
     "float_ulp_distance",
     "grade_multi_substrate_coverage",
     "guard_chain_inspect",
     "laplace_trace_inspect",
+    "load_hw_security_rules_raw",
     "macro_and_layout_expand",
     "monitor_dryrun_replay",
     "monitor_matches_trace",
@@ -101,4 +117,5 @@ __all__ = [
     "synthesize_guard_witness",
     "witness_minimize",
     "wrap_untrusted_code",
+    "wrap_untrusted_ip_rtl",
 ]
