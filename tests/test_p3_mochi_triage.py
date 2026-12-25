@@ -426,7 +426,8 @@ class TestScanAllOwnsItsOwnRows:
         status = status_after_run("scan_all", tmp_path)
         ledger = {"runs": {"scan_all": {"status": status, "phase": "p3"}}}
         closure = pc._phase_closure(ledger, "p3")
-        assert closure.accounted > 60
+        assert closure.accounted == 1 + len(pc.SATISFIED_BY["scan_all"])
+        assert closure.accounted > 50
         assert "scan_all" not in closure.open_tools
 
     def test_ownership_is_derived_not_hardcoded(self):

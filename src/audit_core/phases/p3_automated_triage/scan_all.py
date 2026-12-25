@@ -51,14 +51,9 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("storage-copy-scan", "storage_copy_scan", "scan_findings"),
     ("slot-alias-scan", "slot_alias_scan", "scan_findings"),
     ("encoding-scan", "encoding_scan", "scan_findings"),
-    ("erc20-scan", "erc20_scan", "scan_findings"),
     ("balance-scan", "balance_scan", "scan_findings"),
-    ("gasparam-scan", "gasparam_scan", "scan_findings"),
-    ("unicode-scan", "unicode_scan", "scan_findings"),
     ("oracle-guard-scan", "oracle_guard_scan", "scan_findings"),
     ("account-compat-scan", "account_compat_scan", "scan_findings"),
-    ("identifier-scan", "identifier_scan", "scan_findings"),
-    ("context-hazard-scan", "context_hazard_scan", "scan_findings"),
     ("rounding-scan", "rounding_scan", "scan_findings"),
     ("token-scan", "token_signature_scan", "token_findings"),
     ("signature-scan", "token_signature_scan", "signature_findings"),
@@ -84,22 +79,28 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("precompile-crypto-scan", "precompile_crypto_scan", "scan_findings"),
     ("fiat-shamir-scan", "fiat_shamir_scan", "scan_findings"),
     ("circom-scan", "circom_scan", "scan_findings"),
-    ("selfdestruct-scan", "selfdestruct_scan", "scan_findings"),
     ("l2-scan", "l2_scan", "scan_findings"),
     ("accrual-scan", "accrual_scan", "scan_findings"),
     ("callback-auth-scan", "callback_auth_scan", "scan_findings"),
+    ("blob-scan", "blob_scan", "scan_findings"),
+)
+#: Passes taken out of the default sweep because ``audit-core attribution`` or
+#: static noise/redundancy analysis found zero yield or overlap with a higher-
+#: signal pass. (AUDIT-208) Still run by name, by the detector benchmark, and
+#: when a Phase 9 fix is re-checked. Nobody owes one: ``phase_status`` settles
+#: it as N/A with the reason given in :data:`DEMOTED`.
+_DEMOTED_PASSES: tuple[tuple[str, str, str], ...] = (
+    ("pragma-scan", "pragma_scan", "scan_findings"),
+    ("unicode-scan", "unicode_scan", "scan_findings"),
+    ("identifier-scan", "identifier_scan", "scan_findings"),
+    ("erc20-scan", "erc20_scan", "scan_findings"),
+    ("gasparam-scan", "gasparam_scan", "scan_findings"),
+    ("context-hazard-scan", "context_hazard_scan", "scan_findings"),
+    ("selfdestruct-scan", "selfdestruct_scan", "scan_findings"),
     ("array-length-scan", "array_length_scan", "scan_findings"),
     ("codeless-call-scan", "codeless_call_scan", "scan_findings"),
     ("stuck-value-scan", "stuck_value_scan", "scan_findings"),
-    ("blob-scan", "blob_scan", "scan_findings"),
     ("erc777-scan", "erc777_scan", "scan_findings"),
-)
-#: Passes taken out of the default sweep because ``audit-core attribution`` found
-#: no yield in them. (AUDIT-208) Still run by name, by the
-#: detector benchmark, and when a Phase 9 fix is re-checked. Nobody owes one:
-#: ``phase_status`` settles it as N/A with the reason given in :data:`DEMOTED`.
-_DEMOTED_PASSES: tuple[tuple[str, str, str], ...] = (
-    ("pragma-scan", "pragma_scan", "scan_findings"),
 )
 
 #: tool → the measurement that demoted it. Dated, because the way back in is a
@@ -108,6 +109,46 @@ DEMOTED: dict[str, str] = {
     "pragma-scan": (
         "2026-12: 1981 hits over 26 engagements, 2 rated findings nearby where "
         "chance predicts 20, and no rated finding about a pragma or compiler version"
+    ),
+    "unicode-scan": (
+        "2026-12: purely lexical Trojan-Source/zero-width check (unexercised by "
+        "realistic Solidity contracts, zero audit yield); kept opt-in by name"
+    ),
+    "identifier-scan": (
+        "2026-12: purely lexical parameter-shadowing (already warned by solc) and "
+        "homoglyph check with zero audit yield; kept opt-in by name"
+    ),
+    "erc20-scan": (
+        "2026-12: redundant with token-scan (ERC-20 return-value safety is already "
+        "covered by token_signature_scan); kept opt-in by name"
+    ),
+    "gasparam-scan": (
+        "2026-12: redundant with gas-scan (fixed-gas stipend coverage overlaps "
+        "gas-scan with noisy hardcoded-gas heuristics); kept opt-in by name"
+    ),
+    "context-hazard-scan": (
+        "2026-12: low-yield latent-context heuristics (proxy immutables overlap "
+        "proxy-scan; tx.gasprice branches rarely exploitable); kept opt-in by name"
+    ),
+    "selfdestruct-scan": (
+        "2026-12: EIP-6780 deprecated SELFDESTRUCT post-Dencun (zero yield on "
+        "modern Solidity targets); kept opt-in by name"
+    ),
+    "array-length-scan": (
+        "2026-12: redundant parallel-array length heuristic overlapping "
+        "validation-scan and nft-scan; kept opt-in by name"
+    ),
+    "codeless-call-scan": (
+        "2026-12: noisy extcodesize/code.length heuristic with zero yield in "
+        "default sweep; kept opt-in by name"
+    ),
+    "stuck-value-scan": (
+        "2026-12: redundant with ethvalue-scan (sink-with-no-drain already pinned "
+        "by ethvalue-scan and negative_space); kept opt-in by name"
+    ),
+    "erc777-scan": (
+        "2026-12: deprecated ERC-777 hook-reentrancy heuristic (generic reentrancy "
+        "pass already covers callback reentrancy); kept opt-in by name"
     ),
 }
 

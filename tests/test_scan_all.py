@@ -311,7 +311,11 @@ def test_a_demoted_pass_leaves_the_sweep_and_keeps_its_reason():
 
 def test_nobody_owes_a_demoted_pass(tmp_path):
     from audit_core import phase_closure as pc
+    from audit_core.phases.p3_automated_triage.scan_all import DEMOTED
 
     p3 = next(c for c in pc.closure(tmp_path) if c.phase == "p3")
-    assert "pragma_scan" not in p3.open_tools
-    assert "demoted" in p3.auto_na["pragma_scan"]
+    assert len(DEMOTED) >= 10
+    for tool in DEMOTED:
+        key = tool.replace("-", "_")
+        assert key not in p3.open_tools
+        assert "demoted" in p3.auto_na[key]

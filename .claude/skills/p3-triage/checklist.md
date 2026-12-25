@@ -13,15 +13,15 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `access_scan` — Phase 3.1.9: Access control (unprotected init, tx.origin auth, unguarded setters).
 - [ ] `accrual_scan` — Phase 3.1.53: Stale reward/interest accumulator ("sync before mutate").
 - [ ] `arithmetic_scan` — Phase 3.1.8: Arithmetic safety (unsafe downcast / truncation).
-- [ ] `array_length_scan` — Phase 3.1.55: Parallel-array length mismatch.
+- [ ] `array_length_scan` **demoted — not owed; run it only when the question comes up** — Phase 3.1.55: Parallel-array length mismatch.
 - [ ] `balance_scan` — Phase 3.1.28: Balance assumption / forced ether (self-balance accounting, strict balance equality).
 - [ ] `bridge_scan` — Phase 3.1.17: Cross-chain / bridge safety (untrusted remote, blocking receive).
 - [ ] `bytecode_evm_analysis` — Phase 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode) folded into static-analysis.json.
 - [ ] `callback_auth_scan` — Phase 3.1.54: Receiver-side flash-loan / DEX pool callback authentication.
 - [ ] `circomspect_analysis` — Phase 3.1.74 — circomspect over the target's ZK circuits, folded into static-analysis.json.
-- [ ] `codeless_call_scan` — Phase 3.1.57: Call to a codeless address ("phantom function").
+- [ ] `codeless_call_scan` **demoted — not owed; run it only when the question comes up** — Phase 3.1.57: Call to a codeless address ("phantom function").
 - [ ] `conservation_scan` **standalone — `scan_all` does not run this** — Phase 3.1.61.
-- [ ] `context_hazard_scan` — Phase 3.1.34: Latent context hazards (immutable in upgradeable, tx.gasprice-dependent logic).
+- [ ] `context_hazard_scan` **demoted — not owed; run it only when the question comes up** — Phase 3.1.34: Latent context hazards (immutable in upgradeable, tx.gasprice-dependent logic).
 - [ ] `correlate` — Phase 3 — Correlate static-analysis findings against the threat model, declaratively.
 - [ ] `coverage_analysis` — Phase 3.3 — Coverage analysis: line/branch/function coverage gaps.
 - [ ] `cross_referencing` — Phase 3.2.2 — Cross-reference triaged findings against the threat model → enriched triage.json.
@@ -34,9 +34,9 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `ethvalue_scan` — Phase 3.1.23: ETH value accounting (msg.value in loop, locked ether).
 - [ ] `fp_classification` — Phase 3.2.3 — False-positive classification → enriched triage.json.
 - [ ] `gas_scan` — Phase 3.1.18: Gas / griefing depth (fixed-gas stipend sends, unbounded returndata).
-- [ ] `gasparam_scan` — Phase 3.1.29: Gas parameter / gas dependence (hardcoded call gas, gasleft branch).
+- [ ] `gasparam_scan` **demoted — not owed; run it only when the question comes up** — Phase 3.1.29: Gas parameter / gas dependence (hardcoded call gas, gasleft branch).
 - [ ] `governance_scan` — Phase 3.1.16: Governance / flash-loan (live-balance voting, double execution).
-- [ ] `identifier_scan` — Phase 3.1.33: Identifier / name safety (state-variable shadowing, confusable homoglyphs).
+- [ ] `identifier_scan` **demoted — not owed; run it only when the question comes up** — Phase 3.1.33: Identifier / name safety (state-variable shadowing, confusable homoglyphs).
 - [ ] `interval_scan` **standalone — `scan_all` does not run this** — Phase 3.1.60: interval-domain abstract interpretation over arithmetic sites: reports the proven-violable silent (pre-0.8 / unchecked) wraparound sites.
 - [ ] `known_exploit_matching` — Phase 3.2 extension — Match pipeline artifacts against known historical DeFi exploits.
 - [ ] `l2_scan` — Phase 3.1.52: L2 / rollup execution semantics that generic bridge/oracle passes miss.
@@ -54,7 +54,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `reentrancy` — Phase 3.1.4 — Read-only and cross-function reentrancy.
 - [ ] `rounding_scan` — Phase 3.1.3: Rounding / precision-direction findings.
 - [ ] `scan_all` — Phase 3.1.26: Run every source-level detector pass and merge into static-analysis.json.
-- [ ] `selfdestruct_scan` — Phase 3.1.51: EIP-6780 SELFDESTRUCT semantics.
+- [ ] `selfdestruct_scan` **demoted — not owed; run it only when the question comes up** — Phase 3.1.51: EIP-6780 SELFDESTRUCT semantics.
 - [ ] `slippage_scan` — Phase 3.1.12a: spoofable slippage bound (non-zero minimum-out computed in-tx from a manipulable spot/preview read such as getAmountsOut / slot0 / previewRedeem / convertToAssets, instead of a caller parameter or oracle/TWAP).
 - [ ] `slot_alias_scan` — Phase 3.1.60: symbolic storage-slot aliasing.
 - [ ] `smtcheck` — Phase 3.1.6: Run solc's built-in SMTChecker (CHC/BMC) over the sources.
@@ -63,11 +63,11 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `standard_static_analyzers` — Phase 3.1 — Static analysis: standard analyzers + custom patterns + bytecode + visualization.
 - [ ] `storage_copy_scan` — Phase 3.1.73 - Storage copy: a struct copied into memory, mutated, and never written back, so the state change the author wrote is discarded.
 - [ ] `storage_scan` — Phase 3.1.24: Storage / memory safety (delete-mapping no-op, uninitialized pointer).
-- [ ] `stuck_value_scan` — Phase 3.1.58.
+- [ ] `stuck_value_scan` **demoted — not owed; run it only when the question comes up** — Phase 3.1.58.
 - [ ] `taint_scan` **standalone — `scan_all` does not run this** — Phase 3 — Inter-procedural taint (source→sink) over data dependencies.
 - [ ] `triage_output` — Phase 3.2.4 — Final triage output: the risk-ordered manual-review queue.
 - [ ] `triage_workflow` — Phase 3.2 — Full triage pipeline: workflow → cross-ref → FP classification → output.
-- [ ] `unicode_scan` — Phase 3.1.30: Unicode source safety (Trojan Source bidi controls, invisible characters).
+- [ ] `unicode_scan` **demoted — not owed; run it only when the question comes up** — Phase 3.1.30: Unicode source safety (Trojan Source bidi controls, invisible characters).
 - [ ] `validation_scan` — Phase 3.1.19: Input validation (missing zero-address checks, unbounded approvals).
 - [ ] `viz_arch_extraction` — Phase 3.1.4 — Visualization & architecture extraction → visualizations.json.
 - [ ] `vrf_scan` — Phase 3.1.14a: Chainlink VRF integration misuse (unauthenticated fulfillRandomWords callback not gated to the coordinator / not inheriting VRFConsumerBaseV2; requestId not bound to a tracked request).
