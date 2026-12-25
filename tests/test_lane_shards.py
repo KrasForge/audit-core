@@ -618,3 +618,40 @@ class TestTheFold:
         assert "merge-lane-shards" in messages
         merge_lane_shards(p4)
         assert "merge-lane-shards" not in str(validate_audit_output(tmp_path)["issues"])
+
+    def test_p4_manual_review_has_zero_artifact_lock_usage(self):
+        """AUDIT-207: no p4_manual_review module imports or calls per-host artifact_lock."""
+        import ast
+
+        p4_dir = Path(__file__).resolve().parents[1] / "src" / "audit_core" / "phases" / "p4_manual_review"
+        offenders: list[str] = []
+        for py in sorted(p4_dir.glob("*.py")):
+            tree = ast.parse(py.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "audit_core.filelock":
+                    if any(alias.name == "artifact_lock" for alias in node.names):
+                        offenders.append(f"{py.name}: imports artifact_lock")
+                elif isinstance(node, ast.Name) and node.id == "artifact_lock":
+                    offenders.append(f"{py.name}: references artifact_lock")
+                elif isinstance(node, ast.Attribute) and node.attr == "artifact_lock":
+                    offenders.append(f"{py.name}: references .artifact_lock")
+        assert offenders == [], f"residual artifact_lock in p4_manual_review: {offenders}"
+
+    def test_finding_proposals_and_recorders_work_without_flock(self, tmp_path):
+        """AUDIT-207: apply_finding_proposals and recorders coordinate via cross-host claim."""
+        from audit_core.phases.p4_manual_review.finding_proposals import apply_finding_proposals
+
+        with patch("audit_core.filelock.artifact_lock", side_effect=AssertionError("must not use artifact_lock")):
+            add_finding(tmp_path, title="confirmed", file="A.sol", line=1, severity="high")
+            res = apply_finding_proposals(
+                [
+                    {"title": "proposed-1", "file": "B.sol", "line": 10, "severity": "medium", "description": "desc"},
+                    {"kind": "suspicious-site", "file": "C.sol", "function": "foo", "reason": "check"},
+                ],
+                output_dir=tmp_path,
+            )
+            assert res["addedCount"] == 2
+        findings = json.loads((tmp_path / "findings.json").read_text())["findings"]
+        assert {f["title"] for f in findings} == {"confirmed", "proposed-1"}
+        sites = json.loads((tmp_path / "suspicious-sites.json").read_text())["sites"]
+        assert len(sites) == 1

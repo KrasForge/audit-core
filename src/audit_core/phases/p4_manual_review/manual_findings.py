@@ -43,12 +43,9 @@ copied in two places is the same drift this file's history is made of.
 
 from __future__ import annotations
 
-import functools
 import json
-from collections.abc import Callable
 from dataclasses import asdict, fields
 from pathlib import Path
-from typing import Concatenate, ParamSpec, TypeVar
 
 from audit_core import lineage
 from audit_core.artifact_io import atomic_write_text, write_text
@@ -57,7 +54,6 @@ from audit_core.exploit_chaining import (
     SEVERITY_ALIASES,
     canonical_severity,
 )
-from audit_core.filelock import artifact_lock
 from audit_core.models import (
     Finding,
     ManualFindings,
@@ -70,9 +66,6 @@ from audit_core.models import (
 )
 
 PHASE = "4C"
-
-P = ParamSpec("P")
-T = TypeVar("T")
 
 
 # ── helpers ─────────────────────────────────────────────────────────────
@@ -263,33 +256,6 @@ def _rows_to_models(rows: list, model: type) -> list:
     ]
 
 
-def _under_artifact_lock(
-    filename: str,
-) -> Callable[[Callable[Concatenate[Path, P], T]], Callable[Concatenate[Path, P], T]]:
-    """Run a recorder's whole load → merge → save under an exclusive file lock.
-
-    Applied as a decorator so the critical section is declared next to the
-    function it protects and the bodies below stay a straight-line read-modify-
-    write.  The lock name is derived from the recorder's ``output_dir`` argument
-    and the artifact it owns.
-
-    Lock ordering: :func:`promote_to_exploit_candidate` holds
-    ``exploit-candidates.json`` and then takes ``findings.json`` for its
-    back-annotation.  Nothing takes those two in the opposite order, so the pair
-    cannot deadlock. (#3300)
-    """
-
-    def deco(fn: Callable[Concatenate[Path, P], T]) -> Callable[Concatenate[Path, P], T]:
-        @functools.wraps(fn)
-        def wrapper(output_dir: Path, *args: P.args, **kwargs: P.kwargs) -> T:
-            with artifact_lock(Path(output_dir) / filename):
-                return fn(output_dir, *args, **kwargs)
-
-        return wrapper
-
-    return deco
-
-
 def shard_route(output_dir: Path, lane_shard: str) -> str:
     """The lane whose shard is left for the merge, or ``""`` to fold it now.
 
@@ -457,8 +423,7 @@ def add_finding(
     )
 
 
-@_under_artifact_lock("findings.json")
-def _add_finding_locked(
+def _add_finding_direct(
     output_dir: Path,
     *,
     lane: str | None = None,
@@ -562,38 +527,42 @@ def _add_finding_locked(
     )
 
 
-@_under_artifact_lock("findings.json")
 def record_pack_findings(output_dir: Path, pack: str, rows: list[dict]) -> int:
     """Record bridged pack hits as open p4 findings, in one write.
 
     Keyed on the pack finding id, so a re-run updates in place, and a review
     decision already on the record (``status``, ``severity``) is kept: the bridge
     knows what a detector said, not what the reviewer concluded. (AUDIT-201)
+    Coordinated via the cross-host p4 write claim rather than per-host
+    ``artifact_lock``. (AUDIT-207)
     """
+    from audit_core.phases.p4_manual_review.finding_shards import p4_write_claim
+
     path = output_dir / "findings.json"
-    raw = _load(path)
-    existing = _load_rows(raw, "findings", path)
-    for row in rows:
-        fid = str(row["id"])
-        idx = _match_index(existing, ("id",), (fid,))
-        fields = {
-            "title": row.get("title", ""), "file": row.get("file", ""),
-            "line": _int_or_zero(row.get("line")),
-            "description": row.get("message", ""),
-            "lane": f"pack:{pack}", "pack": pack, "detector": row.get("detector", ""),
-        }
-        if idx is None:
-            known = {k: v for k, v in fields.items() if k in Finding.__dataclass_fields__}
+    with p4_write_claim(output_dir):
+        raw = _load(path)
+        existing = _load_rows(raw, "findings", path)
+        for row in rows:
+            fid = str(row["id"])
+            idx = _match_index(existing, ("id",), (fid,))
             fields = {
-                **_overlay(Finding, known, fid=fid, is_new=True), **fields,
-                "status": "open", "needsPoc": True,
-                "severity": _validated_severity(str(row.get("severity") or "")) or "",
+                "title": row.get("title", ""), "file": row.get("file", ""),
+                "line": _int_or_zero(row.get("line")),
+                "description": row.get("message", ""),
+                "lane": f"pack:{pack}", "pack": pack, "detector": row.get("detector", ""),
             }
-        existing = _upsert_raw(existing, fields, idx)
-        if idx is None:
-            lineage.append_event(
-                existing[-1], "p4_manual_review", "detected", to_state="open")
-    _save(path, {**raw, "findings": existing, "notes": raw.get("notes", "")})
+            if idx is None:
+                known = {k: v for k, v in fields.items() if k in Finding.__dataclass_fields__}
+                fields = {
+                    **_overlay(Finding, known, fid=fid, is_new=True), **fields,
+                    "status": "open", "needsPoc": True,
+                    "severity": _validated_severity(str(row.get("severity") or "")) or "",
+                }
+            existing = _upsert_raw(existing, fields, idx)
+            if idx is None:
+                lineage.append_event(
+                    existing[-1], "p4_manual_review", "detected", to_state="open")
+        _save(path, {**raw, "findings": existing, "notes": raw.get("notes", "")})
     return len(rows)
 
 
@@ -627,8 +596,7 @@ def add_suspicious_site(
         _shard_rows(Path(output_dir), lane, KIND_SITE), SuspiciousSite))
 
 
-@_under_artifact_lock("suspicious-sites.json")
-def _add_suspicious_site_locked(
+def _add_suspicious_site_direct(
     output_dir: Path,
     *,
     file: str | None = None,
@@ -686,23 +654,21 @@ def _record_promotion_on_finding(output_dir: Path, finding_id: str) -> None:
     if not finding_id:
         return
     path = output_dir / "findings.json"
-    # Its own read-modify-write, so its own lock — a concurrent lane's
-    # ``add_finding`` must not be clobbered by this back-annotation. (#3300)
-    with artifact_lock(path):
-        try:
-            raw = _load(path)
-            existing = _load_rows(raw, "findings", path)
-        except (OSError, ValueError):
-            return
-        idx = _match_index(existing, ("id",), (finding_id,))
-        if idx is None:
-            return
-        rows = list(existing)
-        rows[idx] = lineage.append_event(
-            dict(rows[idx]), "p4_manual_review", "promoted",
-            to_state="exploit-candidate",
-        )
-        _save(path, {**raw, "findings": rows, "notes": raw.get("notes", "")})
+    # Runs inside the caller's cross-host p4 write claim — no per-host flock.
+    try:
+        raw = _load(path)
+        existing = _load_rows(raw, "findings", path)
+    except (OSError, ValueError):
+        return
+    idx = _match_index(existing, ("id",), (finding_id,))
+    if idx is None:
+        return
+    rows = list(existing)
+    rows[idx] = lineage.append_event(
+        dict(rows[idx]), "p4_manual_review", "promoted",
+        to_state="exploit-candidate",
+    )
+    _save(path, {**raw, "findings": rows, "notes": raw.get("notes", "")})
 
 
 def promote_to_exploit_candidate(
@@ -734,8 +700,7 @@ def promote_to_exploit_candidate(
         _shard_rows(Path(output_dir), lane, KIND_CANDIDATE), ReviewExploitCandidate))
 
 
-@_under_artifact_lock("exploit-candidates.json")
-def _promote_to_exploit_candidate_locked(
+def _promote_to_exploit_candidate_direct(
     output_dir: Path,
     *,
     findingId: str = "",
@@ -826,8 +791,7 @@ def add_untested_invariant(
         _shard_rows(Path(output_dir), lane, KIND_INVARIANT), UntestedInvariant))
 
 
-@_under_artifact_lock("untested-invariants.json")
-def _add_untested_invariant_locked(
+def _add_untested_invariant_direct(
     output_dir: Path,
     *,
     description: str | None = None,

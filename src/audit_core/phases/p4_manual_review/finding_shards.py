@@ -50,6 +50,7 @@ import json
 import os
 import re
 import socket
+import threading
 import time
 import uuid
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -58,7 +59,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
-from audit_core.filelock import artifact_lock
 from audit_core.models import LaneShardMerge, LaneShardSummary
 
 PHASE = "4C"
@@ -261,6 +261,23 @@ def _write_shard(path: Path, shard: LaneShard) -> None:
     atomic_write_text(path, json.dumps(shard_to_dict(shard), indent=2) + "\n")
 
 
+#: Process-local per-path locks serialising threads *within this process*
+#: appending to or cleaning up the same shard file. Cross-process and cross-host
+#: writers never share a shard path, so no OS/flock lock is taken. (AUDIT-207)
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _path_lock(path: Path) -> threading.Lock:
+    resolved = path.resolve()
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[resolved] = lock
+        return lock
+
+
 def record_to_shard(
     output_dir: Path,
     shard_lane: str,
@@ -277,14 +294,14 @@ def record_to_shard(
     lane it belongs to would fail on its first call.
 
     No cross-writer coordination happens or is needed: this path belongs to this
-    ``(shard_lane, writer)`` pair alone.  The ``artifact_lock`` taken here is
-    only for threads *inside* this process appending to the same shard, which
-    one host can always serialise.
+    ``(shard_lane, writer)`` pair alone.  A lightweight in-process thread lock
+    protects concurrent threads inside this process appending to the same shard;
+    no OS/flock ``artifact_lock`` is taken. (AUDIT-207)
     """
     if kind not in KINDS:
         raise ValueError(f"unknown shard record kind {kind!r}; expected one of {KINDS}")
     path = shard_path(Path(output_dir), shard_lane, writer)
-    with artifact_lock(path):
+    with _path_lock(path):
         shard = read_shard(path) or LaneShard(
             lane=shard_lane, writer=writer or writer_id(), path=str(path))
         record = ShardRecord(
@@ -315,19 +332,16 @@ def read_shards(output_dir: Path) -> tuple[list[LaneShard], list[str]]:
     return shards, unreadable
 
 
-#: ``kind -> the *locked* recorder to replay it through``.
+#: ``kind -> the direct single-writer recorder to replay it through``.
 #:
-#: The private ``_*_locked`` entry points, never the public wrappers: those
-#: consult :func:`~audit_core.phases.p4_manual_review.manual_findings.shard_route`
-#: and would route the record straight back into a shard on a store that cannot
-#: serialise writers, so the merge would fold nothing forever.  The merge is the
-#: single writer by construction, which is what makes taking the ordinary
-#: artifact lock here correct.
+#: These private ``_*_direct`` entry points write directly to the shared
+#: artefacts under the cross-host fold claim, never routing back into a shard
+#: and taking no per-host ``artifact_lock``. (AUDIT-207)
 _RECORDERS: dict[str, str] = {
-    KIND_FINDING: "_add_finding_locked",
-    KIND_SITE: "_add_suspicious_site_locked",
-    KIND_CANDIDATE: "_promote_to_exploit_candidate_locked",
-    KIND_INVARIANT: "_add_untested_invariant_locked",
+    KIND_FINDING: "_add_finding_direct",
+    KIND_SITE: "_add_suspicious_site_direct",
+    KIND_CANDIDATE: "_promote_to_exploit_candidate_direct",
+    KIND_INVARIANT: "_add_untested_invariant_direct",
 }
 
 
@@ -491,16 +505,64 @@ class _Claim:
             pass
 
 
+_HELD_CLAIMS = threading.local()
+
+
+def _held_set() -> set[Path]:
+    held: set[Path] | None = getattr(_HELD_CLAIMS, "paths", None)
+    if held is None:
+        held = set()
+        _HELD_CLAIMS.paths = held
+    return held
+
+
 @contextmanager
 def _claimed(output_dir: Path) -> Iterator[_Claim | None]:
     """The claim, or ``None`` when another writer is folding right now."""
+    resolved = Path(output_dir).resolve()
+    held_set = _held_set()
     claim = _Claim(output_dir)
+    if resolved in held_set:
+        yield claim
+        return
     held = claim.take()
+    if held:
+        held_set.add(resolved)
     try:
         yield claim if held else None
     finally:
         if held:
+            held_set.discard(resolved)
             claim.release()
+
+
+@contextmanager
+def p4_write_claim(output_dir: Path) -> Iterator[_Claim]:
+    """Acquire the cross-host exclusive write claim for *output_dir* (AUDIT-207).
+
+    Uses atomic ``O_CREAT | O_EXCL`` claim files with stale-claim eviction
+    instead of per-host ``flock`` (``artifact_lock``), so shared p4 artefact
+    mutations are serialised across both local processes and separate containers.
+    Re-entrant within the same thread.
+    """
+    out = Path(output_dir)
+    resolved = out.resolve()
+    held_set = _held_set()
+    if resolved in held_set:
+        yield _Claim(out)
+        return
+    deadline = time.monotonic() + 2 * _CLAIM_STALE_S
+    while True:
+        with _claimed(out) as claim:
+            if claim is not None:
+                yield claim
+                return
+        if time.monotonic() > deadline:
+            raise TimeoutError(
+                f"timed out waiting for p4 write claim in {out}; another writer "
+                f"held the claim throughout"
+            )
+        time.sleep(_CLAIM_POLL_S)
 
 
 @dataclass(slots=True)
@@ -565,21 +627,25 @@ def _drop_folded(output_dir: Path, shards: Iterable[LaneShard]) -> None:
     """Delete the shards whose every record is folded."""
     index = load_index(output_dir)
     for shard in shards:
-        with artifact_lock(Path(shard.path)):
-            now = read_shard(Path(shard.path))
+        path = Path(shard.path)
+        with _path_lock(path):
+            now = read_shard(path)
             if now and all(_key(now, r) in index for r in now.records):
-                Path(shard.path).unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
 
 
 def record(output_dir: Path, lane: str, kind: str, fields: Mapping[str, object]) -> str:
     """Record on the shared artefacts, and return the allocated id.
 
-    Shard first, then fold. When another writer holds the claim it is folding
-    this record too, or is about to look again, so this waits for the answer and
-    not for a turn. Raises ``ValueError`` when the recorder refused the record.
+    Writes an immutable unique single-record shard file first (zero lock
+    contention across threads, processes, or containers), then folds under the
+    cross-host claim. When another writer holds the claim it is folding this
+    record too, or is about to look again, so this waits for the answer and not
+    for a turn. Raises ``ValueError`` when the recorder refused the record.
     """
     out = Path(output_dir)
-    shard = record_to_shard(out, lane or "unfiled", kind, fields)
+    unique_writer = f"{writer_id()}-{uuid.uuid4().hex[:8]}"
+    shard = record_to_shard(out, lane or "unfiled", kind, fields, writer=unique_writer)
     key = _key(shard, shard.records[-1])
     deadline = time.monotonic() + 2 * _CLAIM_STALE_S
     while True:

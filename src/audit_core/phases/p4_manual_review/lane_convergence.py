@@ -49,7 +49,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
-from audit_core.filelock import artifact_lock
+from audit_core.phases.p4_manual_review.finding_shards import p4_write_claim
 from audit_core.runner import log
 
 PHASE = "4D"
@@ -1018,7 +1018,7 @@ def _annotate_findings(findings_path: Path, result: dict) -> None:
                 # producer does not stand behind is not published as one.
                 **({"convergence": 0} if c.get("degenerate") else {}),
             }
-    with artifact_lock(findings_path):
+    with p4_write_claim(findings_path.parent):
         try:
             raw = json.loads(findings_path.read_text(errors="replace"))
         except (OSError, ValueError):
