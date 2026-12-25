@@ -26,6 +26,7 @@ from audit_core.models import effective_severity
 from audit_core.validation_gate import admission_error
 
 SCHEMA = "audit-core.inbox-card/v1"
+FINDING_DIGEST_SCHEMA = "audit-core.finding-digest/v1"
 KIND = "security_finding_triage"
 ARTIFACT = "reviewer-cards.json"
 TRIAGED = "p7_severity_triage/triaged-findings.json"
@@ -127,6 +128,44 @@ def make_cards(findings: Iterable[dict], proofs: Iterable[dict], *, engagement: 
              for f in findings if f.get("id")]
     return sorted((c for c in cards if c["severity"] in _RANK),
                   key=lambda c: (_RANK[c["severity"]], c["verified"], c["findingId"]))
+
+
+def finding_digest(
+    output_dir: Path,
+    finding_id: str,
+    *,
+    engagement: str | None = None,
+) -> dict[str, str] | None:
+    """Canonical upstream digest for one finding (BASANOS-102 / Modulo ArtifactDrift).
+
+    Matches by raw ``finding["id"]``, or by card ``id`` when *engagement* is
+    known. Returns ``None`` if ``triaged-findings.json`` or the finding does
+    not exist.
+    """
+    triaged_path, validated_path = output_dir / TRIAGED, output_dir / VALIDATED
+    if not triaged_path.is_file():
+        return None
+    findings = read_findings(triaged_path)
+    proofs = read_findings(validated_path) if validated_path.is_file() else []
+    by_id = {str(p.get("id")): p for p in proofs if p.get("id")}
+    for finding in findings:
+        ident = str(finding.get("id") or "")
+        if not ident:
+            continue
+        proof = by_id.get(ident)
+        if ident == finding_id:
+            return {
+                "findingId": ident,
+                "artifactSha256": digest(finding, proof),
+                "schema": FINDING_DIGEST_SCHEMA,
+            }
+        if engagement is not None and make_card(finding, proof, engagement=engagement)["id"] == finding_id:
+            return {
+                "findingId": ident,
+                "artifactSha256": digest(finding, proof),
+                "schema": FINDING_DIGEST_SCHEMA,
+            }
+    return None
 
 
 def run_reviewer_cards(output_dir: Path, *, engagement: str) -> dict:

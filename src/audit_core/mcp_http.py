@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import binascii
 import contextlib
 import hashlib
 import hmac
@@ -37,7 +39,7 @@ import stat
 import tarfile
 import tempfile
 import threading
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -49,17 +51,28 @@ from starlette.routing import Mount, Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from audit_core.mcp_phases import CLIENT_KEY
+from audit_core.reproduction_receipt import (
+    RECEIPT_SCHEMA,
+    KeyRingStore,
+    TrustedKeyRing,
+    verify_receipt,
+)
+from audit_core.reviewer_cards import finding_digest
 
 logger = logging.getLogger("audit_core.http")
 
 PORT = 8350
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
+_FINDING_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 MAX_UPLOAD = 256 * 1024 * 1024
+MAX_VALIDATE_BODY = 32 * 1024 * 1024
 MAX_UNPACKED = 2 * 1024 * 1024 * 1024
 MAX_MEMBERS = 200_000
 BUNDLE, TAR = "application/x-git-bundle", "application/x-tar"
 FOLLOW_SECONDS = 30.0
+PRAXIS_REQUEST_SCHEMA = "praxis.validation-request"
+PRAXIS_RESULT_SCHEMA = "praxis.validation-result"
 
 #: Raises :class:`Refused` for a call's arguments.
 Check = Callable[[dict[str, Any]], None]
@@ -293,6 +306,335 @@ def _delete_target(workspace: Workspace) -> Any:
     return delete
 
 
+# ── upstream finding digests & receipt validation (BASANOS-102) ──────────────
+
+
+def _candidate_output_dirs(
+    workspace: Workspace, engagement: str | None = None
+) -> list[tuple[Path, str | None]]:
+    """Confined output directories inside *workspace* that may hold Phase 7 findings."""
+    raw: list[tuple[Path, str | None]] = []
+    if engagement is not None:
+        raw.extend([
+            (workspace.root / "targets" / f"{engagement}-audit-output", engagement),
+            (workspace.root / "targets" / engagement / "audit-output", engagement),
+            (workspace.root / "engagements" / engagement, engagement),
+            (workspace.root / f"{engagement}-audit-output", engagement),
+            (workspace.root / engagement, engagement),
+            (workspace.root, engagement),
+        ])
+    else:
+        raw.append((workspace.root, workspace.root.name))
+        raw.append((workspace.root / "audit-output", workspace.root.name))
+        targets = workspace.root / "targets"
+        if targets.is_dir() and not targets.is_symlink():
+            for child in sorted(targets.iterdir()):
+                if child.is_symlink() or not child.is_dir():
+                    continue
+                if child.name.endswith("-audit-output"):
+                    raw.append((child, child.name.removesuffix("-audit-output")))
+                else:
+                    raw.append((child / "audit-output", child.name))
+        engagements = workspace.root / "engagements"
+        if engagements.is_dir() and not engagements.is_symlink():
+            for child in sorted(engagements.iterdir()):
+                if not child.is_symlink() and child.is_dir():
+                    raw.append((child, child.name))
+
+    seen: set[Path] = set()
+    confined: list[tuple[Path, str | None]] = []
+    for candidate, eng in raw:
+        try:
+            if candidate.is_symlink() or not candidate.is_dir():
+                continue
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            continue
+        if not workspace._inside(resolved) or resolved in seen:
+            continue
+        seen.add(resolved)
+        confined.append((resolved, eng))
+    return confined
+
+
+def _lookup_finding_digest(
+    workspace: Workspace,
+    finding_id: str,
+    *,
+    engagement: str | None = None,
+) -> tuple[int, dict[str, str]]:
+    """Resolve canonical upstream digest for *finding_id* inside *workspace*."""
+    if not _FINDING_ID.match(finding_id):
+        return 404, {"error": "finding not found"}
+    matches: list[dict[str, str]] = []
+    corrupt_error: str | None = None
+    for out_dir, eng in _candidate_output_dirs(workspace, engagement):
+        try:
+            found = finding_digest(out_dir, finding_id, engagement=eng)
+        except (OSError, ValueError) as exc:
+            corrupt_error = str(exc)
+            continue
+        if found is not None:
+            matches.append(found)
+    if not matches:
+        if corrupt_error is not None:
+            return 422, {"error": f"unreadable findings artifact: {corrupt_error}"}
+        return 404, {"error": "finding not found"}
+    distinct_digests = {m["artifactSha256"] for m in matches}
+    if len(distinct_digests) > 1:
+        return 409, {"error": "ambiguous findingId across multiple engagements; pass ?engagement="}
+    return 200, matches[0]
+
+
+def _get_finding_digest(workspace: Workspace) -> Any:
+    async def get_digest(request: Request) -> Response:
+        if request.method != "GET":
+            return Response(status_code=405, headers={"Allow": "GET"})
+        finding_id = request.path_params["finding_id"]
+        engagement = request.query_params.get("engagement")
+        if engagement is not None and not _NAME.match(engagement):
+            return JSONResponse({"error": "invalid engagement name"}, 400)
+        status, payload = await asyncio.to_thread(
+            _lookup_finding_digest, workspace, finding_id, engagement=engagement
+        )
+        return JSONResponse(payload, status_code=status)
+
+    return get_digest
+
+
+def _resolve_key_ring(
+    trusted_keys: KeyRingStore | TrustedKeyRing | Path | None,
+) -> TrustedKeyRing | None:
+    if trusted_keys is None:
+        return None
+    if isinstance(trusted_keys, TrustedKeyRing):
+        return trusted_keys
+    if isinstance(trusted_keys, Path):
+        return KeyRingStore(trusted_keys).load()
+    return trusted_keys.load()
+
+
+def _praxis_verdict(
+    asked: Mapping[str, Any],
+    *,
+    status: str,
+    reason: str,
+    stdout: str = "",
+) -> dict[str, Any]:
+    check = asked["check"]
+    return {
+        "schema": PRAXIS_RESULT_SCHEMA,
+        "schema_version": 1,
+        "process_id": asked["process_id"],
+        "attempt_id": asked["attempt_id"],
+        "snapshot_id": asked["snapshot_id"],
+        "check_id": check["check_id"],
+        "status": status,
+        "reason": reason,
+        "stdout": stdout,
+    }
+
+
+def _validate_praxis_request(
+    body: Mapping[str, Any],
+    key_ring: TrustedKeyRing | None,
+) -> tuple[int, dict[str, Any]]:
+    if type(body.get("schema_version")) is not int or body["schema_version"] != 1:
+        return 422, {"error": "unsupported praxis.validation-request schema_version"}
+    for field in ("process_id", "attempt_id", "snapshot_id"):
+        if not isinstance(body.get(field), str) or not body[field]:
+            return 422, {"error": f"missing or invalid {field}"}
+    check = body.get("check")
+    if not isinstance(check, Mapping) or not isinstance(check.get("check_id"), str) or not check["check_id"]:
+        return 422, {"error": "missing or invalid check.check_id"}
+    raw_files = body.get("files")
+    if not isinstance(raw_files, list):
+        return 422, {"error": "missing or invalid files list"}
+
+    if key_ring is None:
+        return 200, _praxis_verdict(
+            body,
+            status="fail",
+            reason="basanos.trusted_keys.unconfigured",
+            stdout="trusted_keys.json is not configured or unreadable",
+        )
+
+    decoded_files: dict[str, bytes] = {}
+    for idx, entry in enumerate(raw_files):
+        if not isinstance(entry, Mapping):
+            return 200, _praxis_verdict(
+                body, status="fail", reason="basanos.file.invalid", stdout=f"files[{idx}] is not an object"
+            )
+        rel = entry.get("path")
+        claimed_sha = entry.get("sha256")
+        b64 = entry.get("content_base64")
+        if not (isinstance(rel, str) and rel and isinstance(claimed_sha, str) and isinstance(b64, str)):
+            return 200, _praxis_verdict(
+                body, status="fail", reason="basanos.file.invalid", stdout=f"files[{idx}] is incomplete"
+            )
+        try:
+            raw = base64.b64decode(b64, validate=True)
+        except (binascii.Error, ValueError):
+            return 200, _praxis_verdict(
+                body, status="fail", reason="basanos.file.invalid_base64", stdout=f"{rel}: invalid base64"
+            )
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if actual_sha != claimed_sha:
+            return 200, _praxis_verdict(
+                body,
+                status="fail",
+                reason="basanos.file.digest_mismatch",
+                stdout=f"{rel}: sha256 mismatch",
+            )
+        decoded_files[rel] = raw
+
+    params = check.get("parameters")
+    params_map: Mapping[str, Any] = params if isinstance(params, Mapping) else {}
+    target_paths: list[str] = []
+    if isinstance(params_map.get("receipt"), str):
+        target_paths = [params_map["receipt"]]
+    elif isinstance(params_map.get("receipt_path"), str):
+        target_paths = [params_map["receipt_path"]]
+    elif isinstance(params_map.get("receipts"), list) and params_map["receipts"]:
+        if not all(isinstance(p, str) and p for p in params_map["receipts"]):
+            return 200, _praxis_verdict(
+                body, status="fail", reason="basanos.parameters.invalid", stdout="invalid receipts list"
+            )
+        target_paths = list(params_map["receipts"])
+
+    candidates: list[tuple[str, object]] = []
+    if target_paths:
+        for path in target_paths:
+            if path not in decoded_files:
+                return 200, _praxis_verdict(
+                    body,
+                    status="fail",
+                    reason="basanos.receipt.missing",
+                    stdout=f"required receipt not present in snapshot: {path}",
+                )
+            try:
+                candidates.append((path, json.loads(decoded_files[path].decode("utf-8"))))
+            except (UnicodeDecodeError, ValueError) as exc:
+                return 200, _praxis_verdict(
+                    body,
+                    status="fail",
+                    reason="basanos.receipt.invalid_json",
+                    stdout=f"{path}: {exc}",
+                )
+    else:
+        for path, raw in sorted(decoded_files.items()):
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if isinstance(parsed, Mapping) and parsed.get("schema") == RECEIPT_SCHEMA:
+                candidates.append((path, parsed))
+        if not candidates:
+            return 200, _praxis_verdict(
+                body,
+                status="fail",
+                reason="basanos.receipt.missing",
+                stdout="snapshot contains no basanos.reproduction-receipt-v1 file",
+            )
+
+    expected_finding = params_map.get("expected_finding_id")
+    expected_substrate = params_map.get("expected_substrate")
+    expected_target = params_map.get("expected_target_digest")
+
+    verified_ids: list[str] = []
+    for path, receipt_obj in candidates:
+        verdict = verify_receipt(receipt_obj, key_ring, require_reproduced=True)
+        if not verdict.ok:
+            return 200, _praxis_verdict(
+                body,
+                status="fail",
+                reason=f"basanos.receipt.{verdict.code}",
+                stdout=f"{path}: {verdict.reason}",
+            )
+        assert isinstance(receipt_obj, Mapping)
+        if expected_finding is not None and receipt_obj.get("findingId") != expected_finding:
+            return 200, _praxis_verdict(
+                body,
+                status="fail",
+                reason="basanos.receipt.binding_mismatch",
+                stdout=f"{path}: findingId {receipt_obj.get('findingId')!r} != {expected_finding!r}",
+            )
+        if expected_substrate is not None and receipt_obj.get("substrate") != expected_substrate:
+            return 200, _praxis_verdict(
+                body,
+                status="fail",
+                reason="basanos.receipt.binding_mismatch",
+                stdout=f"{path}: substrate {receipt_obj.get('substrate')!r} != {expected_substrate!r}",
+            )
+        if expected_target is not None and receipt_obj.get("targetDigest") != expected_target:
+            return 200, _praxis_verdict(
+                body,
+                status="fail",
+                reason="basanos.receipt.binding_mismatch",
+                stdout=f"{path}: targetDigest mismatch",
+            )
+        verified_ids.append(f"{path}({verdict.receipt_id})")
+
+    return 200, _praxis_verdict(
+        body,
+        status="pass",
+        reason="basanos.reproduction_receipt.verified",
+        stdout=f"verified {', '.join(verified_ids)}",
+    )
+
+
+def _post_validate(trusted_keys: KeyRingStore | TrustedKeyRing | Path | None) -> Any:
+    async def validate(request: Request) -> Response:
+        if request.method != "POST":
+            return Response(status_code=405, headers={"Allow": "POST"})
+        chunks: list[bytes] = []
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > MAX_VALIDATE_BODY:
+                return JSONResponse({"error": f"larger than {MAX_VALIDATE_BODY} bytes"}, 413)
+            chunks.append(chunk)
+        try:
+            body = json.loads(b"".join(chunks).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return JSONResponse({"error": "request body must be valid UTF-8 JSON"}, 400)
+        if not isinstance(body, Mapping):
+            return JSONResponse({"error": "request body must be a JSON object"}, 400)
+
+        key_ring = await asyncio.to_thread(_resolve_key_ring, trusted_keys)
+        if body.get("schema") == PRAXIS_REQUEST_SCHEMA:
+            status, payload = await asyncio.to_thread(_validate_praxis_request, body, key_ring)
+            return JSONResponse(payload, status_code=status)
+
+        candidate = body["receipt"] if "receipt" in body and len(body) == 1 else body
+        if key_ring is None:
+            receipt_id = candidate.get("receiptId") if isinstance(candidate, Mapping) else None
+            finding_id = candidate.get("findingId") if isinstance(candidate, Mapping) else None
+            substrate = candidate.get("substrate") if isinstance(candidate, Mapping) else None
+            return JSONResponse(
+                {
+                    "schema": "basanos.validation-result/v1",
+                    "status": "fail",
+                    "valid": False,
+                    "code": "trusted_keys_unconfigured",
+                    "reason": "trusted_keys.json is not configured or unreadable",
+                    "receiptId": receipt_id if isinstance(receipt_id, str) else None,
+                    "findingId": finding_id if isinstance(finding_id, str) else None,
+                    "substrate": substrate if isinstance(substrate, str) else None,
+                    "keyId": None,
+                    "payloadSha256": None,
+                },
+                status_code=200,
+            )
+
+        verdict = await asyncio.to_thread(
+            verify_receipt, candidate, key_ring, require_reproduced=True
+        )
+        return JSONResponse(verdict.to_dict(), status_code=200)
+
+    return validate
+
+
 # ── the server ───────────────────────────────────────────────────────────────
 
 
@@ -300,8 +642,14 @@ async def health(_: Request) -> Response:
     return JSONResponse({"status": "ok"})
 
 
-def application(mcp: Any, clients: Clients, workspace: Workspace) -> Starlette:
-    """``/mcp`` and ``/targets/<name>`` behind the token, ``/health`` in front."""
+def application(
+    mcp: Any,
+    clients: Clients,
+    workspace: Workspace,
+    *,
+    trusted_keys: KeyRingStore | TrustedKeyRing | Path | None = None,
+) -> Starlette:
+    """``/mcp``, ``/targets/<name>``, ``/v1/findings/<id>/digest``, and ``/v1/validate`` behind the token; ``/health`` in front."""
     from mcp.server.transport_security import TransportSecuritySettings
 
     # That check stops a browser page from reaching a local server without a
@@ -312,6 +660,16 @@ def application(mcp: Any, clients: Clients, workspace: Workspace) -> Starlette:
     inner = Starlette(routes=[
         Route(target, _put_target(workspace), methods=["PUT"]),
         Route(target, _delete_target(workspace), methods=["DELETE"]),
+        Route(
+            "/v1/findings/{finding_id}/digest",
+            _get_finding_digest(workspace),
+            methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+        ),
+        Route(
+            "/v1/validate",
+            _post_validate(trusted_keys),
+            methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+        ),
         Mount("/", app=protocol)])
 
     @contextlib.asynccontextmanager
@@ -393,6 +751,8 @@ def parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--workspace", type=Path, default=path("AUDIT_CORE_WORKSPACE"))
     parser.add_argument("--clients", type=Path, default=path("AUDIT_CORE_CLIENTS_FILE"),
                         help='JSON of {"<sha256 of the token>": {"client_id": "..."}}')
+    parser.add_argument("--trusted-keys", type=Path, default=path("AUDIT_CORE_TRUSTED_KEYS_FILE"),
+                        help="JSON key ring (basanos.trusted-keys-v1) for POST /v1/validate")
     parser.add_argument("--cert", type=Path, default=path("AUDIT_CORE_TLS_CERT_FILE"))
     parser.add_argument("--key", type=Path, default=path("AUDIT_CORE_TLS_KEY_FILE"))
     parser.add_argument("--client-ca", type=Path, default=path("AUDIT_CORE_TLS_CLIENT_CA_FILE"))
@@ -419,6 +779,11 @@ def serve(mcp: Any, argv: list[str], guard_calls: Callable[[Check], None]) -> No
     options = parse(argv)
     clients = Clients(options.clients)
     clients.load()  # a wrong file ends the start here
+    key_store: KeyRingStore | None = None
+    if options.trusted_keys is not None:
+        # Validate eagerly at startup so a broken operator config fails fast.
+        TrustedKeyRing.from_file(options.trusted_keys)
+        key_store = KeyRingStore(options.trusted_keys)
     workspace = Workspace(options.workspace)
     guard_calls(workspace.check)
     os.chdir(workspace.root)  # what a relative path in a call is relative to
@@ -426,4 +791,4 @@ def serve(mcp: Any, argv: list[str], guard_calls: Callable[[Check], None]) -> No
         _health_thread(options.host, options.health_port)
     logger.info("serving /mcp on %s:%d %s, workspace %s", options.host, options.port,
                 "with mutual TLS" if options.cert else "without TLS", workspace.root)
-    asyncio.run(_serve(application(mcp, clients, workspace), options))
+    asyncio.run(_serve(application(mcp, clients, workspace, trusted_keys=key_store), options))
