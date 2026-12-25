@@ -73,6 +73,7 @@ packages = ["src/audit_core"]
 artifacts = [
   "src/audit_core/json/**/*.json",
   "src/audit_core/logic/rules/**/*.dl",
+  "src/audit_core/mev/**/*.dl",
   "src/audit_core/json/forkbases/sources/**/*.sol",
   "semgrep-rules/**/*.yaml",
 ]

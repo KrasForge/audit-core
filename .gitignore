@@ -18,6 +18,7 @@ audit-output/
 # built native kernel (opt-in: cd kernel && maturin build --release)
 *.so
 kernel/target/
+rust/aristoteles-mev-runner/target/
 # ethpector writes its on-chain lookup cache into the working directory, so a
 # test run or an audit driven from the repo root leaves it here.
 ethpector-lookup-cache/

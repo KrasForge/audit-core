@@ -1,0 +1,24 @@
+[package]
+name = "aristoteles-mev-runner"
+version = "0.1.0"
+edition = "2021"
+description = "Isolated, keyless Domain I v3.0 long-tail MEV collector, anti-honeypot sieve, and historical revm CacheDB replay runner"
+license = "MIT"
+
+[package.metadata.aristoteles]
+domain = "domain_i_longtail_mev"
+revm_version = "43"
+alloy_version = "2.8"
+keyless = true
+network_isolated = true
+
+[lib]
+name = "aristoteles_mev_runner"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aristoteles-mev-runner"
+path = "src/main.rs"
+
+# Zero external dependencies: builds and tests 100% offline, keyless, and deterministically.
+[dependencies]
