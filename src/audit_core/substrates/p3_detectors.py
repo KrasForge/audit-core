@@ -543,22 +543,22 @@ def _extract_conjunctive_tenant_columns(where_clause: str) -> set[str]:
         return set()
 
     # Strip outer balanced parentheses
-    clause = where_clause.strip()
-    while clause.startswith("(") and clause.endswith(")"):
+    def _has_outer_balanced_parens(expr: str) -> bool:
+        if not (expr.startswith("(") and expr.endswith(")")):
+            return False
         depth = 0
-        balanced = True
-        for i, ch in enumerate(clause):
+        for idx, ch in enumerate(expr):
             if ch == "(":
                 depth += 1
             elif ch == ")":
                 depth -= 1
-                if depth == 0 and i < len(clause) - 1:
-                    balanced = False
-                    break
-        if balanced:
-            clause = clause[1:-1].strip()
-        else:
-            break
+                if depth == 0 and idx < len(expr) - 1:
+                    return False
+        return depth == 0
+
+    clause = where_clause.strip()
+    while _has_outer_balanced_parens(clause):
+        clause = clause[1:-1].strip()
 
     # Split on top-level OR first: a column is guaranteed iff EVERY OR branch enforces it
     or_branches = _split_top_level_keyword(clause, "OR")
@@ -579,8 +579,8 @@ def _extract_conjunctive_tenant_columns(where_clause: str) -> set[str]:
     )
     for term in and_terms:
         t = term.strip()
-        if t.startswith("(") and t.endswith(")"):
-            enforced |= _extract_conjunctive_tenant_columns(t)
+        if t != clause and _has_outer_balanced_parens(t):
+            enforced |= _extract_conjunctive_tenant_columns(t[1:-1])
             continue
         m = eq_re.search(t)
         if m:

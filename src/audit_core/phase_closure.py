@@ -575,12 +575,19 @@ def record_run(
         return
     key = canonical_tool(tool)
     if key is None:
-        return
+        norm = tool.replace("-", "_")
+        if norm in MULTI_SUBSTRATE_TOOLS:
+            key = norm
+            phase = MULTI_SUBSTRATE_TOOLS[key]
+        else:
+            return
+    else:
+        phase = TOOL_PHASE[key]
     path = ledger_path(output_dir)
     with artifact_lock(path):
         data = load_ledger(output_dir)
         entry: dict[str, object] = {
-            "phase": TOOL_PHASE[key], "status": status, "at": _now()}
+            "phase": phase, "status": status, "at": _now()}
         if via:
             entry["via"] = via
         if seconds is not None:
@@ -786,12 +793,19 @@ def record_waiver(
         data = load_ledger(output_dir)
         if ALL in tools:
             targets = sorted(_phase_closure(
-                data, phase, automatic_na(output_dir, data)).open_tools)
+                data, phase, automatic_na(output_dir, data),
+                extra_expected=_extra_expected_tools(output_dir, phase)).open_tools)
         else:
             targets = []
             for raw in tools:
                 key = canonical_tool(raw)
-                if key is None or TOOL_PHASE[key] != phase:
+                key_phase = TOOL_PHASE.get(key) if key is not None else None
+                if key is None:
+                    norm = raw.replace("-", "_")
+                    if norm in MULTI_SUBSTRATE_TOOLS:
+                        key = norm
+                        key_phase = MULTI_SUBSTRATE_TOOLS[key]
+                if key is None or key_phase != phase:
                     raise ValueError(f"{raw!r} is not a tool of phase {phase}")
                 targets.append(key)
         for key in targets:

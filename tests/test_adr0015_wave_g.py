@@ -1062,3 +1062,34 @@ spec:
     assert delta["autoExecuted"] is False
     assert delta["verdict"] in (VERDICT_REVIEW_DIFF, VERDICT_FULL_AUDIT)
     assert "audit-core run" in delta["prescribedCommand"]
+
+
+def test_dogfood_regression_unbalanced_paren_where_and_multi_substrate_ledger(tmp_path: Path) -> None:
+    """Regression: SQL WHERE clauses starting with '(' and ending with ')' without matching
+    outer parens must not recurse infinitely, and MULTI_SUBSTRATE_TOOLS (e.g. tenant_rls_scan)
+    must record cleanly in phase-ledger.json to close p3."""
+    from audit_core import phase_closure as pc
+    from audit_core.substrates.p3_detectors import _extract_conjunctive_tenant_columns
+
+    # Non-matching outer parens (e.g. tuple IN subquery) must terminate cleanly
+    cols = _extract_conjunctive_tenant_columns("(a, b) IN (SELECT x, y FROM t)")
+    assert cols == set()
+    cols2 = _extract_conjunctive_tenant_columns("(tenant_id = :ctx) AND (status IN ('a', 'b'))")
+    assert "tenant_id" in cols2
+
+    # Multi-substrate tool recording & waiving must persist in phase-ledger.json
+    out_dir = tmp_path / "out"
+    p0 = out_dir / "p0_scoping"
+    p0.mkdir(parents=True, exist_ok=True)
+    (p0 / "target-profile.json").write_text(
+        json.dumps({"substrates": ["app_service"], "signals": {"hasMultiPrincipalStorage": True}}),
+        encoding="utf-8",
+    )
+    pc.record_run(out_dir, "tenant_rls_scan", via="test")
+    ledger = pc.load_ledger(out_dir)
+    assert ledger["runs"]["tenant_rls_scan"]["phase"] == "p3"
+    assert ledger["runs"]["tenant_rls_scan"]["status"] == "ran"
+
+    waived = pc.record_waiver(out_dir, "p3", ("unsafe_ffi_scan",), reason="test multi-substrate waiver")
+    assert waived["waived"] == ["unsafe_ffi_scan"]
+
