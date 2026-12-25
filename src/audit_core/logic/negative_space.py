@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from audit_core import logos_client
 from audit_core.logic import Datalog
 from audit_core.logic.datalog import Const
 from audit_core.logic.provenance import leaf_facts
@@ -67,8 +68,21 @@ def family_kinds() -> dict[str, str]:
     return {pred: kind for pred, (kind, _message) in _FAMILY.items()}
 
 
-def run_family(facts: dict[str, list[tuple[Const, ...]]]) -> list[NegativeSpaceDefect]:
-    """Run the whole negative-space family over *facts* and collect the defects."""
+def logos_document(facts: dict[str, list[tuple[Const, ...]]]) -> dict:
+    """Package *facts* and ``negative_space.dl`` as a ``logos.datalog-check-v1``."""
+    outputs = family_predicates()
+    return {
+        "contract": logos_client.DATALOG,
+        "name": RULESET,
+        "rules": load_ruleset(RULESET),
+        "facts": {pred: [list(r) for r in rows] for pred, rows in facts.items()},
+        "outputs": outputs,
+        "expected": {},
+        "observed": {},
+    }
+
+
+def _run_local(facts: dict[str, list[tuple[Const, ...]]]) -> list[NegativeSpaceDefect]:
     engine = Datalog().add_rules(load_ruleset(RULESET))
     for pred, rows in facts.items():
         engine.add_facts(pred, list(rows))
@@ -81,4 +95,61 @@ def run_family(facts: dict[str, list[tuple[Const, ...]]]) -> list[NegativeSpaceD
             subject = str(row[0]) if row else ""
             defects.append(NegativeSpaceDefect(kind, subject, message, tuple(why)))
     defects.sort(key=lambda d: (d.kind, d.subject))
+    return defects
+
+
+def _defects_from_logos(receipt: dict, facts: dict[str, list[tuple[Const, ...]]]) -> list[NegativeSpaceDefect] | None:
+    """Decode derived negative-space relations from a Logos receipt, or ``None``."""
+    result = receipt.get("result")
+    if not isinstance(result, dict):
+        return None
+    derived = result.get("derived")
+    if not isinstance(derived, dict):
+        derived = result.get("relations")
+    if not isinstance(derived, dict):
+        return None
+    defects: list[NegativeSpaceDefect] = []
+    for pred, (kind, message) in _FAMILY.items():
+        rows = derived.get(pred)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or not row:
+                continue
+            subject = str(row[0])
+            # Collect matching ground facts mentioning *subject* as provenance.
+            why = tuple(sorted({
+                f"{fpred}({', '.join(repr(x) for x in frow)})"
+                for fpred, frows in facts.items()
+                for frow in frows
+                if subject in {str(x) for x in frow}
+            }))
+            defects.append(NegativeSpaceDefect(kind, subject, message, why))
+    defects.sort(key=lambda d: (d.kind, d.subject))
+    return defects
+
+
+def run_family_with_logos(
+    facts: dict[str, list[tuple[Const, ...]]],
+) -> tuple[list[NegativeSpaceDefect], str, str]:
+    """Run ``negative_space.dl`` through Logos (``logos.datalog-check-v1``).
+
+    Returns ``(defects, backend, skipped_reason)``. When Logos is unavailable or
+    returns no derived relations, gracefully falls back to the local EVM
+    Datalog engine and records the reason in *skipped_reason* (AUDIT-210).
+    """
+    try:
+        [receipt] = logos_client.ask([logos_document(facts)])
+    except logos_client.LogosUnavailable as exc:
+        return _run_local(facts), "python-fallback", str(exc)
+    from_logos = _defects_from_logos(receipt, facts)
+    if from_logos is not None:
+        return from_logos, "logos", ""
+    why = logos_client.error_text(receipt) or f"Logos receipt returned no derived relations ({receipt.get('status')})"
+    return _run_local(facts), "python-fallback", why
+
+
+def run_family(facts: dict[str, list[tuple[Const, ...]]]) -> list[NegativeSpaceDefect]:
+    """Run the whole negative-space family over *facts* and collect the defects."""
+    defects, _backend, _skipped = run_family_with_logos(facts)
     return defects

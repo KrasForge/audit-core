@@ -50,7 +50,7 @@ from pathlib import Path
 from audit_core.artifact_io import atomic_write_text
 from audit_core.frontend import parse_sources
 from audit_core.logic.datalog import Const
-from audit_core.logic.negative_space import family_kinds, run_family
+from audit_core.logic.negative_space import family_kinds, run_family_with_logos
 from audit_core.models import (
     MissingMechanism,
     NegativeSpaceKindSummary,
@@ -262,8 +262,9 @@ def build_report(
         )
 
     facts, where = extract_facts(sources, intentional_sinks)
+    raw_defects, backend, logos_skip = run_family_with_logos(facts)
     defects: list[MissingMechanism] = []
-    for defect in run_family(facts):
+    for defect in raw_defects:
         severity, confidence = _META.get(defect.kind, ("medium", "low"))
         file, line = where.get(defect.subject, ("", 0))
         defects.append(MissingMechanism(
@@ -296,6 +297,12 @@ def build_report(
         "is reported here as a stuck value. Run value-flow-completeness first "
         "for the intent-suppressed view of the three value-flow templates"
     )
+    notes = (
+        f"{len(defects)} absent-mechanism defect(s) from {len(summary)} rule(s) "
+        f"over {len(sources)} file(s) via {backend}; each carries the facts its rule fired on"
+    )
+    if logos_skip:
+        notes += f" (Logos skipped: {logos_skip})"
     return NegativeSpaceReport(
         status="run",
         filesAnalyzed=len(sources),
@@ -304,10 +311,7 @@ def build_report(
         kinds=summary,
         defects=defects,
         coverageLimitation=limitation,
-        notes=(
-            f"{len(defects)} absent-mechanism defect(s) from {len(summary)} rule(s) "
-            f"over {len(sources)} file(s); each carries the facts its rule fired on"
-        ),
+        notes=notes,
     )
 
 

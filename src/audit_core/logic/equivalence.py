@@ -19,8 +19,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from audit_core import logos_client
-from audit_core.logic.datalog import Const
-from audit_core.logic.souffle import solve_datalog
+from audit_core.logic.datalog import Const, solve
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,8 +61,14 @@ class EquivalenceResult:
 
 
 def evaluate(pack: RulePack, *, backend: str = "python") -> dict[str, set[tuple[Const, ...]]]:
-    """Evaluate a pack's outputs on *backend* (``python``/``souffle``/``auto``)."""
-    return solve_datalog(pack.rules, pack.facts, pack.outputs, backend=backend)
+    """Evaluate a pack's outputs on the in-tree EVM Datalog engine.
+
+    The Soufflé second opinion is run by Logos (:func:`check_packs`), so
+    *backend* is retained only for caller compatibility.
+    """
+    _ = backend
+    model = solve(pack.rules, facts=pack.facts)
+    return {pred: set(model.query(pred)) for pred in pack.outputs}
 
 
 def _matches_golden(pack: RulePack, derived: dict[str, set[tuple[Const, ...]]]) -> bool:
