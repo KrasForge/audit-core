@@ -1,0 +1,516 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "basanos.reproduction-receipt-v1.json",
+  "title": "basanos.reproduction-receipt-v1",
+  "description": "Substrate-neutral mechanical reproduction receipt emitted by Basanos (audit-core) for EVM Foundry PoCs, Laplace deterministic replay bundles, and UNK_DeadDrop + Laplace package detonations (BASANOS-101, OIKOS-205).",
+  "type": "object",
+  "required": [
+    "schema",
+    "receiptId",
+    "findingId",
+    "engagement",
+    "substrate",
+    "verdict",
+    "issuedAt",
+    "targetDigest",
+    "artifact"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "basanos.reproduction-receipt-v1"
+    },
+    "receiptId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "findingId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "engagement": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "substrate": {
+      "enum": [
+        "evm_foundry_poc",
+        "laplace_bundle",
+        "package_detonation"
+      ]
+    },
+    "verdict": {
+      "enum": [
+        "reproduced",
+        "not_reproduced",
+        "inconclusive"
+      ]
+    },
+    "issuedAt": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "targetDigest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "artifact": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/evmFoundryPocArtifact"
+        },
+        {
+          "$ref": "#/$defs/laplaceBundleArtifact"
+        },
+        {
+          "$ref": "#/$defs/packageDetonationArtifact"
+        }
+      ]
+    },
+    "signature": {
+      "$ref": "#/$defs/signature"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "substrate": {
+            "const": "evm_foundry_poc"
+          }
+        },
+        "required": [
+          "substrate"
+        ]
+      },
+      "then": {
+        "properties": {
+          "artifact": {
+            "$ref": "#/$defs/evmFoundryPocArtifact"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "substrate": {
+            "const": "laplace_bundle"
+          }
+        },
+        "required": [
+          "substrate"
+        ]
+      },
+      "then": {
+        "properties": {
+          "artifact": {
+            "$ref": "#/$defs/laplaceBundleArtifact"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "substrate": {
+            "const": "package_detonation"
+          }
+        },
+        "required": [
+          "substrate"
+        ]
+      },
+      "then": {
+        "properties": {
+          "artifact": {
+            "$ref": "#/$defs/packageDetonationArtifact"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "hex": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]+$"
+    },
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "choraEconFinding": {
+      "type": "object",
+      "required": [
+        "schema",
+        "seedTraceSha256",
+        "seed",
+        "block",
+        "badDebt"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "const": "chora.econ-finding-v1"
+        },
+        "seedTraceSha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "seed": {
+          "type": "integer"
+        },
+        "block": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "badDebt": {
+          "type": "number"
+        }
+      }
+    },
+    "evmFoundryPocArtifact": {
+      "type": "object",
+      "required": [
+        "type",
+        "pocPath",
+        "pocSha256",
+        "cheatcodeLint",
+        "counterfactual",
+        "fork"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "evm_foundry_poc"
+        },
+        "pocPath": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\.t\\.sol$"
+        },
+        "pocSha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "cheatcodeLint": {
+          "type": "object",
+          "required": [
+            "passed",
+            "violations"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "passed": {
+              "type": "boolean"
+            },
+            "violations": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "counterfactual": {
+          "type": "object",
+          "required": [
+            "status",
+            "attackElidedFailed",
+            "stdoutSha256"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "status": {
+              "enum": [
+                "pass",
+                "fail"
+              ]
+            },
+            "attackElidedFailed": {
+              "type": "boolean"
+            },
+            "stdoutSha256": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        },
+        "fork": {
+          "type": "object",
+          "required": [
+            "status",
+            "blockNumber",
+            "chainId",
+            "stdoutSha256"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "status": {
+              "enum": [
+                "pass",
+                "fail"
+              ]
+            },
+            "blockNumber": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "chainId": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "stdoutSha256": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        },
+        "choraEconFinding": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/choraEconFinding"
+            }
+          ]
+        }
+      }
+    },
+    "laplaceBundleArtifact": {
+      "type": "object",
+      "required": [
+        "type",
+        "bundlePath",
+        "bundleSha256",
+        "replay",
+        "watchLastWrite",
+        "laplaceCheckSeedReceipt"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "laplace_bundle"
+        },
+        "bundlePath": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\.laplace$"
+        },
+        "bundleSha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "replay": {
+          "type": "object",
+          "required": [
+            "accel",
+            "epochs",
+            "epochsDiverged",
+            "coldBoot"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "accel": {
+              "enum": [
+                "kvm",
+                "tcg"
+              ]
+            },
+            "epochs": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "epochsDiverged": {
+              "const": 0
+            },
+            "coldBoot": {
+              "const": true
+            }
+          }
+        },
+        "watchLastWrite": {
+          "type": "object",
+          "required": [
+            "address",
+            "rip",
+            "symbol",
+            "epoch",
+            "step"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "address": {
+              "$ref": "#/$defs/hex"
+            },
+            "rip": {
+              "$ref": "#/$defs/hex"
+            },
+            "symbol": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "epoch": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "step": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "laplaceCheckSeedReceipt": {
+          "type": "object",
+          "required": [
+            "schema",
+            "seed",
+            "receiptSha256"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "schema": {
+              "enum": [
+                "laplace.fuzz-receipt-v1",
+                "laplace.seed-receipt-v1"
+              ]
+            },
+            "seed": {
+              "type": "integer"
+            },
+            "receiptSha256": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        }
+      }
+    },
+    "packageDetonationArtifact": {
+      "type": "object",
+      "required": [
+        "type",
+        "packageName",
+        "packageVersion",
+        "packageSha256",
+        "deadDropReport",
+        "laplaceCapture"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "package_detonation"
+        },
+        "packageName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "packageVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "packageSha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "deadDropReport": {
+          "type": "object",
+          "required": [
+            "scanner",
+            "reportSha256",
+            "yaraMatches",
+            "astMatches"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "scanner": {
+              "const": "UNK_DeadDrop"
+            },
+            "reportSha256": {
+              "$ref": "#/$defs/sha256"
+            },
+            "yaraMatches": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "astMatches": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "laplaceCapture": {
+          "type": "object",
+          "required": [
+            "bundleSha256",
+            "syscallLogSha256",
+            "memoryDumpSha256",
+            "suspiciousSyscalls"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "bundleSha256": {
+              "$ref": "#/$defs/sha256"
+            },
+            "syscallLogSha256": {
+              "$ref": "#/$defs/sha256"
+            },
+            "memoryDumpSha256": {
+              "$ref": "#/$defs/sha256"
+            },
+            "suspiciousSyscalls": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "signature": {
+      "type": "object",
+      "required": [
+        "algorithm",
+        "keyId",
+        "payloadSha256",
+        "sig",
+        "signedAt"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "algorithm": {
+          "const": "Ed25519"
+        },
+        "keyId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+        },
+        "payloadSha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "sig": {
+          "type": "string",
+          "minLength": 80,
+          "maxLength": 128
+        },
+        "signedAt": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    }
+  }
+}
