@@ -46,14 +46,28 @@ from audit_core.agent_tools.cpg_lens import cpg_slice, guard_chain_inspect
 from audit_core.agent_tools.envelope import wrap_untrusted_code
 from audit_core.agent_tools.fork_delta import run_multi_language_fork_delta
 from audit_core.agent_tools.layout_lens import macro_and_layout_expand
+from audit_core.agent_tools.spec_crosswalk import spec_claim_crosswalk
+from audit_core.agent_tools.variant_sweep import semantic_variant_sweep
 from audit_core.facts.parquet_io import ColumnSpec, read_parquet, write_parquet
 from audit_core.facts.schema import FactBundle
 from audit_core.substrates import (
     CUSTODY_ENGAGEMENT_AIRGAP,
+    AirgapKnowledgeBase,
+    IsolatedLaneShardStore,
+    ShardValidationError,
+    build_lane_briefing,
+    build_surface_sweep,
+    compute_lane_convergence,
     default_registry,
+    export_leads_only_checkpoint,
     init_engagement_airgap_kb,
+    merge_lane_shards,
+    record_safety_assumption,
+    record_suspicious_site,
+    resume_p5_from_prioritized_leads,
     run_multi_substrate_sbom,
     run_multi_substrate_scope_recon,
+    run_unattended_p0_to_p3,
 )
 
 PORT = 8600
@@ -475,30 +489,17 @@ class BasanosMcpServer:
 
         if tool == "run_unattended_prefix":
             repo = self._resolve_repo(args)
+            res = run_unattended_p0_to_p3(
+                repo,
+                output_dir,
+                engagement_id=str(args.get("engagement_id") or repo.name or "engagement"),
+                mode=str(args.get("mode") or "internal_dogfood"),
+                advisories=args.get("advisories") or (),
+            )
             scope = run_multi_substrate_scope_recon(repo)
-            reg = default_registry()
-            detections = reg.detect_all(repo, scope.to_dict())
-            active = [d.substrate for d in detections if d.detected]
             sbom = run_multi_substrate_sbom(repo, output_dir=output_dir)
-            bundle = reg.extract_all_facts(repo, substrates=active, scope=scope.to_dict())
             facts_dir = output_dir / "p1_fingerprinting" / "facts"
-            bundle.export_parquet(facts_dir)
-            bundle.export_souffle_tsv(facts_dir / "souffle")
-            p0_dir = output_dir / "p0_scoping"
-            p0_dir.mkdir(parents=True, exist_ok=True)
-            (p0_dir / "scope.json").write_text(
-                json.dumps(scope.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
-            )
-            profile = {
-                "schemaVersion": "basanos.target-profile-v2",
-                "substrates": [s.value for s in active],
-                "substrateProfiles": {d.substrate.value: d.to_dict() for d in detections if d.detected},
-            }
-            (p0_dir / "target-profile.json").write_text(
-                json.dumps(profile, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-            )
-            eng_id = str(args.get("engagement_id") or repo.name or "engagement")
-            _kb, kb_summary = init_engagement_airgap_kb(eng_id, repo, output_dir)
+            bundle = FactBundle.load_parquet(facts_dir) if facts_dir.is_dir() else default_registry().extract_all_facts(repo)
             fork_surface = None
             if args.get("base_ref") or args.get("base_dir"):
                 fork_surface = run_multi_language_fork_delta(
@@ -508,12 +509,9 @@ class BasanosMcpServer:
                     fact_bundle=bundle,
                 )
             return {
-                "ok": True,
-                "substrates": [s.value for s in active],
+                **res,
                 "scopeCount": len(scope.in_scope),
                 "dependencyCount": sbom["totalDependencies"],
-                "factSummary": bundle.summary(),
-                "airgapKb": kb_summary["kbName"],
                 "forkDelta": fork_surface["forkDelta"] if fork_surface else None,
             }
 
@@ -521,6 +519,50 @@ class BasanosMcpServer:
             repo = self._resolve_repo(args)
             facts_dir = output_dir / "p1_fingerprinting" / "facts"
             bundle = FactBundle.load_parquet(facts_dir) if facts_dir.is_dir() else default_registry().extract_all_facts(repo)
+            if action == "spec_claim_crosswalk":
+                req_phase = str(args.get("phase") or "")
+                if req_phase and req_phase not in ("p2", "p4", "p6"):
+                    return {
+                        "ok": False,
+                        "code": PHASE_ORDER_VIOLATION,
+                        "error": f"spec_claim_crosswalk is only allowed in p2/p4/p6, not {req_phase!r}",
+                    }
+                p0_dir = output_dir / "p0_scoping"
+                kb_candidates = sorted(p0_dir.glob("kb_audit_*.duckdb")) if p0_dir.is_dir() else []
+                if kb_candidates:
+                    db_path = kb_candidates[0]
+                    eng_id = db_path.stem.removeprefix("kb_audit_")
+                    kb = AirgapKnowledgeBase(engagement_id=eng_id, db_path=db_path)
+                else:
+                    eng_id = str(args.get("engagement_id") or repo.name or "engagement")
+                    kb, _ = init_engagement_airgap_kb(eng_id, repo, output_dir)
+                res = spec_claim_crosswalk(
+                    bundle,
+                    kb,
+                    repo=repo,
+                    symbol=str(args.get("symbol") or ""),
+                    query=str(args.get("query") or ""),
+                )
+                return {"ok": True, **res}
+            if action == "semantic_variant_sweep":
+                req_phase = str(args.get("phase") or "")
+                if req_phase and req_phase not in ("p4", "p9"):
+                    return {
+                        "ok": False,
+                        "code": PHASE_ORDER_VIOLATION,
+                        "error": f"semantic_variant_sweep is only allowed in p4/p9, not {req_phase!r}",
+                    }
+                res = semantic_variant_sweep(
+                    bundle,
+                    repo=repo,
+                    seed_symbol=str(args.get("symbol") or args.get("seed_symbol") or ""),
+                    seed_file=str(args.get("file") or args.get("seed_file") or ""),
+                    seed_line=int(args["line"]) if args.get("line") is not None else (
+                        int(args["seed_line"]) if args.get("seed_line") is not None else None
+                    ),
+                    patch_diff=str(args.get("patch_diff") or ""),
+                )
+                return {"ok": True, **res}
             if action == "guard_chain_inspect":
                 res = guard_chain_inspect(
                     bundle,
@@ -555,6 +597,89 @@ class BasanosMcpServer:
                 repo=repo,
             )
             return {"ok": True, **res}
+
+        if tool == "manage_review_lanes":
+            repo = self._resolve_repo(args)
+            facts_dir = output_dir / "p1_fingerprinting" / "facts"
+            raw_subs = args.get("substrates")
+            if isinstance(raw_subs, list) and raw_subs:
+                active_subs = [str(s) for s in raw_subs]
+            else:
+                active_subs = [d.substrate.value for d in default_registry().detect_all(repo) if d.detected] or ["app_service"]
+
+            if action == "lane_briefing":
+                bundle = FactBundle.load_parquet(facts_dir) if facts_dir.is_dir() else default_registry().extract_all_facts(repo)
+                brief = build_lane_briefing(
+                    str(args.get("lane") or "access-control-reviewer"),
+                    bundle,
+                    substrates=active_subs,
+                    repo=repo,
+                    cve_leads=args.get("cve_leads") or (),
+                    output_dir=output_dir,
+                )
+                return {"ok": True, **brief}
+            if action == "surface_sweep":
+                bundle = FactBundle.load_parquet(facts_dir) if facts_dir.is_dir() else default_registry().extract_all_facts(repo)
+                sweep = build_surface_sweep(bundle, substrates=active_subs, output_dir=output_dir)
+                return {"ok": True, **sweep}
+            if action == "record_safety_assumption":
+                try:
+                    rec = record_safety_assumption(
+                        output_dir,
+                        lane=str(args.get("lane") or "manual-reviewer"),
+                        site=str(args.get("site") or ""),
+                        assumed_predicate=str(args.get("assumed_predicate") or ""),
+                        purported_enforcer=str(args.get("purported_enforcer") or ""),
+                        rationale=str(args.get("rationale") or ""),
+                    )
+                except ShardValidationError as exc:
+                    return {"ok": False, "code": exc.code, "error": str(exc)}
+                return {"ok": True, "assumption": rec}
+            if action == "record_suspicious_site":
+                store = IsolatedLaneShardStore(output_dir)
+                handle = store.open_lane(
+                    str(args.get("lane") or "manual-reviewer"),
+                    writer_id=str(args.get("writer_id") or ""),
+                )
+                try:
+                    rec = record_suspicious_site(
+                        store,
+                        handle,
+                        site=str(args.get("site") or ""),
+                        description=str(args.get("description") or ""),
+                        disposition=str(args.get("disposition") or "open"),
+                        assumption_id=str(args.get("assumption_id") or ""),
+                    )
+                except ShardValidationError as exc:
+                    return {"ok": False, "code": exc.code, "error": str(exc)}
+                return {"ok": True, "record": rec, "shardPath": str(handle.shard_path)}
+            if action == "merge_shards":
+                try:
+                    merged = merge_lane_shards(output_dir)
+                except ShardValidationError as exc:
+                    return {"ok": False, "code": exc.code, "error": str(exc)}
+                return {"ok": True, **merged}
+            if action == "lane_convergence":
+                conv = compute_lane_convergence(output_dir)
+                return {"ok": True, **conv}
+            if action in ("leads_only_checkpoint", "leads_only"):
+                cp = export_leads_only_checkpoint(
+                    output_dir,
+                    engagement=str(args.get("engagement") or repo.name or "engagement"),
+                    candidates=args.get("candidates"),
+                )
+                return {"ok": True, **cp}
+            if action == "resume_p5_leads":
+                try:
+                    resumed = resume_p5_from_prioritized_leads(
+                        output_dir,
+                        prioritized_lead_ids=args.get("prioritized_lead_ids") or (),
+                        artifact_sha256=str(args.get("artifact_sha256") or ""),
+                        reviewer=str(args.get("reviewer") or ""),
+                    )
+                except (FileNotFoundError, ValueError) as exc:
+                    return {"ok": False, "error": str(exc)}
+                return {"ok": True, **resumed}
 
         # Phase-gated p4..p10 namespaces return structured acknowledgement once gate passes
         return {

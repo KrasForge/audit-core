@@ -93,3 +93,46 @@ CONDITIONAL: frozenset[str] = frozenset({
     "account-abstraction-reviewer",
     "cross-chain-reviewer",
 })
+
+#: Substrate-specific p4 blind specialist lane rosters (ADR-0015 / BASANOS-232).
+SUBSTRATE_P4_LANES: dict[str, tuple[str, ...]] = {
+    "evm_protocol": (
+        "access-control-reviewer",
+        "accounting-reviewer",
+        "oracle-pricing-reviewer",
+        "mev-ordering-reviewer",
+        "reentrancy-composition-reviewer",
+    ),
+    "systems_native": (
+        "memory-lifetime-ffi-reviewer",
+        "concurrency-barrier-reviewer",
+        "arithmetic-parser-bounds-reviewer",
+        "privilege-sandbox-reviewer",
+    ),
+    "app_service": (
+        "tenant-isolation-rls-reviewer",
+        "input-deserialization-injection-reviewer",
+        "crypto-signature-session-reviewer",
+        "agentic-mcp-boundary-reviewer",
+    ),
+    "infra_policy": (
+        "network-iam-reachability-reviewer",
+        "container-kernel-privilege-reviewer",
+    ),
+    "supply_chain": (
+        "cicd-provenance-buildhook-reviewer",
+        "dependency-reachability-reviewer",
+    ),
+}
+
+
+def p4_lanes_for_substrates(substrates: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """Return the deduplicated, ordered p4 blind lane roster for *substrates*."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for sub in substrates:
+        for lane in SUBSTRATE_P4_LANES.get(str(sub), ()):
+            if lane not in seen:
+                seen.add(lane)
+                ordered.append(lane)
+    return tuple(ordered)
