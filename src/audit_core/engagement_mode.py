@@ -40,6 +40,9 @@ class Mode:
 _CEREMONY = frozenset(
     {"engagement_terms", "intake", "sbom", "effort_estimate", "disclosure"})
 
+_DOGFOOD_CEREMONY = frozenset(
+    {"engagement_terms", "scope_signoff", "intake", "effort_estimate", "disclosure"})
+
 MODES: dict[str, Mode] = {
     "formal": Mode("formal"),
     "bounty": Mode(
@@ -48,6 +51,10 @@ MODES: dict[str, Mode] = {
     "pr-diff": Mode(
         "pr-diff", "a diff review runs inside an engagement whose terms already exist",
         _CEREMONY | {"scope_signoff"}, frozenset({"p10"})),
+    "internal_dogfood": Mode(
+        "internal_dogfood",
+        "internal Aristoteles self-assurance waives external client ceremony while keeping p9 and p10 required",
+        _DOGFOOD_CEREMONY, frozenset()),
 }
 DEFAULT_MODE = "formal"
 
@@ -117,6 +124,167 @@ def _languages(root: Path) -> tuple[set[str], int]:
     return {Path(p).suffix.lower() for p in paths}, len(paths)
 
 
+_P0_PROFILE = "p0_scoping/target-profile.json"
+_P0_SCOPE = "p0_scoping/scope.json"
+_P4_ASSUMPTIONS = "p4_manual_review/safety-assumptions.json"
+
+_SUFFIX_TO_SUBSTRATE: dict[str, str] = {
+    ".sol": "evm_protocol",
+    ".vy": "evm_protocol",
+    ".yul": "evm_protocol",
+    ".rs": "systems_native",
+    ".c": "systems_native",
+    ".h": "systems_native",
+    ".cc": "systems_native",
+    ".cpp": "systems_native",
+    ".cxx": "systems_native",
+    ".hpp": "systems_native",
+    ".hh": "systems_native",
+    ".go": "systems_native",
+    ".py": "app_service",
+    ".java": "app_service",
+    ".kt": "app_service",
+    ".ts": "app_service",
+    ".tsx": "app_service",
+    ".js": "app_service",
+    ".jsx": "app_service",
+    ".mjs": "app_service",
+    ".sql": "app_service",
+    ".yaml": "infra_policy",
+    ".yml": "infra_policy",
+    ".rego": "infra_policy",
+    ".tf": "infra_policy",
+    ".hcl": "infra_policy",
+}
+_LOCKFILE_NAMES = frozenset({
+    "Cargo.lock", "uv.lock", "package-lock.json", "pom.xml",
+    "gradle.lockfile", "compile_commands.json", ".terraform.lock.hcl",
+})
+
+
+def _scope_and_skeleton_substrates(root: Path) -> set[str]:
+    """Infer substrates dynamically from ``scope.json`` and ``skeleton.json`` paths."""
+    found: set[str] = set()
+    scope = _said(_read(root, _P0_SCOPE))
+    paths: list[str] = []
+    if scope:
+        for key in ("inScope", "files", "lockfiles"):
+            items = scope.get(key)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, str):
+                        paths.append(item)
+                    elif isinstance(item, dict) and isinstance(item.get("path"), str):
+                        paths.append(item["path"])
+        subs = scope.get("substrates")
+        if isinstance(subs, list):
+            for s in subs:
+                if isinstance(s, str) and s:
+                    found.add(s)
+    skeleton = _said(_read(root, "p1_fingerprinting/skeleton.json"))
+    if skeleton:
+        for f in skeleton.get("files") or []:
+            if isinstance(f, dict) and isinstance(f.get("path"), str):
+                paths.append(f["path"])
+
+    for p in paths:
+        path_obj = Path(p)
+        if path_obj.name in _LOCKFILE_NAMES:
+            found.add("supply_chain")
+        if path_obj.name.startswith("Dockerfile"):
+            found.add("infra_policy")
+        sub = _SUFFIX_TO_SUBSTRATE.get(path_obj.suffix.lower())
+        if sub:
+            found.add(sub)
+    return found
+
+
+def _multi_substrate_auto_na(root: Path) -> dict[str, str]:
+    """Dynamic multi-substrate tool rule-outs (ADR-0015 / BASANOS-211).
+
+    Computed on read from ``target-profile.json``, ``scope.json``,
+    ``skeleton.json``, and ``safety-assumptions.json``—never written into
+    ``phase-ledger.json``. Returns ``{}`` on legacy single-substrate EVM
+    fixtures so existing golden ledgers stay byte-for-byte identical.
+    """
+    out: dict[str, str] = {}
+
+    # 1. p4 -> p5 assumption challenges rule-out (iff safety-assumptions.json count == 0)
+    assumptions = _said(_read(root, _P4_ASSUMPTIONS))
+    if assumptions is not None:
+        items = assumptions.get("assumptions")
+        count = assumptions.get("count")
+        zero_assumptions = (
+            (isinstance(items, list) and len(items) == 0)
+            or (isinstance(count, int) and not isinstance(count, bool) and count == 0)
+        )
+        if zero_assumptions:
+            reason = f"safety-assumptions.json records 0 assumptions ({_P4_ASSUMPTIONS})"
+            out["prepare_assumption_challenges"] = reason
+            out["apply_assumption_challenges"] = reason
+
+    # 2. Target-profile multi-substrate rule-outs (only when explicitly multi-substrate)
+    raw_profile = _said(_read(root, _P0_PROFILE))
+    if raw_profile is None:
+        return out
+
+    from audit_core.substrates.protocol import UnknownSubstrateError, normalize_target_profile
+
+    try:
+        profile = normalize_target_profile(raw_profile)
+    except (ValueError, UnknownSubstrateError):
+        return out
+
+    if not profile.multi_substrate_declared:
+        return out
+
+    declared_subs = {s.value for s in profile.substrates}
+    scope_subs = _scope_and_skeleton_substrates(root)
+    active_subs = declared_subs | scope_subs
+    sig = profile.signals
+
+    # unsafe_ffi_scan: ruled out iff systems_native not active, OR unsafe == 0
+    # (when systems_native was not newly expanded via scope.json beyond target-profile).
+    if "systems_native" not in active_subs:
+        out["unsafe_ffi_scan"] = f"systems_native not active ({_P0_PROFILE})"
+    elif "systems_native" in declared_subs and sig.unsafe_block_count == 0 and "systems_native" not in (scope_subs - declared_subs):
+        out["unsafe_ffi_scan"] = f"systems_native has unsafe == 0 ({_P0_PROFILE})"
+
+    # tenant_rls_scan: ruled out iff app_service not active or has zero multi-principal storage
+    if "app_service" not in active_subs:
+        out["tenant_rls_scan"] = f"app_service not active ({_P0_PROFILE})"
+    elif sig.multi_principal_storage_count == 0 and "app_service" not in (scope_subs - declared_subs):
+        out["tenant_rls_scan"] = f"app_service has zero multi-principal storage ({_P0_PROFILE})"
+
+    # conservation_scan / pause_coverage_scan: ruled out iff zero ledger/value/pool state machines
+    if sig.has_ledger_state_machine is False or (
+        "evm_protocol" not in active_subs and sig.has_ledger_state_machine is not True
+    ):
+        reason = f"zero ledger/value/pool state machines ({_P0_PROFILE})"
+        out["conservation_scan"] = reason
+        out["pause_coverage_scan"] = reason
+
+    # laplace_trace_inspect / fault_schedule_probe: ruled out iff neither systems_native nor supply_chain active
+    if "systems_native" not in active_subs and "supply_chain" not in active_subs:
+        reason = f"neither systems_native nor supply_chain active ({_P0_PROFILE})"
+        out["laplace_trace_inspect"] = reason
+        out["fault_schedule_probe"] = reason
+
+    # chora_sweep: ruled out iff zero oracle/collateral/curve AND zero coupled queue/retry/lease feedback dynamics
+    no_oracle_curve = sig.oracle_or_curve_present is False or (
+        "evm_protocol" not in active_subs and sig.oracle_or_curve_present is not True
+    )
+    no_coupled_feedback = sig.coupled_feedback_dynamics is False or (
+        sig.coupled_feedback_dynamics is not True and "evm_protocol" not in active_subs
+    )
+    if no_oracle_curve and no_coupled_feedback:
+        out["chora_sweep"] = (
+            f"zero oracle/collateral/curve and zero coupled feedback dynamics ({_P0_PROFILE})"
+        )
+
+    return out
+
+
 def auto_na(root: Path) -> dict[str, str]:
     """``{tool: reason}`` for every tool the artifacts under *root* rule out."""
     out: dict[str, str] = {}
@@ -132,4 +300,5 @@ def auto_na(root: Path) -> dict[str, str]:
         for suffix, tools in _LANGUAGE_TOOLS.items():
             if suffix not in suffixes:
                 out.update(dict.fromkeys(tools, f"no {suffix} source among {seen} file(s) " f"(p1_fingerprinting/skeleton.json)"))
+    out.update(_multi_substrate_auto_na(root))
     return out

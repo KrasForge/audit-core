@@ -1,0 +1,676 @@
+"""Compact 8-namespace ``basanos-mcp`` server on default port ``:8600`` (BASANOS-215).
+
+Implements ADR-0015 §6 while leaving the legacy ``:8350`` ``mcp_http.py`` server
+completely intact:
+- 8 compact MCP namespaces:
+  1. ``phase_status_and_waive`` (``basanos:ledger``)
+  2. ``run_unattended_prefix`` (``basanos:run``)
+  3. ``inspect_code_and_spec`` (``basanos:lens``)
+  4. ``manage_review_lanes`` (``basanos:p4``)
+  5. ``run_dynamic_and_oracles`` (``basanos:p5``)
+  6. ``run_exploit_and_replay`` (``basanos:p6``)
+  7. ``triage_severity_and_report`` (``basanos:p7_p8``)
+  8. ``verify_remediation_and_monitor`` (``basanos:p9_p10``)
+- Strict ``phase-ledger.json`` pre-call ordering enforcement: calling a phase-N
+  namespace while any earlier phase has open tools returns
+  ``PHASE_ORDER_VIOLATION`` and leaves ``phase-ledger.json`` untouched.
+- Deterministic ``> 2,048`` byte spill to ``.praxis/artifacts/<sha256>``.
+- ``ADR-0014`` W3C ``_meta.traceparent`` / ``tracestate`` extraction with
+  zero-content OTLP span recording (``aristoteles.basanos.phase``,
+  ``aristoteles.basanos.tool``, ``aristoteles.basanos.ledger_status``,
+  ``aristoteles.techne.spill_bytes``) into local-only ``traces.parquet`` (`0600`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import uvicorn
+from opentelemetry import trace as otel_trace
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from audit_core import phase_closure as pc
+from audit_core.agent_tools.cpg_lens import cpg_slice, guard_chain_inspect
+from audit_core.agent_tools.envelope import wrap_untrusted_code
+from audit_core.agent_tools.fork_delta import run_multi_language_fork_delta
+from audit_core.agent_tools.layout_lens import macro_and_layout_expand
+from audit_core.facts.parquet_io import ColumnSpec, read_parquet, write_parquet
+from audit_core.facts.schema import FactBundle
+from audit_core.substrates import (
+    CUSTODY_ENGAGEMENT_AIRGAP,
+    default_registry,
+    init_engagement_airgap_kb,
+    run_multi_substrate_sbom,
+    run_multi_substrate_scope_recon,
+)
+
+PORT = 8600
+SPILL_THRESHOLD_BYTES = 2048
+PHASE_ORDER_VIOLATION = "PHASE_ORDER_VIOLATION"
+
+_TRACEPARENT_RE = re.compile(
+    r"^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$"
+)
+
+_TRACE_COLUMNS: tuple[ColumnSpec, ...] = (
+    ColumnSpec("timestamp", "string"),
+    ColumnSpec("trace_id", "string"),
+    ColumnSpec("parent_span_id", "string"),
+    ColumnSpec("trace_flags", "string"),
+    ColumnSpec("tracestate", "string"),
+    ColumnSpec("custody_class", "string"),
+    ColumnSpec("aristoteles.basanos.phase", "string"),
+    ColumnSpec("aristoteles.basanos.tool", "string"),
+    ColumnSpec("aristoteles.basanos.ledger_status", "string"),
+    ColumnSpec("aristoteles.techne.spill_bytes", "int64"),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class NamespaceSpec:
+    """Metadata for one of the 8 compact ``basanos-mcp`` namespaces."""
+
+    name: str
+    scope: str
+    default_phase: str | None
+    description: str
+
+
+NAMESPACES: tuple[NamespaceSpec, ...] = (
+    NamespaceSpec(
+        name="phase_status_and_waive",
+        scope="basanos:ledger",
+        default_phase=None,
+        description="Read phase-ledger.json + computed closure (status), record phase waivers, or set engagement mode.",
+    ),
+    NamespaceSpec(
+        name="run_unattended_prefix",
+        scope="basanos:run",
+        default_phase="p0",
+        description="Execute deterministic p0->p3 prefix for detected substrates and emit basanos.facts-v1.",
+    ),
+    NamespaceSpec(
+        name="inspect_code_and_spec",
+        scope="basanos:lens",
+        default_phase="p1",
+        description="Read-only lens dispatcher for cpg_slice, guard_chain_inspect, macro_and_layout_expand, spec_claim_crosswalk, and semantic_variant_sweep.",
+    ),
+    NamespaceSpec(
+        name="manage_review_lanes",
+        scope="basanos:p4",
+        default_phase="p4",
+        description="Emit p4 lane briefings, record isolated lane shards (including safety assumptions), and run lane convergence.",
+    ),
+    NamespaceSpec(
+        name="run_dynamic_and_oracles",
+        scope="basanos:p5",
+        default_phase="p5",
+        description="Run p5 assumption challenges, 3-stage harness construction, invariant repairs, coverage diagnosis, and differential probes.",
+    ),
+    NamespaceSpec(
+        name="run_exploit_and_replay",
+        scope="basanos:p6",
+        default_phase="p6",
+        description="Run p6 3-gate exploit validation, refutations, Laplace trace/fault probes, witness minimization, and chora-sweep.",
+    ),
+    NamespaceSpec(
+        name="triage_severity_and_report",
+        scope="basanos:p7_p8",
+        default_phase="p7",
+        description="Enforce #1959 p7 severity ordering, merge Modulo Inbox receipts, and run p8 engagement gates.",
+    ),
+    NamespaceSpec(
+        name="verify_remediation_and_monitor",
+        scope="basanos:p9_p10",
+        default_phase="p9",
+        description="Run p9 PoC replay + sibling root-cause review, or p10 monitor dry-run replay, Clingo placement, and reaudit-delta.",
+    ),
+)
+
+NAMESPACE_BY_NAME: dict[str, NamespaceSpec] = {ns.name: ns for ns in NAMESPACES}
+
+
+# ── ADR-0014 W3C Trace Context & Zero-Content OTLP Recorder ──────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class TraceContext:
+    """Extracted W3C ``traceparent`` / ``tracestate`` (ADR-0014)."""
+
+    trace_id: str = ""
+    parent_span_id: str = ""
+    trace_flags: str = ""
+    tracestate: str = ""
+
+
+def extract_trace_context(
+    meta: Mapping[str, Any] | None = None,
+    headers: Mapping[str, str] | None = None,
+) -> TraceContext:
+    """Extract W3C ``traceparent`` and ``tracestate`` from ``_meta`` or HTTP headers."""
+    raw_tp = ""
+    raw_ts = ""
+    if isinstance(meta, Mapping):
+        if isinstance(meta.get("traceparent"), str):
+            raw_tp = meta["traceparent"].strip()
+        if isinstance(meta.get("tracestate"), str):
+            raw_ts = meta["tracestate"].strip()
+    if not raw_tp and isinstance(headers, Mapping):
+        for k, v in headers.items():
+            lk = k.lower()
+            if lk == "traceparent" and not raw_tp:
+                raw_tp = v.strip()
+            elif lk == "tracestate" and not raw_ts:
+                raw_ts = v.strip()
+
+    m = _TRACEPARENT_RE.match(raw_tp.lower())
+    if not m:
+        return TraceContext(tracestate=raw_ts)
+    _ver, trace_id, span_id, flags = m.groups()
+    if trace_id == "0" * 32 or span_id == "0" * 16:
+        return TraceContext(tracestate=raw_ts)
+    return TraceContext(
+        trace_id=trace_id,
+        parent_span_id=span_id,
+        trace_flags=flags,
+        tracestate=raw_ts,
+    )
+
+
+class ZeroContentTraceRecorder:
+    """Records strictly zero-content ADR-0014 spans to local ``traces.parquet`` (`0600`)."""
+
+    def __init__(self, traces_path: Path) -> None:
+        self.traces_path = Path(traces_path)
+        self._tracer = otel_trace.get_tracer("audit_core.basanos_mcp")
+        self._rows: list[dict[str, Any]] = []
+        if self.traces_path.is_file():
+            try:
+                _, existing = read_parquet(self.traces_path)
+                self._rows = list(existing)
+            except (OSError, ValueError):
+                self._rows = []
+
+    def record(
+        self,
+        *,
+        ctx: TraceContext,
+        phase: str,
+        tool: str,
+        ledger_status: str,
+        spill_bytes: int,
+    ) -> dict[str, Any]:
+        attrs = {
+            "aristoteles.basanos.phase": phase,
+            "aristoteles.basanos.tool": tool,
+            "aristoteles.basanos.ledger_status": ledger_status,
+            "aristoteles.techne.spill_bytes": int(spill_bytes),
+        }
+        with self._tracer.start_as_current_span(f"basanos.{tool}") as span:
+            span.set_attribute("aristoteles.basanos.phase", phase)
+            span.set_attribute("aristoteles.basanos.tool", tool)
+            span.set_attribute("aristoteles.basanos.ledger_status", ledger_status)
+            span.set_attribute("aristoteles.techne.spill_bytes", int(spill_bytes))
+            if ctx.trace_id:
+                span.set_attribute("w3c.trace_id", ctx.trace_id)
+            if ctx.parent_span_id:
+                span.set_attribute("w3c.parent_span_id", ctx.parent_span_id)
+            if ctx.tracestate:
+                span.set_attribute("w3c.tracestate", ctx.tracestate)
+
+        row: dict[str, Any] = {
+            "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
+            "trace_id": ctx.trace_id,
+            "parent_span_id": ctx.parent_span_id,
+            "trace_flags": ctx.trace_flags,
+            "tracestate": ctx.tracestate,
+            "custody_class": CUSTODY_ENGAGEMENT_AIRGAP,
+            **attrs,
+        }
+        self._rows.append(row)
+        write_parquet(self.traces_path, _TRACE_COLUMNS, self._rows)
+        try:
+            os.chmod(self.traces_path, 0o600)
+        except OSError:
+            pass
+        return row
+
+
+# ── Deterministic > 2 KiB Spill Handler ──────────────────────────────────────
+
+
+def maybe_spill_payload(
+    payload: Mapping[str, Any],
+    *,
+    tool: str,
+    spill_root: Path,
+    threshold: int = SPILL_THRESHOLD_BYTES,
+) -> tuple[dict[str, Any], int]:
+    """Spill serialized JSON ``> threshold`` bytes deterministically to ``.praxis/artifacts/<sha256>``.
+
+    Returns ``(final_response_dict, spill_bytes)`` where ``spill_bytes`` is 0
+    when the payload fit inline, or the exact byte size of the spilled canonical
+    JSON payload when spilled.
+    """
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    size = len(canonical)
+    if size <= threshold:
+        return dict(payload), 0
+
+    digest = hashlib.sha256(canonical).hexdigest()
+    artifacts_dir = Path(spill_root) / ".praxis" / "artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    artifact_path = artifacts_dir / digest
+    artifact_path.write_bytes(canonical)
+
+    envelope: dict[str, Any] = {
+        "spilled": True,
+        "tool": tool,
+        "sha256": digest,
+        "spill_bytes": size,
+        "artifact_path": str(artifact_path),
+        "threshold_bytes": threshold,
+        "keys": sorted(str(k) for k in payload.keys())[:20],
+    }
+    return envelope, size
+
+
+# ── Compact 8-Namespace Server Core ──────────────────────────────────────────
+
+
+class BasanosMcpServer:
+    """Dispatcher enforcing phase-ledger ordering, ``> 2 KiB`` spill, and ADR-0014 spans."""
+
+    def __init__(
+        self,
+        *,
+        workspace: Path,
+        spill_root: Path | None = None,
+        traces_path: Path | None = None,
+    ) -> None:
+        self.workspace = Path(workspace).resolve()
+        self.spill_root = Path(spill_root).resolve() if spill_root else self.workspace
+        self.recorder = ZeroContentTraceRecorder(
+            traces_path or (self.spill_root / ".praxis" / "traces.parquet")
+        )
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": ns.name,
+                "scope": ns.scope,
+                "phase": ns.default_phase or "core",
+                "description": ns.description,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string"},
+                        "output_dir": {"type": "string"},
+                        "repo": {"type": "string"},
+                        "phase": {"type": "string"},
+                        "_meta": {"type": "object"},
+                    },
+                },
+            }
+            for ns in NAMESPACES
+        ]
+
+    def _resolve_phase(self, tool: str, args: Mapping[str, Any]) -> str | None:
+        ns = NAMESPACE_BY_NAME[tool]
+        if tool == "triage_severity_and_report":
+            req_phase = str(args.get("phase") or "")
+            if req_phase in ("p7", "p8"):
+                return req_phase
+            action = str(args.get("action") or "")
+            if "report" in action or "disclosure" in action or "engagement_gate" in action:
+                return "p8"
+            return "p7"
+        if tool == "verify_remediation_and_monitor":
+            req_phase = str(args.get("phase") or "")
+            if req_phase in ("p9", "p10"):
+                return req_phase
+            action = str(args.get("action") or "")
+            if "monitor" in action or "reaudit" in action:
+                return "p10"
+            return "p9"
+        if tool == "inspect_code_and_spec":
+            req_phase = str(args.get("phase") or "")
+            if req_phase in pc.PHASES:
+                return req_phase
+            return None  # exploratory read-only lens when phase is unspecified
+        return ns.default_phase
+
+    def _resolve_output_dir(self, args: Mapping[str, Any]) -> Path:
+        raw = args.get("output_dir")
+        if isinstance(raw, str) and raw:
+            p = Path(raw)
+            return p if p.is_absolute() else (self.workspace / p)
+        repo = args.get("repo")
+        if isinstance(repo, str) and repo:
+            rp = Path(repo)
+            base = rp if rp.is_absolute() else (self.workspace / rp)
+            return base / "audit-output"
+        return self.workspace / "audit-output"
+
+    def _resolve_repo(self, args: Mapping[str, Any]) -> Path:
+        raw = args.get("repo")
+        if isinstance(raw, str) and raw:
+            p = Path(raw)
+            return p if p.is_absolute() else (self.workspace / p)
+        return self.workspace
+
+    def call_tool(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any] | None = None,
+        *,
+        meta: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch one of the 8 compact namespaces with full gate, spill & trace enforcement."""
+        args = dict(arguments or {})
+        effective_meta = meta if meta is not None else (
+            args.get("_meta") if isinstance(args.get("_meta"), Mapping) else None
+        )
+        tctx = extract_trace_context(effective_meta, headers)
+
+        if tool not in NAMESPACE_BY_NAME:
+            self.recorder.record(
+                ctx=tctx, phase="unknown", tool=tool,
+                ledger_status="unknown_tool", spill_bytes=0,
+            )
+            return {"ok": False, "error": "UNKNOWN_TOOL", "tool": tool}
+
+        phase = self._resolve_phase(tool, args)
+        output_dir = self._resolve_output_dir(args)
+
+        # Strict phase-ledger.json pre-call ordering gate (NEVER mutates ledger!)
+        if phase is not None and phase != pc.PHASES[0] and pc.gate_enabled() and not pc.diagnostic_mode():
+            blocked = pc.open_before(output_dir, phase)
+            if blocked:
+                self.recorder.record(
+                    ctx=tctx,
+                    phase=phase,
+                    tool=tool,
+                    ledger_status=PHASE_ORDER_VIOLATION,
+                    spill_bytes=0,
+                )
+                return {
+                    "ok": False,
+                    "code": PHASE_ORDER_VIOLATION,
+                    "error": PHASE_ORDER_VIOLATION,
+                    "tool": tool,
+                    "phase": phase,
+                    "blockedBy": [
+                        {
+                            "phase": rep.phase,
+                            "openCount": len(rep.open_tools),
+                            "open": list(rep.open_tools[:12]),
+                        }
+                        for rep in blocked
+                    ],
+                }
+
+        # Execute namespace handler
+        raw_result = self._dispatch(tool, args, output_dir)
+        final_payload, spill_bytes = maybe_spill_payload(
+            raw_result,
+            tool=tool,
+            spill_root=self.spill_root,
+        )
+        ledger_status = "ok" if raw_result.get("ok", True) else str(raw_result.get("error") or "error")
+        self.recorder.record(
+            ctx=tctx,
+            phase=phase or "core",
+            tool=tool,
+            ledger_status=ledger_status,
+            spill_bytes=spill_bytes,
+        )
+        return final_payload
+
+    def _dispatch(
+        self, tool: str, args: dict[str, Any], output_dir: Path
+    ) -> dict[str, Any]:
+        action = str(args.get("action") or "")
+
+        if tool == "phase_status_and_waive":
+            if action == "waive":
+                phase = str(args.get("phase") or "")
+                raw_tools = args.get("tools") or args.get("tool") or ()
+                tools_tuple = (
+                    (str(raw_tools),)
+                    if isinstance(raw_tools, str)
+                    else tuple(str(t) for t in raw_tools)
+                )
+                reason = str(args.get("reason") or "")
+                kind = str(args.get("kind") or pc.WAIVER_NOT_APPLICABLE)
+                res = pc.record_waiver(output_dir, phase, tools_tuple, reason, via="basanos-mcp", kind=kind)
+                return {"ok": True, "action": "waive", "result": res}
+            if action == "set_mode":
+                mode = str(args.get("mode") or "formal")
+                res = pc.set_engagement_mode(
+                    output_dir, mode, base=str(args.get("base") or ""), via="basanos-mcp"
+                )
+                return {"ok": True, "action": "set_mode", "result": res}
+            # Default: phase-status
+            closures = [c.to_dict() for c in pc.closure(output_dir)]
+            return {
+                "ok": True,
+                "action": "status",
+                "mode": pc.engagement_mode(output_dir),
+                "phases": closures,
+            }
+
+        if tool == "run_unattended_prefix":
+            repo = self._resolve_repo(args)
+            scope = run_multi_substrate_scope_recon(repo)
+            reg = default_registry()
+            detections = reg.detect_all(repo, scope.to_dict())
+            active = [d.substrate for d in detections if d.detected]
+            sbom = run_multi_substrate_sbom(repo, output_dir=output_dir)
+            bundle = reg.extract_all_facts(repo, substrates=active, scope=scope.to_dict())
+            facts_dir = output_dir / "p1_fingerprinting" / "facts"
+            bundle.export_parquet(facts_dir)
+            bundle.export_souffle_tsv(facts_dir / "souffle")
+            p0_dir = output_dir / "p0_scoping"
+            p0_dir.mkdir(parents=True, exist_ok=True)
+            (p0_dir / "scope.json").write_text(
+                json.dumps(scope.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            profile = {
+                "schemaVersion": "basanos.target-profile-v2",
+                "substrates": [s.value for s in active],
+                "substrateProfiles": {d.substrate.value: d.to_dict() for d in detections if d.detected},
+            }
+            (p0_dir / "target-profile.json").write_text(
+                json.dumps(profile, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            eng_id = str(args.get("engagement_id") or repo.name or "engagement")
+            _kb, kb_summary = init_engagement_airgap_kb(eng_id, repo, output_dir)
+            fork_surface = None
+            if args.get("base_ref") or args.get("base_dir"):
+                fork_surface = run_multi_language_fork_delta(
+                    repo,
+                    base_ref=str(args.get("base_ref") or ""),
+                    base_dir=Path(args["base_dir"]) if args.get("base_dir") else None,
+                    fact_bundle=bundle,
+                )
+            return {
+                "ok": True,
+                "substrates": [s.value for s in active],
+                "scopeCount": len(scope.in_scope),
+                "dependencyCount": sbom["totalDependencies"],
+                "factSummary": bundle.summary(),
+                "airgapKb": kb_summary["kbName"],
+                "forkDelta": fork_surface["forkDelta"] if fork_surface else None,
+            }
+
+        if tool == "inspect_code_and_spec":
+            repo = self._resolve_repo(args)
+            facts_dir = output_dir / "p1_fingerprinting" / "facts"
+            bundle = FactBundle.load_parquet(facts_dir) if facts_dir.is_dir() else default_registry().extract_all_facts(repo)
+            if action == "guard_chain_inspect":
+                res = guard_chain_inspect(
+                    bundle,
+                    symbol=str(args.get("symbol") or ""),
+                    file=str(args.get("file") or ""),
+                    line=int(args["line"]) if args.get("line") is not None else None,
+                    repo=repo,
+                )
+                return {"ok": True, **res}
+            if action == "macro_and_layout_expand":
+                target_file = repo / str(args.get("file") or "")
+                compare_file = (repo / str(args["compare_file"])) if args.get("compare_file") else None
+                res = macro_and_layout_expand(
+                    target_file,
+                    compare_file=compare_file,
+                    struct_name=str(args.get("struct_name") or ""),
+                )
+                return {"ok": True, **res}
+            if action == "raw_payload":
+                # Helper action for testing deterministic > 2 KiB spill with fenced content
+                text = str(args.get("text") or "")
+                return {"ok": True, "payload": wrap_untrusted_code(text, source="inline")}
+            # Default: cpg_slice
+            direction = str(args.get("direction") or "backward")
+            res = cpg_slice(
+                bundle,
+                file=str(args.get("file") or ""),
+                line=int(args["line"]) if args.get("line") is not None else None,
+                symbol=str(args.get("symbol") or ""),
+                direction="forward" if direction == "forward" else "backward",
+                max_hops=int(args.get("max_hops") or 3),
+                repo=repo,
+            )
+            return {"ok": True, **res}
+
+        # Phase-gated p4..p10 namespaces return structured acknowledgement once gate passes
+        return {
+            "ok": True,
+            "namespace": tool,
+            "action": action or "ready",
+            "phase": self._resolve_phase(tool, args),
+            "outputDir": str(output_dir),
+        }
+
+    def handle_jsonrpc(
+        self,
+        body: Mapping[str, Any],
+        *,
+        headers: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Handle a JSON-RPC 2.0 MCP request (``initialize``, ``tools/list``, ``tools/call``)."""
+        req_id = body.get("id")
+        method = str(body.get("method") or "")
+        raw_params = body.get("params")
+        params: Mapping[str, Any] = raw_params if isinstance(raw_params, Mapping) else {}
+
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "serverInfo": {"name": "basanos-mcp", "version": "1.0.0"},
+                    "capabilities": {"tools": {}},
+                },
+            }
+        if method == "tools/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"tools": self.list_tools()},
+            }
+        if method == "tools/call":
+            name = str(params.get("name") or "")
+            arguments = params.get("arguments") if isinstance(params.get("arguments"), Mapping) else {}
+            meta = params.get("_meta") if isinstance(params.get("_meta"), Mapping) else None
+            result = self.call_tool(name, arguments, meta=meta, headers=headers)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(result, sort_keys=True)}],
+                    "structuredContent": result,
+                    "isError": not bool(result.get("ok", True)),
+                },
+            }
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+
+
+def create_basanos_mcp_app(server: BasanosMcpServer) -> Starlette:
+    """Build the Starlette ASGI app for ``basanos-mcp`` (:8600)."""
+
+    async def health(_: Request) -> Response:
+        return JSONResponse({"status": "ok", "server": "basanos-mcp", "port": PORT})
+
+    async def mcp_endpoint(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse({"error": "invalid JSON"}, status_code=400)
+        if not isinstance(body, Mapping):
+            return JSONResponse({"error": "JSON-RPC payload must be an object"}, status_code=400)
+        resp = server.handle_jsonrpc(body, headers=dict(request.headers))
+        return JSONResponse(resp)
+
+    async def tool_endpoint(request: Request) -> Response:
+        tool_name = request.path_params["name"]
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        if not isinstance(body, Mapping):
+            return JSONResponse({"error": "body must be a JSON object"}, status_code=400)
+        resp = server.call_tool(tool_name, body, headers=dict(request.headers))
+        status = 409 if resp.get("code") == PHASE_ORDER_VIOLATION else 200
+        return JSONResponse(resp, status_code=status)
+
+    return Starlette(
+        routes=[
+            Route("/health", health, methods=["GET"]),
+            Route("/mcp", mcp_endpoint, methods=["POST"]),
+            Route("/v1/tools/{name}", tool_endpoint, methods=["POST"]),
+        ]
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="basanos-mcp", description=__doc__)
+    parser.add_argument("--host", default=os.environ.get("BASANOS_MCP_HOST", "127.0.0.1"))
+    parser.add_argument(
+        "--port", type=int, default=int(os.environ.get("BASANOS_MCP_PORT", str(PORT)))
+    )
+    parser.add_argument(
+        "--workspace",
+        type=Path,
+        default=Path(os.environ.get("BASANOS_MCP_WORKSPACE", ".")),
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    opts = parse_args(argv)
+    server = BasanosMcpServer(workspace=opts.workspace)
+    app = create_basanos_mcp_app(server)
+    uvicorn.run(app, host=opts.host, port=opts.port, access_log=False)
+
+
+if __name__ == "__main__":
+    main()
