@@ -1992,6 +1992,26 @@ def run_spec_reconstruction(
     if not is_soroban:
         validate_expressions(invariants, repo, output_dir)
 
+    # BASANOS-224: Crosswalk p1 symbols against engagement_airgap Noesis KB when present
+    if output_dir is not None:
+        from audit_core.agent_tools.spec_crosswalk import crosswalk_for_spec_reconstruction
+
+        xw = crosswalk_for_spec_reconstruction(repo, output_dir)
+        for mis in xw.get("mismatches") or ():
+            unit = mis.get("unit") or "units"
+            drift_findings.append(SpecDriftFinding(
+                layer=f"spec-claim-crosswalk:{mis['docPath']}@{mis['charStart']}:{mis['charEnd']}",
+                expected=(
+                    f"{mis['specQuantityRaw'] or mis['specValue']} ({mis['specValue']} {unit}) "
+                    f"[sha256:{mis['spanSha256'][:16]}]"
+                ),
+                actual=(
+                    f"{mis['symbolName']} = {mis['codeExpression']} "
+                    f"({mis['codeValue']} {unit}) at {mis['file']}:{mis['line']}"
+                ),
+                severity="high",
+            ))
+
     _log(f"flow specs: {len(flow_specs)}, drift findings: {len(drift_findings)}")
     _log(f"invariants: accounting={len(invariants.accounting)}, "
          f"auth={len(invariants.authorization)}, "

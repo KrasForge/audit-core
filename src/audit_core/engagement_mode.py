@@ -282,6 +282,34 @@ def _multi_substrate_auto_na(root: Path) -> dict[str, str]:
             f"zero oracle/collateral/curve and zero coupled feedback dynamics ({_P0_PROFILE})"
         )
 
+    # EVM-only tools dynamically ruled out when evm_protocol is absent from active substrates (BASANOS-227).
+    # Automatically reopen if scope.json expands to include .sol/.vy files.
+    if "evm_protocol" not in active_subs:
+        from audit_core.phase_surface import SATISFIED_BY
+
+        evm_reason = f"evm_protocol not active ({_P0_PROFILE})"
+        evm_only = (
+            # p1 EVM-only fingerprinting
+            "abi_fingerprint", "bytecode_arch_viz", "composability_scan",
+            "erc_compliance", "forge_coverage", "hardhat_coverage",
+            "integration_packs_scan", "metadata_fingerprint", "permit2_scan",
+            "read_only_reentrancy", "return_value_assumptions",
+            "selector_fingerprint", "storage_layout_diff", "storage_layout_viz",
+            "storage_slot_map", "token_compatibility_matrix", "zk_provenance",
+            # p2 EVM-only threat modeling
+            "cross_chain_code_scan", "cross_instance_invariants",
+            "economic_attack_paths", "message_catalog",
+            "message_lifecycle_analysis", "oapp_integration_misuse_analysis",
+            "scenario_harness_generator", "vm_semantic_diff",
+            # p3 EVM-only scanners & aggregate
+            "vyper_scan", "bytecode_evm_analysis", "mythril_analysis",
+            "smtcheck", "solql_query", "reentrancy", "monotonicity",
+            "negative_space", "scan_all",
+            *SATISFIED_BY.get("scan_all", ()),
+        )
+        for tool_name in evm_only:
+            out.setdefault(tool_name, evm_reason)
+
     return out
 
 
