@@ -170,6 +170,8 @@ def build_lane_briefing(
     cve_leads: Sequence[Mapping[str, Any]] = (),
     output_dir: Path | None = None,
     max_slices: int = 10,
+    value_flow_weights: Mapping[str, float] | None = None,
+    include_csr_chokepoints: bool = False,
 ) -> dict[str, Any]:
     """Emit an isolated CPG slice briefing package for one ``p4`` blind specialist lane."""
     active_subs = [parse_substrate_id(s) for s in substrates]
@@ -218,6 +220,17 @@ def build_lane_briefing(
         "reachableCveLeads": list(cve_leads),
         "consequenceChecklist": checklists,
     }
+
+    if include_csr_chokepoints or value_flow_weights is not None:
+        from audit_core.chora_v1_bridge import rank_p4_lane_briefing_chokepoints
+
+        csr_rank = rank_p4_lane_briefing_chokepoints(
+            bundle,
+            value_flow_weights=value_flow_weights,
+            top_k=max_slices,
+        )
+        briefing["csrChokepoints"] = csr_rank["chokepoints"]
+        briefing["csrSha256"] = csr_rank["csrSha256"]
 
     if output_dir is not None:
         brief_dir = Path(output_dir) / "p4_manual_review" / "lane-briefings"

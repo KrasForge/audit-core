@@ -14,6 +14,7 @@ from audit_core.agent_tools.cpg_lens import cpg_slice, guard_chain_inspect
 from audit_core.agent_tools.differential_oracle import (
     TargetOutcome,
     differential_oracle_probe,
+    fixed_u256_differential_oracle_probe,
     float_ulp_distance,
 )
 from audit_core.agent_tools.envelope import (
@@ -95,6 +96,7 @@ __all__ = [
     "evaluate_hw_security_datalog",
     "extract_quantities",
     "fault_schedule_probe",
+    "fixed_u256_differential_oracle_probe",
     "float_ulp_distance",
     "grade_multi_substrate_coverage",
     "guard_chain_inspect",

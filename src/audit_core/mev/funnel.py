@@ -529,6 +529,28 @@ def run_mev_sim(
         return _execute(Path(td))
 
 
+def run_mev_sim_tail_simgate(
+    strategy_spec: Mapping[str, Any],
+    gas_shocks: Sequence[Mapping[str, Any]],
+    *,
+    metron_dataset_ref: str = "metron://d330/gas_shocks",
+    metron_digest: str | None = None,
+    master_seed: int = 20261225,
+    max_revert_grief_rate: float = 0.25,
+) -> dict[str, Any]:
+    """Execute ``/mev-sim`` ``BASANOS-266`` tail-risk ``SimGate`` over ``chora.model-v1`` (``fixed_u256``)."""
+    from audit_core.chora_v1_bridge import evaluate_alpha_tail_simgate
+
+    return evaluate_alpha_tail_simgate(
+        strategy_spec,
+        gas_shocks,
+        metron_dataset_ref=metron_dataset_ref,
+        metron_digest=metron_digest,
+        master_seed=master_seed,
+        max_revert_grief_rate=max_revert_grief_rate,
+    )
+
+
 __all__ = [
     "AirgapBloomFilter",
     "CUSTODY_BLOCKED_AUDIT_SCOPE",
@@ -542,5 +564,6 @@ __all__ = [
     "compute_target_priority_score",
     "find_mev_runner_binary",
     "run_mev_sim",
+    "run_mev_sim_tail_simgate",
     "run_target_select_funnel",
 ]

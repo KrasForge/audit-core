@@ -237,3 +237,23 @@ def differential_oracle_probe(
         atomic_write_text(out_path, json.dumps(report, indent=2, sort_keys=True) + "\n")
 
     return report
+
+
+def fixed_u256_differential_oracle_probe(
+    *,
+    target_impl: Callable[[Any], Any] | Sequence[str],
+    cases: Sequence[Mapping[str, Any]],
+    target_label: str = "solidity_or_rust_impl",
+    output_dir: Path | None = None,
+    probe_name: str = "chora-fixed-u256-differential",
+) -> dict[str, Any]:
+    """Compare Solidity/Rust WAD/RAY integer math against Chora's exact ``fixed_u256`` oracle (BASANOS-265)."""
+    from audit_core.chora_v1_bridge import chora_fixed_u256_differential_probe
+
+    return chora_fixed_u256_differential_probe(
+        target_impl=target_impl,
+        cases=cases,
+        target_label=target_label,
+        output_dir=output_dir,
+        probe_name=probe_name,
+    )
