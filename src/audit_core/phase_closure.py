@@ -835,6 +835,44 @@ def engagement_mode(output_dir: Path) -> dict:
     return entry if isinstance(entry, dict) else {"name": get_mode(None).name}
 
 
+#: Multi-substrate tools evaluated dynamically when ``target-profile.json``
+#: declares multi-substrate metadata or ``safety-assumptions.json`` exists.
+#: Kept outside ``TOOL_PHASE`` so legacy EVM golden ledgers stay byte-for-byte
+#: identical. (ADR-0015 / BASANOS-211)
+MULTI_SUBSTRATE_TOOLS: dict[str, str] = {
+    "unsafe_ffi_scan": "p3",
+    "tenant_rls_scan": "p3",
+    "prepare_assumption_challenges": "p5",
+    "apply_assumption_challenges": "p5",
+    "laplace_trace_inspect": "p6",
+    "fault_schedule_probe": "p6",
+}
+
+
+def _has_multi_substrate_context(output_dir: Path) -> bool:
+    """True when *output_dir* carries explicit multi-substrate target metadata."""
+    root = audit_root(Path(output_dir))
+    profile_path = root / "p0_scoping" / "target-profile.json"
+    if profile_path.is_file():
+        try:
+            raw = json.loads(profile_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, dict) and (
+            "substrates" in raw
+            or isinstance(raw.get("signals"), dict)
+            or raw.get("schemaVersion") == "basanos.target-profile-v2"
+        ):
+            return True
+    return (root / "p4_manual_review" / "safety-assumptions.json").is_file()
+
+
+def _extra_expected_tools(output_dir: Path, phase: str) -> frozenset[str]:
+    if not _has_multi_substrate_context(output_dir):
+        return frozenset()
+    return frozenset(t for t, p in MULTI_SUBSTRATE_TOOLS.items() if p == phase)
+
+
 def automatic_na(output_dir: Path, data: dict) -> dict[str, str]:
     """``{tool: reason}`` the mode, a demotion or an artifact settles as N/A."""
     entry = data.get("mode")
@@ -844,8 +882,13 @@ def automatic_na(output_dir: Path, data: dict) -> dict[str, str]:
 
     out = {t.replace("-", "_"): f"demoted from the default sweep ({why})"
            for t, why in DEMOTED.items()}
+    allowed = (
+        set(TOOL_PHASE) | set(MULTI_SUBSTRATE_TOOLS)
+        if _has_multi_substrate_context(output_dir)
+        else set(TOOL_PHASE)
+    )
     out.update({t: r for t, r in auto_na(audit_root(Path(output_dir))).items()
-                if t in TOOL_PHASE})
+                if t in allowed})
     out.update({t: f"{mode.name} mode: {mode.reason}"
                 for t, p in TOOL_PHASE.items() if mode.waives(t, p)})
     return out
@@ -923,9 +966,13 @@ class PhaseClosure:
 
 
 def _phase_closure(
-    data: dict, phase: str, na: dict[str, str] | None = None,
+    data: dict,
+    phase: str,
+    na: dict[str, str] | None = None,
+    *,
+    extra_expected: frozenset[str] = frozenset(),
 ) -> PhaseClosure:
-    expected = expected_tools(phase)
+    expected = expected_tools(phase) | extra_expected
     runs = data.get("runs", {})
     waivers = data.get("waivers", {})
 
@@ -991,7 +1038,10 @@ def closure(output_dir: Path) -> list[PhaseClosure]:
     """Per-phase closure for the whole pipeline, in order."""
     data = load_ledger(output_dir)
     na = automatic_na(output_dir, data)
-    return [_phase_closure(data, p, na) for p in PHASES]
+    return [
+        _phase_closure(data, p, na, extra_expected=_extra_expected_tools(output_dir, p))
+        for p in PHASES
+    ]
 
 
 def open_before(output_dir: Path, phase: str) -> list[PhaseClosure]:
@@ -1003,7 +1053,9 @@ def open_before(output_dir: Path, phase: str) -> list[PhaseClosure]:
     out = []
     na = automatic_na(output_dir, data)
     for earlier in PHASES[:limit]:
-        rep = _phase_closure(data, earlier, na)
+        rep = _phase_closure(
+            data, earlier, na, extra_expected=_extra_expected_tools(output_dir, earlier)
+        )
         if not rep.closed():
             out.append(rep)
     return out

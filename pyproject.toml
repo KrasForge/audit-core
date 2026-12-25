@@ -63,6 +63,7 @@ jev = ["typesafe-sdk>=0.7"]
 [project.scripts]
 audit-core = "audit_core.cli:main"
 audit-core-mcp = "audit_core.mcp_server:main"
+basanos-mcp = "audit_core.basanos_mcp:main"
 
 [tool.uv.workspace]
 members = ["packages/*"]

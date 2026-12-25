@@ -603,7 +603,7 @@ def _record_phase_run(
 
 
 #: Kept literal so building the parser imports nothing; a test pins it to MODES.
-_ENGAGEMENT_MODES = ("formal", "bounty", "pr-diff")
+_ENGAGEMENT_MODES = ("formal", "bounty", "pr-diff", "internal_dogfood")
 
 
 def _cmd_engagement_mode(args: argparse.Namespace) -> None:
