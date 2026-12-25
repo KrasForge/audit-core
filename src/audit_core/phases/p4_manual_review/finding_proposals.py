@@ -34,7 +34,6 @@ from pathlib import Path
 from typing import cast
 
 from audit_core.artifact_io import atomic_write_text
-from audit_core.filelock import artifact_lock
 from audit_core.jev import JevResult
 from audit_core.models import (
     Finding,
@@ -42,8 +41,9 @@ from audit_core.models import (
     FindingProposalTask,
     FindingProposalTasks,
 )
+from audit_core.phases.p4_manual_review.finding_shards import p4_write_claim
 from audit_core.phases.p4_manual_review.manual_findings import (
-    _add_suspicious_site_locked,
+    _add_suspicious_site_direct,
     _load,
     _next_id,
     _save,
@@ -498,11 +498,10 @@ def _append_apply_provenance(
     An empty/blank prior is not migrated. (#1924 re-review)
     """
     applied_path = output_dir / "finding-proposals-applied.json"
-    # Read-modify-write of an accumulating audit trail: two concurrent applies
-    # would each read the same `runs` list and each write it back with only their
-    # own run appended, dropping the other. Serialise the whole span, and replace
-    # atomically so an interrupted write cannot truncate the history. (#3300)
-    with artifact_lock(applied_path):
+    # Read-modify-write of an accumulating audit trail: serialised across
+    # processes and containers via the cross-host p4 write claim, and replaced
+    # atomically so an interrupted write cannot truncate the history. (AUDIT-207)
+    with p4_write_claim(output_dir):
         prior_runs: list = []
         if applied_path.exists():
             try:
@@ -673,14 +672,14 @@ def apply_finding_proposals(
         proposals_rows, list(_load(findings_path).get("findings") or []),
         repo=repo, output_dir=output_dir) if jev.enabled() else {}
 
-    with artifact_lock(findings_path):
-        return _apply_finding_proposals_locked(
+    with p4_write_claim(output_dir):
+        return _apply_finding_proposals_claimed(
             proposals_rows, output_dir=output_dir, findings_path=findings_path,
             same_bug=same_bug,
         )
 
 
-def _apply_finding_proposals_locked(
+def _apply_finding_proposals_claimed(
     proposals_rows: list[dict],
     *,
     output_dir: Path,
@@ -689,12 +688,9 @@ def _apply_finding_proposals_locked(
 ) -> dict:
     """The load → merge → save body of :func:`apply_finding_proposals`.
 
-    Split out so the whole span runs inside one ``artifact_lock`` on
-    ``findings.json`` — the ``_load`` … ``_save`` pair here is the same lost-update
-    shape as the recorders, and an apply racing a lane's ``add_finding`` would
-    drop one of them. ``add_suspicious_site`` (called below) takes its own lock on
-    a *different* artifact, and nothing takes those two in the opposite order.
-    (#3300)
+    Split out so the whole span runs inside one cross-host
+    :func:`~audit_core.phases.p4_manual_review.finding_shards.p4_write_claim`
+    on *output_dir* without per-host ``artifact_lock``. (AUDIT-207)
     """
     raw = _load(findings_path)
     # Work on the raw dicts so unknown per-finding keys survive — never rebuild
@@ -730,9 +726,8 @@ def _apply_finding_proposals_locked(
             file = str(p.get("file", ""))
             function = str(p.get("function", ""))
             reason = str(p.get("reason", "") or p.get("description", ""))
-            # Not the public recorder: that one waits for the shard fold, and a
-            # fold may be waiting for the findings.json lock held here.
-            _add_suspicious_site_locked(
+            # Not the public recorder: we already hold the cross-host write claim.
+            _add_suspicious_site_direct(
                 output_dir,
                 file=file,
                 function=function,

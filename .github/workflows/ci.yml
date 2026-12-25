@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: pip
       - name: Install (dev extra)
         run: |
@@ -37,12 +37,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Cover the declared minimum (requires-python >= 3.11) through the
-        # latest released interpreter. 3.11 is load-bearing: f-string and other
-        # syntax rules are strictest there, so it catches regressions 3.12+
-        # would silently accept. 3.13 guards against stdlib/deprecation breakage
-        # for users on the newest runtime (requires-python has no upper bound).
-        python-version: ["3.11", "3.12", "3.13"]
+        # Cover the declared minimum (requires-python >= 3.12) through the
+        # latest released interpreter. 3.13 guards against stdlib/deprecation
+        # breakage for users on the newest runtime (requires-python has no upper
+        # bound).
+        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
 
@@ -69,7 +68,7 @@ jobs:
         # coverage overhead and version-specific line-count noise tripping the
         # gate.
         run: |
-          if [ "${{ matrix.python-version }}" = "3.11" ]; then
+          if [ "${{ matrix.python-version }}" = "3.12" ]; then
             pytest -q --cov
           else
             pytest -q
@@ -86,7 +85,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: pip
       - name: Install with the sim extra
         run: |

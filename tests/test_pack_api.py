@@ -16,7 +16,6 @@ from audit_core.phases.p1_fingerprinting.control_plane_scan import run_control_p
 from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
     run_fingerprinting_questions,
 )
-from audit_core.phases.p3_automated_triage import circom_scan
 from audit_core.validate import validate_audit_output
 
 
@@ -79,13 +78,28 @@ def test_soroban_scans_say_not_measured_without_the_pack(tmp_path: Path, no_pack
     assert any("NOT MEASURED" in g for g in surface.gaps)
 
 
-def test_circom_scan_is_skipped_not_clean_without_the_pack(tmp_path: Path, no_packs) -> None:
-    (tmp_path / "a.circom").write_text("template T() { signal input a; }")
-    findings = circom_scan.scan_repo(tmp_path)
-    (run,) = [r for r in circom_scan.fold_into_static_analysis(None, findings)["runs"]
-              if r["tool"] == "circom-scan"]
-    assert run["status"] == "skipped"
-    assert "audit-packs" in run["skippedReason"]
+def test_circom_wrappers_and_soroban_helpers_removed_from_core(tmp_path: Path, no_packs) -> None:
+    """AUDIT-209: Circom p3 wrappers and Soroban build/test/coverage helpers live in audit-packs."""
+    import importlib
+
+    from audit_core.phases.p1_fingerprinting import environment_setup as es
+
+    for mod in (
+        "audit_core.phases.p3_automated_triage.circom_scan",
+        "audit_core.phases.p3_automated_triage.circomspect_analysis",
+    ):
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(mod)
+    assert "audit-packs" in pack_api.pack_skip_reason("circom")
+
+    for removed in ("_soroban_build", "_soroban_test", "_soroban_coverage"):
+        assert not hasattr(es, removed)
+    (tmp_path / "Cargo.toml").write_text('[dependencies]\nsoroban-sdk = "21"\n')
+    env = es.run_environment_setup(
+        tmp_path, scope={"target": {"framework": "soroban"}}, provenance={},
+    )
+    assert env.buildStatus == "skipped"
+    assert "audit-packs" in env.notes or "cargo" in env.notes.lower()
 
 
 def test_validate_warns_that_a_foreign_pack_subtree_went_unchecked(tmp_path, no_packs) -> None:

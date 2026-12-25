@@ -2948,43 +2948,6 @@ async def bytecode_evm_analysis(
 
 
 @mcp.tool()
-async def circomspect_analysis(
-    repo: str,
-    output_dir: str | None = None,
-    skip_tools: bool = False,
-    timeout: int = 600,
-    ctx: Context | None = None,
-) -> dict:
-    """Phase 3.1.74 — circomspect over the target's ZK circuits, folded into static-analysis.json.
-
-    Trail of Bits' Circom linter: unconstrained and under-constrained signals,
-    non-strict ``Num2Bits`` (field aliasing), unconstrained ``LessThan`` and
-    division. With ``circom_scan`` (its toolchain-free floor) it is one of the
-    two passes that read circuit CONSTRAINTS — ``precompile_crypto_scan`` and
-    ``fiat_shamir_scan`` read the Solidity verifier, and ``zk_provenance``
-    compiles the circuit only to diff its verifying key. Degrades to a recorded ``skipped`` run when the binary is
-    absent or the target ships no ``*.circom``, never to a silent zero. (#3704)
-    """
-    from audit_core.phases.p3_automated_triage.circomspect_analysis import (
-        run_circomspect_analysis,
-    )
-
-    r, o = _resolve(repo, output_dir)
-    p3 = o / "p3_automated_triage"
-    result = await asyncio.to_thread(
-        run_circomspect_analysis,
-        r,
-        _upstream(o, "p0_scoping", "scope.json"),
-        output_dir=p3,
-        skip_tools=skip_tools,
-        timeout=timeout,
-    )
-    sa = p3 / "static-analysis.json"
-    return await _write_and_return(
-        sa, _merge_static_analysis(_load_json_file(sa), result.to_dict()), ctx)
-
-
-@mcp.tool()
 async def mythril_analysis(
     repo: str,
     output_dir: str | None = None,
@@ -3303,8 +3266,6 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'Phase 3.1.49: crypto-precompile / on-chain-verifier missing guards (BN254 0x06/0x07/0x08 unchecked success flag / pairing not required == 1 / point not on-curve, BLS12-381 EIP-2537 subgroup check missing, P-256 RIP-7212 low-s / pubkey not validated, WebAuthn challenge not bound, ZK proof with no nullifier / public input not context-bound). The soundness half (correct pairing equation / Fiat-Shamir / trusted setup) stays 4.19 review.'),
     ('fiat_shamir_scan', 'audit_core.phases.p3_automated_triage.fiat_shamir_scan',
      'Phase 3.1.50: Fiat-Shamir transcript-completeness (taxonomy 16.7, the "Frozen Heart" class). For a PLONK / Halo2 / Nova / Bulletproofs verifier, enumerate the values the challenge transcript should absorb (all public inputs + every prover commitment / round message) and flag any not absorbed before its challenge is drawn (fiat-shamir-incomplete-transcript). When the transcript can\'t be statically reconstructed, emit a fiat-shamir-review-checklist (absorbed-vs-expected) for 4.19 / 5.12 expert review rather than a false pass. Groth16 has no Fiat-Shamir transform, so there is no finding. Maps to zk-proof-forgery.'),
-    ('circom_scan', 'audit_core.phases.p3_automated_triage.circom_scan',
-     'Phase 3.1.75: Circom ZK-circuit constraint shapes, toolchain-free (the floor under circomspect_analysis, which needs a Rust toolchain). Reads the target\'s own *.circom (vendored / test / mock circuits excluded) and flags: circom-unconstrained-assignment (a <-- target no ===/<== in its template mentions), circom-assert-not-constraint (assert() over a signal binds the witness generator, not the proof), circom-missing-range-check (an entry-template input wired into LessThan/GreaterThan with no Num2Bits bound, or Num2Bits(>=254) without AliasCheck), circom-unconstrained-division (a constrained quotient whose divisor nothing proves non-zero), circom-public-signal-unconstrained (a component-main public signal no constraint mentions). The circomlib primitives produce no finding. A target with no circuit records a skipped run, not a clean one.'),
     ('selfdestruct_scan', 'audit_core.phases.p3_automated_triage.selfdestruct_scan',
      'Phase 3.1.51: EIP-6780 SELFDESTRUCT semantics. After Dencun, SELFDESTRUCT only deletes code/storage when it runs in the same transaction as contract creation; otherwise it just forwards the ETH balance. Flags a source-level selfdestruct/suicide reachable outside a constructor and tiers it: selfdestruct-removal-reliance (kill-switch / state-reset that no longer disables the contract or wipes storage), selfdestruct-redeploy-reliance (CREATE2 destroy-then-redeploy-different-code, now broken), and deprecated-selfdestruct (still forwards balance but no longer removes the contract). Constructor-time self-destruction is EIP-6780-safe and not flagged. Source-level companion to the bytecode metamorphic detector.'),
     ('l2_scan', 'audit_core.phases.p3_automated_triage.l2_scan',

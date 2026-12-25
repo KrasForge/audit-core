@@ -182,3 +182,36 @@ def test_the_callers_skip_with_the_reason(monkeypatch):
     row = {"assumption": "x", "attackCost": 1, "attackProfit": 9, "confidence": "high"}
     best = run_economic_portfolio({"entries": [row]})
     assert best.status == "skipped" and "logos" in best.skippedReason
+
+
+def test_negative_space_delegates_to_logos_with_fallback(stub, monkeypatch):
+    """AUDIT-210: negative_space uses logos.datalog-check-v1 and degrades cleanly when Logos is absent."""
+    from audit_core.logic.negative_space import logos_document, run_family_with_logos
+
+    facts = {"sensitive_sink": [("withdraw",)], "has_guard": []}
+    doc = logos_document(facts)
+    assert doc["contract"] == logos_client.DATALOG
+    assert doc["name"] == "negative_space"
+
+    # When Logos returns derived relations, those are used directly.
+    stub(json.dumps(_receipt(doc, result={"derived": {"unguarded_sink": [["withdraw"]]}})))
+    defects, backend, skipped = run_family_with_logos(facts)
+    assert backend == "logos"
+    assert skipped == ""
+    assert any(d.kind == "unguarded-sink" and d.subject == "withdraw" for d in defects)
+
+    # When Logos is absent, falls back to local EVM Datalog with skippedReason populated.
+    monkeypatch.setattr(logos_client, "_command", lambda: "")
+    defects_fb, backend_fb, skipped_fb = run_family_with_logos(facts)
+    assert backend_fb == "python-fallback"
+    assert "not installed" in skipped_fb
+    assert any(d.kind == "unguarded-sink" and d.subject == "withdraw" for d in defects_fb)
+
+
+def test_duplicated_souffle_and_asp_internals_are_deleted():
+    """AUDIT-210: duplicated Soufflé wrapper and ASP .lp programs are removed from core."""
+    import importlib
+
+    for removed in ("audit_core.logic.souffle", "audit_core.logic.asp"):
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(removed)

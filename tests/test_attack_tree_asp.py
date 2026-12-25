@@ -1,19 +1,18 @@
-"""Tests for attack-tree leaf enumeration via clingo ASP (#2013).
-
-The cut-set enumeration is clingo-gated; the graceful-degradation path is tested
-unconditionally by forcing the module's HAS_CLINGO flag off.
-"""
+"""Tests for attack-tree leaf enumeration via Logos (#2013, AUDIT-210)."""
 
 from __future__ import annotations
 
 import pytest
 
+from audit_core import logos_client
 from audit_core.phases.p2_threat_modeling import attack_tree_asp as ata
 from audit_core.phases.p2_threat_modeling.attack_tree_asp import (
     _flatten,
     _minimal,
     run_attack_tree_enumeration,
 )
+
+pytestmark = pytest.mark.usefixtures("reference_logos")
 
 # Root OR of: AND(seize pauser[med], bypass timelock[low]); a mitigated direct
 # path; and a single high-feasibility oracle leaf.
@@ -28,19 +27,22 @@ _TM = {"attackTrees": [{"id": "T1", "root": {
     ]}}]}
 
 
-def test_skipped_when_clingo_absent(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ata, "HAS_CLINGO", False)
+def test_skipped_when_logos_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    def absent(_problem: dict) -> dict:
+        raise logos_client.LogosUnavailable("logos is not on PATH")
+
+    monkeypatch.setattr(logos_client, "solve_opt", absent)
     d = run_attack_tree_enumeration(_TM).to_dict()
     assert d["status"] == "skipped"
-    assert "clingo" in d["skippedReason"]
+    assert "logos" in d["skippedReason"]
     assert d["treesAnalyzed"] == 1
     assert d["scenarios"] == []
 
 
-@pytest.mark.skipif(not ata.HAS_CLINGO, reason="clingo not installed")
 def test_enumerates_minimal_cut_sets_and_excludes_mitigated() -> None:
     d = run_attack_tree_enumeration(_TM).to_dict()
     assert d["status"] == "run"
+    assert d["solver"] == "logos"
     got = {(s["plausibility"], tuple(s["leaves"])) for s in d["scenarios"]}
     assert got == {
         ("high", ("path-3 oracle",)),
@@ -50,7 +52,6 @@ def test_enumerates_minimal_cut_sets_and_excludes_mitigated() -> None:
     assert d["scenarios"][0]["leaves"] == ["path-3 oracle"]
 
 
-@pytest.mark.skipif(not ata.HAS_CLINGO, reason="clingo not installed")
 def test_and_requires_all_leaves() -> None:
     tm = {"attackTrees": [{"id": "T", "root": {
         "goal": "g", "type": "AND", "children": [
@@ -62,7 +63,6 @@ def test_and_requires_all_leaves() -> None:
     assert d["scenarios"][0]["plausibility"] == "medium"  # weakest leaf
 
 
-@pytest.mark.skipif(not ata.HAS_CLINGO, reason="clingo not installed")
 def test_fully_mitigated_tree_has_no_scenario() -> None:
     tm = {"attackTrees": [{"id": "T", "root": {
         "goal": "g", "type": "OR", "children": [
@@ -73,7 +73,6 @@ def test_fully_mitigated_tree_has_no_scenario() -> None:
     assert d["scenarios"] == []
 
 
-@pytest.mark.skipif(not ata.HAS_CLINGO, reason="clingo not installed")
 def test_mcp_wiring(tmp_path) -> None:
     import asyncio
     import json
@@ -159,9 +158,8 @@ def _enumerate_without_clingo(facts: str) -> list[frozenset[int]]:
     return [] if root is None else achieve(root)
 
 
-@pytest.mark.skipif(not ata.HAS_CLINGO, reason="clingo not installed")
-def test_the_reference_enumerator_matches_clingo() -> None:
-    """The double is only trustworthy if it agrees with the solver it replaces."""
+def test_the_reference_enumerator_matches_logos() -> None:
+    """The local reference matches Logos's attack-tree enumeration."""
     for tree in (_TM["attackTrees"][0]["root"],
                  {"goal": "g", "type": "AND", "children": [
                      {"goal": "a", "type": "OR", "children": [
@@ -236,15 +234,11 @@ def test_minimal_drops_supersets_and_empty_sets() -> None:
     assert {frozenset({1}), frozenset({2, 3})} == set(got)
 
 
-def test_oversized_or_tree_is_decomposed_not_dropped(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_oversized_or_tree_is_decomposed_not_dropped() -> None:
     # An OR root is a disjunction, so each branch can be enumerated on its own
     # and the cut sets are identical. Dropping the whole tree at the cap threw
     # away the only tree derived from the target while keeping a generic
     # template's results. (#2507, #3313)
-    monkeypatch.setattr(ata, "HAS_CLINGO", True)
-    monkeypatch.setattr(ata, "_enumerate", _enumerate_without_clingo)
     leaves = [{"goal": f"leaf-{i}", "type": "LEAF", "feasibility": "high"}
               for i in range(ata._MAX_LEAVES + 1)]
     tm = {"attackTrees": [{"id": "boundary-derived", "root": {
@@ -257,12 +251,9 @@ def test_oversized_or_tree_is_decomposed_not_dropped(
     assert {s["rootGoal"] for s in d["scenarios"]} == {"g"}
 
 
-def test_unsplittable_and_subtree_is_still_reported_as_truncated(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_unsplittable_and_subtree_is_still_reported_as_truncated() -> None:
     """An AND node's cut sets span its branches, so it cannot be decomposed.
     That case must stay visible rather than silently yielding no scenarios."""
-    monkeypatch.setattr(ata, "HAS_CLINGO", True)
     leaves = [{"goal": f"leaf-{i}", "type": "LEAF", "feasibility": "high"}
               for i in range(ata._MAX_LEAVES + 1)]
     tm = {"attackTrees": [{"id": "BIG", "root": {
@@ -273,14 +264,10 @@ def test_unsplittable_and_subtree_is_still_reported_as_truncated(
     assert "cannot be decomposed" in d["notes"]
 
 
-def test_scenarios_record_whether_they_describe_this_target(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_scenarios_record_whether_they_describe_this_target() -> None:
     """A template scenario describes the protocol class, not this contract.
     Reporting both without distinction let five flash-loan-governance scenarios
     stand as the analysis of a Cosmos bridge. (#3313)"""
-    monkeypatch.setattr(ata, "HAS_CLINGO", True)
-    monkeypatch.setattr(ata, "_enumerate", _enumerate_without_clingo)
     leaf = {"goal": "l", "type": "LEAF", "feasibility": "high"}
     tm = {"attackTrees": [
         {"id": "governance-takeover", "protocolType": "governance",
@@ -295,9 +282,7 @@ def test_scenarios_record_whether_they_describe_this_target(
     assert "1 derived from this target" in d["notes"]
 
 
-def test_an_all_template_run_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ata, "HAS_CLINGO", True)
-    monkeypatch.setattr(ata, "_enumerate", _enumerate_without_clingo)
+def test_an_all_template_run_says_so() -> None:
     leaf = {"goal": "l", "type": "LEAF", "feasibility": "high"}
     tm = {"attackTrees": [
         {"id": "governance-takeover", "protocolType": "governance",
@@ -307,12 +292,9 @@ def test_an_all_template_run_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "every scenario comes from a protocol template" in d["notes"]
 
 
-def test_no_attack_trees_is_distinguishable_from_no_scenarios(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_no_attack_trees_is_distinguishable_from_no_scenarios() -> None:
     # An empty threat model must say so in its notes rather than read as a tree
     # that enumerated to nothing. (#2507)
-    monkeypatch.setattr(ata, "HAS_CLINGO", True)
     d = run_attack_tree_enumeration({"attackTrees": []}).to_dict()
     assert d["treesAnalyzed"] == 0
     assert d["notes"] == "no attack trees in the threat model"

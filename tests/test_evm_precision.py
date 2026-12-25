@@ -51,14 +51,9 @@ REQUIRED: frozenset[str] = frozenset({
     "slippage-scan", "vrf-scan", "storage-copy-scan",
 })
 
-# Passes intentionally left UNEXERCISED: their only trigger is a contrived
-# lexical byte shape that has no place in a realistic, idiomatic contract, so
-# adding it to the clean corpus would be artificial. They keep full recall via
-# their own detector-benchmark seeds; the cross-pass precision corpus just does
-# not carry their (dangerous) trigger bytes.
-#   * unicode-scan   -- bidirectional-control / invisible Unicode code points
-#   * identifier-scan -- Latin/Cyrillic homoglyphs and shadowing warnings
-UNEXERCISED: frozenset[str] = frozenset({"unicode-scan", "identifier-scan"})
+# Passes intentionally left UNEXERCISED in the active sweep (unicode-scan and
+# identifier-scan were demoted out of the default sweep under AUDIT-208).
+UNEXERCISED: frozenset[str] = frozenset()
 
 # Passes the corpus does not yet positively exercise, each with the reason why.
 # Unlike UNEXERCISED these are *not* a deliberate permanent exception -- they are
@@ -75,17 +70,11 @@ UNCOVERED: dict[str, str] = {
     "blob-scan": "no EIP-4844 blobhash / blobbasefee path",
     "callback-auth-scan": "no flash-loan or DEX-pool callback receiver",
     "checkpoint-scan": "the governor reads snapshots; it writes no checkpoints",
-    "circom-scan": (
-        "reads .circom circuits, never Solidity; its precision floor is the "
-        "circomlib reference set in tests/test_circom_scan.py"),
-    "codeless-call-scan": "no extcodesize / code.length guard before a call",
     "erc2771-scan": "no trusted-forwarder / _msgSender() context",
     "erc3009-scan": "no transferWithAuthorization implementation",
-    "erc777-scan": "no ERC-1820 registry, ERC-777 token or tokensReceived hook",
     "fiat-shamir-scan": "no ZK verifier or Fiat-Shamir transcript",
     "permit-scan": "no EIP-2612 or Permit2 permit path",
     "safe-module-scan": "no Safe module or transaction guard",
-    "selfdestruct-scan": "no SELFDESTRUCT path; EIP-6780 makes one unidiomatic",
     "tba-scan": "no ERC-6551 token-bound account",
     "token-standard-scan": "no ERC-6909 / ERC-2981 / ERC-4907 token",
     "transient-scan": "no EIP-1153 tstore/tload path",
@@ -94,18 +83,13 @@ UNCOVERED: dict[str, str] = {
     # claimed by another pass's case (one case per pass -- see
     # test_every_case_shape_is_unique) or has no single guard to mutate.
     "accrual-scan": "StakingRewards syncs before mutating; no case pins it",
-    "array-length-scan": "the parallel-array guard is pinned by the nft-scan case",
-    "context-hazard-scan": "latent-context heuristics have no one guard to mutate",
     "encoding-scan": "the EIP-712 / ERC-7201 encodings are fixed, guardless idioms",
-    "erc20-scan": "return-value safety is pinned by the token-scan case",
-    "gasparam-scan": "the fixed-stipend shape is pinned by the gas-scan case",
     "l2-scan": "the sequencer-uptime guard is pinned by the oracle-guard-scan case",
     "precompile-crypto-scan": "no case yet mutates the ecrecover zero-address guard",
     "signature-scan": "SignatureEscrow's ECDSA guards have no mutation case yet",
     "slot-alias-scan": (
         "the clean corpus holds no proxy, no assembly sstore and no ERC-7201 "
         "namespace, so every shape this pass reads is absent rather than guarded"),
-    "stuck-value-scan": "sink-with-no-drain is pinned by the ethvalue-scan case",
 }
 
 # Escape hatch (kept empty on purpose): (contract-index, detector-shape) pairs

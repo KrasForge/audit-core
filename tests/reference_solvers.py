@@ -118,6 +118,108 @@ def knapsack(facts: str) -> list[int]:
     return best or []
 
 
+def attack_tree_sets(facts: str) -> list[list[int]]:
+    """Pure-Python reference evaluator for the flattened attack-tree fact language."""
+    leaves: set[int] = set()
+    or_nodes: set[int] = set()
+    and_nodes: set[int] = set()
+    children: dict[int, list[int]] = {}
+    root: int | None = None
+    for raw in facts.splitlines():
+        line = raw.strip().rstrip(".")
+        for name, sink in (("leaf", leaves), ("or_node", or_nodes),
+                           ("and_node", and_nodes)):
+            if line.startswith(f"{name}("):
+                sink.add(int(line[len(name) + 1:-1]))
+                break
+        else:
+            if line.startswith("child("):
+                parent, child = line[len("child("):-1].split(",")
+                children.setdefault(int(parent), []).append(int(child))
+            elif line.startswith("root("):
+                root = int(line[len("root("):-1])
+
+    def achieve(node: int) -> list[frozenset[int]]:
+        if node in leaves:
+            return [frozenset({node})]
+        kids = children.get(node, [])
+        if node in or_nodes:
+            return [s for k in kids for s in achieve(k)]
+        if node in and_nodes:
+            combos: list[frozenset[int]] = [frozenset()]
+            for k in kids:
+                ksets = achieve(k)
+                if not ksets:
+                    return []
+                combos = [c | s for c in combos for s in ksets]
+            return combos
+        return []
+
+    if root is None:
+        return []
+    return [sorted(s) for s in achieve(root)]
+
+
+def exploit_chain_seqs(facts: str, maxlen: int) -> list[list[int]]:
+    """Pure-Python reference solver matching the deleted ``exploit_chain.lp`` semantics."""
+    findings: list[int] = []
+    impact: dict[int, int] = {}
+    provides: dict[int, set[int]] = {}
+    requires: dict[int, set[int]] = {}
+    initial: set[int] = set()
+
+    for raw in facts.splitlines():
+        line = raw.strip().rstrip(".")
+        if line.startswith("finding("):
+            f = int(line[len("finding("):-1])
+            findings.append(f)
+            provides.setdefault(f, set())
+            requires.setdefault(f, set())
+        elif line.startswith("impact("):
+            f_s, w_s = line[len("impact("):-1].split(",")
+            impact[int(f_s)] = int(w_s)
+        elif line.startswith("provides("):
+            f_s, c_s = line[len("provides("):-1].split(",")
+            provides.setdefault(int(f_s), set()).add(int(c_s))
+        elif line.startswith("requires("):
+            f_s, c_s = line[len("requires("):-1].split(",")
+            requires.setdefault(int(f_s), set()).add(int(c_s))
+        elif line.startswith("initial("):
+            initial.add(int(line[len("initial("):-1]))
+
+    best_score: tuple[int, int] | None = None
+    best_chains: list[list[int]] = []
+
+    def dfs(chain: list[int], used: set[int], have: set[int], earned: set[int], total_w: int) -> None:
+        nonlocal best_score, best_chains
+        if len(chain) >= 2:
+            score = (total_w, -len(chain))
+            if best_score is None or score > best_score:
+                best_score = score
+                best_chains = [list(chain)]
+            elif score == best_score and chain not in best_chains:
+                best_chains.append(list(chain))
+        if len(chain) >= maxlen:
+            return
+        for f in findings:
+            if f in used:
+                continue
+            req = requires.get(f, set())
+            if not (req <= have):
+                continue
+            if chain and not (req & earned):
+                continue
+            prov = provides.get(f, set())
+            chain.append(f)
+            used.add(f)
+            dfs(chain, used, have | prov, earned | prov, total_w + impact.get(f, 0))
+            used.remove(f)
+            chain.pop()
+
+    dfs([], set(), set(initial), set(), 0)
+    return best_chains
+
+
 def answer(document: dict) -> dict:
     """A receipt for a ``logos.opt-problem-v1``, in the shape Logos gives it."""
     kind = document["kind"]
@@ -130,6 +232,12 @@ def answer(document: dict) -> dict:
         front = pareto_front(rows, [
             Objective(o["key"], o["direction"] == "max") for o in document["objectives"]])
         result, status = {"picked": [r["id"] for r in front]}, "PROVEN_UNBOUNDED"
+    elif kind == "attack-tree":
+        result = {"sets": attack_tree_sets(document["facts"])}
+        status = "PROVEN_UNBOUNDED"
+    elif kind == "exploit-chain":
+        result = {"chains": exploit_chain_seqs(document["facts"], int(document["maxlen"]))}
+        status = "PROVEN_UNBOUNDED"
     else:
         best: tuple[int, tuple] = (0, ())
         items = document["items"]

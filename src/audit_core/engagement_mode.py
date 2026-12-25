@@ -96,7 +96,7 @@ RULES: dict[str, tuple[str, Callable[[dict], str]]] = {
 
 #: Source language → tools that read nothing else.
 _LANGUAGE_TOOLS: dict[str, tuple[str, ...]] = {
-    ".circom": ("circomspect_analysis", "circom_scan", "zk_provenance"),
+    ".circom": ("zk_provenance",),
     ".vy": ("vyper_scan",),
 }
 

@@ -14,20 +14,11 @@ graceful degradation — no-ops with a ``skippedReason`` when ``clingo`` is abse
 
 from __future__ import annotations
 
-from typing import Any, cast
-
-from audit_core.logic.asp import load as load_asp
+from audit_core import logos_client
 from audit_core.models import AttackScenario, AttackScenarios
 
 PROGRAM = "attack_tree"
 _MAX_LEAVES = 18  # 2^18 satisfying-set search space cap; larger trees are recorded
-
-try:  # optional accelerator — degrade cleanly when the solver is absent
-    import clingo
-
-    HAS_CLINGO = True
-except ImportError:  # pragma: no cover - exercised in CI where clingo is absent
-    HAS_CLINGO = False
 
 _FEAS_RANK = {"high": 3, "medium": 2, "low": 1}
 _RANK_FEAS = {3: "high", 2: "medium", 1: "low"}
@@ -69,18 +60,12 @@ def _flatten(root: dict) -> tuple[list[str], dict[int, str], dict[int, int], int
 
 
 def _enumerate(facts: str) -> list[frozenset[int]]:
-    """Every satisfying achieve-set (set of leaf ids) for the tree."""
-    ctl = clingo.Control()
-    cast("Any", ctl.configuration.solve).models = 0  # all answer sets
-    ctl.add("base", [], f"{load_asp(PROGRAM)}\n{facts}")
-    ctl.ground([("base", [])])
-    out: list[frozenset[int]] = []
-    with ctl.solve(yield_=True) as handle:
-        for m in handle:
-            out.append(frozenset(
-                a.arguments[0].number
-                for a in m.symbols(shown=True) if a.name == "achieve"))
-    return out
+    """Every satisfying achieve-set (set of leaf ids) for the tree via Logos (AUDIT-210)."""
+    result = logos_client.solve_opt({
+        "name": PROGRAM, "kind": "attack-tree", "facts": facts,
+    })
+    raw_sets = result.get("sets") or []
+    return [frozenset(int(x) for x in s) for s in raw_sets if isinstance(s, list)]
 
 
 def _minimal(sets: list[frozenset[int]]) -> list[frozenset[int]]:
@@ -148,19 +133,13 @@ def _tractable_subtrees(root: dict) -> tuple[list[dict], int]:
 
 
 def run_attack_tree_enumeration(threat_model: dict | None) -> AttackScenarios:
-    """Enumerate minimal attack scenarios per attack tree in *threat_model* (#2013).
+    """Enumerate minimal attack scenarios per attack tree in *threat_model* (#2013, AUDIT-210).
 
-    Reads ``attackTrees`` from a threat-model.json payload. No-ops (status
-    ``skipped``) when clingo is absent.
+    Reads ``attackTrees`` from a threat-model.json payload and delegates cut-set
+    enumeration to Logos. No-ops (status ``skipped``) when Logos is absent.
     """
     trees = [t for t in (threat_model or {}).get("attackTrees") or []
              if isinstance(t, dict)]
-    if not HAS_CLINGO:
-        return AttackScenarios(
-            status="skipped",
-            skippedReason="clingo not installed (pip install 'audit-core[solvers]')",
-            treesAnalyzed=len(trees),
-            notes="attack-tree enumeration requires the clingo ASP solver")
 
     scenarios: list[AttackScenario] = []
     truncated: list[str] = []
@@ -168,38 +147,46 @@ def run_attack_tree_enumeration(threat_model: dict | None) -> AttackScenarios:
     # that if a budget is ever exhausted the survivors are the relevant ones.
     ordered = sorted(
         enumerate(trees), key=lambda it: not _is_target_derived(it[1]))
-    for ti, tree in ordered:
-        root = tree.get("root")
-        if not isinstance(root, dict):
-            continue
-        tid = str(tree.get("id") or f"tree-{ti}")
-        origin = "target" if _is_target_derived(tree) else "template"
-        subtrees, unsplittable = _tractable_subtrees(root)
-        if unsplittable:
-            truncated.append(tid)
-        for sub in subtrees:
-            facts, leaf_goal, leaf_feas, _n = _flatten(sub)
-            cut_sets = _minimal(_enumerate("\n".join(facts)))
-            ranked = sorted(
-                cut_sets,
-                key=lambda s: (-min((leaf_feas[i] for i in s), default=1), len(s),
-                               sorted(leaf_goal[i] for i in s)))
-            for cut in ranked:
-                plaus = min((leaf_feas[i] for i in cut), default=1)
-                scenarios.append(AttackScenario(
-                    # Numbered in emission order so the handle is stable for a
-                    # given tree set. Consumers had to invent their own key
-                    # without it, and two of them invented the same one. (#3376)
-                    id=f"SCN-{len(scenarios) + 1:03d}",
-                    treeId=tid,
-                    # The whole tree's goal, not the branch's: a scenario reached
-                    # through one disjunct still achieves the root objective.
-                    rootGoal=str(root.get("goal", "")),
-                    leaves=sorted(leaf_goal[i] for i in cut),
-                    plausibility=_RANK_FEAS.get(plaus, "low"),
-                    size=len(cut),
-                    derivedFrom=origin,
-                ))
+    try:
+        for ti, tree in ordered:
+            root = tree.get("root")
+            if not isinstance(root, dict):
+                continue
+            tid = str(tree.get("id") or f"tree-{ti}")
+            origin = "target" if _is_target_derived(tree) else "template"
+            subtrees, unsplittable = _tractable_subtrees(root)
+            if unsplittable:
+                truncated.append(tid)
+            for sub in subtrees:
+                facts, leaf_goal, leaf_feas, _n = _flatten(sub)
+                cut_sets = _minimal(_enumerate("\n".join(facts)))
+                ranked = sorted(
+                    cut_sets,
+                    key=lambda s: (-min((leaf_feas[i] for i in s), default=1), len(s),
+                                   sorted(leaf_goal[i] for i in s)))
+                for cut in ranked:
+                    plaus = min((leaf_feas[i] for i in cut), default=1)
+                    scenarios.append(AttackScenario(
+                        # Numbered in emission order so the handle is stable for a
+                        # given tree set. Consumers had to invent their own key
+                        # without it, and two of them invented the same one. (#3376)
+                        id=f"SCN-{len(scenarios) + 1:03d}",
+                        treeId=tid,
+                        # The whole tree's goal, not the branch's: a scenario reached
+                        # through one disjunct still achieves the root objective.
+                        rootGoal=str(root.get("goal", "")),
+                        leaves=sorted(leaf_goal[i] for i in cut),
+                        plausibility=_RANK_FEAS.get(plaus, "low"),
+                        size=len(cut),
+                        derivedFrom=origin,
+                    ))
+    except logos_client.LogosUnavailable as exc:
+        return AttackScenarios(
+            status="skipped",
+            skippedReason=str(exc),
+            treesAnalyzed=len(trees),
+            notes="attack-tree enumeration requires Logos",
+        )
 
     from_target = sum(1 for s in scenarios if s.derivedFrom == "target")
     notes = (
@@ -220,7 +207,7 @@ def run_attack_tree_enumeration(threat_model: dict | None) -> AttackScenarios:
         )
     return AttackScenarios(
         status="run",
-        solver="clingo",
+        solver="logos",
         scenarios=scenarios,
         treesAnalyzed=len(trees),
         truncated=truncated,

@@ -45,12 +45,10 @@ EMPTY_CORPUS_NOTE = (
 )
 
 
-#: Source-level passes whose corpus is the target's ZK circuits
-#: (``fork_delta.iter_circuit_paths``), not its Solidity. Counting Solidity files
-#: for them stamped a circuit pass over a circuit-only repo as
-#: "analysed 0 in-scope Solidity files … UNDECIDED", and one over a mixed repo as
-#: having analysed however many contracts it never read. (#3705)
-CIRCUIT_CORPUS_TOOLS: frozenset[str] = frozenset({"circom-scan"})
+#: Source-level passes whose corpus is ZK circuits rather than Solidity.
+#: Circom passes moved behind ``pack_bridge_api = "v1"`` in ``audit-packs``
+#: (AUDIT-209).
+CIRCUIT_CORPUS_TOOLS: frozenset[str] = frozenset()
 
 #: Recorded on a circuit pass's row when the target ships no circuit. Not
 #: applicable rather than undecided: the enumerator ran and found nothing to

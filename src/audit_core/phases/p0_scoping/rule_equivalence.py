@@ -45,7 +45,6 @@ from audit_core.logic.equivalence import (
 from audit_core.logic.lint import lint_datalog
 from audit_core.logic.rules import load as load_ruleset
 from audit_core.logic.rules import names as all_ruleset_names
-from audit_core.logic.souffle import backend_in_use
 from audit_core.models import RuleEquivalence, RulePackCheck
 from audit_core.runner import log
 
@@ -264,10 +263,11 @@ def run_rule_equivalence(
         pack_check(pack, found, evaluate(pack, backend="python"))
         for pack, found in zip(packs, check_packs(packs), strict=True)
     ]
+    souffle = any(c.comparedBackend == "logos+souffle" for c in checks)
     result = build_report(
         checks,
-        souffle=any(c.comparedBackend == "logos+souffle" for c in checks),
-        backend=backend_in_use(),
+        souffle=souffle,
+        backend="souffle" if souffle else "python",
         rule_issues=[f"{name}: {issue}" for name in all_ruleset_names()
                      for issue in lint_datalog(load_ruleset(name))],
     )

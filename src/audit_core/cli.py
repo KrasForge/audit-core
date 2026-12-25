@@ -4163,43 +4163,6 @@ def _cmd_bytecode_evm_analysis(args: argparse.Namespace) -> None:
     _emit(sa_path, merged, markdown=getattr(args, "markdown", False))
 
 
-def _cmd_circomspect_analysis(args: argparse.Namespace) -> None:
-    from audit_core.phases.p3_automated_triage.circomspect_analysis import (
-        run_circomspect_analysis,
-    )
-
-    repo: Path = args.repo.resolve()
-    output_dir = (
-        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
-    )
-    triage_dir = output_dir / "p3_automated_triage"
-    scope = _load_json(
-        args.scope, output_dir / "p0_scoping" / "scope.json", repo / "scope.json",
-        "scope.json",
-    )
-
-    result = run_circomspect_analysis(
-        repo, scope,
-        output_dir=triage_dir,
-        skip_tools=args.skip_tools,
-        timeout=args.timeout,
-    )
-
-    # One run contributed to a shared artifact, merged like every sibling
-    # sub-step rather than owning static-analysis.json.
-    sa_path = triage_dir / "static-analysis.json"
-    sa_path.parent.mkdir(parents=True, exist_ok=True)
-    existing: dict = {}
-    if sa_path.is_file():
-        try:
-            existing = json.loads(sa_path.read_text())
-        except (json.JSONDecodeError, OSError):
-            pass
-    merged = existing.copy()
-    merged["runs"] = _merged_sa_runs(existing, result.to_dict())
-    _emit(sa_path, merged, markdown=getattr(args, "markdown", False))
-
-
 def _cmd_mythril_analysis(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.mythril_analysis import (
         run_mythril_analysis,
@@ -8979,8 +8942,6 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.callback_auth_scan', 'callback-auth-scan'),
     ('checkpoint-scan', (), 'Phase 3.1.46a: governance checkpoint binary-search off-by-one + delegation-not-moved-on-transfer. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.checkpoint_scan', 'checkpoint-scan'),
-    ('circom-scan', (), 'Phase 3.1.75: Circom ZK-circuit constraint shapes, no toolchain needed: a <-- assignment no constraint binds, assert() over a signal standing in for a constraint, an entry-template input reaching a LessThan-family comparator with no range check (or a non-strict Num2Bits(>=254)), a division whose divisor is never constrained non-zero, and a public signal no constraint mentions. Reads the target\'s own *.circom (vendored circomlib excluded). Writes static-analysis.json',
-     'audit_core.phases.p3_automated_triage.circom_scan', 'circom-scan'),
     ('code-hygiene-scan', (),'Phase 3.1: code-hygiene class 34: evaluation-order (34.3) + magic-number (34.6) patterns. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.code_hygiene_scan', 'code-hygiene-scan'),
     ('codeless-call-scan', (), 'Phase 3.1.57: call to a codeless address ("phantom function"): a low-level call/staticcall that encodes a function invocation and checks its success bool but never verifies the target has code, so a call to an EOA / not-yet-deployed / post-selfdestruct address returns success=true with empty returndata and the require passes against a silent no-op. Writes static-analysis.json',
@@ -11037,27 +10998,6 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Skip external tools (heimdall, mythril)",
     )
     p_bea.set_defaults(func=_cmd_bytecode_evm_analysis)
-
-    # ── 3.1.74 circomspect-analysis ────────────────────────────────────
-    p_cspect = sub.add_parser(
-        "circomspect-analysis",
-        aliases=["circomspect"],
-        help="Phase 3.1.74: circomspect ZK-circuit analysis. Writes static-analysis.json",
-    )
-    p_cspect.add_argument("repo", type=Path, help="Path to the target repository")
-    p_cspect.add_argument("--scope", type=Path, default=None)
-    p_cspect.add_argument(
-        "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
-    )
-    p_cspect.add_argument(
-        "--skip-tools", action="store_true", help="Skip circomspect",
-    )
-    p_cspect.add_argument(
-        "--timeout", type=int, default=600,
-        help="Seconds allowed for the whole circuit corpus (default: 600)",
-    )
-    p_cspect.set_defaults(func=_cmd_circomspect_analysis)
 
     # ── 3.1.5 mythril-analysis ─────────────────────────────────────────
     p_myth = sub.add_parser(
