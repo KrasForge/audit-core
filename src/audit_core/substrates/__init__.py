@@ -13,7 +13,22 @@ from audit_core.substrates.dogfood import (
     run_internal_dogfood_audit,
 )
 from audit_core.substrates.evm_protocol import EvmProtocolAdapter
+from audit_core.substrates.hw_rtl import HwRtlAdapter
 from audit_core.substrates.infra_policy import InfraPolicyAdapter
+from audit_core.substrates.oikos_infra import (
+    AIRGAP_CUSTODY_TIERS,
+    ALL_CUSTODY_TIERS,
+    CUSTODY_VERIFY_SCHEMA,
+    POLICY_DIFF_SCHEMA,
+    OikosMount,
+    OikosPolicyState,
+    build_oikos_custody_tetragon_monitors,
+    default_custody_synthetic_traces,
+    parse_memory_to_mib,
+    parse_oikos_host_policy,
+    policy_reachability_diff,
+    run_custody_verify,
+)
 from audit_core.substrates.p2_threat import (
     SUBSTRATE_INVARIANT_DIALECTS,
     VACUOUS_SPEC_ERROR,
@@ -208,6 +223,13 @@ from audit_core.substrates.p9_remediation import (
     run_multi_substrate_remediation_check,
     run_multi_substrate_remediation_review,
 )
+from audit_core.substrates.p10_hw_monitors import (
+    HW_MONITOR_SCHEMA,
+    HW_PLACEMENT_SCHEMA,
+    compile_hw_monitors,
+    compile_sva_to_rtl_monitor,
+    place_hw_monitors,
+)
 from audit_core.substrates.p10_monitoring import (
     ESTIMATED_PROXY_COSTS,
     UNVERIFIED_MONITOR_REJECTED,
@@ -265,17 +287,20 @@ from audit_core.substrates.systems_native import SystemsNativeAdapter
 
 
 def default_registry() -> SubstrateRegistry:
-    """Return a :class:`SubstrateRegistry` populated with all 5 concrete adapters."""
+    """Return a :class:`SubstrateRegistry` populated with all concrete adapters."""
     reg = SubstrateRegistry()
     reg.register(EvmProtocolAdapter())
     reg.register(SystemsNativeAdapter())
     reg.register(AppServiceAdapter())
     reg.register(InfraPolicyAdapter())
     reg.register(SupplyChainAdapter())
+    reg.register(HwRtlAdapter())
     return reg
 
 
 __all__ = [
+    "AIRGAP_CUSTODY_TIERS",
+    "ALL_CUSTODY_TIERS",
     "ALL_SUBSTRATE_IDS",
     "ANALYZER_SPECS",
     "ARTIFACT_DRIFT_CODE",
@@ -286,6 +311,7 @@ __all__ = [
     "CHEATCODE_MOCK_VIOLATION",
     "COUNTERFACTUAL_VIOLATION",
     "CUSTODY_ENGAGEMENT_AIRGAP",
+    "CUSTODY_VERIFY_SCHEMA",
     "CompilerDiagnostic",
     "CustodyLatticeViolation",
     "Cvss4Score",
@@ -304,6 +330,9 @@ __all__ = [
     "GATE_FAIL",
     "GATE_PASS",
     "HARNESS_STAGES",
+    "HW_MONITOR_SCHEMA",
+    "HW_PLACEMENT_SCHEMA",
+    "HwRtlAdapter",
     "InfraPolicyAdapter",
     "Inv01Span",
     "IsolatedLaneHandle",
@@ -323,6 +352,9 @@ __all__ = [
     "MutantOutcome",
     "NormalizedFinding",
     "OIKOS_CUSTODY_RUBRIC",
+    "OikosMount",
+    "OikosPolicyState",
+    "POLICY_DIFF_SCHEMA",
     "PROVENANCE_DRIFT",
     "PROXY_DISMISSAL_REASONS",
     "ProvenanceCheckResult",
@@ -385,6 +417,7 @@ __all__ = [
     "build_lane_briefing",
     "build_multi_substrate_autofix_patch",
     "build_multi_substrate_exploit_chains",
+    "build_oikos_custody_tetragon_monitors",
     "build_sarif_210_bundle",
     "build_stix_21_bundle",
     "build_surface_sweep",
@@ -394,16 +427,19 @@ __all__ = [
     "collect_multi_substrate_dependencies",
     "collect_open_p0_client_gates",
     "compile_evm_monitor",
+    "compile_hw_monitors",
     "compile_infra_policy_monitor",
     "compile_multi_substrate_monitors",
     "compile_multi_substrate_report",
     "compile_otlp_span_monitor",
+    "compile_sva_to_rtl_monitor",
     "compile_tetragon_monitor",
     "compute_cross_language_blast_radius",
     "compute_cvss4_score",
     "compute_lane_convergence",
     "compute_multi_substrate_mitigation_cutset",
     "cvss4_qualitative_severity",
+    "default_custody_synthetic_traces",
     "default_registry",
     "detect_system_surface",
     "enforce_tlp_ceiling",
@@ -434,14 +470,18 @@ __all__ = [
     "parse_cvss4_vector",
     "parse_javac_diagnostics",
     "parse_kani_output",
+    "parse_memory_to_mib",
     "parse_mull_report",
     "parse_mutmut_output",
+    "parse_oikos_host_policy",
     "parse_pit_mutations_xml",
     "parse_pytest_diagnostics",
     "parse_rustc_json_diagnostics",
     "parse_solc_diagnostics",
     "parse_substrate_id",
+    "place_hw_monitors",
     "place_verified_monitors",
+    "policy_reachability_diff",
     "prepare_assumption_challenges",
     "prepare_harness_stages",
     "prepare_multi_substrate_invariant_expressions",
@@ -459,6 +499,7 @@ __all__ = [
     "run_call_reachable_cve_triage",
     "run_code_hygiene_scan",
     "run_cross_language_reaudit_delta",
+    "run_custody_verify",
     "run_dogfood_reaudit_delta",
     "run_effect_scan",
     "run_generalized_chora_sweep",

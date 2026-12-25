@@ -155,6 +155,18 @@ _SUFFIX_TO_SUBSTRATE: dict[str, str] = {
     ".rego": "infra_policy",
     ".tf": "infra_policy",
     ".hcl": "infra_policy",
+    ".nix": "infra_policy",
+    ".service": "infra_policy",
+    ".slice": "infra_policy",
+    ".socket": "infra_policy",
+    ".nft": "infra_policy",
+    ".bwrap": "infra_policy",
+    ".sv": "hw_rtl",
+    ".svh": "hw_rtl",
+    ".v": "hw_rtl",
+    ".vh": "hw_rtl",
+    ".il": "hw_rtl",
+    ".rtlil": "hw_rtl",
 }
 _LOCKFILE_NAMES = frozenset({
     "Cargo.lock", "uv.lock", "package-lock.json", "pom.xml",
@@ -264,9 +276,19 @@ def _multi_substrate_auto_na(root: Path) -> dict[str, str]:
         out["conservation_scan"] = reason
         out["pause_coverage_scan"] = reason
 
-    # laplace_trace_inspect / fault_schedule_probe: ruled out iff neither systems_native nor supply_chain active
-    if "systems_native" not in active_subs and "supply_chain" not in active_subs:
-        reason = f"neither systems_native nor supply_chain active ({_P0_PROFILE})"
+    # hw_rtl tools: ruled out iff hw_rtl not active (reopens dynamically if .sv/.v/.il enters scope)
+    if "hw_rtl" not in active_subs:
+        hw_reason = f"hw_rtl not active ({_P0_PROFILE})"
+        out["cdc_and_reset_graph_lens"] = hw_reason
+        out["hw_security_datalog_scan"] = hw_reason
+
+    # laplace_trace_inspect / fault_schedule_probe: ruled out iff none of systems_native, supply_chain, or hw_rtl active
+    if (
+        "systems_native" not in active_subs
+        and "supply_chain" not in active_subs
+        and "hw_rtl" not in active_subs
+    ):
+        reason = f"neither systems_native, supply_chain, nor hw_rtl active ({_P0_PROFILE})"
         out["laplace_trace_inspect"] = reason
         out["fault_schedule_probe"] = reason
 

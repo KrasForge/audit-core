@@ -47,6 +47,7 @@ SUBSTRATE_INVARIANT_DIALECTS: dict[SubstrateId, tuple[str, ...]] = {
     SubstrateId.APP_SERVICE: ("python_hypothesis",),
     SubstrateId.INFRA_POLICY: ("logos_z3", "logos_souffle"),
     SubstrateId.SUPPLY_CHAIN: ("logos_souffle", "logos_z3"),
+    SubstrateId.HW_RTL: ("sva", "tla+"),
 }
 
 _TRIVIAL_TAUTOLOGIES = frozenset({
@@ -75,6 +76,8 @@ _DIALECT_VALIDATORS: dict[str, re.Pattern[str]] = {
     "python_hypothesis": re.compile(r"(?:\bassert\b|@given\b|@invariant\b)"),
     "logos_z3": re.compile(r"(?:\(\s*assert\b|\(\s*forall\b|\(\s*not\b|>=|<=|==|!=)"),
     "logos_souffle": re.compile(r"(?::-|\.decl\b)"),
+    "sva": re.compile(r"(?:\bassert\s+property\b|\|->|\|=>|##\d+|\$(?:past|rose|fell|changed|stable)\b|==|!=)"),
+    "tla+": re.compile(r"(?:\[\]|<>|\\A|\\E|=>|==|/=)"),
 }
 
 

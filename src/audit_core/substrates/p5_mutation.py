@@ -40,6 +40,7 @@ MUTATION_TOOLS_BY_SUBSTRATE: dict[str, tuple[str, ...]] = {
     SubstrateId.EVM_PROTOCOL.value: ("evm-mutants",),
     SubstrateId.INFRA_POLICY.value: ("policy-mutants",),
     SubstrateId.SUPPLY_CHAIN.value: (),
+    SubstrateId.HW_RTL.value: ("yosys-mcy",),
 }
 
 

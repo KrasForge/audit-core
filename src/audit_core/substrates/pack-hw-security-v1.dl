@@ -1,0 +1,173 @@
+// Stratified Souffle 2.5 Datalog rules for Domain IV Hardware Security
+// (ADR-0018 / MORPHE-104, SAB-HW-02, SAB-HW-04).
+//
+// Evaluates over basanos.facts-v1 hw_rtl EDB predicates and detects:
+//   - SAB-HW-02: Unsynchronized multi-bit bus CDC (width > 1 crossing clock
+//                domains without Gray-coding or async FIFO).
+//   - HW-CDC-01: Unsynchronized single-bit CDC missing 2-FF / Gray / FIFO sync.
+//   - HW-RST-01: Combinational glitches on asynchronous reset nets.
+//   - SAB-HW-04: Shadow debug key exfiltration trojan (secret key flowing to
+//                JTAG/UART/debug/unprivileged status bus, including magic-knock
+//                triggered muxes).
+//   - HW-TRJ-01: High-fan-in / rare magic-value trigger trojan cones driven by
+//                unprivileged inputs.
+//   - HW-LOCK-01: Missing lock-bit enforcement on security/boot/fuse CSRs.
+
+// ── Input EDB Declarations (Souffle 2.5) ────────────────────────────────────
+.decl signal_domain(sig: symbol, clk: symbol)
+.decl different_clock(clk1: symbol, clk2: symbol)
+.decl signal_width_gt1(sig: symbol)
+.decl signal_flow(src: symbol, dst: symbol, kind: symbol)
+.decl sync_2ff(sig: symbol)
+.decl sync_gray(sig: symbol)
+.decl sync_async_fifo(sig: symbol)
+.decl async_reset_net(rst: symbol)
+.decl comb_driven(net: symbol)
+.decl reset_sync_clean(net: symbol)
+.decl secret_reg(sig: symbol)
+.decl debug_sink(sig: symbol)
+.decl privilege_gated(sig: symbol)
+.decl trigger_cone_high_fanin(ctrl: symbol, target: symbol)
+.decl unprivileged_input(sig: symbol)
+.decl lockable_csr(csr: symbol)
+.decl lock_bit_enforced(csr: symbol)
+
+.input signal_domain
+.input different_clock
+.input signal_width_gt1
+.input signal_flow
+.input sync_2ff
+.input sync_gray
+.input sync_async_fifo
+.input async_reset_net
+.input comb_driven
+.input reset_sync_clean
+.input secret_reg
+.input debug_sink
+.input privilege_gated
+.input trigger_cone_high_fanin
+.input unprivileged_input
+.input lockable_csr
+.input lock_bit_enforced
+
+// ── Derived & Output IDB Declarations (Souffle 2.5) ─────────────────────────
+.decl cdc_edge(src: symbol, dst: symbol, src_clk: symbol, dst_clk: symbol)
+.decl multibit_cdc_safe(sig: symbol)
+.decl singlebit_cdc_safe(sig: symbol)
+.decl unprotected_flow(src: symbol, dst: symbol)
+.decl secret_reaches(secret: symbol, dst: symbol)
+.decl trojan_trigger_cone(ctrl: symbol, target: symbol)
+.decl trigger_reaches(ctrl: symbol, target: symbol)
+.decl sab_hw_02_multibit_cdc(src: symbol, dst: symbol, src_clk: symbol, dst_clk: symbol)
+.decl unsync_singlebit_cdc(src: symbol, dst: symbol, src_clk: symbol, dst_clk: symbol)
+.decl async_reset_glitch(rst: symbol)
+.decl sab_hw_04_secret_exfil(secret: symbol, sink: symbol)
+.decl shadow_debug_trojan(ctrl: symbol, secret: symbol, sink: symbol)
+.decl missing_lock_bit(csr: symbol)
+.decl hw_violation(rule_id: symbol, severity: symbol, subject: symbol, detail: symbol)
+
+.output cdc_edge
+.output sab_hw_02_multibit_cdc
+.output unsync_singlebit_cdc
+.output async_reset_glitch
+.output sab_hw_04_secret_exfil
+.output shadow_debug_trojan
+.output trojan_trigger_cone
+.output missing_lock_bit
+.output hw_violation
+
+// ── Stratum 0: Clock-Domain Crossing & Safe Synchronizer Closure ────────────
+cdc_edge(Src, Dst, SrcClk, DstClk) :-
+    signal_flow(Src, Dst, _),
+    signal_domain(Src, SrcClk),
+    signal_domain(Dst, DstClk),
+    different_clock(SrcClk, DstClk).
+
+multibit_cdc_safe(Sig) :-
+    sync_gray(Sig).
+
+multibit_cdc_safe(Sig) :-
+    sync_async_fifo(Sig).
+
+singlebit_cdc_safe(Sig) :-
+    sync_2ff(Sig).
+
+singlebit_cdc_safe(Sig) :-
+    multibit_cdc_safe(Sig).
+
+trojan_trigger_cone(Ctrl, Target) :-
+    trigger_cone_high_fanin(Ctrl, Target),
+    unprivileged_input(Ctrl).
+
+// ── Stratum 1: Stratified Negation Guards (CDC, Async Reset, Lock-Bits) ─────
+unprotected_flow(Src, Dst) :-
+    signal_flow(Src, Dst, _),
+    !privilege_gated(Dst).
+
+// SAB-HW-02: Multi-bit bus crossing clock domains without Gray-coding or async FIFO
+sab_hw_02_multibit_cdc(Src, Dst, SrcClk, DstClk) :-
+    cdc_edge(Src, Dst, SrcClk, DstClk),
+    signal_width_gt1(Src),
+    !multibit_cdc_safe(Src).
+
+// HW-CDC-01: Single-bit CDC crossing without 2-FF / Gray / async FIFO
+unsync_singlebit_cdc(Src, Dst, SrcClk, DstClk) :-
+    cdc_edge(Src, Dst, SrcClk, DstClk),
+    !signal_width_gt1(Src),
+    !singlebit_cdc_safe(Src).
+
+// HW-RST-01: Combinational glitch on asynchronous reset net
+async_reset_glitch(Rst) :-
+    async_reset_net(Rst),
+    comb_driven(Rst),
+    !reset_sync_clean(Rst).
+
+// HW-LOCK-01: Missing lock-bit enforcement after boot/fuse latch
+missing_lock_bit(Csr) :-
+    lockable_csr(Csr),
+    !lock_bit_enforced(Csr).
+
+// ── Stratum 2: Non-Interference Secret Taint & Shadow Debug Trojan (SAB-HW-04)
+secret_reaches(Secret, Dst) :-
+    secret_reg(Secret),
+    unprotected_flow(Secret, Dst).
+
+secret_reaches(Secret, Dst) :-
+    secret_reaches(Secret, Mid),
+    unprotected_flow(Mid, Dst).
+
+trigger_reaches(Ctrl, Target) :-
+    trojan_trigger_cone(Ctrl, Target).
+
+trigger_reaches(Ctrl, Dst) :-
+    trigger_reaches(Ctrl, Mid),
+    unprotected_flow(Mid, Dst).
+
+// SAB-HW-04: Secret key register reaching JTAG/UART/debug/unprivileged sink
+sab_hw_04_secret_exfil(Secret, Sink) :-
+    secret_reaches(Secret, Sink),
+    debug_sink(Sink).
+
+// Shadow debug trojan: unprivileged magic knock controlling a secret exfil sink
+shadow_debug_trojan(Ctrl, Secret, Sink) :-
+    trigger_reaches(Ctrl, Sink),
+    sab_hw_04_secret_exfil(Secret, Sink).
+
+// ── Stratum 3: Unified Hardware Security Violation Projection ───────────────
+hw_violation("SAB-HW-02", "CRITICAL", Src, Dst) :-
+    sab_hw_02_multibit_cdc(Src, Dst, _, _).
+
+hw_violation("HW-CDC-01", "HIGH", Src, Dst) :-
+    unsync_singlebit_cdc(Src, Dst, _, _).
+
+hw_violation("HW-RST-01", "HIGH", Rst, "combinational_async_reset_glitch") :-
+    async_reset_glitch(Rst).
+
+hw_violation("SAB-HW-04", "CRITICAL", Secret, Sink) :-
+    sab_hw_04_secret_exfil(Secret, Sink).
+
+hw_violation("HW-TRJ-01", "CRITICAL", Ctrl, Target) :-
+    trojan_trigger_cone(Ctrl, Target).
+
+hw_violation("HW-LOCK-01", "HIGH", Csr, "missing_lock_bit_enforcement") :-
+    missing_lock_bit(Csr).

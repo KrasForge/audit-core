@@ -29,6 +29,38 @@ _IMAGE_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 _REGO_PACKAGE_RE = re.compile(r"^\s*package\s+([\w.]+)", re.MULTILINE)
 _REGO_RULE_RE = re.compile(r"^\s*(allow|deny|violation|warn)\b([^\n{]*)", re.MULTILINE)
 _TF_RESOURCE_RE = re.compile(r'resource\s+"([^"]+)"\s+"([^"]+)"\s*\{')
+_NIX_SLICE_RE = re.compile(
+    r'systemd\.slices\."?([A-Za-z0-9_.-]+)"?\s*=\s*\{([^}]*(?:\{[^}]*\}[^}]*)*)\}',
+    re.DOTALL,
+)
+_NIX_MEM_RE = re.compile(r'\b(MemoryMax|MemoryLow|MemoryHigh)\s*=\s*"([^"]+)"')
+_NIX_TCP_PORTS_RE = re.compile(r"allowedTCPPorts\s*=\s*\[([^\]]*)\]")
+_NIX_UDP_PORTS_RE = re.compile(r"allowedUDPPorts\s*=\s*\[([^\]]*)\]")
+_NIX_FW_ENABLE_RE = re.compile(r"networking\.firewall\.enable\s*=\s*(true|false)")
+_NIX_MOUNT_RE = re.compile(r'fileSystems\."([^"]+)"\s*=\s*\{([^}]*)\}', re.DOTALL)
+_NFT_CHAIN_RE = re.compile(
+    r"chain\s+([A-Za-z0-9_-]+)\s*\{([^}]*)\}",
+    re.DOTALL,
+)
+_NFT_DPORT_RE = re.compile(r"\b(tcp|udp)\s+dport\s+\{?\s*([0-9,\s]+)\s*\}?\s+(accept|drop|reject)")
+_SQL_ENABLE_RLS_RE = re.compile(
+    r"ALTER\s+TABLE\s+(?:ONLY\s+)?(?:[A-Za-z0-9_]+\.)?\"?([A-Za-z0-9_]+)\"?\s+(ENABLE|FORCE)\s+ROW\s+LEVEL\s+SECURITY",
+    re.IGNORECASE,
+)
+_SQL_CREATE_POLICY_RE = re.compile(
+    r"CREATE\s+POLICY\s+\"?([A-Za-z0-9_]+)\"?\s+ON\s+(?:[A-Za-z0-9_]+\.)?\"?([A-Za-z0-9_]+)\"?([^;]*);",
+    re.IGNORECASE | re.DOTALL,
+)
+_SQL_CREATE_TABLE_RE = re.compile(
+    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[A-Za-z0-9_]+\.)?\"?([A-Za-z0-9_]+)\"?",
+    re.IGNORECASE,
+)
+_CUSTODY_PATH_RE = re.compile(
+    r"/var/lib/oikos/custody/(engagement_airgap|pdk_nda_airgap|personal_vault|internal_eng)(?:/[^\s\"']*)?"
+)
+_OIKOS_INFRA_EXTS = frozenset({
+    ".yaml", ".yml", ".rego", ".tf", ".hcl", ".nix", ".service", ".slice", ".socket", ".nft", ".bwrap",
+})
 
 
 def _find_line(text: str, needle: str, default: int = 1) -> int:
@@ -49,6 +81,18 @@ def _is_unpinned_image(image: str) -> bool:
     return tag in ("latest", "")
 
 
+def _is_rls_sql_file(path: Path) -> bool:
+    if path.suffix.lower() != ".sql":
+        return False
+    try:
+        head = path.read_text(encoding="utf-8", errors="replace")[:8192]
+    except OSError:
+        return False
+    return bool(
+        re.search(r"\bROW\s+LEVEL\s+SECURITY\b|\bCREATE\s+POLICY\b", head, re.IGNORECASE)
+    )
+
+
 def _iter_infra_files(repo: Path, scope: Mapping[str, Any] | None = None) -> list[Path]:
     repo = Path(repo)
     if scope and isinstance(scope.get("inScope"), list) and scope["inScope"]:
@@ -58,8 +102,11 @@ def _iter_infra_files(repo: Path, scope: Mapping[str, Any] | None = None) -> lis
                 continue
             p = repo / entry
             if p.is_file() and (
-                p.suffix.lower() in (".yaml", ".yml", ".rego", ".tf", ".hcl")
+                p.suffix.lower() in _OIKOS_INFRA_EXTS
                 or p.name.startswith("Dockerfile")
+                or p.name == "nftables.conf"
+                or p.name.endswith(".bwrap.json")
+                or _is_rls_sql_file(p)
             ):
                 out.append(p)
         if out:
@@ -73,8 +120,11 @@ def _iter_infra_files(repo: Path, scope: Mapping[str, Any] | None = None) -> lis
         if any(part in _SKIP_DIRS for part in rel_parts[:-1]):
             continue
         if (
-            path.suffix.lower() in (".yaml", ".yml", ".rego", ".tf")
+            path.suffix.lower() in (_OIKOS_INFRA_EXTS - {".hcl"})
             or path.name.startswith("Dockerfile")
+            or path.name == "nftables.conf"
+            or path.name.endswith(".bwrap.json")
+            or _is_rls_sql_file(path)
         ):
             files.append(path)
     return sorted(set(files))
@@ -498,10 +548,402 @@ def _extract_terraform(rel: str, text: str, bundle: FactBundle, seq: list[int]) 
             })
 
 
+def _extract_nixos(rel: str, text: str, bundle: FactBundle, seq: list[int]) -> None:
+    sym = f"infra:{rel}:nixos:{Path(rel).stem}"
+    bundle.add("symbols", {
+        "symbol_id": sym,
+        "substrate": "infra_policy",
+        "name": Path(rel).stem,
+        "qualified_name": f"nixos::{rel}",
+        "kind": "nixos_module",
+        "file": rel,
+        "line_start": 1,
+        "line_end": max(1, text.count("\n") + 1),
+        "signature": f"nixos {rel}",
+        "visibility": "public",
+        "is_unsafe": False,
+    })
+    for sm in _NIX_SLICE_RE.finditer(text):
+        sname, body = sm.group(1), sm.group(2)
+        sline = text.count("\n", 0, sm.start()) + 1
+        for mm in _NIX_MEM_RE.finditer(body):
+            seq[0] += 1
+            bundle.add("config_grants", {
+                "grant_id": f"infra:grant:{rel}:{seq[0]}",
+                "resource_kind": "SystemdSlice",
+                "resource_name": sname,
+                "grant_type": mm.group(1),
+                "value": mm.group(2),
+                "risk_flag": "",
+                "file": rel,
+                "line": sline + body.count("\n", 0, mm.start()),
+            })
+    fw_m = _NIX_FW_ENABLE_RE.search(text)
+    if fw_m and fw_m.group(1) == "false":
+        seq[0] += 1
+        bundle.add("config_grants", {
+            "grant_id": f"infra:grant:{rel}:{seq[0]}",
+            "resource_kind": "NixOSFirewall",
+            "resource_name": Path(rel).stem,
+            "grant_type": "firewall_enable",
+            "value": "false",
+            "risk_flag": "firewall_disabled",
+            "file": rel,
+            "line": text.count("\n", 0, fw_m.start()) + 1,
+        })
+    for proto, pat in (("tcp", _NIX_TCP_PORTS_RE), ("udp", _NIX_UDP_PORTS_RE)):
+        for pm in pat.finditer(text):
+            pline = text.count("\n", 0, pm.start()) + 1
+            for port in re.findall(r"\d+", pm.group(1)):
+                seq[0] += 1
+                bundle.add("config_grants", {
+                    "grant_id": f"infra:grant:{rel}:{seq[0]}",
+                    "resource_kind": "NixOSFirewall",
+                    "resource_name": Path(rel).stem,
+                    "grant_type": f"allowed_{proto}_port",
+                    "value": port,
+                    "risk_flag": "",
+                    "file": rel,
+                    "line": pline,
+                })
+    for fm in _NIX_MOUNT_RE.finditer(text):
+        dst = fm.group(1)
+        body = fm.group(2)
+        mline = text.count("\n", 0, fm.start()) + 1
+        seq[1] += 1
+        bundle.add("trust_boundaries", {
+            "boundary_id": f"infra:tb:{rel}:{seq[1]}",
+            "symbol_id": sym,
+            "src_zone": f"nixos:{Path(rel).stem}",
+            "dst_zone": f"mount:{dst}",
+            "mechanism": "nixos_filesystem",
+            "file": rel,
+            "line": mline,
+        })
+        if _CUSTODY_PATH_RE.search(dst) or _CUSTODY_PATH_RE.search(body):
+            seq[0] += 1
+            bundle.add("config_grants", {
+                "grant_id": f"infra:grant:{rel}:{seq[0]}",
+                "resource_kind": "NixOSMount",
+                "resource_name": Path(rel).stem,
+                "grant_type": "custody_mount",
+                "value": dst,
+                "risk_flag": "custody_mount" if "ro" not in body else "",
+                "file": rel,
+                "line": mline,
+            })
+
+
+def _extract_systemd_unit(rel: str, text: str, bundle: FactBundle, seq: list[int]) -> None:
+    unit_name = Path(rel).name
+    unit_kind = "SystemdSlice" if rel.endswith(".slice") else (
+        "SystemdSocket" if rel.endswith(".socket") else "SystemdService"
+    )
+    sym = f"infra:{rel}:systemd:{unit_name}"
+    bundle.add("symbols", {
+        "symbol_id": sym,
+        "substrate": "infra_policy",
+        "name": unit_name,
+        "qualified_name": f"systemd::{unit_name}",
+        "kind": unit_kind.lower(),
+        "file": rel,
+        "line_start": 1,
+        "line_end": max(1, text.count("\n") + 1),
+        "signature": f"{unit_kind} {unit_name}",
+        "visibility": "public",
+        "is_unsafe": False,
+    })
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        s = raw.strip()
+        if not s or s.startswith(("#", ";", "[")) or "=" not in s:
+            continue
+        k, v = (p.strip() for p in s.split("=", 1))
+        if k in ("MemoryMax", "MemoryLow", "MemoryHigh", "Slice"):
+            seq[0] += 1
+            bundle.add("config_grants", {
+                "grant_id": f"infra:grant:{rel}:{seq[0]}",
+                "resource_kind": unit_kind,
+                "resource_name": unit_name,
+                "grant_type": k,
+                "value": v,
+                "risk_flag": "",
+                "file": rel,
+                "line": lineno,
+            })
+        elif k in ("CapabilityBoundingSet", "AmbientCapabilities"):
+            risk = "elevated_capability" if any(
+                c in v for c in ("CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_DAC_OVERRIDE")
+            ) else ""
+            seq[0] += 1
+            bundle.add("config_grants", {
+                "grant_id": f"infra:grant:{rel}:{seq[0]}",
+                "resource_kind": unit_kind,
+                "resource_name": unit_name,
+                "grant_type": k,
+                "value": v,
+                "risk_flag": risk,
+                "file": rel,
+                "line": lineno,
+            })
+        elif k == "PrivateNetwork":
+            seq[0] += 1
+            bundle.add("config_grants", {
+                "grant_id": f"infra:grant:{rel}:{seq[0]}",
+                "resource_kind": unit_kind,
+                "resource_name": unit_name,
+                "grant_type": "PrivateNetwork",
+                "value": v,
+                "risk_flag": "host_network_exposed" if v.lower() in ("no", "false", "0") else "",
+                "file": rel,
+                "line": lineno,
+            })
+        elif k in ("ReadWritePaths", "ReadOnlyPaths", "BindPaths", "BindReadOnlyPaths"):
+            mode = "ro" if "ReadOnly" in k else "rw"
+            for mp in v.split():
+                seq[1] += 1
+                bundle.add("trust_boundaries", {
+                    "boundary_id": f"infra:tb:{rel}:{seq[1]}",
+                    "symbol_id": sym,
+                    "src_zone": f"systemd:{unit_name}",
+                    "dst_zone": f"host_fs:{mp}",
+                    "mechanism": f"systemd_{k}:{mode}",
+                    "file": rel,
+                    "line": lineno,
+                })
+                seq[0] += 1
+                bundle.add("config_grants", {
+                    "grant_id": f"infra:grant:{rel}:{seq[0]}",
+                    "resource_kind": unit_kind,
+                    "resource_name": unit_name,
+                    "grant_type": f"mount_{mode}",
+                    "value": mp,
+                    "risk_flag": "custody_rw_mount" if mode == "rw" and _CUSTODY_PATH_RE.search(mp) else "",
+                    "file": rel,
+                    "line": lineno,
+                })
+
+
+def _extract_bwrap(rel: str, text: str, bundle: FactBundle, seq: list[int]) -> None:
+    prof_name = Path(rel).stem
+    sym = f"infra:{rel}:bwrap:{prof_name}"
+    bundle.add("symbols", {
+        "symbol_id": sym,
+        "substrate": "infra_policy",
+        "name": prof_name,
+        "qualified_name": f"bwrap::{prof_name}",
+        "kind": "bubblewrap_profile",
+        "file": rel,
+        "line_start": 1,
+        "line_end": max(1, text.count("\n") + 1),
+        "signature": f"bwrap {prof_name}",
+        "visibility": "public",
+        "is_unsafe": False,
+    })
+    tokens = text.replace("\\\n", " ").split()
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("--unshare-net", "--unshare-all"):
+            seq[0] += 1
+            bundle.add("config_grants", {
+                "grant_id": f"infra:grant:{rel}:{seq[0]}",
+                "resource_kind": "BubblewrapProfile",
+                "resource_name": prof_name,
+                "grant_type": "network_namespace",
+                "value": "net_none",
+                "risk_flag": "",
+                "file": rel,
+                "line": _find_line(text, tok),
+            })
+        elif tok == "--share-net":
+            seq[0] += 1
+            bundle.add("config_grants", {
+                "grant_id": f"infra:grant:{rel}:{seq[0]}",
+                "resource_kind": "BubblewrapProfile",
+                "resource_name": prof_name,
+                "grant_type": "network_namespace",
+                "value": "share_net",
+                "risk_flag": "host_network_exposed",
+                "file": rel,
+                "line": _find_line(text, tok),
+            })
+        elif tok in ("--ro-bind", "--bind", "--dev-bind") and i + 2 < len(tokens):
+            src, dst = tokens[i + 1], tokens[i + 2]
+            mode = "ro" if tok == "--ro-bind" else "rw"
+            line = _find_line(text, src)
+            seq[1] += 1
+            bundle.add("trust_boundaries", {
+                "boundary_id": f"infra:tb:{rel}:{seq[1]}",
+                "symbol_id": sym,
+                "src_zone": f"bwrap:{prof_name}",
+                "dst_zone": f"host_fs:{src}->{dst}",
+                "mechanism": f"bwrap_{tok.lstrip('-')}",
+                "file": rel,
+                "line": line,
+            })
+            seq[0] += 1
+            bundle.add("config_grants", {
+                "grant_id": f"infra:grant:{rel}:{seq[0]}",
+                "resource_kind": "BubblewrapProfile",
+                "resource_name": prof_name,
+                "grant_type": f"bwrap_bind_{mode}",
+                "value": f"{src}:{dst}",
+                "risk_flag": "host_mount" if mode == "rw" and (src == "/" or _CUSTODY_PATH_RE.search(src)) else "",
+                "file": rel,
+                "line": line,
+            })
+            i += 2
+        elif tok == "--cap-add" and i + 1 < len(tokens):
+            cap = tokens[i + 1]
+            seq[0] += 1
+            bundle.add("config_grants", {
+                "grant_id": f"infra:grant:{rel}:{seq[0]}",
+                "resource_kind": "BubblewrapProfile",
+                "resource_name": prof_name,
+                "grant_type": "capability",
+                "value": cap,
+                "risk_flag": "elevated_capability",
+                "file": rel,
+                "line": _find_line(text, cap),
+            })
+            i += 1
+        i += 1
+
+
+def _extract_nftables(rel: str, text: str, bundle: FactBundle, seq: list[int]) -> None:
+    sym = f"infra:{rel}:nftables:{Path(rel).stem}"
+    bundle.add("symbols", {
+        "symbol_id": sym,
+        "substrate": "infra_policy",
+        "name": Path(rel).stem,
+        "qualified_name": f"nftables::{rel}",
+        "kind": "nftables_ruleset",
+        "file": rel,
+        "line_start": 1,
+        "line_end": max(1, text.count("\n") + 1),
+        "signature": f"nftables {rel}",
+        "visibility": "public",
+        "is_unsafe": False,
+    })
+    for cm in _NFT_CHAIN_RE.finditer(text):
+        cname, body = cm.group(1), cm.group(2)
+        cline = text.count("\n", 0, cm.start()) + 1
+        pol_m = re.search(r"\bpolicy\s+(accept|drop)\b", body)
+        if pol_m:
+            pol = pol_m.group(1)
+            seq[0] += 1
+            bundle.add("config_grants", {
+                "grant_id": f"infra:grant:{rel}:{seq[0]}",
+                "resource_kind": "NftablesChain",
+                "resource_name": cname,
+                "grant_type": "default_policy",
+                "value": pol,
+                "risk_flag": "wildcard_egress" if (pol == "accept" and cname in ("output", "forward")) else "",
+                "file": rel,
+                "line": cline + body.count("\n", 0, pol_m.start()),
+            })
+        for dm in _NFT_DPORT_RE.finditer(body):
+            proto, raw_ports, verdict = dm.group(1), dm.group(2), dm.group(3)
+            dline = cline + body.count("\n", 0, dm.start())
+            for port in re.findall(r"\d+", raw_ports):
+                seq[0] += 1
+                bundle.add("config_grants", {
+                    "grant_id": f"infra:grant:{rel}:{seq[0]}",
+                    "resource_kind": "NftablesChain",
+                    "resource_name": cname,
+                    "grant_type": f"{proto}_dport_{verdict}",
+                    "value": port,
+                    "risk_flag": "",
+                    "file": rel,
+                    "line": dline,
+                })
+
+
+def _extract_pg_rls(rel: str, text: str, bundle: FactBundle, seq: list[int]) -> None:
+    enabled_tables: set[str] = set()
+    all_tables: dict[str, int] = {}
+    for tm in _SQL_CREATE_TABLE_RE.finditer(text):
+        all_tables[tm.group(1)] = text.count("\n", 0, tm.start()) + 1
+    for em in _SQL_ENABLE_RLS_RE.finditer(text):
+        tbl = em.group(1)
+        enabled_tables.add(tbl)
+        all_tables.setdefault(tbl, text.count("\n", 0, em.start()) + 1)
+
+    for tbl, tline in sorted(all_tables.items()):
+        sym = f"infra:{rel}:pg_rls:{tbl}"
+        bundle.add("symbols", {
+            "symbol_id": sym,
+            "substrate": "infra_policy",
+            "name": tbl,
+            "qualified_name": f"pg_rls::{tbl}",
+            "kind": "postgres_rls_table",
+            "file": rel,
+            "line_start": tline,
+            "line_end": tline,
+            "signature": f"table {tbl} (rls={'on' if tbl in enabled_tables else 'off'})",
+            "visibility": "public",
+            "is_unsafe": tbl not in enabled_tables,
+        })
+        if tbl not in enabled_tables:
+            seq[0] += 1
+            bundle.add("config_grants", {
+                "grant_id": f"infra:grant:{rel}:{seq[0]}",
+                "resource_kind": "PostgresTable",
+                "resource_name": tbl,
+                "grant_type": "rls_disabled",
+                "value": "false",
+                "risk_flag": "missing_rls_enforcement",
+                "file": rel,
+                "line": tline,
+            })
+
+    for pm in _SQL_CREATE_POLICY_RE.finditer(text):
+        pname, tbl, clause = pm.group(1), pm.group(2), pm.group(3)
+        pline = text.count("\n", 0, pm.start()) + 1
+        sym = f"infra:{rel}:pg_rls:{tbl}"
+        if tbl not in all_tables:
+            all_tables[tbl] = pline
+            bundle.add("symbols", {
+                "symbol_id": sym,
+                "substrate": "infra_policy",
+                "name": tbl,
+                "qualified_name": f"pg_rls::{tbl}",
+                "kind": "postgres_rls_table",
+                "file": rel,
+                "line_start": pline,
+                "line_end": pline,
+                "signature": f"table {tbl}",
+                "visibility": "public",
+                "is_unsafe": False,
+            })
+        seq[2] += 1
+        bundle.add("authz_predicates", {
+            "predicate_id": f"infra:auth:{rel}:{seq[2]}",
+            "symbol_id": sym,
+            "predicate_kind": "postgres_rls",
+            "expression": f"{pname}: {clause.strip()[:160]}",
+            "enforcer": "postgresql_rls",
+            "file": rel,
+            "line": pline,
+        })
+        if re.search(r"USING\s*\(\s*true\s*\)", clause, re.IGNORECASE):
+            seq[0] += 1
+            bundle.add("config_grants", {
+                "grant_id": f"infra:grant:{rel}:{seq[0]}",
+                "resource_kind": "PostgresRlsPolicy",
+                "resource_name": f"{tbl}.{pname}",
+                "grant_type": "rls_using_true",
+                "value": "USING (true)",
+                "risk_flag": "permissive_rls_bypass",
+                "file": rel,
+                "line": pline,
+            })
+
+
 def extract_infra_facts(
     repo: Path, scope: Mapping[str, Any] | None = None
 ) -> FactBundle:
-    """Extract ``basanos.facts-v1`` tables from K8s/Cilium/Kyverno/Rego/Dockerfile/GHA/TF."""
+    """Extract ``basanos.facts-v1`` tables from K8s/Cilium/Kyverno/Rego/Dockerfile/GHA/TF + NixOS/systemd/bwrap/nftables/RLS."""
     repo = Path(repo)
     bundle = FactBundle()
     seq = [0, 0, 0]  # grant, trust_boundary, authz
@@ -511,14 +953,25 @@ def extract_infra_facts(
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        suf = path.suffix.lower()
         if path.name.startswith("Dockerfile"):
             _extract_dockerfile(rel, text, bundle, seq)
-        elif path.suffix.lower() == ".rego":
+        elif suf == ".rego":
             _extract_rego(rel, text, bundle, seq)
-        elif path.suffix.lower() == ".tf":
+        elif suf == ".tf":
             _extract_terraform(rel, text, bundle, seq)
-        elif path.suffix.lower() in (".yaml", ".yml"):
+        elif suf in (".yaml", ".yml"):
             _extract_k8s_or_gha_yaml(rel, text, bundle, seq)
+        elif suf == ".nix":
+            _extract_nixos(rel, text, bundle, seq)
+        elif suf in (".service", ".slice", ".socket"):
+            _extract_systemd_unit(rel, text, bundle, seq)
+        elif suf == ".bwrap" or path.name.endswith(".bwrap.json"):
+            _extract_bwrap(rel, text, bundle, seq)
+        elif suf == ".nft" or path.name == "nftables.conf":
+            _extract_nftables(rel, text, bundle, seq)
+        elif suf == ".sql":
+            _extract_pg_rls(rel, text, bundle, seq)
     bundle.validate()
     return bundle
 

@@ -856,6 +856,8 @@ def engagement_mode(output_dir: Path) -> dict:
 MULTI_SUBSTRATE_TOOLS: dict[str, str] = {
     "unsafe_ffi_scan": "p3",
     "tenant_rls_scan": "p3",
+    "cdc_and_reset_graph_lens": "p3",
+    "hw_security_datalog_scan": "p3",
     "prepare_assumption_challenges": "p5",
     "apply_assumption_challenges": "p5",
     "laplace_trace_inspect": "p6",
