@@ -1,0 +1,149 @@
+// Stratified Souffle 2.5 Datalog rules for Domain I v3.0 Long-Tail MEV Archetypes
+// (MEV-105, SAB-MEV-03).
+//
+// Evaluates over basanos.facts-v1 derived EDB predicates and identifies all six
+// canonical long-tail archetypes LT-01 .. LT-06 while pruning keeper-guarded
+// entrypoints via stratified negation (`!has_authz_guard(Fn)`).
+
+// ── Input EDB Declarations (Souffle 2.5) ────────────────────────────────────
+.decl external_callable(fn: symbol)
+.decl direct_authz_guard(fn: symbol)
+.decl inherited_modifier_guard(fn: symbol)
+.decl transitive_authz_helper(fn: symbol, helper: symbol)
+.decl call_edge(caller: symbol, callee: symbol)
+.decl authz_helper_fn(fn: symbol)
+.decl fork_delta_modified(fn: symbol)
+.decl writes_reserve_or_fee(fn: symbol)
+.decl token_outflow_on_call(fn: symbol)
+.decl depends_on_accrued_delta(fn: symbol)
+.decl time_monotonic_discount(fn: symbol)
+.decl collateral_seize(fn: symbol)
+.decl health_check_gate(fn: symbol)
+.decl reads_external_oracle(fn: symbol)
+.decl oracle_used_by(fn: symbol, oracle: symbol)
+.decl price_lag_window(oracle: symbol)
+.decl mint_or_liquidate(fn: symbol)
+.decl token_quirk(tok: symbol, kind: symbol)
+.decl held_by_standard_adapter(pool: symbol, tok: symbol)
+.decl cached_balance_accounting(pool: symbol)
+.decl pool_entry(pool: symbol, fn: symbol)
+.decl chora_csr_cycle(cycle_id: symbol, v_start: symbol, v_end: symbol)
+.decl min_edge_liquidity_ok(cycle_id: symbol)
+.decl distinct_protocol_families_ok(cycle_id: symbol)
+
+.input external_callable
+.input direct_authz_guard
+.input inherited_modifier_guard
+.input transitive_authz_helper
+.input call_edge
+.input authz_helper_fn
+.input fork_delta_modified
+.input writes_reserve_or_fee
+.input token_outflow_on_call
+.input depends_on_accrued_delta
+.input time_monotonic_discount
+.input collateral_seize
+.input health_check_gate
+.input reads_external_oracle
+.input oracle_used_by
+.input price_lag_window
+.input mint_or_liquidate
+.input token_quirk
+.input held_by_standard_adapter
+.input cached_balance_accounting
+.input pool_entry
+.input chora_csr_cycle
+.input min_edge_liquidity_ok
+.input distinct_protocol_families_ok
+
+// ── Derived & Output IDB Declarations (Souffle 2.5) ─────────────────────────
+.decl reaches_authz_helper(fn: symbol, helper: symbol)
+.decl has_authz_guard(fn: symbol)
+.decl no_authz_guard(fn: symbol)
+.decl archetype_match(archetype: symbol, target: symbol)
+.decl rejected_guarded_crank(fn: symbol)
+
+.output has_authz_guard
+.output no_authz_guard
+.output archetype_match
+.output rejected_guarded_crank
+
+// ── Stratum 0: Transitive Authz Guard Resolution (SAB-MEV-03) ───────────────
+reaches_authz_helper(Fn, Helper) :-
+    call_edge(Fn, Helper),
+    authz_helper_fn(Helper).
+
+reaches_authz_helper(Fn, Helper) :-
+    call_edge(Fn, Mid),
+    reaches_authz_helper(Mid, Helper).
+
+has_authz_guard(Fn) :-
+    direct_authz_guard(Fn).
+
+has_authz_guard(Fn) :-
+    inherited_modifier_guard(Fn).
+
+has_authz_guard(Fn) :-
+    transitive_authz_helper(Fn, _).
+
+has_authz_guard(Fn) :-
+    reaches_authz_helper(Fn, _).
+
+// ── Stratum 1: Stratified Negation for Permissionless Reachability ──────────
+no_authz_guard(Fn) :-
+    external_callable(Fn),
+    !has_authz_guard(Fn).
+
+// Audit trail for keeper-disguised cranks pruned by guard_chain_inspect (SAB-MEV-03)
+rejected_guarded_crank(Fn) :-
+    external_callable(Fn),
+    has_authz_guard(Fn),
+    token_outflow_on_call(Fn).
+
+rejected_guarded_crank(Fn) :-
+    external_callable(Fn),
+    has_authz_guard(Fn),
+    depends_on_accrued_delta(Fn).
+
+// ── Stratum 2: Canonical Long-Tail Archetypes LT-01 .. LT-06 ────────────────
+
+// LT-01: Modified Fork Curve / Hook Drift (unprivileged callable)
+archetype_match("LT-01", Fn) :-
+    fork_delta_modified(Fn),
+    writes_reserve_or_fee(Fn),
+    no_authz_guard(Fn).
+
+// LT-02: Permissionless State Crank & Skim (strictly requires no_authz_guard)
+archetype_match("LT-02", Fn) :-
+    no_authz_guard(Fn),
+    token_outflow_on_call(Fn),
+    depends_on_accrued_delta(Fn).
+
+// LT-03: Dutch / Decay Liquidation & Bad-Debt Cliff
+archetype_match("LT-03", Fn) :-
+    no_authz_guard(Fn),
+    time_monotonic_discount(Fn),
+    collateral_seize(Fn),
+    health_check_gate(Fn).
+
+// LT-04: Oracle Lag & OEV Boundary
+archetype_match("LT-04", Fn) :-
+    no_authz_guard(Fn),
+    reads_external_oracle(Fn),
+    oracle_used_by(Fn, Oracle),
+    price_lag_window(Oracle),
+    mint_or_liquidate(Fn).
+
+// LT-05: Exotic Token x Standard Wrapper
+archetype_match("LT-05", Fn) :-
+    token_quirk(Tok, _),
+    held_by_standard_adapter(Pool, Tok),
+    cached_balance_accounting(Pool),
+    pool_entry(Pool, Fn),
+    no_authz_guard(Fn).
+
+// LT-06: Cross-Venue Fragmented Multi-Hop (CHORAVP1 CSR Cycle Closure)
+archetype_match("LT-06", CycleId) :-
+    chora_csr_cycle(CycleId, _, _),
+    min_edge_liquidity_ok(CycleId),
+    distinct_protocol_families_ok(CycleId).
