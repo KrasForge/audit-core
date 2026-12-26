@@ -67,6 +67,13 @@ from audit_core.agent_tools.witness_minimize import (
     ddmin,
     witness_minimize,
 )
+from audit_core.logos_kernel_bridge import (
+    optimize_monitor_placement_highs,
+    run_p2_design_model_check,
+    run_p3_cpg_souffle_scan,
+    solve_p2_mitigation_cutset,
+    synthesize_coverage_blocker_seed,
+)
 
 __all__ = [
     "CDC_RESET_LENS_SCHEMA",
@@ -105,17 +112,22 @@ __all__ = [
     "macro_and_layout_expand",
     "monitor_dryrun_replay",
     "monitor_matches_trace",
+    "optimize_monitor_placement_highs",
     "parse_c_structs",
     "parse_coverage_py_json",
     "parse_jacoco_xml",
     "parse_llvm_cov_json",
     "parse_rust_structs",
     "run_multi_language_fork_delta",
+    "run_p2_design_model_check",
+    "run_p3_cpg_souffle_scan",
     "safe_eval_numeric_expr",
     "semantic_variant_sweep",
+    "solve_p2_mitigation_cutset",
     "spec_claim_crosswalk",
     "strip_control_chars",
     "summarize_syscalls",
+    "synthesize_coverage_blocker_seed",
     "synthesize_guard_witness",
     "witness_minimize",
     "wrap_untrusted_code",

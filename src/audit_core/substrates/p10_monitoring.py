@@ -599,6 +599,45 @@ def place_verified_monitors(
     return payload
 
 
+def optimize_monitor_placement_with_logos(
+    monitors: Sequence[Mapping[str, Any]],
+    *,
+    dryrun_report: Mapping[str, Any] | None,
+    mode: str = "auto",
+    cpu_budget_pct: float | None = None,
+    latency_budget_us: float | None = None,
+    lut_budget: int | None = None,
+    ff_budget: int | None = None,
+    area_budget: float | None = None,
+    min_risk_coverage: float | None = None,
+    required_flows: Sequence[str] = (),
+    cgroup_cpu_quota: int | None = None,
+    strict: bool = True,
+    output_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Optional ADR-0021 (``LOGOS-227``) HiGHS/MILP budgeted placement helper."""
+    from typing import Literal, cast
+
+    from audit_core.logos_kernel_bridge import optimize_monitor_placement_highs
+
+    resolved_mode = cast(Literal["software", "hardware", "auto"], mode)
+    return optimize_monitor_placement_highs(
+        monitors,
+        dryrun_report=dryrun_report,
+        mode=resolved_mode,
+        cpu_budget_pct=cpu_budget_pct,
+        latency_budget_us=latency_budget_us,
+        lut_budget=lut_budget,
+        ff_budget=ff_budget,
+        area_budget=area_budget,
+        min_risk_coverage=min_risk_coverage,
+        required_flows=required_flows,
+        cgroup_cpu_quota=cgroup_cpu_quota,
+        strict=strict,
+        output_dir=output_dir,
+    )
+
+
 __all__ = [
     "ESTIMATED_PROXY_COSTS",
     "UNVERIFIED_MONITOR_REJECTED",
@@ -609,5 +648,6 @@ __all__ = [
     "compile_otlp_span_monitor",
     "compile_tetragon_monitor",
     "monitor_dryrun_replay",
+    "optimize_monitor_placement_with_logos",
     "place_verified_monitors",
 ]
