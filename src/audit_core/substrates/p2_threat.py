@@ -758,3 +758,43 @@ def compute_multi_substrate_mitigation_cutset(
             json.dumps(payload, indent=2, sort_keys=True) + "\n",
         )
     return payload
+
+
+def run_p2_logos_design_model_check(
+    spec_input: LifecycleSpec | Mapping[str, Any],
+    *,
+    cover_obligations: Sequence[str] = (),
+    raise_on_vacuous: bool = False,
+    output_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Optional ADR-0021 (``LOGOS-231``) ``p2`` design model check returning ``logos.receipt-v1`` + ``logos.witness-v1``."""
+    from audit_core.logos_kernel_bridge import run_p2_design_model_check
+
+    return run_p2_design_model_check(
+        spec_input,
+        cover_obligations=cover_obligations,
+        raise_on_vacuous=raise_on_vacuous,
+        output_dir=output_dir,
+    )
+
+
+def solve_p2_logos_mitigation_cutset(
+    attack_paths: Sequence[MultiLangAttackPath | Mapping[str, Any]],
+    mitigations: Mapping[str, Any] | Sequence[Mapping[str, Any] | str] | None = None,
+    *,
+    max_cost: float | None = None,
+    only_critical: bool = True,
+    use_clingo: bool = True,
+    output_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Optional ADR-0021 (``LOGOS-231``) Clingo/exact minimum-cost ``mitigation-cutset`` with UNSAT core."""
+    from audit_core.logos_kernel_bridge import solve_p2_mitigation_cutset
+
+    return solve_p2_mitigation_cutset(
+        attack_paths,
+        mitigations,
+        max_cost=max_cost,
+        only_critical=only_critical,
+        use_clingo=use_clingo,
+        output_dir=output_dir,
+    )

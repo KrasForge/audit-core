@@ -743,3 +743,43 @@ def apply_harness_stages(
     }
     _write_json(state_path, rolled_state)
     return rolled_state
+
+
+def synthesize_p5_coverage_blocker_seed(
+    guards: Sequence[Mapping[str, Any] | str] = (),
+    *,
+    var_specs: Mapping[str, Mapping[str, Any]] | None = None,
+    magic_bytes: bytes = b"",
+    min_length: int = 0,
+    byte_constraints: Sequence[Mapping[str, Any]] = (),
+    crc32_tail: bool = False,
+    crc32_endian: str = "big",
+    xor_checksum_tail: bool = False,
+    handler: str = "",
+    source_text: str = "",
+    branch_histogram: Sequence[Mapping[str, Any]] = (),
+    source_path: str = "<target>",
+    default_bitwidth: int = 64,
+    signed: bool = False,
+    output_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Optional ADR-0021 (``LOGOS-231``) ``p5`` Z3/Bitwuzla coverage-blocker guard-seed synthesis helper."""
+    from audit_core.logos_kernel_bridge import synthesize_coverage_blocker_seed
+
+    return synthesize_coverage_blocker_seed(
+        guards,
+        var_specs=var_specs,
+        magic_bytes=magic_bytes,
+        min_length=min_length,
+        byte_constraints=byte_constraints,
+        crc32_tail=crc32_tail,
+        crc32_endian=crc32_endian,
+        xor_checksum_tail=xor_checksum_tail,
+        handler=handler,
+        source_text=source_text,
+        branch_histogram=branch_histogram,
+        source_path=source_path,
+        default_bitwidth=default_bitwidth,
+        signed=signed,
+        output_dir=output_dir,
+    )
