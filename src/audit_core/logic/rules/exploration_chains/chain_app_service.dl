@@ -1,0 +1,53 @@
+// Stratified Souffle 2.5 Exploration Graph Fact-Chaining Rules: app_service
+// (Basanos v1.1 `basanos.exploration_graph-v1`, Section 6.1, BASANOS-271).
+//
+// Evaluates over `exp_anchors` and `exp_facts` EDB relations to synthesize
+// multi-step web/API exploit chains deterministically without LLM planner drift:
+//   1. `chained_idor_admin_takeover` (base_score=9.4):
+//        undocumented_route(R) /\ missing_authz_dominator(R) /\ predictable_resource_id(R)
+//   2. `multi_step_jwt_admin_takeover` (base_score=9.6):
+//        exposed_sourcemap(A1) /\ verbose_deser_error(A2) /\ dynamic_jwt_alg(A3)
+
+// ── Input EDB Declarations (Souffle 2.5) ────────────────────────────────────
+.decl exp_anchor(anchor_id: symbol, substrate: symbol, coverage_state: symbol)
+.decl exp_fact(fact_id: symbol, anchor_id: symbol, fact_predicate: symbol, confidence: symbol)
+
+.input exp_anchor
+.input exp_fact
+
+// ── Derived & Output IDB Declarations (Souffle 2.5) ─────────────────────────
+.decl anchor_discharged(anchor_id: symbol)
+.decl emit_hypothesis(
+    attack_class: symbol,
+    primary_anchor_id: symbol,
+    fact_id_1: symbol,
+    fact_id_2: symbol,
+    fact_id_3: symbol,
+    base_score: symbol
+)
+
+.output emit_hypothesis
+
+// ── Stratum 0: Discharged Anchor Projection (Closed-World Negation Guard) ───
+anchor_discharged(A) :-
+    exp_anchor(A, "app_service", "discharged_negative").
+
+anchor_discharged(A) :-
+    exp_anchor(A, "app_service", "waived_signed").
+
+// ── Stratum 1: Multi-Step App-Service Chain Synthesis ───────────────────────
+emit_hypothesis("chained_idor_admin_takeover", R, F1, F2, F3, "9.4") :-
+    exp_anchor(R, "app_service", _),
+    exp_fact(F1, R, "undocumented_route", _),
+    exp_fact(F2, R, "missing_authz_dominator", _),
+    exp_fact(F3, R, "predictable_resource_id", _),
+    !anchor_discharged(R).
+
+emit_hypothesis("multi_step_jwt_admin_takeover", A3, F1, F2, F3, "9.6") :-
+    exp_anchor(A1, "app_service", _),
+    exp_anchor(A2, "app_service", _),
+    exp_anchor(A3, "app_service", _),
+    exp_fact(F1, A1, "exposed_sourcemap", _),
+    exp_fact(F2, A2, "verbose_deser_error", _),
+    exp_fact(F3, A3, "dynamic_jwt_alg", _),
+    !anchor_discharged(A3).
