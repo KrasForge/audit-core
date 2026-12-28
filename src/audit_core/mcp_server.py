@@ -19,13 +19,15 @@ import contextlib
 import json
 import logging
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 from mcp.server.mcpserver import Context, MCPServer
 
 from audit_core import __version__, mcp_phases
+from audit_core.mcp_jobs import DEFAULT_WAIT, Job, Jobs, report_progress
 from audit_core.mcp_worker import ToolThread, on_server_loop
 from audit_core.phase_inputs import INCOMPLETE_KEY, load_phase_artifacts
 
@@ -751,7 +753,9 @@ async def scope_recon(
     Detects framework, Solidity files, dependencies, upgrade model, git metadata.
     """
     from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+    from audit_core.tools_report import require_strict_toolchain
 
+    require_strict_toolchain()
     r, o = _resolve(repo, output_dir)
     p0 = o / "p0_scoping"
     result = run_scope_recon(r, output_dir=p0, skip_tools=skip_tools)
@@ -2779,11 +2783,21 @@ async def standard_static_analyzers(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    job_id: str | None = None,
+    wait_seconds: int = DEFAULT_WAIT,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 3.1 — Static analysis: standard analyzers + custom patterns + bytecode + visualization.
 
+    Answers within *wait_seconds*. If the analyzers need longer, the answer is
+    ``status: "running"`` with a ``job_id`` and ``completed_shards`` of
+    ``total_shards``, where a shard is one analyzer over one project. Call the tool
+    again with the same *repo* and that *job_id* until the result comes. The phase
+    stays open until then.
     """
+    # `Jobs` answers for a job. A job_id that arrives here has no server behind it.
+    if job_id:
+        raise ValueError(f"no job {job_id}: this process keeps none")
     from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
         run_bytecode_evm_analysis,
     )
@@ -2821,6 +2835,8 @@ async def standard_static_analyzers(
         run_standard_static_analyzers,
         r, scope, fp, atk, tm, environment=env,
         output_dir=p3, skip_tools=skip_tools,
+        # Three more stages follow the analyzers.
+        progress=lambda done, total: report_progress(done, total + 3),
     )
 
     # 3.1.2 — Custom pattern matching (Semgrep categories, CodeQL, custom Slither)
@@ -10209,6 +10225,10 @@ argument_check: Callable[[dict], None] | None = None
 #: same process, who gets the tool on their own loop.
 _tool_thread: ToolThread | None = None
 
+#: The tools that answer with a job when they outlast ``wait_seconds``.
+_AS_JOB = frozenset({"standard_static_analyzers"})
+_jobs = Jobs()
+
 #: What must not wait for a tool that is running. These read state, or change what
 #: this session is shown; none runs a phase.
 _ANSWERED_AT_ONCE = frozenset({
@@ -10259,8 +10279,23 @@ def _install_gated_call_diagnostic() -> None:
     ):
         if _tool_thread is None or name in _ANSWERED_AT_ONCE:
             return await gated_call(name, arguments, context, convert_result)
-        return await _tool_thread.run(
-            lambda: gated_call(name, arguments, context, convert_result))
+        thread = _tool_thread
+
+        def run() -> Coroutine[Any, Any, Any]:
+            return thread.run(lambda: gated_call(name, arguments, context, convert_result))
+
+        if name not in _AS_JOB:
+            return await run()
+        try:
+            found = await _jobs.call(
+                _session_key(context), name, arguments, run)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from None
+        if not isinstance(found, Job):
+            return found
+        status = found.status()
+        return (_ALL_TOOLS[name].fn_metadata.convert_result(status)
+                if convert_result else status)
 
     async def gated_call(
         name: str,

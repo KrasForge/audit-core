@@ -377,7 +377,43 @@ def test_a_scope_keeps_exit_code_output_and_timeout(tmp_path: Path, scopes):
 
 def test_the_tool_does_not_get_the_bus_that_made_its_scope(tmp_path: Path, scopes):
     # With it, a target could start a process outside the limit and the sandbox.
-    assert "XDG_RUNTIME_DIR" not in run(["env"], cwd=tmp_path).stdout
+    seen = dict(ln.split("=", 1) for ln in run(["env"], cwd=tmp_path).stdout.splitlines()
+                if "=" in ln)["XDG_RUNTIME_DIR"]
+    assert seen != os.environ["XDG_RUNTIME_DIR"]
+    assert "audit-core-cell-" in seen
+
+
+@pytest.mark.parametrize("host", [None, "/run/user/12345"])
+@pytest.mark.parametrize("sandbox", [False, True])
+def test_every_run_has_a_runtime_directory_of_its_own(
+        tmp_path: Path, monkeypatch, host, sandbox):
+    # BAS-FIX-02: a headless service has none; a desktop has one with the user's bus.
+    if sandbox and runner.sandbox_backend() != "bwrap":
+        pytest.skip("no bubblewrap")
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    if host:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", host)
+    script = 'echo "$XDG_RUNTIME_DIR"; stat -c %a "$XDG_RUNTIME_DIR"; touch "$XDG_RUNTIME_DIR/s"'
+    dirs = []
+    for _ in range(2):
+        result = run(["sh", "-c", script], cwd=tmp_path, sandbox=sandbox)
+        assert result.returncode == 0, result.stderr
+        path, mode = result.stdout.split()
+        assert mode == "700" and path != host
+        assert not Path(path).exists(), "the cell outlived its run"
+        dirs.append(path)
+    assert dirs[0] != dirs[1]
+
+
+def test_a_build_with_a_narrowed_environment_still_gets_its_scope(tmp_path: Path, scopes):
+    # DVD v4, p1: the probe had answered with the full environment, and the run read
+    # XDG_RUNTIME_DIR again from the narrowed one. KeyError, and no environment.json.
+    from audit_core.phases.p1_fingerprinting.environment_setup import _scrubbed_environ
+
+    REAL_SCOPE_PROBE()
+    with _scrubbed_environ(None):
+        assert "XDG_RUNTIME_DIR" not in os.environ
+        assert run(["echo", "hi"], cwd=tmp_path).stdout == "hi\n"
 
 
 def test_the_default_limit_is_a_share_of_ram_and_can_be_turned_off(monkeypatch):

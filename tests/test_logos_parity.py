@@ -139,7 +139,7 @@ def stub(tmp_path, monkeypatch):
 
 
 def test_an_absent_logos_says_how_to_get_it(monkeypatch):
-    monkeypatch.setattr(logos_client, "_command", lambda: "")
+    monkeypatch.setattr(logos_client, "command", lambda: "")
     with pytest.raises(logos_client.LogosUnavailable, match="not installed"):
         logos_client.ask([PROBLEM])
 
@@ -175,7 +175,7 @@ def test_the_callers_skip_with_the_reason(monkeypatch):
         run_economic_portfolio,
     )
 
-    monkeypatch.setattr(logos_client, "_command", lambda: "")
+    monkeypatch.setattr(logos_client, "command", lambda: "")
     cut = build_cut_set({"scenarios": [{"id": "S", "leaves": ["a"]}]})
     assert (cut.status, cut.optimal, cut.fixes) == ("skipped", False, [])
     assert "logos is not installed" in cut.skippedReason
@@ -201,7 +201,7 @@ def test_negative_space_delegates_to_logos_with_fallback(stub, monkeypatch):
     assert any(d.kind == "unguarded-sink" and d.subject == "withdraw" for d in defects)
 
     # When Logos is absent, falls back to local EVM Datalog with skippedReason populated.
-    monkeypatch.setattr(logos_client, "_command", lambda: "")
+    monkeypatch.setattr(logos_client, "command", lambda: "")
     defects_fb, backend_fb, skipped_fb = run_family_with_logos(facts)
     assert backend_fb == "python-fallback"
     assert "not installed" in skipped_fb

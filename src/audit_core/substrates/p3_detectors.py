@@ -30,7 +30,14 @@ from typing import Any
 from audit_core import phase_closure as pc
 from audit_core.agent_tools.spec_crosswalk import spec_claim_crosswalk
 from audit_core.artifact_io import atomic_write_text
+from audit_core.facts.python_sinks import (
+    BENIGN_SINK_KINDS,
+    PURE_SINK_KINDS,
+    SELF_EVIDENT_SINK_KINDS,
+    SINK_CWE,
+)
 from audit_core.facts.schema import FactBundle
+from audit_core.logic import souffle_aot
 from audit_core.substrates.airgap_kb import AirgapKnowledgeBase, init_engagement_airgap_kb
 from audit_core.substrates.p2_threat import (
     analyze_multi_substrate_state_machines,
@@ -64,9 +71,15 @@ _TAINT_SOUFFLE_PROGRAM = """\
 
 tainted(S) :- entrypoint(S).
 tainted(S) :- dataflow_edge(S, _, K), K != "sanitized".
-tainted(D) :- tainted(S), dataflow_edge(S, D, K), K != "sanitized".
-tainted(D) :- tainted(S), call_edge(S, D).
-taint_violation(S, K, T) :- tainted(S), external_sink(S, K, T), !authz_guard(S, "sanitizer").
+tainted(D) :- tainted(S), dataflow_edge(S, D, K), K != "sanitized", !authz_guard(D, "sanitizer").
+tainted(D) :- tainted(S), call_edge(S, D), !authz_guard(D, "sanitizer").
+.decl benign_sink(kind: symbol)
+.decl self_evident_sink(kind: symbol)
+benign_sink("parameterized_query_binding").
+benign_sink("constant_argument_call").
+self_evident_sink("jwt_weak_verify").
+taint_violation(S, K, T) :- tainted(S), external_sink(S, K, T), !benign_sink(K), !authz_guard(S, "sanitizer").
+taint_violation(S, K, T) :- external_sink(S, K, T), self_evident_sink(K), !authz_guard(S, "sanitizer").
 .output taint_violation
 """
 
@@ -142,27 +155,47 @@ def run_taint_scan(bundle: FactBundle, *, repo: Path | None = None) -> dict[str,
     findings: list[dict[str, Any]] = []
     for sink in bundle.rows("external_sinks"):
         sid = sink["symbol_id"]
-        if sid in tainted_from and sid not in sanitized_syms:
+        kind = sink["sink_kind"]
+        if kind in BENIGN_SINK_KINDS or sid in sanitized_syms:
+            continue
+        if sid in tainted_from or kind in SELF_EVIDENT_SINK_KINDS:
             sym = sym_by_id.get(sid, {})
             findings.append({
                 "detector": "taint_scan",
                 "ruleId": f"taint-to-{sink['sink_kind']}",
                 "severity": "high",
-                "cwe": "CWE-20",
+                "cwe": SINK_CWE.get(kind, "CWE-20"),
                 "file": sink["file"] or sym.get("file", ""),
                 "line": int(sink["line"] or sym.get("line_start", 0)),
                 "symbolId": sid,
                 "sinkKind": sink["sink_kind"],
                 "target": sink["target"],
-                "path": tainted_from[sid],
+                "path": tainted_from.get(sid, [sid]),
                 "message": (
                     f"Untrusted entrypoint/dataflow reaches external sink "
                     f"{sink['sink_kind']} ({sink['target']})"
                 ),
             })
 
+    facts: dict[str, list[tuple[object, ...]]] = {
+        "entrypoint": [(e["symbol_id"],) for e in bundle.rows("entrypoints") if e["symbol_id"]],
+        "dataflow_edge": [
+            (e["src_symbol_id"], e["dst_symbol_id"], str(e.get("taint_kind") or "").lower())
+            for e in bundle.rows("dataflow_edges") if e["src_symbol_id"]],
+        "call_edge": [
+            (e["caller_symbol_id"], e["callee_symbol_id"]) for e in bundle.rows("call_edges")
+            if e["caller_symbol_id"] and e["callee_symbol_id"]],
+        "external_sink": [
+            (s["symbol_id"], s["sink_kind"], s["target"]) for s in bundle.rows("external_sinks")],
+        "authz_guard": [(s, "sanitizer") for s in sanitized_syms],
+    }
+    engines = souffle_aot.cross_check(
+        "taint", _TAINT_SOUFFLE_PROGRAM, facts, "taint_violation",
+        {(f["symbolId"], f["sinkKind"], str(f["target"])) for f in findings})
+
     return {
         "tool": "taint_scan",
+        **engines,
         "souffleProgram": _TAINT_SOUFFLE_PROGRAM,
         "taintedSymbolCount": len(tainted_from),
         "findingsCount": len(findings),
@@ -176,7 +209,8 @@ def run_effect_scan(bundle: FactBundle, *, repo: Path | None = None) -> dict[str
     del repo
     sinks_by_sym: dict[str, list[dict[str, Any]]] = {}
     for s in bundle.rows("external_sinks"):
-        sinks_by_sym.setdefault(s["symbol_id"], []).append(s)
+        if s["sink_kind"] not in PURE_SINK_KINDS:
+            sinks_by_sym.setdefault(s["symbol_id"], []).append(s)
 
     findings: list[dict[str, Any]] = []
     for mut in bundle.rows("state_mutations"):

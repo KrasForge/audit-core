@@ -47,6 +47,7 @@ from __future__ import annotations
 import contextlib
 import os
 import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -291,3 +292,41 @@ def artifact_lock(path: str | Path, *, exclusive: bool = True) -> Iterator[bool]
                 os.close(fd)
             except OSError:
                 pass
+
+
+#: The host-wide lock that keeps heavy solvers from running beside each other. Oikos
+#: takes the same file with ``flock -w 600``.
+HEAVY_LOCK_VAR = "OIKOS_HEAVY_FLOCK_PATH"
+HEAVY_LOCK_WAIT = 600
+
+
+@contextlib.contextmanager
+def heavy_solver_lock(wait: float | None = None) -> Iterator[bool]:
+    """Hold the host's heavy solver lock; yields ``False`` when it stayed busy.
+
+    Without ``OIKOS_HEAVY_FLOCK_PATH``, and where the file cannot be opened, there is
+    nobody to take turns with, and it yields ``True``.
+    """
+    path = os.environ.get(HEAVY_LOCK_VAR, "").strip()
+    if not path or not _HAVE_FCNTL:
+        yield True
+        return
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
+    except OSError:
+        yield True
+        return
+    deadline = time.monotonic() + (HEAVY_LOCK_WAIT if wait is None else wait)
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.2)
+        yield True
+    finally:
+        os.close(fd)  # releases it

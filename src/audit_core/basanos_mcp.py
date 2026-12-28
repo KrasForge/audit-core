@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
 import re
 from collections.abc import Mapping
@@ -64,6 +65,7 @@ from audit_core.agent_tools.spec_crosswalk import spec_claim_crosswalk
 from audit_core.agent_tools.variant_sweep import semantic_variant_sweep
 from audit_core.facts.parquet_io import ColumnSpec, read_parquet, write_parquet
 from audit_core.facts.schema import FactBundle
+from audit_core.logic import souffle_aot
 from audit_core.negative_receipts import validate_negative_receipt
 from audit_core.proxy import proxy_traffic_slice, verify_finding_exchange_bindings
 from audit_core.substrates import (
@@ -130,6 +132,9 @@ from audit_core.substrates import (
     score_multi_substrate_finding,
     score_mutants,
 )
+from audit_core.tools_report import ToolchainGap, require_strict_toolchain
+
+logger = logging.getLogger(__name__)
 
 PORT = 8600
 SPILL_THRESHOLD_BYTES = 2048
@@ -1350,11 +1355,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=Path(os.environ.get("BASANOS_MCP_WORKSPACE", ".")),
     )
+    parser.add_argument(
+        "--strict-toolchain", action="store_true",
+        help="Do not start when souffle or logos is missing "
+             "(also: AUDIT_CORE_STRICT_TOOLCHAIN=1)")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
     opts = parse_args(argv)
+    try:
+        require_strict_toolchain(opts.strict_toolchain)
+    except ToolchainGap as exc:
+        raise SystemExit(f"error: {exc}") from None
+    if souffle_aot.cache_dir() is not None:
+        for name, problem in souffle_aot.precompile().items():
+            if problem:
+                logger.warning("no native Datalog binary for %s: %s", name, problem)
     server = BasanosMcpServer(workspace=opts.workspace)
     app = create_basanos_mcp_app(server)
     uvicorn.run(app, host=opts.host, port=opts.port, access_log=False)

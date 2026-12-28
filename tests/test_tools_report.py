@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+
 from audit_core.tools_report import (
     APPLICABILITY,
     NOT_APPLICABLE,
@@ -26,6 +28,13 @@ from audit_core.tools_report import (
 #: the same breath upstream but were retired from this registry, so the live
 #: suite is these four. (#3393)
 BYTECODE_SUITE = ("heimdall", "evmole", "evm-cfg-builder", "ethersolve")
+
+
+@pytest.fixture(autouse=True)
+def path_only(monkeypatch):
+    """Soufflé and Logos are also found off PATH, where a patched ``which`` does not
+    reach them, so these tests depended on what the machine has installed."""
+    monkeypatch.setattr("audit_core.tools_report._FINDERS", {})
 
 
 class TestRegistry:

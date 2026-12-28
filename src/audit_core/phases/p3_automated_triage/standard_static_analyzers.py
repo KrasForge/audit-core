@@ -15,12 +15,13 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 from audit_core.artifact_io import write_text
+from audit_core.filelock import HEAVY_LOCK_VAR, HEAVY_LOCK_WAIT, heavy_solver_lock
 from audit_core.models import (
     CrossContractGap,
     DegradedTool,
@@ -3460,6 +3461,21 @@ def slitherin_detectors() -> tuple[str, ...]:
     return slither_plugin_detectors()
 
 
+def _raising_detector(result: object, names: tuple[str, ...]) -> str:
+    """The detector whose module the traceback of *result* ends in, or ``""``.
+
+    slitherin names ``nft_approve_warning.py`` what it registers as
+    ``pess-nft-approve-warning``. Where that does not hold the caller isolates the
+    detectors one by one, as it always did.
+    """
+    text = (getattr(result, "stderr", "") or "") + (getattr(result, "stdout", "") or "")
+    modules = re.findall(r"slitherin/detectors/(?:\w+/)*(\w+)\.py", text)
+    if not modules:
+        return ""
+    name = "pess-" + modules[-1].replace("_", "-")
+    return name if name in names else ""
+
+
 def run_slitherin(
     repo: Path,
     path_filters: list[str],
@@ -3528,9 +3544,26 @@ def run_slitherin(
     # Re-run detector by detector so a crash costs only the detector that
     # crashed, and name the casualties. (#3311)
     crashed: list[str] = []
+    remaining = detectors
+    while result.returncode not in (0, None) and not findings:
+        # The traceback names the detector that raised. Leaving out that one keeps
+        # the rest in one run; one run per detector loads the project again each
+        # time, which was four of the five and a half minutes on DVD v4.
+        # (BAS-FIX-02)
+        culprit = _raising_detector(result, remaining)
+        if not culprit or len(remaining) == 1:
+            break
+        crashed.append(culprit)
+        remaining = tuple(d for d in remaining if d != culprit)
+        _log(f"slitherin: {culprit} raised, running the other {len(remaining)}")
+        cmd = _slitherin_cmd(remaining)
+        result, raw_json = run_slither_json(
+            cmd, repo, output_dir=output_dir, raw_name="slitherin",
+        )
+        findings = _parse_slither_json(raw_json)
     if result.returncode not in (0, None) and not findings:
         _log("slitherin aborted as a batch, isolating detectors one at a time")
-        for name in detectors:
+        for name in remaining:
             one_result, one_json = run_slither_json(
                 _slitherin_cmd((name,)),
                 repo,
@@ -5293,6 +5326,33 @@ def scan_soroban_auth_scope(
     )
 
 
+#: What each pass over a Solidity root needs on PATH. ``slither`` twice: slitherin is
+#: a plugin of it.
+_SOLIDITY_PASSES = ("slither", "aderyn", "wake", "solhint", "4naly3er", "c4udit",
+                    "pyrometer", "slither", "olympix", "semgrep")
+
+
+def _exclusive(
+    tool: str, path_filters: list[str], call: Callable[..., StaticAnalysisRun],
+    *args: Any, **kwargs: Any,
+) -> StaticAnalysisRun:
+    """*call* with the rest of the arguments while no other heavy solver runs on this host. (BAS-FIX-02)
+
+    For the passes that load the whole project. Waiting for ever would look like a
+    hang, and starting anyway is what the lock is there to prevent, so after the
+    wait the pass is a recorded skip.
+    """
+    with heavy_solver_lock() as held:
+        if held:
+            return call(*args, **kwargs)
+    _log(f"{tool}: the host's heavy solver lock stayed busy, skipping")
+    return StaticAnalysisRun(
+        returnCode=None, status="skipped",
+        error=f"another heavy solver held {HEAVY_LOCK_VAR} for more than "
+              f"{HEAVY_LOCK_WAIT} seconds. This is UNKNOWN, not clean. Run the tool again.",
+        tool=tool, command=tool, pathFilters=path_filters, findings=[])
+
+
 def run_standard_static_analyzers(
     repo: Path,
     scope: dict,
@@ -5303,11 +5363,15 @@ def run_standard_static_analyzers(
     environment: dict | None = None,
     output_dir: Path | None = None,
     skip_tools: bool = False,
+    progress: Callable[[int, int], None] | None = None,
 ) -> StaticAnalysis:
     """Phase 3.1.1 — run standard static analyzers.
 
     Executes Layer 1–4 tools, parses output, returns a
     :class:`StaticAnalysis` with all runs and findings.
+
+    *progress* is told ``(passes done, passes in total)``, where a pass is one
+    analyzer over one project root.
     """
     _log("starting standard static analysis")
 
@@ -5415,6 +5479,16 @@ def run_standard_static_analyzers(
         ) or "(none)")
 
         rooted_runs: list[tuple[str, StaticAnalysisRun]] = []
+        passes = len(buckets) * sum(1 for t in _SOLIDITY_PASSES if which(t))
+        done = 0
+
+        def add(row: StaticAnalysisRun) -> None:
+            nonlocal done
+            root_runs.append(row)
+            done += 1
+            if progress:
+                progress(done, passes)
+
         for index, (sol_root, bucket_files) in enumerate(buckets):
             label = _root_label(repo, sol_root)
             first_root = index == 0
@@ -5426,25 +5500,25 @@ def run_standard_static_analyzers(
 
             # Layer 1: general-purpose
             if which("slither"):
-                root_runs.append(run_slither(
+                add(_exclusive("slither", root_filters, run_slither,
                     sol_root, root_filters, output_dir=output_dir, scope=scope))
             elif first_root:
                 _log("slither not found, skipping")
 
             if which("aderyn"):
-                root_runs.append(run_aderyn(
+                add(_exclusive("aderyn", root_filters, run_aderyn,
                     sol_root, sol_files_rooted, output_dir=output_dir))
             elif first_root:
                 _log("aderyn not found, skipping")
 
             if which("wake"):
-                root_runs.append(run_wake(
+                add(run_wake(
                     sol_root, sol_files_rooted, output_dir=output_dir))
             elif first_root:
                 _log("wake not found, skipping")
 
             if which("solhint"):
-                root_runs.append(run_solhint(
+                add(run_solhint(
                     sol_root, sol_files_rooted, output_dir=output_dir))
             elif first_root:
                 _log("solhint not found, skipping")
@@ -5463,37 +5537,37 @@ def run_standard_static_analyzers(
 
             # Layer 2: competition / specialised
             if which("4naly3er"):
-                root_runs.append(run_4naly3er(
+                add(run_4naly3er(
                     sol_root, sol_files_rooted, output_dir=output_dir))
             elif first_root:
                 _log("4naly3er not found, skipping")
 
             if which("c4udit"):
-                root_runs.append(run_c4udit(
+                add(run_c4udit(
                     sol_root, sol_files_rooted, output_dir=output_dir))
             elif first_root:
                 _log("c4udit not found, skipping")
 
             if which("pyrometer"):
-                root_runs.append(run_pyrometer(
+                add(run_pyrometer(
                     sol_root, sol_files_rooted, output_dir=output_dir))
             elif first_root:
                 _log("pyrometer not found, skipping")
 
             # Slitherin runs as a slither plugin — need slither present
             if which("slither"):
-                root_runs.append(run_slitherin(
+                add(_exclusive("slitherin", root_filters, run_slitherin,
                     sol_root, root_filters, output_dir=output_dir))
 
             # AI-native analyzers
             if which("olympix"):
-                root_runs.append(run_olympix(sol_root, output_dir=output_dir))
+                add(run_olympix(sol_root, output_dir=output_dir))
             elif first_root:
                 _log("olympix not found, skipping")
 
             # Layer 4: meta-frameworks
             if which("semgrep"):
-                root_runs.append(run_semgrep(
+                add(run_semgrep(
                     sol_root, output_dir=output_dir, scope=scope))
                 if "p/smart-contracts" not in custom_rule_sets:
                     custom_rule_sets.append("p/smart-contracts")

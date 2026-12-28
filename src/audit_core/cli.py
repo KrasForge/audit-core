@@ -847,6 +847,7 @@ def _cmd_tools(args: argparse.Namespace) -> None:
         print(json.dumps(report_dict(deep=deep, target=facts), indent=2))
     else:
         print(format_report(deep=deep, target=facts))
+    _exit_on_toolchain_gap(args)
 
 
 def _cmd_sarif(args: argparse.Namespace) -> None:
@@ -1144,12 +1145,26 @@ def _cmd_engagement_source(args: argparse.Namespace) -> None:
     _emit(out_path, scope, markdown=getattr(args, "markdown", False))
 
 
+_STRICT_HELP = ("Exit with an error when souffle or logos is missing, instead of "
+                "continuing degraded (also: AUDIT_CORE_STRICT_TOOLCHAIN=1)")
+
+
+def _exit_on_toolchain_gap(args: argparse.Namespace) -> None:
+    from audit_core.tools_report import ToolchainGap, require_strict_toolchain
+
+    try:
+        require_strict_toolchain(getattr(args, "strict_toolchain", False))
+    except ToolchainGap as exc:
+        sys.exit(f"error: {exc}")
+
+
 def _cmd_scope_recon(args: argparse.Namespace) -> None:
     from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
 
     repo = args.repo.resolve()
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
+    _exit_on_toolchain_gap(args)
 
     output_dir = args.output_dir
     if output_dir is None:
@@ -9336,6 +9351,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tools.add_argument(
         "--json", action="store_true", help="Emit JSON instead of a table"
     )
+    p_tools.add_argument("--strict-toolchain", action="store_true", help=_STRICT_HELP)
     p_tools.add_argument(
         "--fast", action="store_true",
         help="Probe PATH only. Skips the startup check that catches an "
@@ -9537,6 +9553,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
+    p_sr0.add_argument("--strict-toolchain", action="store_true", help=_STRICT_HELP)
     p_sr0.add_argument(
         "--skip-tools", action="store_true",
         help="Skip external tools",

@@ -22,14 +22,12 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from audit_core.facts.hw_rtl_extractor import (
-    HwRtlDesignIR,
-    RtlModuleIR,
-    extract_hw_rtl_ir,
-)
 from audit_core.logic.datalog import Datalog, Model
+
+if TYPE_CHECKING:
+    from audit_core.facts.hw_rtl_extractor import HwRtlDesignIR, RtlModuleIR
 
 HW_SECURITY_RULES_PATH = (
     Path(__file__).resolve().parents[1] / "substrates" / "pack-hw-security-v1.dl"
@@ -142,6 +140,10 @@ def evaluate_hw_security_datalog(
     scope: Mapping[str, Any] | None = None,
 ) -> tuple[HwRtlDesignIR, Model, dict[str, dict[str, Any]]]:
     """Run ``pack-hw-security-v1.dl`` with why-provenance over *ir_or_repo*."""
+    # Here, not at the top: the extractor imports this package for its envelope, and
+    # the cycle stopped most CLI commands and several MCP tools with an ImportError.
+    from audit_core.facts.hw_rtl_extractor import HwRtlDesignIR, extract_hw_rtl_ir
+
     ir = (
         ir_or_repo
         if isinstance(ir_or_repo, HwRtlDesignIR)

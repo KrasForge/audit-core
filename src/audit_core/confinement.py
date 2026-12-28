@@ -478,7 +478,8 @@ def _argument_paths(cmd: Sequence[str]) -> list[tuple[Path, bool]]:
 
 def bwrap_argv(cmd: Sequence[str], cwd: Path, *, network: bool,
                read_only: Sequence[Path] = (),
-               overlays: Mapping[Path, Path] | None = None) -> list[str]:
+               overlays: Mapping[Path, Path] | None = None,
+               runtime_dir: Path | None = None) -> list[str]:
     """A bubblewrap profile: the repo, the toolchains, and no secrets.
 
     Every path is absolute. bwrap reads a relative bind destination against the
@@ -528,6 +529,8 @@ def bwrap_argv(cmd: Sequence[str], cwd: Path, *, network: bool,
         argv += ["--ro-bind", str(path), str(path)]
     for path, copy in (overlays or {}).items():
         argv += ["--ro-bind", str(copy), str(path)]
+    if runtime_dir:
+        argv += ["--bind", str(runtime_dir), str(runtime_dir)]
     if not network:
         argv.append("--unshare-net")
     argv += ["--chdir", str(work)]
@@ -537,7 +540,8 @@ def bwrap_argv(cmd: Sequence[str], cwd: Path, *, network: bool,
 def docker_argv(cmd: Sequence[str], cwd: Path, *, network: bool, image: str,
                 env: Iterable[str], read_only: Sequence[Path] = (),
                 overlays: Mapping[Path, Path] | None = None,
-                memory_mb: int | None = None) -> list[str]:
+                memory_mb: int | None = None,
+                runtime_dir: Path | None = None) -> list[str]:
     """The same boundary as an unprivileged container.
 
     The toolchain comes from *image*, so nothing under the auditor's home is
@@ -564,6 +568,8 @@ def docker_argv(cmd: Sequence[str], cwd: Path, *, network: bool, image: str,
         mounts[path] = False
     for path in overlays or {}:
         mounts[path] = False
+    if runtime_dir:
+        mounts[runtime_dir] = True
     for path, writable in mounts.items():
         source = (overlays or {}).get(path, path)
         argv.append(f"--volume={source}:{path}{'' if writable else ':ro'}")

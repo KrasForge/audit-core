@@ -60,6 +60,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from audit_core.artifact_io import atomic_write_text
+from audit_core.facts.python_sinks import BENIGN_SINK_KINDS
+from audit_core.logic import souffle_aot
 from audit_core.logic.datalog import Datalog, Derivation
 
 if TYPE_CHECKING:
@@ -1890,6 +1892,8 @@ def run_p3_cpg_souffle_scan(
 
     sinks_by_sym: dict[str, list[dict[str, Any]]] = {}
     for sk in bundle.rows("external_sinks"):
+        if sk["sink_kind"] in BENIGN_SINK_KINDS:
+            continue
         sid = sk["symbol_id"]
         dl.add_fact("external_sink", (sid, sk["sink_kind"], sk["target"]))
         sinks_by_sym.setdefault(sid, []).append(sk)
@@ -1934,6 +1938,10 @@ def run_p3_cpg_souffle_scan(
                 dl.add_fact("unpinned_dependency", (did, dep["name"]))
 
     model = dl.run(provenance=True)
+    engines = souffle_aot.cross_check(
+        "cpg-universal", rule_text, {p: model.query(p) for p in souffle_aot.inputs(rule_text)},
+        "cpg_violation", {tuple(str(x) for x in r) for r in model.query("cpg_violation")},
+    )
 
     violations: list[dict[str, Any]] = []
     for row in model.query("cpg_violation"):
@@ -2010,6 +2018,7 @@ def run_p3_cpg_souffle_scan(
         "violation_count": len(violations),
         "violations": violations,
         "souffle_program": rule_text,
+        "datalog_engines": engines,
         "receipt": receipt,
     }
     if output_dir is not None:

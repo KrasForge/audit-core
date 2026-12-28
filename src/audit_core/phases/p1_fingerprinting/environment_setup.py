@@ -15,6 +15,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import NamedTuple
 
+from audit_core import runner
 from audit_core.models import Environment, Optimizer
 from audit_core.phases.p1_fingerprinting import compiler_prefetch
 from audit_core.redact import redact
@@ -1458,6 +1459,9 @@ def _scrubbed_environ(gate: BuildGate | None = None):
     because the gate already established a backend exists: if it disappears
     mid-run the tool must refuse, not silently fall back to running bare.
     """
+    # The probe needs the user's bus, which the narrowed environment does not name.
+    # Asked in there first, it would say no for the rest of the process.
+    runner._memory_scope_usable()
     saved = dict(os.environ)
     minimal = {k: v for k, v in saved.items() if _env_is_safe(k)}
     minimal["FOUNDRY_FFI"] = "false"

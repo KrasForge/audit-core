@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
 
@@ -66,7 +66,7 @@ _ENV_KEEP = frozenset({
     "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
     "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
     # toolchain install roots / caches (locations, not secrets)
-    "FOUNDRY_DIR", "FOUNDRY_PROFILE",
+    "FOUNDRY_DIR", "FOUNDRY_PROFILE", "FOUNDRY_OFFLINE", "SOLC_CACHE",
     "RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN",
     "NVM_DIR", "NVM_BIN", "FNM_DIR", "VOLTA_HOME", "NODE_PATH", "NODE_OPTIONS",
     "NPM_CONFIG_PREFIX", "NPM_CONFIG_CACHE",
@@ -151,6 +151,29 @@ def child_env(
     # not sufficient: see confinement.foundry_config_without_ffi. (AUDIT-203)
     base["FOUNDRY_FFI"] = "false"
     return base
+
+
+def build_hermetic_tool_env(cell_root: Path, base_env: Mapping[str, str]) -> dict[str, str]:
+    """*base_env* plus a runtime directory that belongs to this one run. (BAS-FIX-02)
+
+    A headless service has no ``XDG_RUNTIME_DIR``, and tools that keep a socket or a
+    lock there fail without one. Passing on the host's, where there is one, would give
+    the target the user's session bus. So every run gets an empty private directory.
+
+    ``HOME`` and the cache locations stay: solc, solc-select and Foundry keep their
+    compilers there, and an empty home makes an offline build fail. What else is in
+    the home is hidden by :mod:`audit_core.confinement`.
+    """
+    runtime = cell_root / ".run"
+    runtime.mkdir(parents=True, exist_ok=True)
+    runtime.chmod(0o700)
+    return {
+        "XDG_RUNTIME_DIR": str(runtime),
+        "FOUNDRY_DISABLE_NIGHTLY_WARNING": "1",
+        # The target is evidence; a tool must not leave __pycache__ in it.
+        "PYTHONDONTWRITEBYTECODE": "1",
+        **base_env,
+    }
 
 
 def semgrep_env(env: dict | None = None) -> dict[str, str]:
@@ -266,7 +289,7 @@ def _sandboxed_argv(
     cmd: list[str], cwd: Path, *, sandbox: bool | None, network: bool | None,
     env: dict[str, str] | None = None, passthrough: Sequence[str] = (),
     read_only: Sequence[Path] = (), overlays: dict[Path, Path] | None = None,
-    memory_mb: int | None = None,
+    memory_mb: int | None = None, runtime_dir: Path | None = None,
 ) -> tuple[list[str], str]:
     """Wrap *cmd* in the sandbox backend; return ``(argv, status)``. (#2875)
 
@@ -316,9 +339,11 @@ def _sandboxed_argv(
     if backend == "docker":
         return confinement.docker_argv(
             cmd, cwd, network=network, env=env or {}, read_only=read_only, overlays=overlays,
-            memory_mb=memory_mb, image=os.environ[confinement.DOCKER_IMAGE_VAR]), backend
+            memory_mb=memory_mb, image=os.environ[confinement.DOCKER_IMAGE_VAR],
+            runtime_dir=runtime_dir), backend
     return confinement.bwrap_argv(
-        cmd, cwd, network=network, read_only=read_only, overlays=overlays), backend
+        cmd, cwd, network=network, read_only=read_only, overlays=overlays,
+        runtime_dir=runtime_dir), backend
 
 
 # ── kill boundary: the process group, not just the direct child (#2884) ─────
@@ -384,6 +409,13 @@ _DEFAULT_MEMORY_SHARE = 0.75
 _SCOPE_PROPERTIES = ("MemorySwapMax=0", "OOMPolicy=kill")
 
 
+#: The runtime directory whose bus the scope probe reached. Kept, because
+#: ``environment_setup`` empties ``os.environ`` around a build and the answer of the
+#: probe outlives that: reading the variable again raised ``KeyError`` and lost the
+#: whole phase. (BAS-FIX-02)
+_scope_runtime_dir = ""
+
+
 def _scope_argv(memory_mb: int, env: dict[str, str]) -> list[str]:
     """The prefix that runs a command in a cgroup of its own.
 
@@ -396,8 +428,8 @@ def _scope_argv(memory_mb: int, env: dict[str, str]) -> list[str]:
     for prop in _SCOPE_PROPERTIES:
         argv += ["-p", prop]
     argv.append("--")
-    if "XDG_RUNTIME_DIR" not in env:
-        argv += ["env", "-u", "XDG_RUNTIME_DIR"]
+    own = env.get("XDG_RUNTIME_DIR")
+    argv += ["env", f"XDG_RUNTIME_DIR={own}"] if own else ["env", "-u", "XDG_RUNTIME_DIR"]
     return argv
 
 
@@ -408,9 +440,11 @@ def _memory_scope_usable() -> bool:
     Most containers and CI runners have no user service manager, and before
     systemd 253 a scope takes no ``OOMPolicy``.
     """
+    global _scope_runtime_dir
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if not runtime or not shutil.which("systemd-run"):
         return False
+    _scope_runtime_dir = runtime
     try:
         return subprocess.call(
             [*_scope_argv(64, {}), "true"], stdin=subprocess.DEVNULL,
@@ -587,10 +621,28 @@ def run(
     mem, procs, fsize = _limits(memory_mb, max_procs, max_file_mb)
     mem = mem or _default_memory_mb()
     overlays, ffi_refusal = confinement.other_ffi_switches(cmd, cwd)
+    if "XDG_RUNTIME_DIR" not in merged_env:
+        with tempfile.TemporaryDirectory(
+                prefix="audit-core-cell-", ignore_cleanup_errors=True) as cell:
+            return _run_in(
+                build_hermetic_tool_env(Path(cell), merged_env), cmd, cwd, timeout,
+                env_passthrough, sandbox, network, config, overlays, ffi_refusal,
+                mem, procs, fsize)
+    return _run_in(merged_env, cmd, cwd, timeout, env_passthrough, sandbox, network,
+                   config, overlays, ffi_refusal, mem, procs, fsize)
+
+
+def _run_in(
+    merged_env: dict[str, str], cmd: list[str], cwd: Path, timeout: int,
+    env_passthrough: Sequence[str], sandbox: bool | None, network: bool,
+    config: Path | None, overlays: dict[Path, Path], ffi_refusal: str,
+    mem: int | None, procs: int | None, fsize: int | None,
+) -> subprocess.CompletedProcess:
+    """The part of :func:`run` that needs the run's own runtime directory."""
     argv, sandbox_status = _sandboxed_argv(
         cmd, cwd, sandbox=sandbox, network=network, env=merged_env,
         passthrough=env_passthrough, read_only=[config] if config else [],
-        overlays=overlays, memory_mb=mem,
+        overlays=overlays, memory_mb=mem, runtime_dir=Path(merged_env["XDG_RUNTIME_DIR"]),
     )
     if overlays and sandbox_status not in ("bwrap", "docker"):
         ffi_refusal = (f"{next(iter(overlays)).name} turns FFI on, and only bubblewrap or "
@@ -603,6 +655,7 @@ def run(
     if sandbox_status != "none" and not network:
         # npx otherwise retries the registry until the timeout kills it.
         merged_env.setdefault("npm_config_offline", "true")
+        merged_env.setdefault("FOUNDRY_OFFLINE", "true")
     if sandbox_status.startswith("refused"):
         reason = f"refused to run unsandboxed ({sandbox_status.removeprefix('refused: ')})"
         return _stamp(
@@ -627,7 +680,8 @@ def run(
     scoped = bool(mem and cmd and sandbox_status != "docker" and _memory_scope_usable())
     if scoped and mem:
         argv = [*_scope_argv(mem, merged_env), *argv]
-        merged_env.setdefault("XDG_RUNTIME_DIR", os.environ["XDG_RUNTIME_DIR"])
+        merged_env["XDG_RUNTIME_DIR"] = (
+            _scope_runtime_dir or os.environ.get("XDG_RUNTIME_DIR", ""))
     spawn: dict = {}
     if os.name == "posix":
         # setsid gives the tool's descendants a process group of their own — the

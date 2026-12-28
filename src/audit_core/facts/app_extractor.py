@@ -18,6 +18,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from audit_core.facts.python_sinks import PythonSinkFinder, config_literals
 from audit_core.facts.schema import FactBundle
 
 _SKIP_DIRS = frozenset({
@@ -53,7 +54,6 @@ _TS_ROUTE_RE = re.compile(
     r"\b(?P<obj>app|router|fastify|server)\.(?P<verb>get|post|put|delete|patch|all|tool)\s*\(\s*[\"'`](?P<route>[^\"'`]+)[\"'`](?P<rest>[^\n{]*)",
 )
 _TS_PRISMA_RE = re.compile(r"\bprisma\.(\w+)\.(create|update|upsert|delete|deleteMany|updateMany)\s*\(")
-_PY_SINK_CALLS = frozenset({"execute", "executemany", "system", "popen", "eval", "exec", "loads"})
 
 
 def _line_of(text: str, pos: int) -> int:
@@ -94,13 +94,14 @@ def _unparse_safe(node: ast.AST) -> str:
 
 
 def _extract_python_file(
-    rel: str, src: str, bundle: FactBundle
+    rel: str, src: str, bundle: FactBundle, config: Mapping[str, str] | None = None
 ) -> dict[str, Any]:
     try:
         tree = ast.parse(src, filename=rel)
     except SyntaxError:
         return {"path": rel, "language": "python", "functions": 0, "routes": [], "mcpTools": [], "skeleton": ""}
 
+    sinks = PythonSinkFinder(tree, config)
     defined: dict[str, str] = {}
     func_nodes: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
     routes: list[dict[str, Any]] = []
@@ -291,16 +292,16 @@ def _extract_python_file(
                             "file": rel,
                             "line": getattr(sub, "lineno", line_start),
                         })
-                if call_attr in _PY_SINK_CALLS:
-                    sink_seq += 1
-                    bundle.add("external_sinks", {
-                        "sink_id": f"app:sink:{rel}:{sink_seq}",
-                        "symbol_id": f_sym,
-                        "sink_kind": f"python_{call_attr}",
-                        "target": _unparse_safe(sub.func),
-                        "file": rel,
-                        "line": getattr(sub, "lineno", line_start),
-                    })
+        for sink in sinks.find(node):
+            sink_seq += 1
+            bundle.add("external_sinks", {
+                "sink_id": f"app:sink:{rel}:{sink_seq}",
+                "symbol_id": f_sym,
+                "sink_kind": sink.kind,
+                "target": sink.target,
+                "file": rel,
+                "line": sink.line,
+            })
 
     for stmt in tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -635,6 +636,26 @@ def _extract_sql_file(rel: str, src: str, bundle: FactBundle) -> dict[str, Any]:
     }
 
 
+def _python_config_literals(
+    repo: Path, scope: Mapping[str, Any] | None = None
+) -> dict[str, str]:
+    """``app.config["KEY"] = "literal"`` across the repo.
+
+    The key a token is checked with is set in ``config.py`` and read in a model,
+    so one file at a time never sees that it is a six-letter constant.
+    """
+    out: dict[str, str] = {}
+    for path in _iter_app_files(repo, scope):
+        if path.suffix.lower() != ".py":
+            continue
+        try:
+            out.update(config_literals(
+                ast.parse(path.read_text(encoding="utf-8", errors="replace"))))
+        except (OSError, SyntaxError, ValueError):
+            continue
+    return out
+
+
 def extract_app_skeleton(
     repo: Path, scope: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -670,6 +691,7 @@ def extract_app_facts(
     """Extract ``basanos.facts-v1`` tables from Python/Java/TS/SQL sources in *repo*."""
     repo = Path(repo)
     bundle = FactBundle()
+    config = _python_config_literals(repo, scope)
     for path in _iter_app_files(repo, scope):
         rel = path.relative_to(repo).as_posix()
         try:
@@ -678,7 +700,7 @@ def extract_app_facts(
             continue
         ext = path.suffix.lower()
         if ext == ".py":
-            _extract_python_file(rel, src, bundle)
+            _extract_python_file(rel, src, bundle, config)
         elif ext == ".java":
             _extract_java_file(rel, src, bundle)
         elif ext in (".ts", ".tsx", ".js", ".jsx", ".mjs"):

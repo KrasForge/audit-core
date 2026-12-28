@@ -7,12 +7,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar
 
-from audit_core.facts.hw_rtl_extractor import (
-    RTL_EXTENSIONS,
-    extract_hw_rtl_facts,
-    extract_hw_rtl_ir,
-    extract_hw_rtl_skeleton,
-)
+# The extractor is imported where it is used. It imports `agent_tools`, which imports this
+# package, so at the top of the file it failed whenever `audit_core.facts` came first.
 from audit_core.facts.schema import FactBundle
 from audit_core.substrates.protocol import SubstrateAdapter, SubstrateDetection, SubstrateId
 from audit_core.substrates.scoping import is_excluded_path
@@ -29,7 +25,7 @@ class HwRtlAdapter(SubstrateAdapter):
 
     substrate_id: ClassVar[SubstrateId] = SubstrateId.HW_RTL
     display_name: ClassVar[str] = "Hardware RTL (SystemVerilog / Verilog / RTLIL)"
-    extensions: ClassVar[tuple[str, ...]] = RTL_EXTENSIONS
+    extensions: ClassVar[tuple[str, ...]] = (".sv", ".svh", ".v", ".vh", ".il", ".rtlil")
 
     def detect(
         self, repo: Path, scope: Mapping[str, Any] | None = None
@@ -67,6 +63,8 @@ class HwRtlAdapter(SubstrateAdapter):
         has_nda_pdk = False
         clock_domains: set[str] = set()
         if files:
+            from audit_core.facts.hw_rtl_extractor import extract_hw_rtl_ir
+
             ir = extract_hw_rtl_ir(repo, scope)
             for mod in ir.modules:
                 clock_domains.update(mod.clocks)
@@ -101,11 +99,15 @@ class HwRtlAdapter(SubstrateAdapter):
     def extract_facts(
         self, repo: Path, scope: Mapping[str, Any] | None = None
     ) -> FactBundle:
+        from audit_core.facts.hw_rtl_extractor import extract_hw_rtl_facts
+
         return extract_hw_rtl_facts(repo, scope)
 
     def extract_skeleton(
         self, repo: Path, scope: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
+        from audit_core.facts.hw_rtl_extractor import extract_hw_rtl_skeleton
+
         return extract_hw_rtl_skeleton(repo, scope)
 
     def applicable_tools(self, detection: SubstrateDetection) -> frozenset[str]:

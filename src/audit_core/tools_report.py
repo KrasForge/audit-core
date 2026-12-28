@@ -11,9 +11,12 @@ Pairs with ``validate``: one checks the artefacts, the other the environment.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
-from audit_core.runner import which
+from audit_core import logos_client
+from audit_core.logic import souffle_aot
+from audit_core.runner import _flag, which
 
 
 @dataclass(frozen=True)
@@ -91,6 +94,48 @@ APPLICABILITY: dict[str, str] = {
 _PY_CRASH_MARKERS = ("ModuleNotFoundError", "ImportError", "SyntaxError")
 _NODE_CRASH_MARKERS = ("Cannot find module", "is not a function", "SyntaxError")
 _NODE_FRAME_MARKERS = ("node:internal/modules", "at Module._compile", "at require (")
+
+
+#: Tools with more places to be than PATH.
+_FINDERS: dict[str, Callable[[], bool]] = {
+    "logos": logos_client.available,
+    "souffle": lambda: bool(souffle_aot.souffle_binary()),
+}
+
+STRICT_VAR = "AUDIT_CORE_STRICT_TOOLCHAIN"
+
+
+class ToolchainGap(RuntimeError):
+    """A run that must not degrade is missing a solver."""
+
+
+def strict_toolchain_gaps() -> list[str]:
+    """What is missing of the tools without which p2 and p3 lose their solver arms."""
+    gaps = []
+    if not souffle_aot.souffle_binary():
+        gaps.append("souffle is not installed")
+    # A real problem, not a look for the command: a `logos` whose Python packages do not
+    # fit is on PATH as well, and stops at its first import. (BAS-FIX-01)
+    try:
+        logos_client.solve_opt({
+            "name": "strict-toolchain", "kind": "cutset", "exact_limit": 1,
+            "paths": [{"id": "0", "elements": ["a"]}]})
+    except logos_client.LogosUnavailable as exc:
+        gaps.append(f"logos cannot solve: {exc}")
+    return gaps
+
+
+def require_strict_toolchain(asked: bool = False) -> None:
+    """Raise :class:`ToolchainGap` when *asked*, or the environment, demands both solvers.
+
+    Degrading is right for a workstation. On a production host it turns a broken
+    deployment into an audit with a silent hole in it. (BAS-FIX-01)
+    """
+    if not (asked or _flag(STRICT_VAR)):
+        return
+    gaps = strict_toolchain_gaps()
+    if gaps:
+        raise ToolchainGap("strict toolchain: " + "; ".join(gaps))
 
 
 def _startup_failure(output: str) -> str:
@@ -554,6 +599,9 @@ TOOLS: list[ToolSpec] = [
              role="Solver for `design-model-check`, `mitigation-cutset`, "
                   "`economic-optimum`, `exploit-frontier` and the Soufflé arm of "
                   "`rule-equivalence`"),
+    ToolSpec("Soufflé", "souffle", "Formal verification", ("p0", "p3"),
+             install="installed with Logos: `logos toolchain`",
+             role="Native Datalog engine: second opinion on the p3 taint and CPG rules"),
     ToolSpec("Chora", "chora", "Economic simulation", ("p6",),
              install="https://github.com/KrasForge/Chora",
              role="Bad debt over many blocks for `chora-sweep`"),
@@ -833,7 +881,10 @@ def probe_tools(
     outcomes = load_install_outcomes()
     results = []
     for t in registry:
-        available = _importable(t.module) if t.module else bool(which(t.binary))
+        available = (
+            _importable(t.module) if t.module
+            else _FINDERS[t.binary]() if t.binary in _FINDERS
+            else bool(which(t.binary)))
         # A dependency the tool needs and does not ship counts against
         # availability: an engine that answers `which` and then cannot compile
         # is indistinguishable from a working one in the table this feeds, which
@@ -957,6 +1008,7 @@ def report_dict(
     from audit_core.toolchain_arch import current_platform
 
     results = probe_tools(tools, deep=deep, target=target)
+    service = logos_client.endpoint()
     available = sum(1 for r in results if r["available"])
     return {
         "tools": results,
@@ -988,6 +1040,15 @@ def report_dict(
         # The optional native kernel (#2053): built vs regex-fallback, reported
         # alongside the external binaries.
         "kernel": kernel_info(),
+        "datalog_engine": souffle_aot.engine(),
+        # Two facts, because a port that answers a health check solves nothing.
+        "logos": {
+            "endpoint": service.url,
+            "endpoint_healthy": service.healthy,
+            "endpoint_solves": service.solves,
+            "reason": service.reason,
+            "command": bool(logos_client.command()),
+        },
     }
 
 
@@ -1005,6 +1066,7 @@ def format_report(
     # Name the platform up front: the ✗ marks below are per (os, machine), and
     # the reader has to know which one they were measured on. (#3328)
     lines.append(f"Platform: {current_platform()}")
+    lines.append(f"Datalog engine: {souffle_aot.engine()}")
     lines.append("")
 
     # Detailed table, grouped by category (each tool listed once).
