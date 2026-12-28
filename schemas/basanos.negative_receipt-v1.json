@@ -1,0 +1,236 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://krasforge.local/schemas/basanos.negative_receipt-v1.json",
+  "title": "basanos.negative_receipt-v1",
+  "description": "Cryptographic or deterministic negative coverage-closure receipt emitted by Basanos to discharge an anchor without free-text prose hallucinations.",
+  "type": "object",
+  "required": [
+    "schema",
+    "receipt_id",
+    "subject_anchor_id",
+    "hypothesis_class",
+    "discharge_kind",
+    "evidence",
+    "recorded_at_utc"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "format": "uri"
+    },
+    "schema": {
+      "const": "basanos.negative_receipt-v1"
+    },
+    "receipt_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "subject_anchor_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "hypothesis_class": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "discharge_kind": {
+      "enum": [
+        "cpg_dominator_proven",
+        "smt_unsat_proven",
+        "dynamic_challenge_falsified",
+        "explicit_human_waiver_signed"
+      ]
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "souffle_rule_id": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "cpg_facts_merkle_root": {
+          "type": ["string", "null"],
+          "pattern": "^sha256:[0-9a-f]{8,64}$"
+        },
+        "logos_smt_receipt_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^(sha256:)?[0-9a-f]{8,64}$"
+        },
+        "harness_run": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/harnessRun"
+            }
+          ]
+        },
+        "modulo_receipt_id": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "ed25519_signature": {
+          "type": ["string", "null"],
+          "minLength": 1
+        }
+      }
+    },
+    "recorded_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "discharge_kind": {
+            "const": "cpg_dominator_proven"
+          }
+        },
+        "required": ["discharge_kind"]
+      },
+      "then": {
+        "properties": {
+          "evidence": {
+            "required": ["souffle_rule_id", "cpg_facts_merkle_root"],
+            "properties": {
+              "souffle_rule_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cpg_facts_merkle_root": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{8,64}$"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "discharge_kind": {
+            "const": "smt_unsat_proven"
+          }
+        },
+        "required": ["discharge_kind"]
+      },
+      "then": {
+        "properties": {
+          "evidence": {
+            "required": ["logos_smt_receipt_sha256"],
+            "properties": {
+              "logos_smt_receipt_sha256": {
+                "type": "string",
+                "pattern": "^(sha256:)?[0-9a-f]{8,64}$"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "discharge_kind": {
+            "const": "dynamic_challenge_falsified"
+          }
+        },
+        "required": ["discharge_kind"]
+      },
+      "then": {
+        "properties": {
+          "evidence": {
+            "required": ["harness_run"],
+            "properties": {
+              "harness_run": {
+                "$ref": "#/$defs/harnessRun"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "discharge_kind": {
+            "const": "explicit_human_waiver_signed"
+          }
+        },
+        "required": ["discharge_kind"]
+      },
+      "then": {
+        "properties": {
+          "evidence": {
+            "required": ["modulo_receipt_id", "ed25519_signature"],
+            "properties": {
+              "modulo_receipt_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "ed25519_signature": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "harnessRun": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "test_symbol",
+        "exit_code",
+        "target_handler_lines_hit",
+        "target_handler_lines_total",
+        "baseline_status_code",
+        "adversarial_status_code",
+        "decoy_anomaly_check"
+      ],
+      "properties": {
+        "test_symbol": {
+          "type": "string",
+          "minLength": 1
+        },
+        "exit_code": {
+          "type": "integer",
+          "const": 0
+        },
+        "target_handler_lines_hit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "target_handler_lines_total": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "baseline_status_code": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 599
+        },
+        "adversarial_status_code": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 599
+        },
+        "decoy_anomaly_check": {
+          "type": "string",
+          "const": "PASS_NON_TARPIT"
+        }
+      }
+    }
+  }
+}

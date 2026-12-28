@@ -1,0 +1,49 @@
+// Stratified Souffle 2.5 Exploration Graph Fact-Chaining Rules: evm_protocol
+// (Basanos v1.1 `basanos.exploration_graph-v1`, Section 6.1, BASANOS-271).
+//
+// Evaluates over `exp_anchors` and `exp_facts` EDB relations to synthesize
+// cross-contract DeFi/EVM multi-step chains deterministically:
+//   1. `read_only_reentrancy_collateral_inflation` (base_score=9.8):
+//        external_callback_before_state_sync(Pool) /\ share_price_reads_cached_reserve(Vault)
+//   2. `flashloan_dust_insolvency` (base_score=9.1):
+//        rounding_dust_favors_depositor(Vault) /\ unbounded_flashloan_mint_burn(Vault)
+
+// ── Input EDB Declarations (Souffle 2.5) ────────────────────────────────────
+.decl exp_anchor(anchor_id: symbol, substrate: symbol, coverage_state: symbol)
+.decl exp_fact(fact_id: symbol, anchor_id: symbol, fact_predicate: symbol, confidence: symbol)
+
+.input exp_anchor
+.input exp_fact
+
+// ── Derived & Output IDB Declarations (Souffle 2.5) ─────────────────────────
+.decl anchor_discharged(anchor_id: symbol)
+.decl emit_hypothesis(
+    attack_class: symbol,
+    primary_anchor_id: symbol,
+    fact_id_1: symbol,
+    fact_id_2: symbol,
+    base_score: symbol
+)
+
+.output emit_hypothesis
+
+// ── Stratum 0: Discharged Anchor Projection (Closed-World Negation Guard) ───
+anchor_discharged(A) :-
+    exp_anchor(A, "evm_protocol", "discharged_negative").
+
+anchor_discharged(A) :-
+    exp_anchor(A, "evm_protocol", "waived_signed").
+
+// ── Stratum 1: Multi-Step EVM Protocol Chain Synthesis ──────────────────────
+emit_hypothesis("read_only_reentrancy_collateral_inflation", Vault, F1, F2, "9.8") :-
+    exp_anchor(Pool, "evm_protocol", _),
+    exp_anchor(Vault, "evm_protocol", _),
+    exp_fact(F1, Pool, "external_callback_before_state_sync", _),
+    exp_fact(F2, Vault, "share_price_reads_cached_reserve", _),
+    !anchor_discharged(Vault).
+
+emit_hypothesis("flashloan_dust_insolvency", Vault, F1, F2, "9.1") :-
+    exp_anchor(Vault, "evm_protocol", _),
+    exp_fact(F1, Vault, "rounding_dust_favors_depositor", _),
+    exp_fact(F2, Vault, "unbounded_flashloan_mint_burn", _),
+    !anchor_discharged(Vault).

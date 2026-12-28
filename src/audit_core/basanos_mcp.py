@@ -64,6 +64,8 @@ from audit_core.agent_tools.spec_crosswalk import spec_claim_crosswalk
 from audit_core.agent_tools.variant_sweep import semantic_variant_sweep
 from audit_core.facts.parquet_io import ColumnSpec, read_parquet, write_parquet
 from audit_core.facts.schema import FactBundle
+from audit_core.negative_receipts import validate_negative_receipt
+from audit_core.proxy import proxy_traffic_slice, verify_finding_exchange_bindings
 from audit_core.substrates import (
     CUSTODY_ENGAGEMENT_AIRGAP,
     AirgapKnowledgeBase,
@@ -881,6 +883,30 @@ class BasanosMcpServer:
                 ]
                 res = run_multi_substrate_invariant_discharge(output_dir, specs=specs)
                 return {"ok": res["refutedCount"] == 0, **res}
+            if action == "proxy_traffic_slice":
+                traffic_path = Path(str(args.get("traffic_parquet") or (output_dir / "traffic.parquet")))
+                mode_str = str(args.get("mode") or "compare_principals")
+                if mode_str not in ("compare_principals", "search_headers_or_tokens"):
+                    return {"ok": False, "error": f"unsupported proxy_traffic_slice mode: {mode_str}"}
+                sliced = proxy_traffic_slice(
+                    traffic_path,
+                    mode=mode_str,  # type: ignore[arg-type]
+                    artifacts_dir=output_dir / ".praxis" / "artifacts",
+                    route_filter=str(args["route_filter"]) if args.get("route_filter") else None,
+                    query=str(args["query"]) if args.get("query") else None,
+                    max_bytes=min(int(args.get("max_bytes") or 2048), 2048),
+                )
+                return {"ok": True, **sliced}
+            if action == "validate_negative_receipt":
+                verdict = validate_negative_receipt(args.get("receipt") or {})
+                return {
+                    "ok": verdict.valid,
+                    "code": verdict.code,
+                    "reason": verdict.reason,
+                    "receiptId": verdict.receipt_id,
+                    "subjectAnchorId": verdict.subject_anchor_id,
+                    "dischargeKind": verdict.discharge_kind,
+                }
 
         if tool == "run_exploit_and_replay":
             repo = self._resolve_repo(args)
@@ -944,6 +970,24 @@ class BasanosMcpServer:
                     primitives=args.get("primitives") or (),
                 )
                 return {"ok": True, **res}
+            if action == "proxy_traffic_slice":
+                traffic_path = Path(str(args.get("traffic_parquet") or (output_dir / "traffic.parquet")))
+                mode_str = str(args.get("mode") or "compare_principals")
+                if mode_str not in ("compare_principals", "search_headers_or_tokens"):
+                    return {"ok": False, "error": f"unsupported proxy_traffic_slice mode: {mode_str}"}
+                sliced = proxy_traffic_slice(
+                    traffic_path,
+                    mode=mode_str,  # type: ignore[arg-type]
+                    artifacts_dir=output_dir / ".praxis" / "artifacts",
+                    route_filter=str(args["route_filter"]) if args.get("route_filter") else None,
+                    query=str(args["query"]) if args.get("query") else None,
+                    max_bytes=min(int(args.get("max_bytes") or 2048), 2048),
+                )
+                return {"ok": True, **sliced}
+            if action == "verify_finding_exchange_bindings":
+                traffic_path = Path(str(args.get("traffic_parquet") or (output_dir / "traffic.parquet")))
+                report = verify_finding_exchange_bindings(args.get("findings") or (), traffic_path)
+                return report.to_dict()
             if action == "chora_sweep":
                 try:
                     res = run_generalized_chora_sweep(

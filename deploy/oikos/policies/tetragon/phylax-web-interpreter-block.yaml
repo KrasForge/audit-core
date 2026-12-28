@@ -1,0 +1,29 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: phylax-block-web-adhoc-interpreters
+  labels:
+    app.kubernetes.io/part-of: aristoteles-oikos
+    basanos.krasforge.io/pack: pack-agentic-intrusion-v1
+    phylax.krasforge.io/tetragon-version: "1.8.0"
+spec:
+  kprobes:
+    - call: "sys_execve"
+      syscall: true
+      args:
+        - index: 0
+          type: "string"
+      selectors:
+        - matchBinaries:
+            - operator: "In"
+              values:
+                - "/bin/sh"
+                - "/usr/bin/bash"
+                - "/usr/bin/dash"
+                - "/usr/bin/python3"
+                - "/usr/bin/perl"
+                - "/usr/bin/curl"
+                - "/usr/bin/wget"
+                - "/usr/bin/nc"
+          matchActions:
+            - action: Sigkill

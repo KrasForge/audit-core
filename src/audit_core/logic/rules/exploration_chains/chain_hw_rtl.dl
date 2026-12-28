@@ -1,0 +1,48 @@
+// Stratified Souffle 2.5 Exploration Graph Fact-Chaining Rules: hw_rtl
+// (Basanos v1.1 `basanos.exploration_graph-v1`, Section 6.1, BASANOS-271).
+//
+// Evaluates over `exp_anchors` and `exp_facts` EDB relations to synthesize
+// hardware RTL/SoC privilege-escape chains deterministically:
+//   1. `metastable_dma_privilege_escape` (base_score=9.2):
+//        multi_bit_unsync_cdc(Bus) /\ controls_dma_bounds_check(Bus)
+//   2. `shadow_debug_key_exfil_chain` (base_score=9.4):
+//        secret_reg_reaches_mux(Reg) /\ unprivileged_debug_trigger(Reg)
+
+// ── Input EDB Declarations (Souffle 2.5) ────────────────────────────────────
+.decl exp_anchor(anchor_id: symbol, substrate: symbol, coverage_state: symbol)
+.decl exp_fact(fact_id: symbol, anchor_id: symbol, fact_predicate: symbol, confidence: symbol)
+
+.input exp_anchor
+.input exp_fact
+
+// ── Derived & Output IDB Declarations (Souffle 2.5) ─────────────────────────
+.decl anchor_discharged(anchor_id: symbol)
+.decl emit_hypothesis(
+    attack_class: symbol,
+    primary_anchor_id: symbol,
+    fact_id_1: symbol,
+    fact_id_2: symbol,
+    base_score: symbol
+)
+
+.output emit_hypothesis
+
+// ── Stratum 0: Discharged Anchor Projection (Closed-World Negation Guard) ───
+anchor_discharged(A) :-
+    exp_anchor(A, "hw_rtl", "discharged_negative").
+
+anchor_discharged(A) :-
+    exp_anchor(A, "hw_rtl", "waived_signed").
+
+// ── Stratum 1: Multi-Step Hardware RTL Chain Synthesis ──────────────────────
+emit_hypothesis("metastable_dma_privilege_escape", Bus, F1, F2, "9.2") :-
+    exp_anchor(Bus, "hw_rtl", _),
+    exp_fact(F1, Bus, "multi_bit_unsync_cdc", _),
+    exp_fact(F2, Bus, "controls_dma_bounds_check", _),
+    !anchor_discharged(Bus).
+
+emit_hypothesis("shadow_debug_key_exfil_chain", Reg, F1, F2, "9.4") :-
+    exp_anchor(Reg, "hw_rtl", _),
+    exp_fact(F1, Reg, "secret_reg_reaches_mux", _),
+    exp_fact(F2, Reg, "unprivileged_debug_trigger", _),
+    !anchor_discharged(Reg).

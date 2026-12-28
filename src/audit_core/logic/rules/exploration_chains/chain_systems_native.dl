@@ -1,0 +1,48 @@
+// Stratified Souffle 2.5 Exploration Graph Fact-Chaining Rules: systems_native
+// (Basanos v1.1 `basanos.exploration_graph-v1`, Section 6.1, BASANOS-271).
+//
+// Evaluates over `exp_anchors` and `exp_facts` EDB relations to synthesize
+// native C/C++/Rust memory-corruption exploit chains deterministically:
+//   1. `heap_buffer_overflow_rce` (base_score=9.5):
+//        unbounded_user_len(Fn) /\ unchecked_memcpy_sink(Fn)
+//   2. `use_after_free_double_free_escalation` (base_score=9.3):
+//        aliasing_raw_ptr_escape(Fn) /\ unsynchronized_free_path(Fn)
+
+// ── Input EDB Declarations (Souffle 2.5) ────────────────────────────────────
+.decl exp_anchor(anchor_id: symbol, substrate: symbol, coverage_state: symbol)
+.decl exp_fact(fact_id: symbol, anchor_id: symbol, fact_predicate: symbol, confidence: symbol)
+
+.input exp_anchor
+.input exp_fact
+
+// ── Derived & Output IDB Declarations (Souffle 2.5) ─────────────────────────
+.decl anchor_discharged(anchor_id: symbol)
+.decl emit_hypothesis(
+    attack_class: symbol,
+    primary_anchor_id: symbol,
+    fact_id_1: symbol,
+    fact_id_2: symbol,
+    base_score: symbol
+)
+
+.output emit_hypothesis
+
+// ── Stratum 0: Discharged Anchor Projection (Closed-World Negation Guard) ───
+anchor_discharged(A) :-
+    exp_anchor(A, "systems_native", "discharged_negative").
+
+anchor_discharged(A) :-
+    exp_anchor(A, "systems_native", "waived_signed").
+
+// ── Stratum 1: Multi-Step Systems-Native Chain Synthesis ────────────────────
+emit_hypothesis("heap_buffer_overflow_rce", Fn, F1, F2, "9.5") :-
+    exp_anchor(Fn, "systems_native", _),
+    exp_fact(F1, Fn, "unbounded_user_len", _),
+    exp_fact(F2, Fn, "unchecked_memcpy_sink", _),
+    !anchor_discharged(Fn).
+
+emit_hypothesis("use_after_free_double_free_escalation", Fn, F1, F2, "9.3") :-
+    exp_anchor(Fn, "systems_native", _),
+    exp_fact(F1, Fn, "aliasing_raw_ptr_escape", _),
+    exp_fact(F2, Fn, "unsynchronized_free_path", _),
+    !anchor_discharged(Fn).
